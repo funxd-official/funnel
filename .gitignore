@@ -25,3 +25,8 @@ rustc-ice-*.txt
 
 # Packaging output
 dist/
+
+# Local data from `make dev` / `make screenshot`
+.funnel-dev/
+.funnel-shot/
+shot.png

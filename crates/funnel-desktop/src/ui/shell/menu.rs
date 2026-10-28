@@ -102,8 +102,19 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "Import…", &shortcut("I"), true) {
                 out.push(Action::OpenImport(Vec::new()));
             }
-            if item(ui, "Connect Git repository…", "", true) {
-                out.push(Action::Section(Section::Git));
+            if item(ui, "Choose workspace folder…", "", true) {
+                out.push(Action::ChooseWorkspace);
+            }
+            if item(ui, "Reload workspace", "", true) {
+                out.push(Action::ReloadWorkspace);
+            }
+            let connect = if state.git.snapshot.is_some() {
+                "Change Git remote…"
+            } else {
+                "Connect Git repository…"
+            };
+            if item(ui, connect, "", true) {
+                out.push(Action::OpenGitConnect);
             }
             sep(ui);
             if item(ui, "Save", &shortcut("S"), true) {

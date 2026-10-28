@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// App-wide defaults (Settings screen). A request's Options tab can
 /// override the request-level ones.
@@ -23,6 +24,9 @@ pub struct Settings {
     pub mask_secrets: bool,
     // Appearance
     pub ui_scale: f32,
+    // Workspace: where collections and tests live (e.g. a Git repo).
+    // `None` = the default folder in the app's data directory.
+    pub workspace_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -40,6 +44,7 @@ impl Default for Settings {
             history_days: 30,
             mask_secrets: true,
             ui_scale: 1.0,
+            workspace_dir: None,
         }
     }
 }

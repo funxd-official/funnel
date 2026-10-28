@@ -1,0 +1,213 @@
+//! Workspace folder (Settings › General): choose where collections and
+//! tests live — typically a Git repo — and reload them after `git pull`.
+
+use super::Controller;
+use crate::state::{AppState, Dialog, SwitchWorkspaceDialog, WorkspaceInfo};
+use funnel_domain::RequestKind;
+use std::path::PathBuf;
+
+impl Controller {
+    pub(super) fn choose_workspace(&mut self, state: &mut AppState) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose a workspace folder (e.g. a Git repository)")
+            .set_directory(&state.workspace.path)
+            .pick_folder();
+        if let Some(path) = picked {
+            self.prepare_workspace_switch(state, path);
+        }
+    }
+
+    /// Look at the target folder, then ask before switching.
+    pub(super) fn prepare_workspace_switch(&mut self, state: &mut AppState, path: PathBuf) {
+        if state.workspace.from_env {
+            state.toast_error("FUNNEL_WORKSPACE is set, so the workspace can't be changed here.");
+            return;
+        }
+        if state.tests.running.is_some() {
+            state.toast_error("Stop the running test before switching workspace.");
+            return;
+        }
+        if path == state.workspace.path {
+            state.toast("That folder is already the workspace.");
+            return;
+        }
+        let parts = (self.services.open_workspace)(&path);
+        let existing = (
+            parts.workspace.load_all().map(|c| c.len()).unwrap_or(0),
+            parts.tests.load_suites().len(),
+        );
+        let current = (state.collections.len(), state.tests.suites.len());
+        state.dialog = Some(Dialog::SwitchWorkspace(SwitchWorkspaceDialog {
+            git_branch: funnel_infrastructure::paths::git_info(&path).map(|(_, b)| b),
+            // Bringing your work along is the expected default for an empty folder.
+            copy: existing == (0, 0) && current != (0, 0),
+            existing,
+            current,
+            path,
+        }));
+    }
+
+    pub(super) fn confirm_workspace_switch(&mut self, state: &mut AppState) {
+        let Some(Dialog::SwitchWorkspace(d)) = state.dialog.take() else {
+            return;
+        };
+        self.flush(state);
+        let parts = (self.services.open_workspace)(&d.path);
+        if d.copy {
+            let mut collections = state.collections.clone();
+            let copied = parts
+                .workspace
+                .adopt(&self.services.workspace, &mut collections)
+                .and_then(|()| state.tests.suites.iter().try_for_each(|s| parts.tests.save_suite(s)));
+            if let Err(e) = copied {
+                state.toast_error(format!("Couldn't copy into the new workspace: {e}"));
+                return;
+            }
+        }
+        self.services.workspace = parts.workspace;
+        self.services.tests = parts.tests;
+        self.services.paths.workspace_dir = d.path.clone();
+        state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then_some(d.path);
+        state.mark_settings_dirty();
+        self.reload_workspace(state);
+    }
+
+    /// Re-read collections and tests from the workspace folder, e.g. after
+    /// `git pull` in a terminal.
+    pub(super) fn reload_workspace(&mut self, state: &mut AppState) {
+        if !self.reload_from_disk(state) {
+            return;
+        }
+        let name = state
+            .workspace
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        state.toast(format!(
+            "Workspace {name}: {}, {}",
+            crate::ui::kit::plural(state.collections.len(), "collection"),
+            crate::ui::kit::plural(state.tests.suites.len(), "test"),
+        ));
+    }
+
+    /// Read collections and tests again. Unsaved edits are saved first;
+    /// open tabs show the version on disk, or close if it's gone.
+    pub(super) fn reload_from_disk(&mut self, state: &mut AppState) -> bool {
+        self.flush(state);
+        let collections = match self.services.workspace.load_all() {
+            Ok(c) => c,
+            Err(e) => {
+                state.toast_error(format!("Some collections couldn't be read: {e}"));
+                return false;
+            }
+        };
+        state.collections = collections;
+        self.sync_tabs_with_collections(state);
+        state.tests.suites = self.services.tests.load_suites();
+        if state.tests.selected.is_some_and(|id| state.tests.suite(id).is_none()) {
+            state.tests.selected = None;
+        }
+        state.tests.report = None;
+        state.workspace = WorkspaceInfo::read(&self.services.paths);
+        self.sync_env_template(state);
+        self.adopt_external_protos(state);
+        self.git_refresh(state);
+        true
+    }
+
+    /// After collections changed underneath the tabs (reload, discard):
+    /// every tab shows its request as it is now, or closes when it's gone.
+    pub(super) fn sync_tabs_with_collections(&mut self, state: &mut AppState) {
+        let mut gone = Vec::new();
+        for (i, tab) in state.tabs.iter_mut().enumerate() {
+            let found = state
+                .collections
+                .iter()
+                .find_map(|c| c.find_request(tab.request_id).map(|r| (c.id, r.clone())));
+            match found {
+                Some((collection, request)) => {
+                    tab.collection = collection;
+                    tab.draft = request.clone();
+                    tab.saved = request;
+                }
+                None => gone.push(i),
+            }
+        }
+        if !gone.is_empty() {
+            self.close_tabs(state, |i, _| gone.contains(&i));
+        }
+        state.sync_tree_selection();
+    }
+
+    /// Bring in the environment names the team shares through the
+    /// workspace, and tell the user what to fill in.
+    pub fn sync_env_template(&mut self, state: &mut AppState) {
+        match self.services.workspace.sync_env_template(&mut state.envs) {
+            Ok(added) if !added.is_empty() => {
+                state.mark_envs_dirty();
+                let mut parts = Vec::new();
+                if !added.environments.is_empty() {
+                    parts.push(crate::ui::kit::plural(added.environments.len(), "environment"));
+                }
+                if !added.variables.is_empty() {
+                    parts.push(crate::ui::kit::plural(added.variables.len(), "variable"));
+                }
+                state.toasts.push(crate::state::Toast {
+                    title: format!("{} from your team", parts.join(" and ")),
+                    detail: Some("Add your own values in Env — they stay on this computer.".into()),
+                    undo: None,
+                    created: std::time::Instant::now(),
+                    ttl: std::time::Duration::from_secs(8),
+                    error: false,
+                });
+            }
+            Ok(_) => {}
+            Err(e) => state.toast_error(format!("Shared environment names couldn't be read: {e}")),
+        }
+    }
+
+    /// Requests that use a `.proto` outside the workspace get a copy inside
+    /// it, so the shared YAML holds no path from this computer.
+    pub fn adopt_external_protos(&mut self, state: &mut AppState) {
+        let protos = self.services.requests.protos().clone();
+        let (changed, mut copied) = self
+            .services
+            .workspace
+            .adopt_external_protos(&mut state.collections, protos.as_ref());
+        if changed.is_empty() {
+            return;
+        }
+        for id in &changed {
+            state.mark_collection_dirty(*id);
+        }
+        // Open tabs follow, or autosave would write the old path back.
+        for tab in &mut state.tabs {
+            let Some(saved) = state
+                .collections
+                .iter()
+                .find(|c| c.id == tab.collection)
+                .and_then(|c| c.find_request(tab.request_id))
+            else {
+                continue;
+            };
+            if let RequestKind::Grpc(now) = &saved.kind {
+                for r in [&mut tab.draft, &mut tab.saved] {
+                    if let RequestKind::Grpc(g) = &mut r.kind {
+                        g.proto_files = now.proto_files.clone();
+                    }
+                }
+            }
+        }
+        copied.sort();
+        copied.dedup();
+        state.toasts.push(crate::state::Toast {
+            title: format!("Copied {} into the workspace", copied.join(", ")),
+            detail: Some("So your team can use it. After changing the .proto, import it again.".into()),
+            undo: None,
+            created: std::time::Instant::now(),
+            ttl: std::time::Duration::from_secs(8),
+            error: false,
+        });
+    }
+}

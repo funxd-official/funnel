@@ -32,20 +32,12 @@ jobs:
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build universal binary (Apple Silicon + Intel)
-        run: |
-          cargo build --release -p funnel-desktop --target aarch64-apple-darwin
-          cargo build --release -p funnel-desktop --target x86_64-apple-darwin
-          mkdir -p dist/Funnel.app/Contents/MacOS
-          lipo -create -output dist/Funnel.app/Contents/MacOS/funnel \
-            target/aarch64-apple-darwin/release/funnel \
-            target/x86_64-apple-darwin/release/funnel
-          cp packaging/macos/Info.plist dist/Funnel.app/Contents/Info.plist
-          cd dist && zip -qry Funnel-macos-universal.zip Funnel.app
+      - name: Build Funnel.app (Apple Silicon + Intel, ad-hoc signed)
+        run: ./scripts/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Funnel-macos-universal
-          path: dist/Funnel-macos-universal.zip
+          path: dist/Funnel-*-macos.zip
 
   release-windows:
     needs: test
@@ -54,8 +46,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p funnel-desktop
+      - name: Build Funnel for Windows x64 and zip it
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Funnel-windows-x64
-          path: target/release/funnel.exe
+          path: dist/Funnel-*-windows-x64.zip

@@ -9,6 +9,7 @@ pub mod sample;
 pub mod services;
 
 pub use services::environments::EnvironmentService;
+pub use services::git::GitService;
 pub use services::history::HistoryService;
 pub use services::requests::{RequestService, SendContext};
 pub use services::settings::SettingsService;

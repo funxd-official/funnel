@@ -1,7 +1,7 @@
 //! Creating, importing, renaming and deleting things — with Undo.
 
 use super::{Controller, UNDO_WINDOW};
-use crate::actions::NewKind;
+use crate::actions::{DropPlace, NewKind};
 use crate::runtime::AppEvent;
 use crate::state::{
     AppState, DeleteDialog, DeleteTarget, Dialog, ImportDialog, ImportTarget, RenameDialog, RenameTarget, Section,
@@ -10,8 +10,8 @@ use crate::state::{
 use funnel_application::import::{ImportFile, SourceKind};
 use funnel_application::sample;
 use funnel_domain::{
-    Collection, CollectionId, Folder, FolderId, HistoryId, HttpRequest, Node, Request, RequestError, RequestId,
-    RequestKind, Variable, WsRequest,
+    Collection, CollectionId, Folder, FolderId, HistoryId, HttpRequest, Node, NodeKey, Request, RequestError,
+    RequestId, RequestKind, Variable, WsRequest,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -326,9 +326,15 @@ impl Controller {
         if !importable {
             return;
         }
-        let Some(Dialog::Import(dialog)) = state.dialog.take() else {
+        let Some(Dialog::Import(mut dialog)) = state.dialog.take() else {
             return;
         };
+        // .proto files become one descriptor set inside the workspace, so the
+        // requests work on any machine that has the workspace (e.g. via Git).
+        let (workspace, protos) = (&self.services.workspace, self.services.requests.protos().clone());
+        self.services.import.bundle_protos(&mut dialog.sources, |files| {
+            workspace.bundle_protos(protos.as_ref(), files)
+        });
         let cid = match &dialog.target {
             ImportTarget::Existing(id) if state.collection(*id).is_some() => *id,
             _ => {
@@ -699,10 +705,34 @@ impl Controller {
                 state.envs = snapshot;
                 state.mark_envs_dirty();
             }
+            Some(Undo::Collections(snapshots)) => {
+                for snapshot in snapshots {
+                    let id = snapshot.id;
+                    if let Some(c) = state.collections.iter_mut().find(|c| c.id == id) {
+                        *c = snapshot;
+                    }
+                    state.mark_collection_dirty(id);
+                }
+                repair_references(state);
+            }
             Some(Undo::Suite(suite)) => {
                 let id = suite.id;
-                state.tests.suites.push(suite);
+                match state.tests.suite_mut(id) {
+                    Some(s) => *s = suite,
+                    None => state.tests.suites.push(suite),
+                }
                 state.mark_suite_dirty(id);
+            }
+            Some(Undo::File(path, bytes)) => {
+                let restored = match bytes {
+                    Some(b) => std::fs::write(&path, b),
+                    None => std::fs::remove_file(&path),
+                };
+                if let Err(e) = restored {
+                    state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
+                    return;
+                }
+                self.git_refresh(state);
             }
             None => {}
         }
@@ -826,6 +856,133 @@ pub fn variable_users(state: &AppState, name: &str) -> Vec<String> {
         .filter(|r| serde_json::to_string(&r.kind).is_ok_and(|s| s.contains(&needle)))
         .map(|r| r.name.clone())
         .collect()
+}
+
+impl Controller {
+    /// Move a request or folder (drag & drop, "Move to"). Tabs and test
+    /// steps keep pointing at the moved requests; Undo puts it back.
+    pub(super) fn move_node(
+        &mut self,
+        state: &mut AppState,
+        from: CollectionId,
+        key: NodeKey,
+        to: CollectionId,
+        place: DropPlace,
+    ) {
+        if matches!(place, DropPlace::Before(t) | DropPlace::After(t) if t == key) {
+            return;
+        }
+        let Some(node) = state.collection(from).and_then(|c| {
+            let (parent, i) = c.locate(key)?;
+            let siblings = match parent {
+                None => &c.nodes,
+                Some(fid) => &find_folder(&c.nodes, fid)?.children,
+            };
+            siblings.get(i).cloned()
+        }) else {
+            return;
+        };
+        // A folder can't go inside itself or one of its own subfolders.
+        let lands_inside = match place {
+            DropPlace::Into(Some(fid)) => node.contains(NodeKey::Folder(fid)),
+            DropPlace::Before(t) | DropPlace::After(t) => node.contains(t),
+            DropPlace::Into(None) => false,
+        };
+        if from == to && lands_inside {
+            state.toast_error("A folder can't be moved into itself.");
+            return;
+        }
+        let mut snapshots: Vec<Collection> = state.collection(from).cloned().into_iter().collect();
+        if to != from {
+            snapshots.extend(state.collection(to).cloned());
+        }
+        let Some(node) = state.collection_mut(from).and_then(|c| c.take(key)) else {
+            return;
+        };
+        let name = match &node {
+            Node::Request(r) => r.name.clone(),
+            Node::Folder(f) => f.name.clone(),
+        };
+        let inserted = state.collection_mut(to).is_some_and(|c| {
+            let target = match place {
+                DropPlace::Into(parent) => c.children_mut(parent).map(|ch| (parent, ch.len())),
+                DropPlace::Before(t) => c.locate(t),
+                DropPlace::After(t) => c.locate(t).map(|(p, i)| (p, i + 1)),
+            };
+            target.is_some_and(|(parent, index)| c.insert(parent, index, node))
+        });
+        if !inserted {
+            // Target vanished meanwhile: put everything back as it was.
+            for s in snapshots {
+                if let Some(c) = state.collection_mut(s.id) {
+                    *c = s;
+                }
+            }
+            state.toast_error("That place no longer exists.");
+            return;
+        }
+        if let DropPlace::Into(Some(fid)) = place {
+            state.tree.collapsed.remove(&fid.to_string());
+        }
+        for id in [from, to] {
+            state.mark_collection_dirty(id);
+        }
+        repair_references(state);
+        let dest = match (place, state.collection(to)) {
+            (DropPlace::Into(Some(fid)), Some(c)) => find_folder(&c.nodes, fid).map(|f| f.name.clone()),
+            (_, Some(c)) if from != to => Some(c.name.clone()),
+            _ => None,
+        };
+        state.toasts.push(Toast {
+            title: match dest {
+                Some(d) => format!("Moved \"{name}\" to {d}"),
+                None => format!("Moved \"{name}\""),
+            },
+            detail: None,
+            undo: Some(Undo::Collections(snapshots)),
+            created: Instant::now(),
+            ttl: UNDO_WINDOW,
+            error: false,
+        });
+    }
+}
+
+/// After requests move between collections, point tabs and test steps at
+/// the collection that now holds each request.
+fn repair_references(state: &mut AppState) {
+    let owner = |state: &AppState, id: RequestId| {
+        state
+            .collections
+            .iter()
+            .find(|c| c.find_request(id).is_some())
+            .map(|c| c.id)
+    };
+    let fixes: Vec<(usize, CollectionId)> = state
+        .tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            owner(state, t.request_id)
+                .filter(|c| *c != t.collection)
+                .map(|c| (i, c))
+        })
+        .collect();
+    for (i, c) in fixes {
+        state.tabs[i].collection = c;
+    }
+    let mut dirty = Vec::new();
+    for si in 0..state.tests.suites.len() {
+        for st in 0..state.tests.suites[si].steps.len() {
+            let step = &state.tests.suites[si].steps[st];
+            if let Some(c) = owner(state, step.request).filter(|c| *c != step.collection) {
+                state.tests.suites[si].steps[st].collection = c;
+                dirty.push(state.tests.suites[si].id);
+            }
+        }
+    }
+    for id in dirty {
+        state.mark_suite_dirty(id);
+    }
 }
 
 enum RenameOrOpen {

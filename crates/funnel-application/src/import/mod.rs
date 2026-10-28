@@ -270,6 +270,28 @@ impl ImportService {
         }
     }
 
+    /// Imported .proto files become one descriptor set inside the workspace
+    /// (via `bundle`, i.e. `WorkspaceService::bundle_protos`), so requests
+    /// don't depend on where the .proto tree lives on this machine. On
+    /// failure the files are kept; the repository then keeps their paths
+    /// out of the shared YAML.
+    pub fn bundle_protos(&self, sources: &mut [ImportSource], bundle: impl Fn(&[PathBuf]) -> Option<PathBuf>) {
+        for src in sources.iter_mut() {
+            let Payload::Proto {
+                files, server: None, ..
+            } = &mut src.payload
+            else {
+                continue;
+            };
+            if files.iter().all(|f| f.extension().is_some_and(|e| e == "binpb")) {
+                continue;
+            }
+            if let Some(path) = bundle(files) {
+                *files = vec![path];
+            }
+        }
+    }
+
     /// Services a running server reported through reflection, already saved
     /// as a descriptor set at `set`.
     pub fn detect_reflected(&self, address: &str, tls: bool, set: PathBuf) -> ImportSource {
@@ -479,11 +501,29 @@ fn upsert_variable<'a>(envs: &'a mut EnvironmentSet, name: &str, secret: bool) -
     var
 }
 
+/// `GET /delay/6`, `POST /v2/sessions`, `GET api.example.com` (no path).
 fn curl_request_name(req: &HttpRequest) -> String {
     let (base, _) = funnel_domain::url::split_query(&req.url);
-    let path = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
-    format!("{} {}", req.method.as_str(), last)
+    let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
+    let path = match rest.find('/') {
+        Some(i) if rest[i..].trim_end_matches('/').len() > 1 => rest[i..].trim_end_matches('/'),
+        _ => rest.trim_end_matches('/'),
+    };
+    let path = if path.chars().count() > 48 {
+        format!(
+            "…{}",
+            path.chars()
+                .rev()
+                .take(47)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>()
+        )
+    } else {
+        path.to_string()
+    };
+    format!("{} {path}", req.method.as_str())
 }
 
 fn title_case(s: &str) -> String {
@@ -532,6 +572,10 @@ mod tests {
         fn example_message(&self, _: &[PathBuf], _: &str, method: &str) -> Result<String, String> {
             Ok(format!("{{\"{method}\": \"\"}}"))
         }
+
+        fn descriptor_set(&self, _: &[PathBuf]) -> Result<Vec<u8>, String> {
+            Ok(b"set".to_vec())
+        }
     }
 
     fn grpc_requests(c: &Collection) -> Vec<GrpcRequest> {
@@ -578,5 +622,38 @@ mod tests {
         let again = grpc_requests(&target);
         assert_eq!(again.len(), 2, "no duplicate service folder");
         assert_eq!(again[0].message, "{\"List\": \"edited\"}", "edited message kept");
+    }
+
+    #[test]
+    fn imported_protos_are_bundled_into_the_workspace() {
+        let import = ImportService::new(Arc::new(FakeRegistry));
+        let mut sources = vec![import.detect_protos(vec![PathBuf::from("/far/away/rs.proto")])];
+        let asked = std::sync::Mutex::new(Vec::new());
+        import.bundle_protos(&mut sources, |files| {
+            asked.lock().unwrap().push(files.to_vec());
+            Some(PathBuf::from("/ws/protos/rs.binpb"))
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![vec![PathBuf::from("/far/away/rs.proto")]]);
+
+        let mut target = Collection::new("Shop");
+        import.apply(&sources, &mut target, &mut EnvironmentSet::default());
+        let files: Vec<_> = grpc_requests(&target).into_iter().map(|g| g.proto_files).collect();
+        assert!(
+            files.iter().all(|f| f == &vec![PathBuf::from("/ws/protos/rs.binpb")]),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn curl_requests_are_named_after_their_path() {
+        let name = |url: &str| {
+            curl_request_name(&HttpRequest {
+                url: url.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(name("https://httpbin.org/delay/6"), "GET /delay/6");
+        assert_eq!(name("https://api.x.dev/v2/sessions/?a=1"), "GET /v2/sessions");
+        assert_eq!(name("https://api.x.dev/"), "GET api.x.dev");
     }
 }

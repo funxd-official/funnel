@@ -1,9 +1,10 @@
 //! Intents emitted by views. The controller turns them into use-case calls,
 //! so views stay free of IO and async work.
 
-use crate::state::{DeleteTarget, RenameTarget, Section, SettingsPage, TabId};
+use crate::state::{DeleteTarget, GitTab, RenameTarget, Section, SettingsPage, TabId};
+use funnel_domain::changes::ItemKey;
 use funnel_domain::testing::{RunId, SuiteId};
-use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, RequestId};
+use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, NodeKey, RequestId};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -39,6 +40,13 @@ pub enum Action {
     Duplicate {
         collection: CollectionId,
         id: RequestId,
+    },
+    /// Drag & drop or "Move to": a request or folder to a new place.
+    MoveNode {
+        from: CollectionId,
+        key: NodeKey,
+        to: CollectionId,
+        place: DropPlace,
     },
     /// Import dialog aimed at this collection.
     ImportInto(CollectionId),
@@ -98,8 +106,49 @@ pub enum Action {
     RunSuite(SuiteId),
     StopTestRun,
 
+    // Workspace (where collections and tests are stored)
+    ChooseWorkspace,
+    /// Prepare switching to this folder (asks to confirm).
+    SwitchWorkspaceTo(PathBuf),
+    ConfirmSwitchWorkspace,
+    /// Re-read collections and tests from disk, e.g. after `git pull`.
+    ReloadWorkspace,
+    OpenWorkspaceFolder,
+
+    // Git (screens 21–24)
+    /// Read the repository again (changes, branch, ahead/behind).
+    GitRefresh,
+    GitTab(GitTab),
+    GitSelect(ItemKey),
+    GitSelectCommit(String),
+    /// Unfold or fold one item of a commit.
+    GitToggleCommitItem(ItemKey),
+    /// Readable (false) or Raw file (true).
+    GitRawView(bool),
+    GitCommit {
+        push: bool,
+    },
+    GitPush,
+    GitPull,
+    GitFetch,
+    /// Put an item back as it is in the last commit.
+    GitDiscard(ItemKey),
+    /// Open the request or test a change is about.
+    GitOpenItem(ItemKey),
+    GitLoadBranches,
+    GitSwitch {
+        branch: String,
+        remote: Option<String>,
+    },
+    GitCreateBranch(String),
+    GitSaveIdentity,
+    OpenGitConnect,
+    GitChooseConnectFolder,
+    ConfirmGitConnect,
+
     // App
     OpenPalette,
+    OpenUrl(String),
     OpenShortcuts,
     CloseDialog,
     Copy(String),
@@ -114,4 +163,13 @@ pub enum NewKind {
     Http,
     WebSocket,
     Folder,
+}
+
+/// Where a dragged node lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPlace {
+    /// At the end of a folder (or of the collection's top level for `None`).
+    Into(Option<FolderId>),
+    Before(NodeKey),
+    After(NodeKey),
 }

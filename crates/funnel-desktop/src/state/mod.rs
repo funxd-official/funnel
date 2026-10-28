@@ -2,11 +2,13 @@
 //! Entities live in the domain; this only describes the screen.
 
 mod dialogs;
+mod git;
 mod tabs;
 mod tests;
 mod ws;
 
 pub use dialogs::*;
+pub use git::*;
 pub use tabs::*;
 pub use tests::*;
 pub use ws::*;
@@ -96,6 +98,8 @@ pub struct HistoryState {
 pub struct EnvViewState {
     pub search: String,
     pub banner_closed: bool,
+    /// The "To fill" banner was dismissed.
+    pub unfilled_closed: bool,
     pub focus_variable: Option<String>,
 }
 
@@ -143,8 +147,13 @@ pub struct Toast {
 /// Snapshot to restore when the user clicks Undo.
 pub enum Undo {
     Collection(Collection),
+    /// A move can touch two collections.
+    Collections(Vec<Collection>),
     Environments(EnvironmentSet),
+    /// Put back (replaces the suite with the same id, or adds it).
     Suite(funnel_domain::TestSuite),
+    /// A workspace file Git discarded: its path and previous bytes.
+    File(std::path::PathBuf, Option<Vec<u8>>),
 }
 
 pub struct AppState {
@@ -158,6 +167,8 @@ pub struct AppState {
     pub history: HistoryState,
     pub env_view: EnvViewState,
     pub tests: TestsState,
+    pub workspace: WorkspaceInfo,
+    pub git: GitState,
     pub settings_page: SettingsPage,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
@@ -182,6 +193,8 @@ impl AppState {
             history: HistoryState::default(),
             env_view: EnvViewState::default(),
             tests: TestsState::default(),
+            workspace: WorkspaceInfo::default(),
+            git: GitState::default(),
             settings_page: SettingsPage::Requests,
             dialog: None,
             toasts: Vec::new(),
@@ -292,5 +305,30 @@ impl AppState {
             .filter(|t| matches!(t.view.run, RunState::Sending { .. }) || t.view.ws.is_live())
             .count()
             + usize::from(self.tests.running.is_some())
+    }
+}
+
+/// Where collections and tests are stored, and whether that's in Git.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceInfo {
+    pub path: std::path::PathBuf,
+    /// The built-in folder, for "Use default".
+    pub default_path: std::path::PathBuf,
+    pub is_default: bool,
+    /// Set by `FUNNEL_WORKSPACE`; the Settings choice is ignored then.
+    pub from_env: bool,
+    /// `(repository root, branch)` when the folder is inside a Git repo.
+    pub git: Option<(std::path::PathBuf, String)>,
+}
+
+impl WorkspaceInfo {
+    pub fn read(paths: &funnel_infrastructure::AppPaths) -> Self {
+        Self {
+            path: paths.workspace_dir.clone(),
+            default_path: paths.default_workspace(),
+            is_default: paths.workspace_dir == paths.default_workspace(),
+            from_env: paths.workspace_from_env,
+            git: funnel_infrastructure::paths::git_info(&paths.workspace_dir),
+        }
     }
 }

@@ -215,6 +215,9 @@ mod runner_tests {
         fn example_message(&self, _: &[PathBuf], _: &str, _: &str) -> Result<String, String> {
             unreachable!()
         }
+        fn descriptor_set(&self, _: &[PathBuf]) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
     }
 
     #[derive(Default)]

@@ -32,6 +32,16 @@ pub enum AppEvent {
         run: funnel_domain::TestRun,
         done: bool,
     },
+    /// The repository was read again (job id of the refresh).
+    GitSnapshot {
+        job: u64,
+        result: Result<Option<funnel_application::services::git::GitSnapshot>, String>,
+    },
+    /// A Git operation finished: a message for the user, or Git's error.
+    GitDone {
+        op: crate::state::GitOp,
+        result: Result<String, String>,
+    },
     /// Descriptors read from a server through reflection.
     Reflected {
         address: String,
@@ -84,6 +94,14 @@ impl Runtime {
         F: Future<Output = ()> + Send + 'static,
     {
         self.rt.spawn(fut)
+    }
+
+    /// Blocking work (Git, files) on the runtime's blocking pool.
+    pub fn spawn_blocking<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.rt.spawn_blocking(f);
     }
 
     pub fn drain(&self) -> Vec<AppEvent> {

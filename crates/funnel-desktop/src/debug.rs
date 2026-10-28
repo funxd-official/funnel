@@ -1,11 +1,12 @@
-//! Screenshot mode for checking the UI against the mockups (feature
-//! `screenshot`, never in release builds):
+//! Scripted mode (feature `screenshot`, never in release builds): drives
+//! the app for `scripts/e2e.py` (`make e2e`) and takes screenshots for
+//! checking the UI against the mockups. The step list is in the README.
 //!
 //! `FUNNEL_SCREENSHOT=out.png FUNNEL_SCRIPT=sample,send cargo run --features screenshot`
 //!
-//! Script steps run one per second (`FUNNEL_WAIT` = extra ms before the shot): `sample`, `send`, `history`,
-//! `env`, `settings`, `tests`, `git`, `palette`, `import`, `server:HOST:PORT`, `apply`, `delete`, `confirm`,
-//! `tab:N`, `new`, `hover:X:Y`, `click:X:Y`, `rclick:X:Y` (points, not pixels), `addtest:N`, `failcheck`, `runtest`.
+//! `drag:` and `click:` inject real pointer events (a drag spans several frames).
+//! Steps run one per second; `FUNNEL_WAIT` adds milliseconds before the shot.
+//! Coordinates in `click:`/`hover:` steps are points, not pixels.
 
 use crate::actions::Action;
 use crate::state::{AppState, DeleteTarget, Section, SettingsPage};
@@ -15,11 +16,17 @@ use std::time::{Duration, Instant};
 pub struct Screenshot {
     path: Option<PathBuf>,
     steps: Vec<String>,
-    started: Instant,
+    /// Set on the first frame, not at process start: a slow first launch
+    /// (e.g. macOS scanning a freshly built binary) must not eat steps.
+    started: Option<Instant>,
+    /// When the last step ran; the screenshot waits for it plus `FUNNEL_WAIT`.
+    last_step: Option<Instant>,
     next_step: usize,
     requested: bool,
     /// Pointer events queued by `hover:`/`rclick:` steps, fed in by `inject`.
     pending: Vec<egui::Event>,
+    /// Multi-frame gestures (drag): one batch of events per frame.
+    frames: std::collections::VecDeque<Vec<egui::Event>>,
 }
 
 impl Screenshot {
@@ -32,10 +39,12 @@ impl Screenshot {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect(),
-            started: Instant::now(),
+            started: None,
+            last_step: None,
             next_step: 0,
             requested: false,
             pending: Vec::new(),
+            frames: Default::default(),
         }
     }
 
@@ -44,14 +53,36 @@ impl Screenshot {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
-        let due = (self.started.elapsed().as_millis() / 1000) as usize;
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let due = (started.elapsed().as_millis() / 1000) as usize;
         if self.next_step > due {
             return;
         }
         let Some(step) = self.steps.get(self.next_step) else {
             return;
         };
+        // `waitserver` holds the script while a reflection request is still loading
+        // (public servers can be slow), up to 20 s.
+        if step == "waitserver" {
+            let loading = matches!(&state.dialog, Some(crate::state::Dialog::Import(d)) if d.server.loading);
+            if loading && started.elapsed() < Duration::from_secs(20 + self.next_step as u64) {
+                return;
+            }
+        }
+        // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
+        if step == "gitwait" {
+            let working = state
+                .git
+                .busy
+                .as_ref()
+                .is_some_and(|op| !matches!(op, crate::state::GitOp::Fetch { quiet: true }))
+                || state.git.refreshing.is_some();
+            if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
+                return;
+            }
+        }
         self.next_step += 1;
+        self.last_step = Some(Instant::now());
         let tab = state.active_tab().map(|t| t.id);
         match step.as_str() {
             "sample" => out.push(Action::CreateSample),
@@ -59,6 +90,10 @@ impl Screenshot {
             "history" => out.push(Action::Section(Section::History)),
             "env" => out.push(Action::Section(Section::Env)),
             "settings" => out.push(Action::OpenSettings(SettingsPage::Requests)),
+            "general" => out.push(Action::OpenSettings(SettingsPage::General)),
+            "about" => out.push(Action::OpenSettings(SettingsPage::About)),
+            // icons:DIR — the app icon as PNGs, for `make icons`.
+            s if s.starts_with("icons:") => write_icons(std::path::Path::new(&s[6..])),
             "tests" => out.push(Action::Section(Section::Tests)),
             "git" => out.push(Action::Section(Section::Git)),
             "palette" => out.push(Action::OpenPalette),
@@ -74,14 +109,138 @@ impl Screenshot {
             }
             "confirm" => out.push(Action::ConfirmDelete),
             "apply" => out.push(Action::ApplyImport),
+            // drag:X1:Y1:X2:Y2 — press, move in steps over several frames, release.
+            // draghold: the same without releasing, to screenshot a drag in progress.
+            s if s.starts_with("drag:") || s.starts_with("draghold:") => {
+                let hold = s.starts_with("draghold:");
+                let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                if let [x1, y1, x2, y2] = v[..] {
+                    let (a, b) = (egui::pos2(x1, y1), egui::pos2(x2, y2));
+                    let button = |pos, pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    self.frames.push_back(vec![egui::Event::PointerMoved(a)]);
+                    self.frames.push_back(vec![button(a, true)]);
+                    for k in 1..=8 {
+                        let p = a + (b - a) * (k as f32 / 8.0);
+                        self.frames.push_back(vec![egui::Event::PointerMoved(p)]);
+                    }
+                    self.frames.push_back(vec![egui::Event::PointerMoved(b)]);
+                    if !hold {
+                        self.frames.push_back(vec![button(b, false)]);
+                    }
+                }
+            }
+            // moveto:REQUEST:COLLECTION — the "Move to" menu's action, by names.
+            s if s.starts_with("moveto:") => {
+                let mut parts = s[7..].splitn(2, ':');
+                let (req, col) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let from = state
+                    .collections
+                    .iter()
+                    .find_map(|c| c.requests().iter().find(|r| r.name == req).map(|r| (c.id, r.id)));
+                let to = state.collections.iter().find(|c| c.name == col).map(|c| c.id);
+                if let (Some((from, id)), Some(to)) = (from, to) {
+                    out.push(Action::MoveNode {
+                        from,
+                        key: funnel_domain::NodeKey::Request(id),
+                        to,
+                        place: crate::actions::DropPlace::Into(None),
+                    });
+                }
+            }
+            "confirmws" => out.push(Action::ConfirmSwitchWorkspace),
+            "nocopy" => {
+                if let Some(crate::state::Dialog::SwitchWorkspace(d)) = &mut state.dialog {
+                    d.copy = false;
+                }
+            }
+            "reload" => out.push(Action::ReloadWorkspace),
+            s if s.starts_with("workspace:") => out.push(Action::SwitchWorkspaceTo(PathBuf::from(&s[10..]))),
             "servertls" => {
                 if let Some(crate::state::Dialog::Import(d)) = &mut state.dialog {
                     d.server.tls = true;
                 }
             }
             "undo" => out.push(Action::Undo),
+            // multipart:PATH — the active HTTP request uploads this file.
+            s if s.starts_with("multipart:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.body.kind = funnel_domain::BodyKind::Multipart;
+                        h.body.multipart.push(funnel_domain::MultipartField {
+                            enabled: true,
+                            key: "file".into(),
+                            value: s[10..].to_string(),
+                            is_file: true,
+                        });
+                    }
+                }
+            }
+            "newcol" => out.push(Action::NewCollection),
+            // Git (screens 21–24).
+            "gitconnect" => out.push(Action::OpenGitConnect),
+            s if s.starts_with("giturl:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.url = s[7..].to_string();
+                }
+            }
+            "gitconfirm" => out.push(Action::ConfirmGitConnect),
+            "gitwho" => {
+                state.git.identity_name = "E2E Tester".into();
+                state.git.identity_email = "e2e@example.com".into();
+                out.push(Action::GitSaveIdentity);
+            }
+            s if s.starts_with("gitmsg:") => state.git.message = s[7..].to_string(),
+            "gitcommit" => out.push(Action::GitCommit { push: false }),
+            "gitcommitpush" => out.push(Action::GitCommit { push: true }),
+            "gitpush" => out.push(Action::GitPush),
+            "gitpull" => out.push(Action::GitPull),
+            "gitfetch" => out.push(Action::GitFetch),
+            "gitrefresh" => out.push(Action::GitRefresh),
+            "gitraw" => out.push(Action::GitRawView(true)),
+            "gitcommits" => out.push(Action::GitTab(crate::state::GitTab::Commits)),
+            "gitchanges" => out.push(Action::GitTab(crate::state::GitTab::Changes)),
+            s if s.starts_with("gitsel:") => {
+                let key = s[7..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.changes().get(i))
+                    .map(|c| c.item.key.clone());
+                out.extend(key.map(Action::GitSelect));
+            }
+            "gitopencommit" => {
+                if let Some(key) = state.git.commit_changes.first().map(|c| c.item.key.clone()) {
+                    out.push(Action::GitToggleCommitItem(key));
+                }
+            }
+            "gitdiscard" => out.extend(state.git.selected.clone().map(Action::GitDiscard)),
+            s if s.starts_with("gitbranch:") => out.push(Action::GitCreateBranch(s[10..].to_string())),
+            s if s.starts_with("gitswitch:") => out.push(Action::GitSwitch {
+                branch: s[10..].to_string(),
+                remote: None,
+            }),
+            s if s.starts_with("gitcheckout:") => out.push(Action::GitSwitch {
+                branch: s[12..].to_string(),
+                remote: Some("origin".into()),
+            }),
+            "gitbranches" => {
+                out.push(Action::GitLoadBranches);
+            }
+            // seturl:URL — edit the active HTTP request like typing would.
+            s if s.starts_with("seturl:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.url = s[7..].to_string();
+                    }
+                }
+            }
+            "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
-            "dump" => dump(state),
+            "dump" => dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts")))),
             s if s.starts_with("importfile:") => out.push(Action::OpenImport(vec![PathBuf::from(&s[11..])])),
             s if s.starts_with("pastefile:") => {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
@@ -210,6 +369,9 @@ impl Screenshot {
     /// Feed queued pointer events into egui's input (from `raw_input_hook`).
     pub fn inject(&mut self, raw: &mut egui::RawInput) {
         raw.events.append(&mut self.pending);
+        if let Some(batch) = self.frames.pop_front() {
+            raw.events.extend(batch);
+        }
     }
 
     pub fn capture(&mut self, ctx: &egui::Context) {
@@ -218,8 +380,10 @@ impl Screenshot {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1000);
-        let shot_at = Duration::from_millis(1000 * self.steps.len() as u64 + wait);
-        if !self.requested && self.started.elapsed() > shot_at {
+        // Only after every step has run, then `wait` more for its effects.
+        let all_done = self.next_step >= self.steps.len();
+        let since = self.last_step.or(self.started).map_or(Duration::ZERO, |t| t.elapsed());
+        if !self.requested && self.started.is_some() && all_done && since > Duration::from_millis(1000 + wait) {
             self.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
@@ -241,20 +405,36 @@ impl Screenshot {
 
 /// Plain-text summary of the state for scripted checks (`dump` step),
 /// written to `$FUNNEL_HOME/state.txt`.
-fn dump(state: &AppState) {
+fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
     use crate::state::Dialog;
     let dialog = match &state.dialog {
         None => "none".to_string(),
         Some(Dialog::Import(d)) => format!(
-            "import sources={} server={}",
+            "import sources={} server={} errors={:?}",
             d.sources.len() + d.pasted.iter().count(),
-            d.server.sources.len()
+            d.server.sources.len(),
+            d.sources
+                .iter()
+                .chain(d.server.sources.iter())
+                .filter_map(|s| s.error.clone())
+                .collect::<Vec<_>>()
         ),
         Some(Dialog::Delete(d)) => format!("delete \"{}\" impact={:?}", d.title, d.impact),
         Some(Dialog::ConfirmProduction { method, env, .. }) => format!("confirm-production {method} {env}"),
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::SwitchWorkspace(d)) => format!(
+            "switch-workspace existing={:?} current={:?} copy={} git={:?}",
+            d.existing, d.current, d.copy, d.git_branch
+        ),
+        Some(Dialog::GitConnect(d)) => format!(
+            "git-connect folder={} repo={:?} empty={} url={:?}",
+            d.folder.display(),
+            d.repo_branch,
+            d.folder_is_empty,
+            d.url
+        ),
     };
     let mut lines = vec![
         format!("section={:?}", state.section),
@@ -275,10 +455,26 @@ fn dump(state: &AppState) {
         ),
         format!("env={:?}", state.envs.active_env().map(|e| e.name.clone())),
         format!(
+            "envs={:?}",
+            state
+                .envs
+                .environments
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        ),
+        format!("unfilled={:?}", state.envs.unfilled()),
+        format!(
+            "workspace={} git={:?}",
+            state.workspace.path.display(),
+            state.workspace.git
+        ),
+        format!(
             "toasts={:?}",
             state.toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>()
         ),
         format!("history={}", state.history.entries.len()),
+        format!("focus={:?}", state.env_view.focus_variable),
         format!(
             "suites={:?}",
             state
@@ -293,6 +489,36 @@ fn dump(state: &AppState) {
             state.tests.runs.iter().map(|r| r.headline()).collect::<Vec<_>>()
         ),
     ];
+    fn tree(nodes: &[funnel_domain::Node]) -> String {
+        nodes
+            .iter()
+            .map(|n| match n {
+                funnel_domain::Node::Request(r) => r.name.clone(),
+                funnel_domain::Node::Folder(f) => format!("{}{{{}}}", f.name, tree(&f.children)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    for c in &state.collections {
+        lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));
+    }
+    lines.push(format!(
+        "steps={:?}",
+        state
+            .tests
+            .suites
+            .iter()
+            .flat_map(|s| s.steps.iter().map(|st| st.collection.to_string()[..8].to_string()))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "collection_ids={:?}",
+        state
+            .collections
+            .iter()
+            .map(|c| (c.name.clone(), c.id.to_string()[..8].to_string()))
+            .collect::<Vec<_>>()
+    ));
     for c in &state.collections {
         lines.push(format!(
             "collection {} = {:?}",
@@ -322,7 +548,95 @@ fn dump(state: &AppState) {
                 .collect::<Vec<_>>()
         ));
     }
+    lines.push(format!("toast_area={:?}", toast_area));
+    let git = &state.git;
+    lines.push(format!(
+        "git_repo={} not_a_repo={} branch={:?} busy={:?}",
+        git.snapshot.is_some(),
+        git.not_a_repo,
+        git.branch_label(),
+        git.busy
+    ));
+    if let Some(r) = git.repo() {
+        lines.push(format!(
+            "git_remote={:?} upstream={:?} ahead={} behind={} head={:?}",
+            r.remote.as_ref().map(|r| r.name.clone()),
+            r.upstream,
+            r.ahead,
+            r.behind,
+            r.head.as_ref().map(|h| (h.subject.clone(), h.pushed))
+        ));
+    }
+    lines.push(format!(
+        "git_identity={:?}",
+        git.snapshot.as_ref().map(|s| s.identity.is_some())
+    ));
+    lines.push(format!(
+        "git_changes={:?}",
+        git.changes()
+            .iter()
+            .map(|c| format!(
+                "{} {} {} | {}",
+                c.item.kind.letter(),
+                c.item.badge,
+                c.item.name,
+                c.item.summary
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_selected={:?}",
+        git.selected_change().map(|c| c.item.name.clone())
+    ));
+    lines.push(format!(
+        "git_commits={:?}",
+        git.commits
+            .iter()
+            .map(|c| (c.subject.clone(), c.pushed))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_commit_items={:?}",
+        git.commit_changes
+            .iter()
+            .map(|c| format!("{} {} | {}", c.item.kind.letter(), c.item.name, c.item.summary))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_branches={:?}",
+        git.branches
+            .iter()
+            .map(|b| format!(
+                "{}{}{}",
+                b.remote.as_deref().map(|r| format!("{r}/")).unwrap_or_default(),
+                b.name,
+                if b.current { "*" } else { "" }
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_raw={}",
+        git.raw_diff.as_ref().map_or(0, |(_, _, t)| t.lines().count())
+    ));
+    lines.push(format!("git_fetch_error={:?}", git.fetch_error));
     if let Some(home) = std::env::var_os("FUNNEL_HOME") {
         let _ = std::fs::write(PathBuf::from(home).join("state.txt"), lines.join("\n"));
+    }
+}
+
+/// `mac-<size>.png` (artwork inset like macOS icons) and `win-<size>.png`
+/// (full tile), all from `ui::brand`.
+fn write_icons(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    for (prefix, inset, sizes) in [
+        ("mac", 0.1, &[16u32, 32, 64, 128, 256, 512, 1024][..]),
+        ("win", 0.0, &[16, 24, 32, 48, 64, 128, 256][..]),
+    ] {
+        for &size in sizes {
+            let rgba = crate::ui::brand::rasterize(size, inset);
+            if let Some(img) = image::RgbaImage::from_raw(size, size, rgba) {
+                let _ = img.save(dir.join(format!("{prefix}-{size}.png")));
+            }
+        }
     }
 }

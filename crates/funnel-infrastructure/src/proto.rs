@@ -111,6 +111,15 @@ impl ProtoRegistry for ProtoxRegistry {
         parse_message(m.input(), json).map(|_| ())
     }
 
+    fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String> {
+        use prost::Message;
+        let pool = self.pool(files)?;
+        let set = prost_types::FileDescriptorSet {
+            file: pool.file_descriptor_protos().cloned().collect(),
+        };
+        Ok(set.encode_to_vec())
+    }
+
     fn example_message(&self, files: &[PathBuf], service: &str, method: &str) -> Result<String, String> {
         let m = self.method(files, service, method)?;
         let value = example(&m.input(), 0);

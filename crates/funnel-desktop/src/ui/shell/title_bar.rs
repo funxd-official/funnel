@@ -88,7 +88,17 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
             }
             v
         }
-        Section::Git => vec!["Git".into()],
+        Section::Git if state.git.snapshot.is_none() => vec!["Git".into()],
+        Section::Git => match (state.git.tab, state.git.commit.as_deref()) {
+            (crate::state::GitTab::Commits, Some(hash)) => {
+                vec![
+                    "Git".into(),
+                    format!("Commits · {}", hash.chars().take(7).collect::<String>()),
+                ]
+            }
+            (crate::state::GitTab::Commits, None) => vec!["Git".into(), "Commits".into()],
+            _ => vec!["Git".into(), "Changes".into()],
+        },
         Section::Settings => vec!["Settings".into(), state.settings_page.title().into()],
     };
     let last = parts.len().saturating_sub(1);

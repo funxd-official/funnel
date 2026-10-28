@@ -2,10 +2,10 @@
 
 mod common;
 pub mod environments;
+pub mod git;
 pub mod grpc;
 pub mod history;
 pub mod http;
-pub mod placeholders;
 pub mod response;
 pub mod settings;
 pub mod tests;
@@ -57,7 +57,7 @@ pub fn central(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>)
                 Section::Env => environments::show(ui, state, out),
                 Section::Settings => settings::show(ui, state, out),
                 Section::Tests => tests::show(ui, state, out),
-                Section::Git => placeholders::git(ui, state, out),
+                Section::Git => git::show(ui, state, out),
             }
         });
 }

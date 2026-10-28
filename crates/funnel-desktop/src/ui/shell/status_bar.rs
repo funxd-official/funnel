@@ -11,6 +11,7 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                git_status(ui, state, out);
                 let running = state.running_count();
                 if running > 0 {
                     let resp = small_link(ui, &format!("● {running} running"), c::OK);
@@ -42,11 +43,17 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
+                    // ⌘↵ does what the page is for.
+                    let enter = match state.section {
+                        Section::Git if state.git.snapshot.is_some() => "commit",
+                        Section::Tests => "run test",
+                        _ => "send",
+                    };
                     for (keys, label) in [
                         ("?".to_string(), "shortcuts"),
                         (shortcut("E"), "switch env"),
                         (shortcut("K"), "commands"),
-                        (shortcut("↵"), "send"),
+                        (shortcut("↵"), enter),
                     ] {
                         ui.label(
                             RichText::new(format!("{keys} {label}"))
@@ -61,13 +68,55 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                             .color(c::SOFT),
                     )
                     .on_hover_text(&state.user_host);
-                    divider(ui);
-                    if small_link(ui, "⎇ Connect Git…", c::SOFT).clicked() {
-                        out.push(Action::Section(Section::Git));
-                    }
                 });
             });
         });
+}
+
+/// `⎇ main · 3 changes · ↑1`, or `⎇ Connect Git…` (opens the Git section).
+fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: &str, color: egui::Color32, mono: bool| {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: if mono { font::mono(11.0) } else { font::sans(11.0) },
+                color,
+                ..Default::default()
+            },
+        );
+    };
+    match (state.git.branch_label(), state.git.repo()) {
+        (Some(branch), Some(repo)) => {
+            add(&format!("⎇ {branch}"), c::SOFT, true);
+            let changes = state.git.changes().len();
+            if changes > 0 {
+                add(" · ", c::DIM, false);
+                add(&crate::ui::kit::plural(changes, "change"), c::ACCENT, false);
+            }
+            if repo.ahead > 0 {
+                add(&format!(" · ↑{}", repo.ahead), c::SOFT, false);
+            }
+            if repo.behind > 0 {
+                add(&format!(" · ↓{}", repo.behind), c::SOFT, false);
+            }
+        }
+        _ if state.git.version.is_none() => return,
+        _ => add("⎇ Connect Git…", c::SOFT, false),
+    }
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let color = if resp.hovered() { c::TEXT } else { c::SOFT };
+    ui.painter().galley(rect.min, galley, color);
+    let tip = state.workspace.path.display().to_string();
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+    {
+        out.push(Action::Section(Section::Git));
+    }
 }
 
 /// Thin vertical separator that takes its own slot, so it never overlaps text.

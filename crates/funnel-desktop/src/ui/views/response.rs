@@ -113,6 +113,12 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     if body.is_some() && small_link(&mut f, "Save to file", c::SOFT).clicked() {
         out.push(Action::SaveResponse(tab_id));
     }
+    // Same footer row as every other state, rather than a line of its own.
+    if let RunState::Failed(err) = &tab.view.run {
+        if small_link(&mut f, "Copy error", c::SOFT).clicked() {
+            out.push(Action::Copy(format!("{}: {}", err.label(), err.sentence())));
+        }
+    }
     ui.allocate_rect(rect, Sense::hover());
 }
 
@@ -415,7 +421,16 @@ fn failed(
         } else {
             BannerKind::Error
         };
-        let o = banner(ui, kind, &err.label(), &err.sentence(), None, action, true);
+        // Name the environment, like the Env page does, so it's clear where to fill it in.
+        let sentence = match (err, cx.envs.active_env()) {
+            (RequestError::UnresolvedVariables(names), Some(env)) => {
+                let vars: Vec<String> = names.iter().map(|n| format!("{{{{{n}}}}}")).collect();
+                let verb = if names.len() == 1 { "has" } else { "have" };
+                format!("{} {verb} no value in {} yet.", vars.join(", "), env.name)
+            }
+            _ => err.sentence(),
+        };
+        let o = banner(ui, kind, &err.label(), &sentence, None, action, true);
         if o.closed {
             *closed = true;
         }
@@ -494,12 +509,6 @@ fn failed(
         }
         _ => {}
     }
-    ui.add_space((ui.available_height() - 24.0).max(0.0));
-    ui.horizontal(|ui| {
-        if small_link(ui, "Copy error", c::SOFT).clicked() {
-            out.push(Action::Copy(format!("{}: {}", err.label(), err.sentence())));
-        }
-    });
 }
 
 fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Action)>, out: &mut Vec<Action>) {

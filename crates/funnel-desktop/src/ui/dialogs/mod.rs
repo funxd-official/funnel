@@ -1,8 +1,10 @@
 //! Dialogs and overlays. Every one has a × at the top right (rule 7).
 
+mod git_connect;
 pub mod import;
 pub mod palette;
 pub mod toasts;
+mod workspace;
 
 use crate::actions::Action;
 use crate::controller::Controller;
@@ -76,6 +78,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
     let mut close = false;
     match &mut state.dialog {
         None => {}
+        Some(Dialog::SwitchWorkspace(d)) => {
+            close = workspace::show(ctx, d, out);
+        }
+        Some(Dialog::GitConnect(d)) => {
+            close = git_connect::show(ctx, d, state.git.busy.is_some(), out);
+        }
         Some(Dialog::Import(_)) => {
             close = import::show(ctx, state, controller, out);
         }

@@ -1,0 +1,3 @@
+{"info":{"name":"Petstore","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+ "item":[{"name":"Pets","item":[{"name":"List pets","request":{"method":"GET","url":"https://httpbin.org/get?type=dog"}},
+ {"name":"Add pet","request":{"method":"POST","url":"https://httpbin.org/post","body":{"mode":"raw","raw":"{\"name\":\"Rex\"}"}}}]}]}

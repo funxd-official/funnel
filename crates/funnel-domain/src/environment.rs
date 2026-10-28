@@ -69,6 +69,46 @@ pub struct EnvironmentSet {
     pub active: Option<EnvironmentId>,
 }
 
+/// The shareable part of the environments: names, descriptions and flags,
+/// never values. Lives in the workspace (and so in Git) so a teammate who
+/// checks it out sees which variables to fill in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentTemplate {
+    #[serde(default)]
+    pub environments: Vec<TemplateEnvironment>,
+    #[serde(default)]
+    pub variables: Vec<TemplateVariable>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemplateEnvironment {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemplateVariable {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+/// What [`EnvironmentSet::merge_template`] added.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemplateMerge {
+    pub environments: Vec<String>,
+    pub variables: Vec<String>,
+}
+
+impl TemplateMerge {
+    pub fn is_empty(&self) -> bool {
+        self.environments.is_empty() && self.variables.is_empty()
+    }
+}
+
 /// A variable that has no value in an environment that other environments
 /// do fill in — requests using it will fail there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +160,80 @@ impl EnvironmentSet {
 
     pub fn missing_count(&self, env: EnvironmentId) -> usize {
         self.missing_values().iter().filter(|m| m.environment == env).count()
+    }
+
+    /// Variables with no value in any environment (nor a global one), e.g.
+    /// fresh from the team's template. Unlike [`missing_values`](Self::missing_values)
+    /// (set elsewhere, empty here) these simply haven't been filled in yet.
+    pub fn unfilled(&self) -> Vec<&str> {
+        self.variables
+            .iter()
+            .filter(|v| v.global.is_empty() && v.values.values().all(String::is_empty))
+            .map(|v| v.name.as_str())
+            .collect()
+    }
+
+    /// Names only, in the current order — safe to commit.
+    pub fn template(&self) -> EnvironmentTemplate {
+        EnvironmentTemplate {
+            environments: self
+                .environments
+                .iter()
+                .map(|e| TemplateEnvironment {
+                    name: e.name.clone(),
+                    protected: e.protected,
+                })
+                .collect(),
+            variables: self
+                .variables
+                .iter()
+                .map(|v| TemplateVariable {
+                    name: v.name.clone(),
+                    description: v.description.clone(),
+                    secret: v.secret,
+                })
+                .collect(),
+        }
+    }
+
+    /// Bring in what the team's template has and this computer doesn't:
+    /// environments (matched by name) and variables, with empty values.
+    /// Nothing local is removed or overwritten, except that a variable the
+    /// team marks secret or an environment it protects stays that way here.
+    pub fn merge_template(&mut self, template: &EnvironmentTemplate) -> TemplateMerge {
+        let mut added = TemplateMerge::default();
+        for t in &template.environments {
+            match self.environments.iter_mut().find(|e| e.name == t.name) {
+                Some(e) => e.protected |= t.protected,
+                None => {
+                    let id = self.add_environment(&t.name);
+                    if let Some(e) = self.environments.iter_mut().find(|e| e.id == id) {
+                        e.protected = t.protected;
+                    }
+                    added.environments.push(t.name.clone());
+                }
+            }
+        }
+        for t in &template.variables {
+            match self.variables.iter_mut().find(|v| v.name == t.name) {
+                Some(v) => {
+                    v.secret |= t.secret;
+                    if v.description.is_empty() {
+                        v.description = t.description.clone();
+                    }
+                }
+                None => {
+                    self.variables.push(Variable {
+                        name: t.name.clone(),
+                        description: t.description.clone(),
+                        secret: t.secret,
+                        ..Default::default()
+                    });
+                    added.variables.push(t.name.clone());
+                }
+            }
+        }
+        added
     }
 
     pub fn add_environment(&mut self, name: impl Into<String>) -> EnvironmentId {
@@ -228,5 +342,49 @@ mod tests {
         assert!(!secret("API_URL"));
         assert!(secret("TOKEN"));
         assert!(secret("DB_PASSWORD"));
+    }
+
+    #[test]
+    fn template_shares_names_only_and_merges_without_overwriting() {
+        let mut mine = EnvironmentSet::default();
+        let staging = mine.add_environment("Staging");
+        let mut host = Variable::new("host");
+        host.description = "gRPC server".into();
+        host.values.insert(staging, "grpc.staging:443".into());
+        let mut token = Variable::new("token");
+        token.secret = true;
+        token.values.insert(staging, "s3cret".into());
+        mine.variables = vec![host, token];
+        mine.environments[0].protected = false;
+
+        let template = mine.template();
+        let yaml = format!("{template:?}");
+        assert!(
+            !yaml.contains("grpc.staging") && !yaml.contains("s3cret"),
+            "no values: {yaml}"
+        );
+
+        // A teammate with nothing yet gets the names, all empty.
+        let mut theirs = EnvironmentSet::default();
+        let added = theirs.merge_template(&template);
+        assert_eq!(added.environments, ["Staging"]);
+        assert_eq!(added.variables, ["host", "token"]);
+        let env = theirs.environments[0].id;
+        assert_eq!(theirs.unfilled(), ["host", "token"]);
+        assert!(theirs.variables[1].secret);
+        assert_eq!(theirs.variables[0].description, "gRPC server");
+
+        // Merging again changes nothing, and local values survive.
+        theirs.variables[0].values.insert(env, "localhost:50051".into());
+        assert!(theirs.merge_template(&template).is_empty());
+        assert_eq!(theirs.unfilled(), ["token"]);
+        // Filled somewhere but not everywhere is "missing", not "to fill".
+        let qa = theirs.add_environment("QA");
+        assert!(theirs
+            .missing_values()
+            .iter()
+            .any(|m| m.variable == "host" && m.environment == qa));
+        assert_eq!(theirs.unfilled(), ["token"]);
+        assert_eq!(theirs.variables[0].value_in(env), "localhost:50051");
     }
 }

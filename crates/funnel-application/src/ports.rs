@@ -4,7 +4,8 @@
 use async_trait::async_trait;
 use funnel_domain::testing::SuiteId;
 use funnel_domain::{
-    Collection, CollectionId, EnvironmentSet, HistoryEntry, RequestError, Response, Settings, TestRun, TestSuite,
+    Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, RequestError, Response, Settings,
+    TestRun, TestSuite,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,6 +122,9 @@ pub trait ProtoRegistry: Send + Sync {
     fn load(&self, files: &[PathBuf]) -> Result<ProtoSchema, String>;
     fn validate(&self, files: &[PathBuf], service: &str, method: &str, json: &str) -> Result<(), SchemaIssue>;
     fn example_message(&self, files: &[PathBuf], service: &str, method: &str) -> Result<String, String>;
+    /// The compiled schema (with every import) as one encoded
+    /// `FileDescriptorSet`, so it works without the original .proto tree.
+    fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String>;
 }
 
 // ---------------------------------------------------------------- WebSocket
@@ -169,6 +173,15 @@ pub trait CollectionRepository: Send + Sync {
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
     fn store_proto(&self, file_name: &str, contents: &[u8]) -> StorageResult<PathBuf>;
+    /// The bytes of a file stored with `store_proto`, if it exists.
+    fn stored_proto(&self, file_name: &str) -> Option<Vec<u8>>;
+    /// Environment names shared with the team (no values), `None` if the
+    /// workspace has no template yet.
+    fn load_env_template(&self) -> StorageResult<Option<EnvironmentTemplate>>;
+    /// Writes only when the content changed, so Git sees no noise.
+    fn save_env_template(&self, template: &EnvironmentTemplate) -> StorageResult<()>;
+    /// Copy another workspace's stored proto files into this one (existing files are kept).
+    fn copy_protos_from(&self, other_root: &Path) -> StorageResult<()>;
     fn root(&self) -> &Path;
 }
 
@@ -205,4 +218,138 @@ pub trait HistoryRepository: Send + Sync {
 pub trait SettingsRepository: Send + Sync {
     fn load(&self) -> StorageResult<Settings>;
     fn save(&self, settings: &Settings) -> StorageResult<()>;
+}
+
+// ---------------------------------------------------------------- Git
+
+/// What Git said when something failed, in its own words (first lines).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct GitError(pub String);
+
+pub type GitResult<T> = Result<T, GitError>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+    pub author: String,
+    pub when: chrono::DateTime<chrono::Utc>,
+    /// On a remote already (false: only on this computer).
+    pub pushed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    pub name: String,
+    pub url: String,
+}
+
+/// Branch, last commit and how far it is from its remote.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoState {
+    pub root: PathBuf,
+    /// `None` when HEAD is detached; `head` then names the commit.
+    pub branch: Option<String>,
+    /// `None` before the first commit.
+    pub head: Option<CommitInfo>,
+    /// `origin/main`, when the branch tracks one.
+    pub upstream: Option<String>,
+    /// Commits to push. Without an upstream: commits on no remote yet.
+    pub ahead: usize,
+    /// Commits to pull (as of the last fetch).
+    pub behind: usize,
+    /// `origin` if there is one, else the first remote.
+    pub remote: Option<Remote>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileState {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// A changed file, with `/` separators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    /// Relative to the repository root (what Git commands take).
+    pub path: String,
+    /// Relative to the folder asked about (the workspace).
+    pub local: String,
+    pub state: FileState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchInfo {
+    /// `main`, or `rina/checkout-v2` for a remote branch (without `origin/`).
+    pub name: String,
+    /// The remote it lives on, for branches not on this computer yet.
+    pub remote: Option<String>,
+    pub current: bool,
+    /// Local branches: commits not pushed yet. Remote ones: commits not in
+    /// the current branch.
+    pub commits: usize,
+    pub when: Option<chrono::DateTime<chrono::Utc>>,
+    pub author: String,
+}
+
+/// Which version of a file to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version<'a> {
+    /// The file on disk now.
+    WorkingTree,
+    /// A commit, e.g. `HEAD` or `a91f3c2~1`.
+    Commit(&'a str),
+}
+
+/// Version control for the workspace. Push, pull and fetch use the Git
+/// setup of this computer (SSH keys, credential manager); they never ask
+/// for a password interactively.
+pub trait GitPort: Send + Sync {
+    /// `git version 2.45.0`, or `None` when Git isn't installed.
+    fn version(&self) -> Option<String>;
+    /// The repository a folder is in.
+    fn discover(&self, dir: &Path) -> Option<PathBuf>;
+    fn init(&self, dir: &Path, branch: &str) -> GitResult<()>;
+    fn clone_repo(&self, url: &str, dir: &Path) -> GitResult<()>;
+    /// Add or update `origin`.
+    fn set_remote(&self, root: &Path, url: &str) -> GitResult<()>;
+    fn state(&self, root: &Path) -> GitResult<RepoState>;
+    /// Uncommitted changes under `within` (new files included).
+    fn working_changes(&self, root: &Path, within: &Path) -> GitResult<Vec<ChangedFile>>;
+    /// Files a commit changed under `within`, compared with its parent.
+    fn commit_changes(&self, root: &Path, rev: &str, within: &Path) -> GitResult<Vec<ChangedFile>>;
+    /// Several files at one version; `None` where a file doesn't exist.
+    fn read_files(&self, root: &Path, version: Version<'_>, paths: &[String]) -> GitResult<Vec<Option<Vec<u8>>>>;
+    /// The unified diff of one file (`Raw file` view). `WorkingTree` compares with HEAD.
+    fn raw_diff(&self, root: &Path, version: Version<'_>, path: &str) -> GitResult<String>;
+    /// Commit everything under `within`, and nothing else.
+    fn commit(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
+    /// Push the current branch; sets its upstream the first time.
+    fn push(&self, root: &Path) -> GitResult<()>;
+    /// Fetch and merge the upstream. Returns how many commits came in.
+    /// Stops without changing anything when it would conflict.
+    fn pull(&self, root: &Path) -> GitResult<usize>;
+    fn fetch(&self, root: &Path) -> GitResult<()>;
+    fn log(&self, root: &Path, limit: usize) -> GitResult<Vec<CommitInfo>>;
+    fn branches(&self, root: &Path) -> GitResult<Vec<BranchInfo>>;
+    /// Switch to a local branch, or check out a remote one (`remote` set).
+    fn switch(&self, root: &Path, branch: &str, remote: Option<&str>) -> GitResult<()>;
+    /// Create a branch from the current commit and switch to it.
+    fn create_branch(&self, root: &Path, name: &str) -> GitResult<()>;
+    /// `(name, email)` used for commits, when set.
+    fn identity(&self, root: &Path) -> Option<(String, String)>;
+    /// Set the commit identity for this repository.
+    fn set_identity(&self, root: &Path, name: &str, email: &str) -> GitResult<()>;
+    /// Put one file back as it is in HEAD (a new file is removed).
+    fn discard(&self, root: &Path, path: &str) -> GitResult<()>;
+}
+
+/// Reads the workspace file formats from text, e.g. a version from Git.
+pub trait WorkspaceFormat: Send + Sync {
+    fn parse_collection(&self, text: &str) -> StorageResult<Collection>;
+    fn parse_suite(&self, text: &str) -> StorageResult<TestSuite>;
+    fn parse_env_template(&self, text: &str) -> StorageResult<EnvironmentTemplate>;
 }

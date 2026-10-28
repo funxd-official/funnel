@@ -96,3 +96,44 @@ fn reports_parse_errors() {
     let err = ProtoxRegistry::new().load(&[path]).unwrap_err();
     assert!(err.contains("payments.proto"), "{err}");
 }
+
+#[test]
+fn descriptor_set_works_without_the_proto_files() {
+    let dir = std::env::temp_dir().join(format!("funnel-proto-set-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("common")).unwrap();
+    std::fs::write(
+        dir.join("common/money.proto"),
+        "syntax = \"proto3\";\npackage common;\nmessage Money { int64 units = 1; }\n",
+    )
+    .unwrap();
+    let main = dir.join("billing.proto");
+    std::fs::write(
+        &main,
+        "syntax = \"proto3\";\npackage billing;\nimport \"common/money.proto\";\nimport \"google/protobuf/struct.proto\";\n\
+         service Billing { rpc Pay(PayRequest) returns (google.protobuf.Struct); }\n\
+         message PayRequest { common.Money amount = 1; }\n",
+    )
+    .unwrap();
+
+    let bytes = ProtoxRegistry::new().descriptor_set(&[main]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap(); // the .proto tree is gone
+
+    let set = std::env::temp_dir().join(format!("funnel-set-{}.binpb", std::process::id()));
+    std::fs::write(&set, bytes).unwrap();
+    let registry = ProtoxRegistry::new();
+    let schema = registry.load(std::slice::from_ref(&set)).unwrap();
+    assert_eq!(schema.services[0].full_name, "billing.Billing");
+    let example = registry
+        .example_message(std::slice::from_ref(&set), "billing.Billing", "Pay")
+        .unwrap();
+    assert!(example.contains("\"units\""), "{example}");
+    registry
+        .validate(
+            std::slice::from_ref(&set),
+            "billing.Billing",
+            "Pay",
+            "{\"amount\": {\"units\": \"5\"}}",
+        )
+        .unwrap();
+    let _ = std::fs::remove_file(set);
+}

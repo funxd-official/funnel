@@ -82,3 +82,15 @@ pub fn elided_job(ui: &Ui, mut job: LayoutJob, max_width: f32) -> Arc<Galley> {
     };
     ui.fonts(|f| f.layout_job(job))
 }
+
+/// "just now", "2 min ago", "1 h ago", "yesterday", "12 Oct".
+pub fn ago(when: chrono::DateTime<chrono::Utc>) -> String {
+    let secs = (chrono::Utc::now() - when).num_seconds().max(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => when.with_timezone(&chrono::Local).format("%-d %b").to_string(),
+    }
+}

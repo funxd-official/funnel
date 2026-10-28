@@ -8,6 +8,8 @@ pub struct FunnelApp {
     state: AppState,
     controller: Controller,
     zoom: f32,
+    /// The window had focus last frame (coming back re-reads Git).
+    focused: bool,
     #[cfg(feature = "screenshot")]
     shot: crate::debug::Screenshot,
 }
@@ -18,6 +20,7 @@ impl FunnelApp {
             state,
             controller,
             zoom: 0.0,
+            focused: true,
             #[cfg(feature = "screenshot")]
             shot: crate::debug::Screenshot::from_env(),
         }
@@ -38,6 +41,12 @@ impl eframe::App for FunnelApp {
         }
 
         let mut out = Vec::new();
+        // Back from the terminal or an editor: files may have changed.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            out.push(Action::GitRefresh);
+        }
+        self.focused = focused;
         #[cfg(feature = "screenshot")]
         self.shot.script(ctx, &mut self.state, &mut out);
         shortcuts(ctx, &self.state, &mut out);
@@ -74,6 +83,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     ctx.input_mut(|i| {
         if state.dialog.is_some() {
             return; // dialogs handle their own keys
+        }
+        if state.section == Section::Git && i.consume_shortcut(&cmd(Key::Enter)) {
+            out.push(Action::GitCommit { push: false });
         }
         if state.section == Section::Tests && i.consume_shortcut(&cmd(Key::Enter)) {
             if let Some(id) = state.tests.selected.filter(|_| state.tests.running.is_none()) {

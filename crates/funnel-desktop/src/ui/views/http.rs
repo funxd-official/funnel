@@ -390,15 +390,23 @@ fn multipart_table(ui: &mut Ui, fields: &mut Vec<MultipartField>) {
             }
             let w = ui.available_width() - 90.0;
             if f.is_file {
-                let name = if f.value.is_empty() {
-                    "No file chosen".to_string()
+                // Just the file name: the full path is this computer's business.
+                let (name, color) = if f.value.is_empty() {
+                    ("No file chosen — paths stay on each computer".to_string(), c::DIM)
                 } else {
-                    f.value.clone()
+                    let file = std::path::Path::new(&f.value)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| f.value.clone());
+                    (file, c::SOFT)
                 };
-                ui.add_sized(
+                let label = ui.add_sized(
                     vec2(w.max(60.0), 28.0),
-                    egui::Label::new(RichText::new(name).font(font::mono(11.5)).color(c::SOFT)).truncate(),
+                    egui::Label::new(RichText::new(name).font(font::mono(11.5)).color(color)).truncate(),
                 );
+                if !f.value.is_empty() {
+                    label.on_hover_text(&f.value);
+                }
                 if link(ui, "Choose…", c::ACCENT).clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_file() {
                         f.value = p.display().to_string();
@@ -414,6 +422,12 @@ fn multipart_table(ui: &mut Ui, fields: &mut Vec<MultipartField>) {
     }
     if let Some(i) = remove {
         fields.remove(i);
+    }
+    if fields.iter().any(|f| f.is_file) {
+        muted(
+            ui,
+            "Files outside the workspace are remembered on this computer only; teammates pick their own.",
+        );
     }
     if small_link(ui, "+ Add field", c::SOFT).clicked() {
         fields.push(MultipartField {

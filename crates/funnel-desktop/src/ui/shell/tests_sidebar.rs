@@ -6,7 +6,6 @@ use crate::actions::Action;
 use crate::state::{AppState, DeleteTarget, RenameTarget};
 use crate::ui::kit::{caption, elided, input, primary_button};
 use crate::ui::theme::{c, font, tint};
-use chrono::{Local, Utc};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, ScrollArea, Sense, Ui};
 use funnel_domain::TestRun;
 
@@ -156,7 +155,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 let y = rect.center().y;
                 ui.painter()
                     .circle_filled(pos2(rect.min.x + 16.0, y), 3.5, run_color(&run));
-                let when = ago(&run);
+                let when = crate::ui::kit::ago(run.started_at);
                 let when_w = 70.0;
                 let label = format!("{} #{}", run.suite_name, run.number);
                 let g = elided(
@@ -210,17 +209,5 @@ fn run_color(run: &TestRun) -> egui::Color32 {
         c::MUTED
     } else {
         c::OK
-    }
-}
-
-/// "2 min ago", "1 h ago", "yesterday", "12 Oct".
-fn ago(run: &TestRun) -> String {
-    let secs = (Utc::now() - run.started_at).num_seconds().max(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => run.started_at.with_timezone(&Local).format("%-d %b").to_string(),
     }
 }

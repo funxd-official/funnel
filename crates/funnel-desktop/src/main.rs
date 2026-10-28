@@ -15,23 +15,24 @@ mod ui;
 
 use funnel_application::import::ImportService;
 use funnel_application::{
-    EnvironmentService, HistoryService, RequestService, SettingsService, TestService, WorkspaceService,
+    EnvironmentService, GitService, HistoryService, RequestService, SettingsService, TestService, WorkspaceService,
 };
 use funnel_infrastructure::{
-    AppPaths, FileTestRepository, JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository,
+    AppPaths, FileTestRepository, GitCli, JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository,
     KeyringSecretStore, MemorySecretStore, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport,
-    TungsteniteWsTransport, YamlCollectionRepository,
+    TungsteniteWsTransport, YamlCollectionRepository, YamlFormat,
 };
 use std::sync::Arc;
 
 fn build_services() -> (services::Services, funnel_domain::Settings) {
-    let paths = AppPaths::resolve();
+    let mut paths = AppPaths::resolve();
     let protos = Arc::new(ProtoxRegistry::new());
 
     let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
         paths.config_dir.join("settings.json"),
     )));
     let loaded_settings = settings.load();
+    paths.use_saved_workspace(loaded_settings.workspace_dir.as_deref());
     let history = Arc::new(HistoryService::new(
         Arc::new(JsonlHistoryRepository::new(paths.data_dir.join("history.jsonl"))),
         loaded_settings.history_days,
@@ -43,7 +44,6 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         protos.clone(),
         history.clone(),
     ));
-    let workspace = WorkspaceService::new(Arc::new(YamlCollectionRepository::new(paths.workspace_dir.clone())));
     let secrets: Arc<dyn funnel_application::ports::SecretStore> =
         if std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory") {
             Arc::new(MemorySecretStore::default())
@@ -55,13 +55,24 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         secrets,
     );
     let import = ImportService::new(protos);
-    let tests = Arc::new(TestService::new(
-        Arc::new(FileTestRepository::new(
-            paths.workspace_dir.clone(),
-            paths.data_dir.join("test_runs.jsonl"),
-        )),
-        requests.clone(),
-    ));
+    // Collections and test suites live in the workspace folder (often a Git
+    // repo); test reports stay in the local data folder.
+    let open_workspace: services::WorkspaceFactory = {
+        let (requests, runs) = (requests.clone(), paths.data_dir.join("test_runs.jsonl"));
+        // Paths outside the workspace stay on this computer, never in the YAML.
+        let local_paths = paths.data_dir.join("local-paths.json");
+        Box::new(move |dir: &std::path::Path| services::WorkspaceParts {
+            workspace: WorkspaceService::new(Arc::new(YamlCollectionRepository::new(
+                dir.to_path_buf(),
+                local_paths.clone(),
+            ))),
+            tests: Arc::new(TestService::new(
+                Arc::new(FileTestRepository::new(dir.to_path_buf(), runs.clone())),
+                requests.clone(),
+            )),
+        })
+    };
+    let services::WorkspaceParts { workspace, tests } = open_workspace(&paths.workspace_dir);
 
     let services = services::Services {
         requests,
@@ -71,7 +82,9 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         settings,
         import,
         tests,
+        git: Arc::new(GitService::new(Arc::new(GitCli), Arc::new(YamlFormat))),
         paths,
+        open_workspace,
     };
     (services, loaded_settings)
 }
@@ -88,7 +101,8 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([1024.0, 640.0]);
+        .with_min_inner_size([1024.0, 640.0])
+        .with_icon(std::sync::Arc::new(ui::brand::window_icon()));
     if cfg!(target_os = "macos") {
         // Content runs under the traffic lights, like the mockups.
         viewport = viewport
@@ -114,11 +128,15 @@ fn main() -> eframe::Result {
             let envs = services.environments.load();
             let mut state = state::AppState::new(collections, envs, settings, user_at_host());
             state.tests.suites = services.tests.load_suites();
+            state.workspace = state::WorkspaceInfo::read(&services.paths);
             state.tests.runs = services.tests.load_runs();
             if let Some(e) = load_error {
                 state.toast_error(format!("Some collections couldn't be read: {e}"));
             }
-            let controller = controller::Controller::new(services, runtime);
+            let mut controller = controller::Controller::new(services, runtime);
+            controller.sync_env_template(&mut state);
+            controller.adopt_external_protos(&mut state);
+            controller.git_start(&mut state);
             Ok(Box::new(app::FunnelApp::new(state, controller)))
         }),
     )

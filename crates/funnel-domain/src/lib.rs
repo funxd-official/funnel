@@ -4,6 +4,7 @@
 //! pure rules that operate on them: variable interpolation, URL ↔ params sync,
 //! auto-derived headers and history diffs. Nothing here performs IO.
 
+pub mod changes;
 pub mod collection;
 pub mod environment;
 pub mod history;
@@ -15,8 +16,8 @@ pub mod testing;
 pub mod url;
 pub mod variables;
 
-pub use collection::{Collection, Folder, Node, NodePath};
-pub use environment::{Environment, EnvironmentSet, Variable};
+pub use collection::{Collection, Folder, Node, NodeKey, NodePath};
+pub use environment::{Environment, EnvironmentSet, EnvironmentTemplate, Variable};
 pub use history::{HistoryEntry, HistoryOutcome, SentRequest};
 pub use ids::{CollectionId, EnvironmentId, FolderId, HistoryId, RequestId};
 pub use request::{

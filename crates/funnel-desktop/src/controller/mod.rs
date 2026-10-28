@@ -3,8 +3,10 @@
 //! services.
 
 mod data;
+mod git;
 mod requests;
 mod tests;
+mod workspace;
 
 pub use data::variable_users;
 
@@ -26,7 +28,15 @@ impl Controller {
 
     pub fn dispatch(&mut self, state: &mut AppState, action: Action, ctx: &egui::Context) {
         match action {
-            Action::Section(s) => state.section = s,
+            Action::Section(s) => {
+                if s == Section::Git && state.section != Section::Git {
+                    self.git_refresh(state);
+                    if state.git.tab == crate::state::GitTab::Commits {
+                        self.git_load_commits(state);
+                    }
+                }
+                state.section = s;
+            }
             Action::OpenSettings(page) => {
                 state.section = Section::Settings;
                 state.settings_page = page;
@@ -90,6 +100,7 @@ impl Controller {
                 kind,
             } => self.new_in(state, collection, folder, kind),
             Action::Duplicate { collection, id } => self.duplicate(state, collection, id),
+            Action::MoveNode { from, key, to, place } => self.move_node(state, from, key, to, place),
             Action::ImportInto(collection) => {
                 self.open_import(state, Vec::new());
                 if let Some(crate::state::Dialog::Import(d)) = &mut state.dialog {
@@ -126,9 +137,53 @@ impl Controller {
             },
             Action::EditVariable(name) => {
                 state.section = Section::Env;
-                state.env_view.focus_variable = Some(name);
+                // Straight to the value in the active environment: that's what needs typing.
+                state.env_view.focus_variable = Some(match state.envs.active {
+                    Some(env) => format!("{name}@{env}"),
+                    None => name,
+                });
             }
 
+            Action::GitRefresh => self.git_refresh(state),
+            Action::GitTab(tab) => {
+                state.section = Section::Git;
+                self.git_set_tab(state, tab)
+            }
+            Action::GitSelect(key) => self.git_select(state, key),
+            Action::GitSelectCommit(hash) => self.git_select_commit(state, hash),
+            Action::GitToggleCommitItem(key) => {
+                let open = &mut state.git.commit_open;
+                match open.iter().position(|k| *k == key) {
+                    Some(i) => {
+                        open.remove(i);
+                    }
+                    None => open.push(key),
+                }
+            }
+            Action::GitRawView(raw) => self.git_raw_view(state, raw),
+            Action::GitCommit { push } => self.git_commit(state, push),
+            Action::GitPush => self.git_start_op(state, crate::state::GitOp::Push),
+            Action::GitPull => self.git_start_op(state, crate::state::GitOp::Pull),
+            Action::GitFetch => self.git_start_op(state, crate::state::GitOp::Fetch { quiet: false }),
+            Action::GitDiscard(key) => self.git_discard(state, key),
+            Action::GitOpenItem(key) => self.git_open_item(state, key),
+            Action::GitLoadBranches => self.git_load_branches(state),
+            Action::GitSwitch { branch, remote } => {
+                self.git_start_op(state, crate::state::GitOp::Switch { branch, remote })
+            }
+            Action::GitCreateBranch(branch) => {
+                state.git.new_branch = None;
+                match self.services.git.check_branch_name(&branch) {
+                    Ok(branch) => self.git_start_op(state, crate::state::GitOp::NewBranch { branch }),
+                    Err(e) => state.toast_error(e.0),
+                }
+            }
+            Action::GitSaveIdentity => self.git_save_identity(state),
+            Action::OpenGitConnect => self.open_git_connect(state),
+            Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
+            Action::ConfirmGitConnect => self.confirm_git_connect(state),
+
+            Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
             Action::CloseDialog => state.dialog = None,
@@ -137,6 +192,11 @@ impl Controller {
                 state.toast("Copied to clipboard");
             }
             Action::OpenDataFolder => open_in_file_manager(&self.services.paths.data_dir),
+            Action::OpenWorkspaceFolder => open_in_file_manager(&state.workspace.path),
+            Action::ChooseWorkspace => self.choose_workspace(state),
+            Action::SwitchWorkspaceTo(path) => self.prepare_workspace_switch(state, path),
+            Action::ConfirmSwitchWorkspace => self.confirm_workspace_switch(state),
+            Action::ReloadWorkspace => self.reload_workspace(state),
             Action::SaveNow => self.flush(state),
             Action::Quit => {
                 self.flush(state);
@@ -151,6 +211,7 @@ impl Controller {
             self.apply_event(state, event);
         }
         self.refresh_schema(state);
+        self.git_tick(state);
 
         let revision = self.services.history.revision();
         if revision != state.history.revision || state.history.entries.is_empty() && revision == 0 {
@@ -192,6 +253,7 @@ impl Controller {
         }
 
         let mut errors = Vec::new();
+        let wrote = !state.dirty.collections.is_empty() || !state.dirty.suites.is_empty() || state.dirty.envs;
         for cid in std::mem::take(&mut state.dirty.collections) {
             if let Some(c) = state.collection(cid) {
                 if let Err(e) = self.services.workspace.save(c) {
@@ -210,6 +272,10 @@ impl Controller {
             if let Err(e) = self.services.environments.save(&state.envs) {
                 errors.push(e.to_string());
             }
+            // Names (never values) go to the workspace so the team sees them.
+            if let Err(e) = self.services.workspace.save_env_template(&state.envs) {
+                errors.push(e.to_string());
+            }
         }
         if std::mem::take(&mut state.dirty.settings) {
             if let Err(e) = self.services.settings.save(&state.settings) {
@@ -217,6 +283,10 @@ impl Controller {
             }
         }
         state.dirty.since = None;
+        // The Changes list follows what was just saved.
+        if wrote {
+            self.git_refresh(state);
+        }
         match errors.first() {
             Some(e) => state.toast_error(e.clone()),
             None if state.status.kind == StatusKind::Normal => state.set_status("Autosaved", StatusKind::Normal),
@@ -232,6 +302,8 @@ impl Controller {
             AppEvent::Ws { tab, event } => requests::on_ws_event(state, tab, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+            AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
+            AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),
         }
     }
 
@@ -258,7 +330,7 @@ impl Controller {
         state.sync_tree_selection();
     }
 
-    fn open_request(
+    pub(super) fn open_request(
         &mut self,
         state: &mut AppState,
         collection: funnel_domain::CollectionId,

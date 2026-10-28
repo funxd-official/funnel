@@ -67,6 +67,40 @@ impl Folder {
     }
 }
 
+/// A request or a folder, by id — what can be dragged in the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKey {
+    Request(RequestId),
+    Folder(FolderId),
+}
+
+impl Node {
+    pub fn key(&self) -> NodeKey {
+        match self {
+            Node::Request(r) => NodeKey::Request(r.id),
+            Node::Folder(f) => NodeKey::Folder(f.id),
+        }
+    }
+
+    /// True if `key` is this node or anything inside it (a folder can't be
+    /// moved into itself).
+    pub fn contains(&self, key: NodeKey) -> bool {
+        self.key() == key
+            || match self {
+                Node::Folder(f) => f.children.iter().any(|c| c.contains(key)),
+                Node::Request(_) => false,
+            }
+    }
+
+    /// Every request id in this node.
+    pub fn request_ids(&self) -> Vec<RequestId> {
+        match self {
+            Node::Request(r) => vec![r.id],
+            Node::Folder(f) => f.children.iter().flat_map(Node::request_ids).collect(),
+        }
+    }
+}
+
 impl Collection {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -173,6 +207,80 @@ impl Collection {
         }
         self.insert_at(&NodePath(below), copy);
         Some(new_id)
+    }
+
+    /// Where a node sits: its parent folder (`None` = top level) and index.
+    pub fn locate(&self, key: NodeKey) -> Option<(Option<FolderId>, usize)> {
+        fn go(nodes: &[Node], parent: Option<FolderId>, key: NodeKey) -> Option<(Option<FolderId>, usize)> {
+            for (i, n) in nodes.iter().enumerate() {
+                if n.key() == key {
+                    return Some((parent, i));
+                }
+                if let Node::Folder(f) = n {
+                    if let Some(found) = go(&f.children, Some(f.id), key) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        go(&self.nodes, None, key)
+    }
+
+    /// Remove a request or folder (with everything in it) and return it.
+    pub fn take(&mut self, key: NodeKey) -> Option<Node> {
+        let (parent, index) = self.locate(key)?;
+        Some(self.children_mut(parent)?.remove(index))
+    }
+
+    /// Insert at `index` (clamped) inside `parent`; false if the folder is gone.
+    pub fn insert(&mut self, parent: Option<FolderId>, index: usize, node: Node) -> bool {
+        match self.children_mut(parent) {
+            Some(children) => {
+                let at = index.min(children.len());
+                children.insert(at, node);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The child list of a folder, or the top level for `None`.
+    pub fn children_mut(&mut self, parent: Option<FolderId>) -> Option<&mut Vec<Node>> {
+        fn go(nodes: &mut [Node], id: FolderId) -> Option<&mut Vec<Node>> {
+            for n in nodes.iter_mut() {
+                if let Node::Folder(f) = n {
+                    if f.id == id {
+                        return Some(&mut f.children);
+                    }
+                    if let Some(found) = go(&mut f.children, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        match parent {
+            None => Some(&mut self.nodes),
+            Some(id) => go(&mut self.nodes, id),
+        }
+    }
+
+    /// `(id, "Folder › Sub", depth)` for every folder, in tree order.
+    pub fn folders(&self) -> Vec<(FolderId, String, usize)> {
+        fn go(nodes: &[Node], trail: &mut Vec<String>, out: &mut Vec<(FolderId, String, usize)>) {
+            for n in nodes {
+                if let Node::Folder(f) = n {
+                    trail.push(f.name.clone());
+                    out.push((f.id, trail.join(" › "), trail.len() - 1));
+                    go(&f.children, trail, out);
+                    trail.pop();
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(&self.nodes, &mut Vec::new(), &mut out);
+        out
     }
 
     pub fn remove_folder(&mut self, id: FolderId) -> bool {
@@ -316,5 +424,43 @@ mod tests {
         assert_eq!(names, ["A", "A copy", "B"]);
         assert_eq!(c.folder_trail(copy).unwrap(), ["Public API"]);
         assert_ne!(copy, a_id);
+    }
+
+    #[test]
+    fn locate_take_and_insert_move_nodes() {
+        let mut c = Collection::new("Shop");
+        let mut api = Folder::new("API");
+        let api_id = api.id;
+        let mut inner = Folder::new("Inner");
+        let inner_id = inner.id;
+        let a = Request::new("A", RequestKind::Http(HttpRequest::default()));
+        let a_key = NodeKey::Request(a.id);
+        inner.children.push(Node::Request(a));
+        api.children.push(Node::Folder(inner));
+        c.nodes.push(Node::Folder(api));
+        let b = Request::new("B", RequestKind::Http(HttpRequest::default()));
+        let b_key = NodeKey::Request(b.id);
+        c.nodes.push(Node::Request(b));
+
+        assert_eq!(c.locate(a_key), Some((Some(inner_id), 0)));
+        assert_eq!(c.locate(b_key), Some((None, 1)));
+
+        // Move B to the top of Inner, before A.
+        let b = c.take(b_key).unwrap();
+        assert!(c.insert(Some(inner_id), 0, b));
+        let names: Vec<_> = c.requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["B", "A"]);
+        assert_eq!(c.folder_trail(c.requests()[0].id).unwrap(), ["API", "Inner"]);
+
+        // A folder contains itself and its children; insert into a gone folder fails.
+        let api_node = c.take(NodeKey::Folder(api_id)).unwrap();
+        assert!(api_node.contains(NodeKey::Folder(inner_id)) && api_node.contains(a_key));
+        assert_eq!(api_node.request_ids().len(), 2);
+        assert!(!c.insert(Some(inner_id), 0, api_node.clone()));
+        assert!(c.insert(None, 99, api_node));
+        assert_eq!(
+            c.folders().iter().map(|f| (f.1.as_str(), f.2)).collect::<Vec<_>>(),
+            [("API", 0), ("API › Inner", 1)]
+        );
     }
 }

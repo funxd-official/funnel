@@ -11,6 +11,33 @@ pub enum Dialog {
     Palette(PaletteState),
     Rename(RenameDialog),
     Shortcuts,
+    SwitchWorkspace(SwitchWorkspaceDialog),
+    GitConnect(GitConnectDialog),
+}
+
+/// Confirm moving to another workspace folder.
+pub struct SwitchWorkspaceDialog {
+    pub path: PathBuf,
+    /// Copy the current collections and tests into the new folder.
+    pub copy: bool,
+    /// How many collections / tests the new folder already has.
+    pub existing: (usize, usize),
+    /// How many the current workspace has (what `copy` would bring).
+    pub current: (usize, usize),
+    pub git_branch: Option<String>,
+}
+
+/// Connect a Git repository (screen 21).
+pub struct GitConnectDialog {
+    pub folder: PathBuf,
+    /// Branch of the repository the folder is already in.
+    pub repo_branch: Option<String>,
+    pub folder_is_empty: bool,
+    pub url: String,
+    /// Branch for a new repository.
+    pub branch: String,
+    /// The remote the repository already has.
+    pub current_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

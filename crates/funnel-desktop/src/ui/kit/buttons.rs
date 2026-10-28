@@ -10,6 +10,10 @@ struct ButtonLook {
 }
 
 fn paint_button(ui: &mut Ui, label: &str, look: ButtonLook, enabled: bool) -> Response {
+    paint_button_width(ui, label, look, enabled, None)
+}
+
+fn paint_button_width(ui: &mut Ui, label: &str, look: ButtonLook, enabled: bool, width: Option<f32>) -> Response {
     let font = if look.strong {
         font::strong(font::BODY)
     } else {
@@ -19,7 +23,7 @@ fn paint_button(ui: &mut Ui, label: &str, look: ButtonLook, enabled: bool) -> Re
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, tint(look.text, alpha));
-    let size = Vec2::new(galley.size().x + 24.0, CONTROL_H);
+    let size = Vec2::new(width.unwrap_or(galley.size().x + 24.0), CONTROL_H);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     if ui.is_rect_visible(rect) {
@@ -60,6 +64,29 @@ pub fn primary_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Respon
         },
         enabled,
     )
+}
+
+/// A button of a set width, e.g. two side by side filling a row.
+/// `primary` picks the accent look (rule 1: one per area).
+pub fn sized_button(ui: &mut Ui, label: &str, width: f32, primary: bool, enabled: bool) -> Response {
+    let look = if primary {
+        ButtonLook {
+            fill: c::ACCENT,
+            fill_hover: c::ACCENT_HOVER,
+            stroke: Stroke::NONE,
+            text: c::MAIN,
+            strong: true,
+        }
+    } else {
+        ButtonLook {
+            fill: Color32::TRANSPARENT,
+            fill_hover: c::INPUT,
+            stroke: stroke(1.0, c::LINE_STRONG),
+            text: c::TEXT,
+            strong: false,
+        }
+    };
+    paint_button_width(ui, label, look, enabled, Some(width))
 }
 
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {

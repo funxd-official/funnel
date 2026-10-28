@@ -1,6 +1,7 @@
 //! Sidebar: search + one "+ New" at the top; content per rail section.
 
 use super::menu;
+use super::tree_dnd::{self, DragItem, DropRow};
 use super::tree_menu::{self, Target};
 use crate::actions::Action;
 use crate::state::{AppState, DeleteTarget, HistoryFilter, RenameTarget, Section, SettingsPage};
@@ -10,7 +11,7 @@ use crate::ui::theme::{badge_color, c, font, shortcut, stroke};
 use chrono::{Datelike, Local};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, ScrollArea, Sense, Ui};
 use funnel_domain::response::format_ms;
-use funnel_domain::{Collection, Node, Protocol};
+use funnel_domain::{Collection, Node, NodeKey, Protocol};
 
 const ROW_H: f32 = 26.0;
 
@@ -32,13 +33,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
                 Section::Env => environments(ui, state, out),
                 Section::Settings => settings(ui, state, out),
                 Section::Tests => super::tests_sidebar::show(ui, state, out),
-                Section::Git => placeholder(
-                    ui,
-                    state,
-                    out,
-                    "GIT",
-                    "Collections are YAML files, so you can use git from a terminal today.",
-                ),
+                Section::Git => super::git_sidebar::show(ui, state, out),
             }
         });
 }
@@ -247,15 +242,16 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 return;
             }
             let single = state.collections.len() == 1;
-            let suites: Vec<_> = state.tests.suites.iter().map(|s| (s.id, s.name.clone())).collect();
+            let cx = menu_cx(state);
             for ci in 0..state.collections.len() {
                 let col = state.collections[ci].clone();
-                collection_header(ui, &col, single, &suites, out);
+                collection_header(ui, &col, single, &cx, out);
                 let open: Vec<(funnel_domain::RequestId, bool)> =
                     state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
-                nodes(ui, state, &col, &col.nodes, 0, &query, &open, &suites, out);
+                nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
                 ui.add_space(8.0);
             }
+            tree_dnd::overlay(ui, list);
             background_menu(ui, out);
         });
 
@@ -271,7 +267,7 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     });
 }
 
-fn collection_header(ui: &mut Ui, col: &Collection, single: bool, suites: tree_menu::Suites, out: &mut Vec<Action>) {
+fn collection_header(ui: &mut Ui, col: &Collection, single: bool, cx: &tree_menu::MenuCx, out: &mut Vec<Action>) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     let text = if single {
         format!("COLLECTIONS · {}", col.name.to_uppercase())
@@ -295,15 +291,56 @@ fn collection_header(ui: &mut Ui, col: &Collection, single: bool, suites: tree_m
         galley,
         c::DIM,
     );
-    resp.context_menu(|ui| tree_menu::show(ui, Target::Collection(col.id), suites, out));
-    tree_menu::more_button(ui, rect, Target::Collection(col.id), suites, out);
+    resp.context_menu(|ui| tree_menu::show(ui, Target::Collection(col.id), cx, out));
+    tree_menu::more_button(ui, rect, Target::Collection(col.id), cx, out);
+    out.extend(tree_dnd::target(ui, rect, 0.0, col.id, DropRow::Collection));
+}
+
+/// Test suites and move destinations for the tree's menus.
+fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
+    fn walk(
+        nodes: &[Node],
+        collection: funnel_domain::CollectionId,
+        chain: &mut Vec<funnel_domain::FolderId>,
+        out: &mut Vec<tree_menu::Place>,
+    ) {
+        for n in nodes {
+            if let Node::Folder(f) = n {
+                chain.push(f.id);
+                out.push(tree_menu::Place {
+                    collection,
+                    folder: Some(f.id),
+                    label: f.name.clone(),
+                    depth: chain.len(),
+                    chain: chain.clone(),
+                });
+                walk(&f.children, collection, chain, out);
+                chain.pop();
+            }
+        }
+    }
+    let mut places = Vec::new();
+    for c in &state.collections {
+        places.push(tree_menu::Place {
+            collection: c.id,
+            folder: None,
+            label: c.name.clone(),
+            depth: 0,
+            chain: Vec::new(),
+        });
+        walk(&c.nodes, c.id, &mut Vec::new(), &mut places);
+    }
+    tree_menu::MenuCx {
+        suites: state.tests.suites.iter().map(|s| (s.id, s.name.clone())).collect(),
+        places,
+    }
 }
 
 /// Right-click on the empty space below the tree.
 fn background_menu(ui: &mut Ui, out: &mut Vec<Action>) {
     let size = vec2(ui.available_width(), ui.available_height().max(48.0));
     let resp = ui.allocate_response(size, Sense::click());
-    resp.context_menu(|ui| tree_menu::show(ui, Target::Background, &[], out));
+    resp.context_menu(|ui| tree_menu::show(ui, Target::Background, &tree_menu::MenuCx::default(), out));
 }
 
 fn matches(node: &Node, query: &str) -> bool {
@@ -325,7 +362,7 @@ fn nodes(
     depth: usize,
     query: &str,
     open: &[(funnel_domain::RequestId, bool)],
-    suites: tree_menu::Suites,
+    cx: &tree_menu::MenuCx,
     out: &mut Vec<Action>,
 ) {
     for node in list.iter().filter(|n| matches(n, query)) {
@@ -334,7 +371,13 @@ fn nodes(
             Node::Folder(f) => {
                 let key = f.id.to_string();
                 let collapsed = query.is_empty() && state.tree.collapsed.contains(&key);
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                tree_dnd::source(ui, &resp, || DragItem {
+                    collection: col.id,
+                    key: NodeKey::Folder(f.id),
+                    badge: "▪".into(),
+                    label: f.name.clone(),
+                });
                 // Stays lit while its menu is open, so it's clear what the menu acts on.
                 if resp.hovered() || resp.context_menu_opened() {
                     ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
@@ -374,15 +417,23 @@ fn nodes(
                     }
                 }
                 let target = Target::Folder(col.id, f.id);
-                resp.context_menu(|ui| tree_menu::show(ui, target, suites, out));
-                tree_menu::more_button(ui, rect, target, suites, out);
+                resp.context_menu(|ui| tree_menu::show(ui, target, cx, out));
+                tree_menu::more_button(ui, rect, target, cx, out);
+                tree_dnd::dim_if_dragged(ui, rect, NodeKey::Folder(f.id));
+                out.extend(tree_dnd::target(ui, rect, indent, col.id, DropRow::Folder(f.id)));
                 if !collapsed {
-                    nodes(ui, state, col, &f.children, depth + 1, query, open, suites, out);
+                    nodes(ui, state, col, &f.children, depth + 1, query, open, cx, out);
                 }
             }
             Node::Request(r) => {
                 let selected = state.tree.selected == Some(r.id);
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                tree_dnd::source(ui, &resp, || DragItem {
+                    collection: col.id,
+                    key: NodeKey::Request(r.id),
+                    badge: r.badge().to_string(),
+                    label: r.name.clone(),
+                });
                 if selected {
                     ui.painter().rect_filled(rect, 0, c::INPUT);
                     ui.painter()
@@ -430,8 +481,16 @@ fn nodes(
                     });
                 }
                 let target = Target::Request(cid, rid);
-                resp.context_menu(|ui| tree_menu::show(ui, target, suites, out));
-                tree_menu::more_button(ui, rect, target, suites, out);
+                resp.context_menu(|ui| tree_menu::show(ui, target, cx, out));
+                tree_menu::more_button(ui, rect, target, cx, out);
+                tree_dnd::dim_if_dragged(ui, rect, NodeKey::Request(rid));
+                out.extend(tree_dnd::target(
+                    ui,
+                    rect,
+                    indent,
+                    cid,
+                    DropRow::Request(NodeKey::Request(rid)),
+                ));
             }
         }
     }
@@ -690,13 +749,23 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             font::sans(11.0),
             c::DIM,
         );
-        if missing > 0 {
+        // "to fill" (nothing set here yet, e.g. from the team) comes before
+        // "missing" (set elsewhere but not here), like the banners on the page.
+        let unfilled = state.envs.unfilled().len();
+        let badge = if unfilled > 0 {
+            Some((format!("{unfilled} to fill"), c::ACCENT))
+        } else if missing > 0 {
+            Some((format!("{missing} missing"), c::ERR))
+        } else {
+            None
+        };
+        if let Some((text, color)) = badge {
             ui.painter().text(
                 pos2(rect.max.x - 12.0, rect.min.y + 16.0),
                 Align2::RIGHT_CENTER,
-                format!("{missing} missing"),
+                text,
                 font::sans(11.0),
-                c::ERR,
+                color,
             );
         }
         if resp.clicked() {
@@ -798,19 +867,5 @@ fn settings(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 .font(font::sans(11.5))
                 .color(c::MUTED),
         );
-    });
-}
-
-fn placeholder(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>, title: &str, body: &str) {
-    let mut search = std::mem::take(&mut state.tree.search);
-    header(ui, &mut search, "Search…", out);
-    state.tree.search = search;
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        caption(ui, title);
-    });
-    ui.add_space(8.0);
-    Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| {
-        ui.label(RichText::new(body).font(font::sans(12.0)).color(c::MUTED));
     });
 }

@@ -40,9 +40,25 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Keyboard shortcuts", Action::OpenShortcuts),
         cmd("Clear history", Action::ClearHistory),
         cmd("Open data folder", Action::OpenDataFolder),
+        cmd("Open workspace folder", Action::OpenWorkspaceFolder),
+        cmd("Change workspace folder…", Action::ChooseWorkspace),
+        cmd("Reload workspace from disk", Action::ReloadWorkspace),
         cmd("Close all tabs", Action::CloseAllTabs),
         cmd("Save now", Action::SaveNow),
     ];
+    if state.git.snapshot.is_some() {
+        list.push(cmd(
+            "Git: Commit changes…",
+            Action::GitTab(crate::state::GitTab::Changes),
+        ));
+        list.push(cmd("Git: Pull", Action::GitPull));
+        list.push(cmd("Git: Push", Action::GitPush));
+        list.push(cmd("Git: Check the remote for new commits", Action::GitFetch));
+        list.push(cmd("Git: Show commits", Action::GitTab(crate::state::GitTab::Commits)));
+        list.push(cmd("Git: Change remote…", Action::OpenGitConnect));
+    } else {
+        list.push(cmd("Connect Git repository…", Action::OpenGitConnect));
+    }
     // The first command matches the page the user is looking at.
     let on_tests = state.section == Section::Tests;
     if let Some(suite) = state

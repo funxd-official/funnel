@@ -55,7 +55,13 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.set_width(ui.available_width());
             match page {
                 SettingsPage::Requests => requests(ui, &mut state.settings),
-                SettingsPage::General => general(ui, &mut state.settings),
+                SettingsPage::General => {
+                    workspace(ui, &state.workspace, out);
+                    ui.add_space(18.0);
+                    caption(ui, "Privacy");
+                    ui.add_space(4.0);
+                    general(ui, &mut state.settings);
+                }
                 SettingsPage::Appearance => appearance(ui, &mut state.settings),
                 SettingsPage::DataPrivacy => data(ui, state, out),
                 SettingsPage::Shortcuts => shortcuts_list(ui),
@@ -161,6 +167,57 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
     muted(ui, "Changes save automatically.");
 }
 
+/// Where collections and tests are stored. Pointing this at a Git
+/// repository is how a team shares them.
+fn workspace(ui: &mut Ui, ws: &crate::state::WorkspaceInfo, out: &mut Vec<Action>) {
+    caption(ui, "Workspace");
+    ui.add_space(4.0);
+    let desc = match (&ws.git, ws.is_default) {
+        (Some((_, branch)), _) => format!("Git repository · branch {branch}"),
+        (None, true) => "Default folder on this computer".to_string(),
+        (None, false) => "Not a Git repository".to_string(),
+    };
+    setting_row(ui, "Workspace folder", &desc, |ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        if ws.from_env {
+            ui.label(
+                RichText::new("Set by FUNNEL_WORKSPACE")
+                    .font(font::sans(12.0))
+                    .color(c::MUTED),
+            );
+        } else {
+            if crate::ui::kit::secondary_button(ui, "Choose folder…").clicked() {
+                out.push(Action::ChooseWorkspace);
+            }
+            if !ws.is_default && small_link(ui, "Use default", c::MUTED).clicked() {
+                out.push(Action::SwitchWorkspaceTo(ws.default_path.clone()));
+            }
+        }
+    });
+    let path = ws.path.display().to_string();
+    let g = crate::ui::kit::elided(ui, &path, font::mono(12.0), c::SOFT, ui.available_width() - 200.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let (rect, resp) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+        ui.painter().galley(rect.min, g, c::SOFT);
+        resp.on_hover_text(&path);
+        if small_link(ui, "Open", c::ACCENT).clicked() {
+            out.push(Action::OpenWorkspaceFolder);
+        }
+        if small_link(ui, "Reload", c::ACCENT)
+            .on_hover_text("Read collections and tests again, e.g. after git pull")
+            .clicked()
+        {
+            out.push(Action::ReloadWorkspace);
+        }
+    });
+    ui.add_space(6.0);
+    muted(
+        ui,
+        "Collections, tests and imported protos are saved here as YAML — put it in a Git repo to share them. Environments, secrets, history and test reports stay on this computer.",
+    );
+}
+
 fn general(ui: &mut Ui, s: &mut Settings) {
     toggle_row(
         ui,
@@ -260,13 +317,23 @@ fn shortcuts_list(ui: &mut Ui) {
 }
 
 fn about(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
-    ui.label(RichText::new("Funnel").font(font::strong(22.0)).color(c::TEXT));
-    ui.label(
-        RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-            .font(font::mono(12.0))
-            .color(c::MUTED),
-    );
-    ui.add_space(10.0);
+    // Lockup 2b: the F-corong mark is the F of "Funnel".
+    Frame::new()
+        .fill(c::CHROME)
+        .stroke(crate::ui::theme::stroke(1.0, c::LINE))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(32, 28))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(560.0));
+            crate::ui::brand::lockup(ui, 44.0);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .font(font::mono(12.0))
+                    .color(c::MUTED),
+            );
+        });
+    ui.add_space(16.0);
     ui.label(
         RichText::new("Desktop API client for gRPC, REST and WebSocket.")
             .font(font::sans(12.5))

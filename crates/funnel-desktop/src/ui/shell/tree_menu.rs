@@ -5,12 +5,12 @@
 //! destructive one alone at the bottom in the danger colour.
 
 use super::menu;
-use crate::actions::{Action, NewKind};
+use crate::actions::{Action, DropPlace, NewKind};
 use crate::state::{DeleteTarget, RenameTarget};
 use crate::ui::theme::{c, font, shortcut};
 use egui::{vec2, Align2, Rect, RichText, Sense, Ui};
 use funnel_domain::testing::SuiteId;
-use funnel_domain::{CollectionId, FolderId, RequestId};
+use funnel_domain::{CollectionId, FolderId, NodeKey, RequestId};
 
 #[derive(Clone, Copy)]
 pub enum Target {
@@ -21,10 +21,27 @@ pub enum Target {
     Request(CollectionId, RequestId),
 }
 
-/// Test suites a request can be added to, as `(id, name)`.
-pub type Suites<'a> = &'a [(SuiteId, String)];
+/// What the menu offers besides the fixed items.
+#[derive(Default)]
+pub struct MenuCx {
+    /// Test suites a request can be added to, as `(id, name)`.
+    pub suites: Vec<(SuiteId, String)>,
+    /// Every collection and folder, for "Move to".
+    pub places: Vec<Place>,
+}
 
-pub fn show(ui: &mut Ui, target: Target, suites: Suites, out: &mut Vec<Action>) {
+/// A destination for "Move to": a collection's top level or a folder.
+pub struct Place {
+    pub collection: CollectionId,
+    pub folder: Option<FolderId>,
+    pub label: String,
+    pub depth: usize,
+    /// The folder and its parents: a folder can't move into any of these.
+    pub chain: Vec<FolderId>,
+}
+
+pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
+    let suites = &cx.suites;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.set_min_width(236.0);
     match target {
@@ -61,6 +78,7 @@ pub fn show(ui: &mut Ui, target: Target, suites: Suites, out: &mut Vec<Action>) 
         Target::Folder(collection, id) => {
             create(ui, collection, Some(id), out);
             menu::sep(ui);
+            move_to(ui, collection, NodeKey::Folder(id), cx, out);
             if menu::item(ui, "Rename…", "", true) {
                 out.push(Action::AskRename(RenameTarget::Folder { collection, id }));
             }
@@ -83,6 +101,7 @@ pub fn show(ui: &mut Ui, target: Target, suites: Suites, out: &mut Vec<Action>) 
             if menu::item(ui, "Rename…", "F2", true) {
                 out.push(Action::AskRename(RenameTarget::Request { collection, id }));
             }
+            move_to(ui, collection, NodeKey::Request(id), cx, out);
             menu::sep(ui);
             ui.menu_button(
                 RichText::new("Add to test").font(font::sans(font::BODY)).color(c::TEXT),
@@ -117,6 +136,38 @@ pub fn show(ui: &mut Ui, target: Target, suites: Suites, out: &mut Vec<Action>) 
     }
 }
 
+/// "Move to ▸": every collection and folder, indented like the tree.
+/// The same move as dragging, for when dragging is awkward.
+fn move_to(ui: &mut Ui, from: CollectionId, key: NodeKey, cx: &MenuCx, out: &mut Vec<Action>) {
+    ui.menu_button(
+        RichText::new("Move to").font(font::sans(font::BODY)).color(c::TEXT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for place in &cx.places {
+                let blocked = matches!(key, NodeKey::Folder(f) if place.chain.contains(&f));
+                if blocked {
+                    continue;
+                }
+                if place.folder.is_none() && place.collection != cx.places[0].collection {
+                    menu::sep(ui);
+                }
+                let label = match place.folder {
+                    None => format!("{} (top level)", place.label),
+                    Some(_) => format!("{}{}", "    ".repeat(place.depth), place.label),
+                };
+                if menu::item(ui, &label, "", true) {
+                    out.push(Action::MoveNode {
+                        from,
+                        key,
+                        to: place.collection,
+                        place: DropPlace::Into(place.folder),
+                    });
+                }
+            }
+        },
+    );
+}
+
 /// "New … here" rows for a collection or folder.
 fn create(ui: &mut Ui, collection: CollectionId, folder: Option<FolderId>, out: &mut Vec<Action>) {
     menu::heading(
@@ -147,9 +198,13 @@ fn create(ui: &mut Ui, collection: CollectionId, folder: Option<FolderId>, out: 
 
 /// `⋯` at the right end of a row, shown while the row is hovered or its
 /// menu is open. Clicking it opens the same menu as a right-click.
-pub fn more_button(ui: &mut Ui, row: Rect, target: Target, suites: Suites, out: &mut Vec<Action>) {
+pub fn more_button(ui: &mut Ui, row: Rect, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
     let popup = ui.id().with(("row_menu", row.min.y as i32, row.min.x as i32));
     let open = ui.memory(|m| m.is_popup_open(popup));
+    // Out of the way while something is being dragged over the row.
+    if super::tree_dnd::dragging(ui).is_some() {
+        return;
+    }
     if !open && !ui.rect_contains_pointer(row) {
         return;
     }
@@ -167,6 +222,6 @@ pub fn more_button(ui: &mut Ui, row: Rect, target: Target, suites: Suites, out: 
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
     egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        show(ui, target, suites, out);
+        show(ui, target, cx, out);
     });
 }

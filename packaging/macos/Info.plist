@@ -6,6 +6,7 @@
   <key>CFBundleDisplayName</key><string>Funnel</string>
   <key>CFBundleIdentifier</key><string>app.funnel.Funnel</string>
   <key>CFBundleExecutable</key><string>funnel</string>
+  <key>CFBundleIconFile</key><string>Funnel</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>

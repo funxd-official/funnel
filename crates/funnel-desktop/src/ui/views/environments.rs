@@ -49,6 +49,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                             .font(font::sans(12.5))
                             .color(c::MUTED),
                     );
+                    let sharing = if state.workspace.git.is_some() {
+                        "Names and descriptions are shared with your team through Git; values and secrets stay on this computer."
+                    } else {
+                        "Names are saved in the workspace folder; values and secrets stay on this computer."
+                    };
+                    ui.label(RichText::new(sharing).font(font::sans(11.5)).color(c::DIM));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "+ Variable").clicked() {
@@ -68,11 +74,58 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         Frame::new().inner_margin(Margin::symmetric(24, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 14.0;
-            missing_banner(ui, state);
+            // One banner at a time: what blocks sending here comes first.
+            if !unfilled_banner(ui, state) {
+                missing_banner(ui, state);
+            }
             matrix(ui, state, out);
             cards(ui, state);
         });
     });
+}
+
+/// Variables with no value at all in the active environment (typically
+/// just arrived from the team's template). Returns true when shown.
+fn unfilled_banner(ui: &mut Ui, state: &mut AppState) -> bool {
+    let Some(env) = state.envs.active_env().cloned() else {
+        return false;
+    };
+    let names: Vec<String> = state.envs.unfilled().iter().map(|s| s.to_string()).collect();
+    if names.is_empty() || state.env_view.unfilled_closed {
+        return false;
+    }
+    let shown: Vec<&str> = names.iter().take(4).map(String::as_str).collect();
+    let more = names.len().saturating_sub(shown.len());
+    let list = if more > 0 {
+        format!("{} and {more} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    };
+    let o = banner(
+        ui,
+        BannerKind::Warning,
+        "To fill",
+        &format!(
+            "{} no value on this computer yet: {list}. Add one for {}, then requests can use {}.",
+            if names.len() == 1 {
+                "1 variable has".to_string()
+            } else {
+                format!("{} variables have", names.len())
+            },
+            env.name,
+            if names.len() == 1 { "it" } else { "them" },
+        ),
+        None,
+        Some("Fill in now"),
+        true,
+    );
+    if o.action {
+        state.env_view.focus_variable = Some(format!("{}@{}", names[0], env.id));
+    }
+    if o.closed {
+        state.env_view.unfilled_closed = true;
+    }
+    true
 }
 
 fn missing_banner(ui: &mut Ui, state: &mut AppState) {
@@ -237,10 +290,13 @@ fn matrix(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             let cell_id = ui.id().with(("cell", vi, i));
             let focused = ui.memory(|m| m.has_focus(cell_id));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
-            let hint = if empty && others_filled && var.global.is_empty() {
+            let hint = if !empty || !var.global.is_empty() {
+                RichText::new("").color(c::DIM)
+            } else if others_filled {
                 RichText::new("missing").color(c::ERR)
             } else {
-                RichText::new("").color(c::DIM)
+                // Nothing set anywhere yet (e.g. a name from the team): invite, don't alarm.
+                RichText::new("add value").color(if Some(e.id) == active { c::ACCENT } else { c::DIM })
             };
             let resp = child.add(
                 TextEdit::singleline(&mut value)

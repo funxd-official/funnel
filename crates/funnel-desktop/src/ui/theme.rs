@@ -75,7 +75,7 @@ pub fn badge_color(badge: &str) -> Color32 {
         "GET" | "TEST" | "REST" => c::OK,
         "POST" | "SCN" | "PUT" | "PATCH" => c::ACCENT,
         "DEL" | "DELETE" => c::ERR,
-        "RPC" | "gRPC" => c::RPC,
+        "RPC" | "gRPC" | "PROTO" => c::RPC,
         "WS" | "LOAD" => c::INFO,
         _ => c::MUTED,
     }

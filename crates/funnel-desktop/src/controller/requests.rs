@@ -1,0 +1,435 @@
+//! Sending requests, cancelling them and WebSocket sessions.
+
+use super::Controller;
+use crate::runtime::AppEvent;
+use crate::state::{AppState, Dialog, RunState, StatusKind, TabId, WsDir, WsStatus};
+use funnel_application::import::curl;
+use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
+use funnel_application::services::prepare::prepare_http;
+use funnel_application::SendContext;
+use funnel_domain::{RequestError, RequestKind, Response};
+use std::sync::Arc;
+use std::time::Instant;
+
+impl Controller {
+    pub(super) fn send(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool) {
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.is_sending() {
+            return;
+        }
+        if matches!(tab.draft.kind, RequestKind::WebSocket(_)) {
+            return if tab.view.ws.conn.is_some() {
+                self.ws_send(state, tab_id)
+            } else {
+                self.ws_connect(state, tab_id)
+            };
+        }
+        if !confirmed && state.settings.confirm_production && tab.draft.is_mutating() {
+            if let Some(env) = state.envs.active_env().filter(|e| e.protected) {
+                let method = match &tab.draft.kind {
+                    RequestKind::Http(h) => h.method.as_str().to_string(),
+                    _ => "this call".into(),
+                };
+                state.dialog = Some(Dialog::ConfirmProduction {
+                    tab: tab_id,
+                    method,
+                    env: env.name.clone(),
+                });
+                return;
+            }
+        }
+
+        let request = tab.draft.clone();
+        let name = request.name.clone();
+        let ctx = SendContext {
+            scope: state.envs.scope(),
+            settings: state.settings.clone(),
+            environment: state.envs.active_env().map(|e| e.name.clone()),
+        };
+        let job = state.next_job_id();
+        let service = self.services.requests.clone();
+        let emitter = self.runtime.emitter();
+        let progress_emitter = emitter.clone();
+        let progress: ProgressSink = Arc::new(move |phase| {
+            progress_emitter.emit(AppEvent::Progress {
+                tab: tab_id,
+                job,
+                phase,
+            })
+        });
+        let handle = self.runtime.spawn(async move {
+            let result = service.send(request, ctx, progress).await;
+            emitter.emit(AppEvent::Finished {
+                tab: tab_id,
+                job,
+                result,
+            });
+        });
+
+        if let Some(tab) = state.tab_mut(tab_id) {
+            tab.preview = false;
+            tab.view.banner_closed = false;
+            tab.view.show_full_body = false;
+            tab.view.run = RunState::Sending {
+                job,
+                started: Instant::now(),
+                phases: Vec::new(),
+                handle,
+            };
+        }
+        state.set_status(format!("Sending {name}…"), StatusKind::Busy);
+    }
+
+    pub(super) fn cancel(&mut self, state: &mut AppState, tab_id: TabId) {
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        if let RunState::Sending { handle, .. } = &tab.view.run {
+            handle.abort();
+            tab.view.run = RunState::Failed(RequestError::Cancelled);
+            state.set_status("Request cancelled", StatusKind::Normal);
+        }
+    }
+
+    pub(super) fn retry_with_timeout(&mut self, state: &mut AppState, tab_id: TabId, secs: u32) {
+        if let Some(tab) = state.tab_mut(tab_id) {
+            match &mut tab.draft.kind {
+                RequestKind::Http(h) => h.options.timeout_secs = Some(secs),
+                RequestKind::Grpc(g) => g.timeout_secs = Some(secs),
+                RequestKind::WebSocket(_) => {}
+            }
+        }
+        self.send(state, tab_id, false);
+    }
+
+    pub(super) fn ws_connect(&mut self, state: &mut AppState, tab_id: TabId) {
+        let scope = state.envs.scope();
+        let keep = state.settings.ws_keep_messages;
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        let RequestKind::WebSocket(ws) = &tab.draft.kind else {
+            return;
+        };
+        if tab.view.ws.is_live() {
+            return;
+        }
+        let request = ws.clone();
+        let url = scope.mask(&scope.interpolate(&request.url).0);
+        tab.preview = false;
+        tab.view.ws.status = WsStatus::Connecting;
+        tab.view
+            .ws
+            .push(WsDir::Info, format!("Connecting to {url}"), chrono::Local::now(), keep);
+
+        let service = self.services.requests.clone();
+        let emitter = self.runtime.emitter();
+        let events_emitter = emitter.clone();
+        self.runtime.spawn(async move {
+            let events: WsEventSink = Arc::new(move |event| events_emitter.emit(AppEvent::Ws { tab: tab_id, event }));
+            let result = service.connect_ws(&request, &scope, events).await;
+            emitter.emit(AppEvent::WsConnected { tab: tab_id, result });
+        });
+    }
+
+    pub(super) fn ws_disconnect(&mut self, state: &mut AppState, tab_id: TabId) {
+        if let Some(tab) = state.tab_mut(tab_id) {
+            if let Some(conn) = tab.view.ws.conn.take() {
+                conn.close();
+            }
+            if matches!(tab.view.ws.status, WsStatus::Connecting) {
+                tab.view.ws.status = WsStatus::Closed {
+                    reason: "Cancelled".into(),
+                };
+            }
+        }
+    }
+
+    pub(super) fn ws_send(&mut self, state: &mut AppState, tab_id: TabId) {
+        let keep = state.settings.ws_keep_messages;
+        let scope = state.envs.scope();
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        let RequestKind::WebSocket(ws) = &tab.draft.kind else {
+            return;
+        };
+        let (text, missing) = scope.interpolate(&ws.compose);
+        if !missing.is_empty() {
+            let err = RequestError::UnresolvedVariables(missing).sentence();
+            tab.view.ws.push(WsDir::Error, err, chrono::Local::now(), keep);
+            return;
+        }
+        let Some(conn) = &tab.view.ws.conn else {
+            tab.view.ws.push(
+                WsDir::Error,
+                "Not connected. Click Connect first.".into(),
+                chrono::Local::now(),
+                keep,
+            );
+            return;
+        };
+        match conn.send_text(text.clone()) {
+            Ok(()) => tab
+                .view
+                .ws
+                .push(WsDir::Sent, compact_json(&text), chrono::Local::now(), keep),
+            Err(e) => tab.view.ws.push(WsDir::Error, e, chrono::Local::now(), keep),
+        }
+    }
+
+    pub(super) fn copy_as_curl(&mut self, state: &mut AppState, tab_id: TabId, ctx: &egui::Context) {
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let RequestKind::Http(h) = &tab.draft.kind else {
+            return;
+        };
+        match prepare_http(h, &state.envs.scope(), &state.settings) {
+            Ok(p) => {
+                ctx.copy_text(curl::to_curl(&p));
+                state.toast("Copied as cURL");
+            }
+            Err(e) => state.toast_error(e.sentence()),
+        }
+    }
+
+    pub(super) fn copy_as_grpcurl(&mut self, state: &mut AppState, tab_id: TabId, ctx: &egui::Context) {
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let RequestKind::Grpc(g) = &tab.draft.kind else {
+            return;
+        };
+        let scope = state.envs.scope();
+        let resolve = |s: &str| scope.interpolate(s).0;
+        let mut parts = vec!["grpcurl".to_string()];
+        if !g.tls {
+            parts.push("-plaintext".into());
+        }
+        for m in g.metadata.iter().filter(|m| m.enabled) {
+            parts.push(format!("-H '{}: {}'", m.key, resolve(&m.value)));
+        }
+        for file in &g.proto_files {
+            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+                parts.push(format!(
+                    "-import-path '{}' -proto '{}'",
+                    dir.display(),
+                    name.to_string_lossy()
+                ));
+            }
+        }
+        let body = compact_json(&resolve(&g.message)).replace('\'', r"'\''");
+        parts.push(format!("-d '{body}'"));
+        parts.push(resolve(&g.address));
+        parts.push(format!("{}/{}", g.service, g.method));
+        ctx.copy_text(parts.join(" "));
+        state.toast("Copied as grpcurl");
+    }
+
+    pub(super) fn save_response(&mut self, state: &mut AppState, tab_id: TabId) {
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let RunState::Done(resp) = &tab.view.run else {
+            return;
+        };
+        let default_name = format!("{}.json", tab.draft.name.replace(['/', '\\', ' '], "-"));
+        if let Some(path) = rfd::FileDialog::new().set_file_name(default_name).save_file() {
+            match std::fs::write(&path, &resp.body) {
+                Ok(()) => state.toast(format!("Saved to {}", path.display())),
+                Err(e) => state.toast_error(format!("Couldn't save: {e}")),
+            }
+        }
+    }
+
+    pub(super) fn fill_example(&mut self, state: &mut AppState, tab_id: TabId) {
+        let protos = self.services.requests.protos().clone();
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        if let RequestKind::Grpc(g) = &mut tab.draft.kind {
+            match protos.example_message(&g.proto_files, &g.service, &g.method) {
+                Ok(example) => g.message = example,
+                Err(e) => state.toast_error(e),
+            }
+        }
+    }
+
+    /// Switch the method; the message follows the new method's input type.
+    /// Values of fields that exist in both messages are kept, and a request
+    /// still named after the old method takes the new name.
+    pub(super) fn select_grpc_method(&mut self, state: &mut AppState, tab_id: TabId, service: String, method: String) {
+        let protos = self.services.requests.protos().clone();
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        let RequestKind::Grpc(g) = &mut tab.draft.kind else {
+            return;
+        };
+        if g.service == service && g.method == method {
+            return;
+        }
+        if let Ok(example) = protos.example_message(&g.proto_files, &service, &method) {
+            g.message = carry_over(&g.message, &example);
+        }
+        if tab.draft.name == g.method {
+            tab.draft.name = method.clone();
+        }
+        g.service = service;
+        g.method = method;
+        tab.view.schema_checked = None;
+        tab.preview = false;
+    }
+
+    /// Load the method list from the proto, and validate the active gRPC
+    /// message whenever it changes (screen 03).
+    pub(super) fn refresh_schema(&mut self, state: &mut AppState) {
+        let check = state.settings.schema_check;
+        let Some(tab) = state.active_tab_mut() else {
+            return;
+        };
+        let RequestKind::Grpc(g) = &tab.draft.kind else {
+            return;
+        };
+        // The method picker needs the proto whatever the schema setting says.
+        if tab.view.methods_from.as_ref() != Some(&g.proto_files) {
+            tab.view.methods_from = Some(g.proto_files.clone());
+            tab.view.methods = match self.services.requests.protos().load(&g.proto_files) {
+                Ok(schema) => schema
+                    .services
+                    .iter()
+                    .flat_map(|s| s.methods.iter().map(move |m| (s.full_name.clone(), m.name.clone())))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        }
+        if !check {
+            tab.view.schema = None;
+            return;
+        }
+        if tab.view.schema_checked.as_deref() == Some(g.message.as_str()) {
+            return;
+        }
+        tab.view.schema_checked = Some(g.message.clone());
+        tab.view.schema = self.services.requests.check_schema(&tab.draft).err();
+        tab.view.schema_closed = false;
+    }
+}
+
+pub(super) fn on_progress(state: &mut AppState, tab: TabId, job: u64, phase: Phase) {
+    let Some(t) = state.tab_mut(tab) else {
+        return;
+    };
+    if let RunState::Sending { job: j, phases, .. } = &mut t.view.run {
+        if *j != job {
+            return;
+        }
+        match phases.iter_mut().find(|p| p.name == phase.name) {
+            Some(existing) => *existing = phase,
+            None => phases.push(phase),
+        }
+    }
+}
+
+pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Result<Response, RequestError>) {
+    let Some(t) = state.tab_mut(tab) else {
+        return;
+    };
+    if !matches!(&t.view.run, RunState::Sending { job: j, .. } if *j == job) {
+        return;
+    }
+    let failed = match &result {
+        Ok(r) => !r.status.is_success(),
+        Err(_) => true,
+    };
+    t.view.run = match result {
+        Ok(r) => RunState::Done(r),
+        Err(e) => RunState::Failed(e),
+    };
+    t.view.response_pane = crate::state::ResponsePane::Body;
+    if failed {
+        state.set_status("Last request failed", StatusKind::Error);
+    } else {
+        state.set_status("Ready", StatusKind::Normal);
+    }
+}
+
+pub(super) fn on_ws_connected(state: &mut AppState, tab: TabId, result: Result<Box<dyn WsConnection>, RequestError>) {
+    let keep = state.settings.ws_keep_messages;
+    let Some(t) = state.tab_mut(tab) else {
+        if let Ok(conn) = result {
+            conn.close();
+        }
+        return;
+    };
+    match result {
+        Ok(conn) => {
+            if matches!(t.view.ws.status, WsStatus::Closed { .. }) {
+                conn.close(); // cancelled while connecting
+            } else {
+                t.view.ws.conn = Some(conn);
+            }
+        }
+        Err(e) => {
+            t.view.ws.push(
+                WsDir::Error,
+                format!("{} {}", e.label(), e.sentence()),
+                chrono::Local::now(),
+                keep,
+            );
+            t.view.ws.status = WsStatus::Closed { reason: e.label() };
+        }
+    }
+}
+
+pub(super) fn on_ws_event(state: &mut AppState, tab: TabId, event: WsEvent) {
+    let keep = state.settings.ws_keep_messages;
+    let Some(t) = state.tab_mut(tab) else {
+        return;
+    };
+    let ws = &mut t.view.ws;
+    match event {
+        WsEvent::Opened => {
+            ws.status = WsStatus::Open { since: Instant::now() };
+            ws.push(WsDir::Info, "Connected".into(), chrono::Local::now(), keep);
+        }
+        WsEvent::Received { text, at, .. } => ws.push(WsDir::Received, text, at, keep),
+        WsEvent::Pong { rtt_ms } => ws.push(
+            WsDir::Ping,
+            format!("ping / pong · {} ms", rtt_ms.round()),
+            chrono::Local::now(),
+            keep,
+        ),
+        WsEvent::Error(e) => ws.push(WsDir::Error, e, chrono::Local::now(), keep),
+        WsEvent::Closed { reason } => {
+            ws.conn = None;
+            ws.push(WsDir::Info, reason.clone(), chrono::Local::now(), keep);
+            ws.status = WsStatus::Closed { reason };
+        }
+    }
+}
+
+fn compact_json(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| text.to_string())
+}
+
+/// The new method's example with values copied from the old message for
+/// top-level fields both share (`{"id": 7}` + `{"id": 0, "q": ""}` → `{"id": 7, "q": ""}`).
+fn carry_over(old: &str, example: &str) -> String {
+    let (Ok(serde_json::Value::Object(old)), Ok(serde_json::Value::Object(mut new))) =
+        (serde_json::from_str(old), serde_json::from_str(example))
+    else {
+        return example.to_string();
+    };
+    for (key, value) in new.iter_mut() {
+        if let Some(v) = old.get(key) {
+            *value = v.clone();
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(new)).unwrap_or_else(|_| example.to_string())
+}

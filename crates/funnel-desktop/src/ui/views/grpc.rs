@@ -1,0 +1,268 @@
+//! gRPC workspace (screen 03): schema check before send.
+
+use super::common::{self, auth_editor, labeled, padded, pane_header, split, timeout_row, Side};
+use super::{response, Cx};
+use crate::actions::Action;
+use crate::state::{GrpcPane, Tab};
+use crate::ui::kit::{
+    banner, code_editor, input_with_vars, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
+};
+use crate::ui::theme::{c, font, stroke};
+use egui::{vec2, Align2, Id, Sense, StrokeKind, Ui};
+use funnel_domain::RequestKind;
+
+pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
+    request_bar(ui, tab, out);
+    let tab_id = tab.id;
+    split(ui, 0.5, |ui, side| match side {
+        Side::Left => left_pane(ui, tab, cx, out),
+        Side::Right => response::show(ui, tab, cx, out, tab_id),
+    });
+}
+
+fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
+    let sending = tab.is_sending();
+    let tab_id = tab.id;
+    let methods = tab.view.methods.clone();
+    let RequestKind::Grpc(req) = &mut tab.draft.kind else {
+        return;
+    };
+    let mut on_send = |cancel: bool| {
+        out.push(if cancel {
+            Action::Cancel(tab_id)
+        } else {
+            Action::Send(tab_id)
+        })
+    };
+    let mut picked = None;
+    common::request_bar(ui, sending, &mut on_send, |ui| {
+        let total = ui.available_width() - 76.0 - 20.0;
+        labeled(ui, "Server & method", None, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // host:port is short; leave the room to service / method.
+                let addr_w = (total * 0.28).clamp(150.0, 260.0);
+                input_with_vars(ui, &mut req.address, addr_w, "localhost:50051", 13.0);
+                ui.add_space(26.0);
+                picked = method_picker(ui, &req.service, &req.method, &methods, total - addr_w - 26.0);
+            });
+        });
+        labeled(ui, "Connection", None, |ui| {
+            let label = if req.tls { "TLS on" } else { "TLS off" };
+            let color = if req.tls { c::OK } else { c::MUTED };
+            let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 30.0), Sense::click());
+            ui.painter().rect(
+                rect,
+                3,
+                egui::Color32::TRANSPARENT,
+                stroke(1.0, c::LINE_STRONG),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font::sans(font::BODY),
+                color,
+            );
+            if resp.on_hover_text("Toggle TLS for this server").clicked() {
+                req.tls = !req.tls;
+            }
+        });
+    });
+    if let Some((service, method)) = picked {
+        out.push(Action::SelectGrpcMethod {
+            tab: tab_id,
+            service,
+            method,
+        });
+    }
+}
+
+/// `orders.v1.OrderService / CreateOrder` with a picker of every method.
+/// Returns the `(service, method)` the user picked.
+fn method_picker(
+    ui: &mut Ui,
+    service: &str,
+    method: &str,
+    methods: &[(String, String)],
+    width: f32,
+) -> Option<(String, String)> {
+    let mut picked = None;
+    let popup = ui.make_persistent_id("grpc_method");
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(160.0), 30.0), Sense::click());
+    ui.painter().rect_filled(rect, 3, c::INPUT);
+    // The method must stay readable: the package is dropped (it's in the
+    // tooltip and the picker), then the service, when space runs out.
+    let f = font::mono(13.0);
+    let short = service.rsplit('.').next().unwrap_or(service);
+    let fits = |svc: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(svc, 0.0, egui::TextFormat::simple(f.clone(), c::TEXT));
+        job.append("  /  ", 0.0, egui::TextFormat::simple(f.clone(), c::DIM));
+        job.append(method, 0.0, egui::TextFormat::simple(f.clone(), c::TEXT));
+        ui.fonts(|fo| fo.layout_job(job))
+    };
+    let room = rect.width() - 36.0;
+    let mut galley = fits(short);
+    if galley.size().x > room {
+        galley = fits("…");
+    }
+    ui.painter().with_clip_rect(rect.shrink(2.0)).galley(
+        rect.left_center() + vec2(10.0, -galley.size().y / 2.0),
+        galley,
+        c::TEXT,
+    );
+    ui.painter().text(
+        rect.right_center() - vec2(10.0, 0.0),
+        Align2::CENTER_CENTER,
+        "▾",
+        font::sans(10.0),
+        c::DIM,
+    );
+    let resp = resp.on_hover_text(format!("{service} / {method}"));
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(rect.width());
+        if methods.is_empty() {
+            ui.label("No methods found. Import the .proto file again, or load them from the server.");
+        }
+        let mut last = "";
+        for (svc, m) in methods {
+            if svc != last {
+                ui.label(egui::RichText::new(svc).font(font::mono(11.0)).color(c::DIM));
+                last = svc;
+            }
+            let selected = svc == service && m == method;
+            if ui
+                .selectable_label(selected, egui::RichText::new(format!("   {m}")).font(font::mono(12.5)))
+                .clicked()
+            {
+                picked = Some((svc.clone(), m.clone()));
+            }
+        }
+    });
+    picked
+}
+
+fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
+    let tab_id = tab.id;
+    let Tab { draft, view, .. } = tab;
+    let RequestKind::Grpc(req) = &mut draft.kind else {
+        return;
+    };
+    let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
+    let on_message = view.grpc_pane == GrpcPane::Message;
+    let mut format_clicked = false;
+    let mut fill_example = false;
+    pane_header(
+        ui,
+        |ui| {
+            tab_strip(
+                ui,
+                &mut view.grpc_pane,
+                &[
+                    TabItem::new(GrpcPane::Message, "Message"),
+                    TabItem::new(GrpcPane::Metadata, "Metadata").count(metadata),
+                    TabItem::new(GrpcPane::Auth, "Auth").check(req.auth.is_set()),
+                    TabItem::new(GrpcPane::Options, "Options"),
+                ],
+            );
+        },
+        |ui| {
+            if on_message {
+                format_clicked = small_link(ui, "Format", c::SOFT).clicked();
+                fill_example = small_link(ui, "Fill example", c::SOFT).clicked();
+            }
+        },
+    );
+    if fill_example {
+        out.push(Action::FillExample(tab_id));
+    }
+    if format_clicked {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.message) {
+            req.message = serde_json::to_string_pretty(&v).unwrap_or_default();
+        }
+    }
+
+    match view.grpc_pane {
+        GrpcPane::Message => {
+            let rect = ui.available_rect_before_wrap();
+            let banner_h = if view.schema.is_some() && !view.schema_closed {
+                64.0
+            } else {
+                0.0
+            };
+            let editor = egui::Rect::from_min_max(rect.min + vec2(0.0, 6.0), rect.max - vec2(0.0, banner_h));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(editor));
+            code_editor(
+                &mut child,
+                ("grpc_msg", tab_id.0),
+                &mut req.message,
+                Lang::Json,
+                editor.height() - 10.0,
+            );
+            if let Some(issue) = view.schema.clone().filter(|_| !view.schema_closed) {
+                let b = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x + 14.0, rect.max.y - banner_h + 6.0),
+                    rect.max - vec2(14.0, 12.0),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(b));
+                let action = issue.fix.as_ref().map(|_| "Auto-fix");
+                let outcome = banner(
+                    &mut child,
+                    BannerKind::Error,
+                    &format!("Line {}", issue.line),
+                    &issue.message,
+                    None,
+                    action,
+                    true,
+                );
+                if outcome.action {
+                    if let Some(fix) = issue.fix {
+                        req.message = fix;
+                    }
+                }
+                if outcome.closed {
+                    view.schema_closed = true;
+                }
+            }
+        }
+        GrpcPane::Metadata => {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                padded(ui, |ui| {
+                    kv_table(
+                        ui,
+                        Id::new("metadata"),
+                        &mut req.metadata,
+                        KvColumns::default(),
+                        &[],
+                        "+ Add metadata",
+                    );
+                    crate::ui::kit::muted(ui, "Keys are sent in lowercase, as gRPC requires.");
+                });
+            });
+        }
+        GrpcPane::Auth => {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                padded(ui, |ui| {
+                    auth_editor(ui, &mut req.auth, &cx.envs.scope());
+                });
+            });
+        }
+        GrpcPane::Options => {
+            padded(ui, |ui| {
+                timeout_row(ui, &mut req.timeout_secs, cx.settings.timeout_secs);
+                ui.add_space(6.0);
+                crate::ui::kit::muted(ui, "Proto files:");
+                for f in &req.proto_files {
+                    crate::ui::kit::mono(ui, f.display().to_string(), c::SOFT);
+                }
+                ui.add_space(6.0);
+                crate::ui::kit::muted(ui, "Funnel reloads a .proto automatically when the file changes.");
+            });
+        }
+    }
+}

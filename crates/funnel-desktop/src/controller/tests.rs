@@ -1,0 +1,190 @@
+//! Tests (screen 17): create suites, run them on the tokio runtime and keep
+//! the reports.
+
+use super::Controller;
+use crate::runtime::AppEvent;
+use crate::state::{AppState, RenameTarget, RunningTest, Section, StatusKind};
+use funnel_application::SendContext;
+use funnel_domain::testing::{RunId, SuiteId};
+use funnel_domain::{CollectionId, RequestId, TestRun, TestStep, TestSuite};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+impl Controller {
+    pub(super) fn new_test_suite(&mut self, state: &mut AppState) {
+        let suite = TestSuite::new(unique_name(state, "New test"));
+        let id = suite.id;
+        state.tests.suites.push(suite);
+        state.mark_suite_dirty(id);
+        self.select_suite(state, id);
+        self.ask_rename(state, RenameTarget::TestSuite(id));
+    }
+
+    /// From a request's menu: add it as a step, to `suite` or to a new one
+    /// named after the request.
+    pub(super) fn add_to_suite(
+        &mut self,
+        state: &mut AppState,
+        collection: CollectionId,
+        request: RequestId,
+        suite: Option<SuiteId>,
+    ) {
+        let Some(name) = state
+            .collection(collection)
+            .and_then(|c| c.find_request(request))
+            .map(|r| r.name.clone())
+        else {
+            return;
+        };
+        let id = match suite.filter(|id| state.tests.suite(*id).is_some()) {
+            Some(id) => id,
+            None => {
+                let suite = TestSuite::new(unique_name(state, &format!("{name} test")));
+                let id = suite.id;
+                state.tests.suites.push(suite);
+                id
+            }
+        };
+        let Some(target) = state.tests.suite_mut(id) else {
+            return;
+        };
+        target.steps.push(TestStep::new(collection, request));
+        let suite_name = target.name.clone();
+        state.mark_suite_dirty(id);
+        self.select_suite(state, id);
+        state.toast(format!("Added \"{name}\" to {suite_name}"));
+    }
+
+    pub(super) fn select_suite(&mut self, state: &mut AppState, id: SuiteId) {
+        state.section = Section::Tests;
+        state.tests.selected = Some(id);
+        state.tests.report = None;
+    }
+
+    pub(super) fn open_run(&mut self, state: &mut AppState, id: RunId) {
+        let Some(run) = state.tests.run(id) else {
+            return;
+        };
+        // Failed cases open by default: that's what the report is for.
+        let expanded = run
+            .cases
+            .iter()
+            .filter(|c| c.outcome == funnel_domain::testing::CaseOutcome::Failed)
+            .take(3)
+            .map(|c| (c.step, c.iteration))
+            .collect();
+        state.section = Section::Tests;
+        state.tests.selected = Some(run.suite);
+        state.tests.report = Some(id);
+        state.tests.filter = Default::default();
+        state.tests.expanded = expanded;
+    }
+
+    pub(super) fn run_suite(&mut self, state: &mut AppState, id: SuiteId) {
+        if state.tests.running.is_some() {
+            state.toast_error("A test is already running. Stop it first.");
+            return;
+        }
+        // Unsaved edits in open tabs are what the user expects to test.
+        self.flush(state);
+        let Some(suite) = state.tests.suite(id).cloned() else {
+            return;
+        };
+        if suite.steps.is_empty() {
+            state.toast_error("Add at least one step first.");
+            return;
+        }
+        let requests = suite
+            .steps
+            .iter()
+            .map(|s| {
+                state
+                    .collection(s.collection)
+                    .and_then(|c| c.find_request(s.request))
+                    .cloned()
+            })
+            .collect();
+        let ctx = SendContext {
+            scope: state.envs.scope(),
+            settings: state.settings.clone(),
+            environment: state.envs.active_env().map(|e| e.name.clone()),
+        };
+        let number = state.tests.next_number(id);
+        let job = state.next_job_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.tests.running = Some(RunningTest {
+            suite: id,
+            job,
+            cancel: cancel.clone(),
+            total: suite.steps.len() * suite.iterations.max(1) as usize,
+            partial: None,
+        });
+        state.tests.selected = Some(id);
+        state.tests.report = None;
+        state.set_status(format!("Running {}…", suite.name), StatusKind::Busy);
+
+        let service = self.services.tests.clone();
+        let emitter = self.runtime.emitter();
+        self.runtime.spawn(async move {
+            let progress_emitter = emitter.clone();
+            let progress = move |run: &TestRun| {
+                progress_emitter.emit(AppEvent::TestProgress {
+                    job,
+                    run: run.clone(),
+                    done: false,
+                })
+            };
+            let run = service.run(suite, requests, ctx, number, progress, cancel).await;
+            emitter.emit(AppEvent::TestProgress { job, run, done: true });
+        });
+    }
+
+    pub(super) fn stop_test_run(&mut self, state: &mut AppState) {
+        if let Some(r) = &state.tests.running {
+            r.cancel.store(true, Ordering::Relaxed);
+            state.set_status("Stopping after the current step…", StatusKind::Busy);
+        }
+    }
+
+    pub(super) fn on_test_progress(&mut self, state: &mut AppState, job: u64, run: TestRun, done: bool) {
+        let Some(running) = state.tests.running.as_mut().filter(|r| r.job == job) else {
+            return;
+        };
+        if !done {
+            running.partial = Some(run);
+            return;
+        }
+        state.tests.running = None;
+        if let Err(e) = self.services.tests.save_run(&run) {
+            state.toast_error(format!("The report couldn't be saved: {e}"));
+        }
+        let summary = run.summary();
+        let headline = format!("{} · {}", run.suite_name, run.headline());
+        if summary.failed > 0 {
+            state.set_status(headline.clone(), StatusKind::Error);
+            state.toast_error(headline);
+        } else {
+            state.set_status(headline.clone(), StatusKind::Normal);
+            state.toast(headline);
+        }
+        let id = run.id;
+        state.tests.runs.insert(0, run);
+        state
+            .tests
+            .runs
+            .truncate(funnel_application::services::tests::KEEP_RUNS);
+        self.open_run(state, id);
+    }
+}
+
+/// "New test", "New test 2", …
+fn unique_name(state: &AppState, base: &str) -> String {
+    let taken = |n: &str| state.tests.suites.iter().any(|s| s.name == n);
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|i| format!("{base} {i}"))
+        .find(|n| !taken(n))
+        .expect("some name is free")
+}

@@ -1,0 +1,32 @@
+[package]
+name = "funnel-infrastructure"
+description = "Adapters for Funnel's ports: HTTP, gRPC, WebSocket, files and the OS keychain."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+funnel-domain.workspace = true
+funnel-application.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "gzip", "cookies"] }
+tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }
+prost = "0.13"
+prost-types = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+protox = "0.7"
+http = "1"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+directories = "5"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

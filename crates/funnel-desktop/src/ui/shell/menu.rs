@@ -1,0 +1,208 @@
+//! Menu bar (screens 34–35). Every item is also in the ⌘K palette.
+
+use crate::actions::Action;
+use crate::state::{AppState, Section, SettingsPage};
+use crate::ui::theme::{c, font, shortcut};
+use egui::{vec2, Align2, RichText, Sense, Ui};
+
+/// One menu row: label left, shortcut right. Returns true when clicked.
+pub fn item(ui: &mut Ui, label: &str, keys: &str, enabled: bool) -> bool {
+    row(ui, label, keys, enabled, c::TEXT)
+}
+
+/// Destructive row (Delete…), in the danger colour so it never looks routine.
+pub fn danger_item(ui: &mut Ui, label: &str, keys: &str) -> bool {
+    row(ui, label, keys, true, c::ERR)
+}
+
+/// Small dim heading that groups the rows under it.
+pub fn heading(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(236.0, 22.0), Sense::hover());
+    ui.painter().text(
+        rect.left_center() + vec2(10.0, 1.0),
+        Align2::LEFT_CENTER,
+        text,
+        font::sans(10.5),
+        c::DIM,
+    );
+}
+
+fn row(ui: &mut Ui, label: &str, keys: &str, enabled: bool, text: egui::Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(236.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 3, c::INPUT);
+    }
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let color = if enabled { text } else { c::DIM };
+    ui.painter().text(
+        rect.left_center() + vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        font::sans(font::BODY),
+        color,
+    );
+    if !keys.is_empty() {
+        ui.painter().text(
+            rect.right_center() - vec2(10.0, 0.0),
+            Align2::RIGHT_CENTER,
+            keys,
+            font::sans(11.0),
+            c::DIM,
+        );
+    }
+    if resp.clicked() {
+        ui.close_menu();
+        return true;
+    }
+    false
+}
+
+fn top(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.menu_button(RichText::new(title).font(font::sans(font::BODY)).color(c::SOFT), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui);
+    });
+}
+
+pub fn sep(ui: &mut Ui) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let tab = state.active_tab().map(|t| t.id);
+    let has_undo = state.toasts.iter().any(|t| t.undo.is_some());
+    egui::menu::bar(ui, |ui| {
+        ui.spacing_mut().button_padding = vec2(7.0, 4.0);
+        top(ui, "File", |ui| {
+            if item(ui, "New request", &shortcut("N"), true) {
+                out.push(Action::NewHttp);
+            }
+            if item(ui, "New WebSocket", "", true) {
+                out.push(Action::NewWebSocket);
+            }
+            if item(ui, "New gRPC request…", "", true) {
+                out.push(Action::NewGrpc);
+            }
+            if item(ui, "New test", "", true) {
+                out.push(Action::NewTestSuite);
+            }
+            if item(ui, "New collection", "", true) {
+                out.push(Action::NewCollection);
+            }
+            if item(ui, "New folder", "", true) {
+                out.push(Action::NewFolder);
+            }
+            sep(ui);
+            if item(ui, "Import…", &shortcut("I"), true) {
+                out.push(Action::OpenImport(Vec::new()));
+            }
+            if item(ui, "Connect Git repository…", "", true) {
+                out.push(Action::Section(Section::Git));
+            }
+            sep(ui);
+            if item(ui, "Save", &shortcut("S"), true) {
+                out.push(Action::SaveNow);
+            }
+            sep(ui);
+            if item(ui, "Settings", &shortcut(","), true) {
+                out.push(Action::OpenSettings(SettingsPage::Requests));
+            }
+            if item(ui, "Quit Funnel", &shortcut("Q"), true) {
+                out.push(Action::Quit);
+            }
+        });
+        top(ui, "Edit", |ui| {
+            if item(ui, "Undo delete", &shortcut("Z"), has_undo) {
+                out.push(Action::Undo);
+            }
+            sep(ui);
+            let active = state.active_tab().map(|t| (t.collection, t.request_id));
+            if item(ui, "Duplicate request", &shortcut("D"), active.is_some()) {
+                if let Some((collection, id)) = active {
+                    out.push(Action::Duplicate { collection, id });
+                }
+            }
+            if item(ui, "Rename request…", "F2", active.is_some()) {
+                if let Some((collection, id)) = active {
+                    out.push(Action::AskRename(crate::state::RenameTarget::Request {
+                        collection,
+                        id,
+                    }));
+                }
+            }
+            if item(ui, "Copy as cURL", "", tab.is_some()) {
+                if let Some(t) = tab {
+                    out.push(Action::CopyAsCurl(t));
+                }
+            }
+            if item(ui, "Find anything…", &shortcut("K"), true) {
+                out.push(Action::OpenPalette);
+            }
+        });
+        top(ui, "View", |ui| {
+            for (label, section) in [
+                ("Collections", Section::Collections),
+                ("Tests", Section::Tests),
+                ("History", Section::History),
+                ("Environments", Section::Env),
+                ("Git", Section::Git),
+            ] {
+                if item(ui, label, "", true) {
+                    out.push(Action::Section(section));
+                }
+            }
+            sep(ui);
+            if item(ui, "Command palette", &shortcut("K"), true) {
+                out.push(Action::OpenPalette);
+            }
+            if item(ui, "Appearance…", "", true) {
+                out.push(Action::OpenSettings(SettingsPage::Appearance));
+            }
+        });
+        top(ui, "Run", |ui| {
+            let sending = state.active_tab().is_some_and(|t| t.is_sending());
+            if item(ui, "Send", &shortcut("↵"), tab.is_some() && !sending) {
+                if let Some(t) = tab {
+                    out.push(Action::Send(t));
+                }
+            }
+            if item(ui, "Cancel", "Esc", sending) {
+                if let Some(t) = tab {
+                    out.push(Action::Cancel(t));
+                }
+            }
+            sep(ui);
+            let suite = state.tests.selected.filter(|_| state.tests.running.is_none());
+            if item(ui, "Run selected test", "", suite.is_some()) {
+                if let Some(id) = suite {
+                    out.push(Action::RunSuite(id));
+                }
+            }
+            if item(ui, "Stop test run", "", state.tests.running.is_some()) {
+                out.push(Action::StopTestRun);
+            }
+            sep(ui);
+            if item(ui, "Switch environment", &shortcut("E"), true) {
+                out.push(Action::CycleEnv);
+            }
+        });
+        top(ui, "Help", |ui| {
+            if item(ui, "Keyboard shortcuts", "?", true) {
+                out.push(Action::OpenShortcuts);
+            }
+            if item(ui, "Open data folder", "", true) {
+                out.push(Action::OpenDataFolder);
+            }
+            sep(ui);
+            if item(ui, "About Funnel", "", true) {
+                out.push(Action::OpenSettings(SettingsPage::About));
+            }
+        });
+    });
+}

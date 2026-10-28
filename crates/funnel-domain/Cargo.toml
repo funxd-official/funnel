@@ -1,0 +1,13 @@
+[package]
+name = "funnel-domain"
+description = "Funnel core entities and business rules. No IO, no async, no UI."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/funnel-domain",
+    "crates/funnel-application",
+    "crates/funnel-infrastructure",
+    "crates/funnel-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Imam Hidayat"]
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+funnel-domain = { path = "crates/funnel-domain" }
+funnel-application = { path = "crates/funnel-application" }
+funnel-infrastructure = { path = "crates/funnel-infrastructure" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,338 @@
+//! Controller: turns view `Action`s into use-case calls, applies async
+//! results to the state and autosaves. The only place where the UI touches
+//! services.
+
+mod data;
+mod requests;
+mod tests;
+
+pub use data::variable_users;
+
+use crate::actions::Action;
+use crate::runtime::{AppEvent, Runtime};
+use crate::services::Services;
+use crate::state::{AppState, Section, StatusKind, Tab};
+use std::time::{Duration, Instant};
+
+pub struct Controller {
+    pub services: Services,
+    pub runtime: Runtime,
+}
+
+impl Controller {
+    pub fn new(services: Services, runtime: Runtime) -> Self {
+        Self { services, runtime }
+    }
+
+    pub fn dispatch(&mut self, state: &mut AppState, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::Section(s) => state.section = s,
+            Action::OpenSettings(page) => {
+                state.section = Section::Settings;
+                state.settings_page = page;
+            }
+            Action::OpenRequest {
+                collection,
+                request,
+                preview,
+            } => self.open_request(state, collection, request, preview),
+            Action::ActivateTab(i) => {
+                if i < state.tabs.len() {
+                    state.active = Some(i);
+                    state.section = Section::Collections;
+                    state.tree.selected = Some(state.tabs[i].request_id);
+                }
+            }
+            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
+            Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
+            Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
+            Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
+
+            Action::Send(tab) => self.send(state, tab, false),
+            Action::ConfirmedSend(tab) => {
+                state.dialog = None;
+                self.send(state, tab, true)
+            }
+            Action::Cancel(tab) => self.cancel(state, tab),
+            Action::RetryWithTimeout(tab, secs) => self.retry_with_timeout(state, tab, secs),
+            Action::WsConnect(tab) => self.ws_connect(state, tab),
+            Action::WsDisconnect(tab) => self.ws_disconnect(state, tab),
+            Action::WsSend(tab) => self.ws_send(state, tab),
+            Action::CopyAsCurl(tab) => self.copy_as_curl(state, tab, ctx),
+            Action::CopyAsGrpcurl(tab) => self.copy_as_grpcurl(state, tab, ctx),
+            Action::SaveResponse(tab) => self.save_response(state, tab),
+            Action::FillExample(tab) => self.fill_example(state, tab),
+
+            Action::NewHttp => self.new_http(state),
+            Action::NewWebSocket => self.new_ws(state),
+            // Both ways to get gRPC methods live in the Import dialog.
+            Action::NewGrpc => self.open_import(state, Vec::new()),
+            Action::NewFolder => self.new_folder(state),
+            Action::NewCollection => self.new_collection(state),
+            Action::NewEnvironment => self.new_environment(state),
+            Action::NewVariable => self.new_variable(state),
+
+            Action::OpenImport(files) => self.open_import(state, files),
+            Action::BrowseImportFiles => self.browse_import(state),
+            Action::NewTestSuite => self.new_test_suite(state),
+            Action::AddToSuite {
+                collection,
+                request,
+                suite,
+            } => self.add_to_suite(state, collection, request, suite),
+            Action::SelectSuite(id) => self.select_suite(state, id),
+            Action::OpenRun(id) => self.open_run(state, id),
+            Action::RunSuite(id) => self.run_suite(state, id),
+            Action::StopTestRun => self.stop_test_run(state),
+            Action::NewIn {
+                collection,
+                folder,
+                kind,
+            } => self.new_in(state, collection, folder, kind),
+            Action::Duplicate { collection, id } => self.duplicate(state, collection, id),
+            Action::ImportInto(collection) => {
+                self.open_import(state, Vec::new());
+                if let Some(crate::state::Dialog::Import(d)) = &mut state.dialog {
+                    d.target = crate::state::ImportTarget::Existing(collection);
+                }
+            }
+            Action::ImportFromServer => self.import_from_server(state),
+            Action::LoadServicesFromServer(tab) => self.load_services_from_server(state, tab),
+            Action::SelectGrpcMethod { tab, service, method } => self.select_grpc_method(state, tab, service, method),
+            Action::ApplyImport => self.apply_import(state),
+            Action::CreateSample => self.create_sample(state),
+            Action::ImportPasted(text) => self.import_pasted(state, text),
+            Action::AskDelete(target) => self.ask_delete(state, target),
+            Action::ConfirmDelete => self.confirm_delete(state),
+            Action::Undo => self.undo(state),
+            Action::AskRename(target) => self.ask_rename(state, target),
+            Action::ConfirmRename => self.confirm_rename(state),
+            Action::SetActiveEnv(id) => {
+                state.envs.active = id;
+                state.mark_envs_dirty();
+            }
+            Action::CycleEnv => self.cycle_env(state),
+            Action::ImportDotEnv(env) => self.import_dotenv(state, env),
+            Action::Resend(id) => self.resend(state, id),
+            Action::OpenHistoryInTab(id) => {
+                self.open_history(state, id);
+            }
+            Action::ClearHistory => match self.services.history.clear() {
+                Ok(()) => {
+                    state.history.selected = None;
+                    state.toast("History cleared");
+                }
+                Err(e) => state.toast_error(e.to_string()),
+            },
+            Action::EditVariable(name) => {
+                state.section = Section::Env;
+                state.env_view.focus_variable = Some(name);
+            }
+
+            Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
+            Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
+            Action::CloseDialog => state.dialog = None,
+            Action::Copy(text) => {
+                ctx.copy_text(text);
+                state.toast("Copied to clipboard");
+            }
+            Action::OpenDataFolder => open_in_file_manager(&self.services.paths.data_dir),
+            Action::SaveNow => self.flush(state),
+            Action::Quit => {
+                self.flush(state);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Per-frame housekeeping: async results, schema checks, autosave, toasts.
+    pub fn tick(&mut self, state: &mut AppState) {
+        for event in self.runtime.drain() {
+            self.apply_event(state, event);
+        }
+        self.refresh_schema(state);
+
+        let revision = self.services.history.revision();
+        if revision != state.history.revision || state.history.entries.is_empty() && revision == 0 {
+            state.history.revision = revision;
+            state.history.entries = self.services.history.list();
+        }
+
+        for tab in &mut state.tabs {
+            if tab.is_dirty() && tab.preview {
+                tab.preview = false;
+            }
+        }
+        if state.tabs.iter().any(Tab::is_dirty) && state.dirty.since.is_none() {
+            state.dirty.touch();
+        }
+        if state.dirty.is_due() {
+            self.flush(state);
+        }
+
+        state.toasts.retain(|t| t.created.elapsed() < t.ttl);
+    }
+
+    /// Write every pending change: tab drafts into collections, then files.
+    pub fn flush(&mut self, state: &mut AppState) {
+        let mut touched = Vec::new();
+        for i in 0..state.tabs.len() {
+            if !state.tabs[i].is_dirty() {
+                continue;
+            }
+            let (cid, draft) = (state.tabs[i].collection, state.tabs[i].draft.clone());
+            if let Some(slot) = state.collection_mut(cid).and_then(|c| c.find_request_mut(draft.id)) {
+                *slot = draft.clone();
+                touched.push(cid);
+            }
+            state.tabs[i].saved = draft;
+        }
+        for cid in touched {
+            state.dirty.collections.insert(cid);
+        }
+
+        let mut errors = Vec::new();
+        for cid in std::mem::take(&mut state.dirty.collections) {
+            if let Some(c) = state.collection(cid) {
+                if let Err(e) = self.services.workspace.save(c) {
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        for id in std::mem::take(&mut state.dirty.suites) {
+            if let Some(suite) = state.tests.suite(id) {
+                if let Err(e) = self.services.tests.save_suite(suite) {
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        if std::mem::take(&mut state.dirty.envs) {
+            if let Err(e) = self.services.environments.save(&state.envs) {
+                errors.push(e.to_string());
+            }
+        }
+        if std::mem::take(&mut state.dirty.settings) {
+            if let Err(e) = self.services.settings.save(&state.settings) {
+                errors.push(e.to_string());
+            }
+        }
+        state.dirty.since = None;
+        match errors.first() {
+            Some(e) => state.toast_error(e.clone()),
+            None if state.status.kind == StatusKind::Normal => state.set_status("Autosaved", StatusKind::Normal),
+            None => {}
+        }
+    }
+
+    fn apply_event(&mut self, state: &mut AppState, event: AppEvent) {
+        match event {
+            AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
+            AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
+            AppEvent::WsConnected { tab, result } => requests::on_ws_connected(state, tab, result),
+            AppEvent::Ws { tab, event } => requests::on_ws_event(state, tab, event),
+            AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
+            AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+        }
+    }
+
+    fn close_tabs(&mut self, state: &mut AppState, close: impl Fn(usize, &Tab) -> bool) {
+        self.flush(state);
+        let active_id = state.active_tab().map(|t| t.id);
+        let mut idx = 0;
+        state.tabs.retain_mut(|t| {
+            let remove = close(idx, t);
+            idx += 1;
+            if remove {
+                if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
+                    handle.abort();
+                }
+                if let Some(c) = &t.view.ws.conn {
+                    c.close();
+                }
+            }
+            !remove
+        });
+        state.active = active_id
+            .and_then(|id| state.tab_index(id))
+            .or_else(|| (!state.tabs.is_empty()).then(|| state.tabs.len() - 1));
+        state.sync_tree_selection();
+    }
+
+    fn open_request(
+        &mut self,
+        state: &mut AppState,
+        collection: funnel_domain::CollectionId,
+        request: funnel_domain::RequestId,
+        preview: bool,
+    ) {
+        state.section = Section::Collections;
+        state.tree.selected = Some(request);
+        if let Some(i) = state.tabs.iter().position(|t| t.request_id == request) {
+            if !preview {
+                state.tabs[i].preview = false;
+            }
+            state.active = Some(i);
+            return;
+        }
+        let Some(req) = state
+            .collection(collection)
+            .and_then(|c| c.find_request(request))
+            .cloned()
+        else {
+            return;
+        };
+        let id = state.next_tab_id();
+        let tab = Tab::new(id, collection, req, preview);
+        // A single click replaces the current preview tab instead of piling up.
+        if preview {
+            if let Some(i) = state
+                .tabs
+                .iter()
+                .position(|t| t.preview && !t.is_dirty() && !t.is_sending())
+            {
+                state.tabs[i] = tab;
+                state.active = Some(i);
+                return;
+            }
+        }
+        state.tabs.push(tab);
+        state.active = Some(state.tabs.len() - 1);
+    }
+
+    fn cycle_env(&mut self, state: &mut AppState) {
+        let envs = &state.envs.environments;
+        if envs.is_empty() {
+            state.toast("No environments yet. Create one in Env.");
+            return;
+        }
+        let next = match state.envs.active.and_then(|a| envs.iter().position(|e| e.id == a)) {
+            Some(i) => envs[(i + 1) % envs.len()].id,
+            None => envs[0].id,
+        };
+        state.envs.active = Some(next);
+        if let Some(e) = state.envs.active_env() {
+            let name = e.name.clone();
+            state.toast(format!("Environment: {name}"));
+        }
+        state.mark_envs_dirty();
+    }
+}
+
+fn open_in_file_manager(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+/// Seconds elapsed, for the live "1.2 s" counters.
+pub fn elapsed_label(since: Instant) -> String {
+    funnel_domain::response::format_ms(since.elapsed().as_secs_f64() * 1000.0)
+}
+
+pub const UNDO_WINDOW: Duration = Duration::from_secs(10);

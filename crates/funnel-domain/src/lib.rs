@@ -1,0 +1,29 @@
+//! Funnel domain layer.
+//!
+//! Holds the entities (requests, collections, environments, history) and the
+//! pure rules that operate on them: variable interpolation, URL ↔ params sync,
+//! auto-derived headers and history diffs. Nothing here performs IO.
+
+pub mod collection;
+pub mod environment;
+pub mod history;
+pub mod ids;
+pub mod request;
+pub mod response;
+pub mod settings;
+pub mod testing;
+pub mod url;
+pub mod variables;
+
+pub use collection::{Collection, Folder, Node, NodePath};
+pub use environment::{Environment, EnvironmentSet, Variable};
+pub use history::{HistoryEntry, HistoryOutcome, SentRequest};
+pub use ids::{CollectionId, EnvironmentId, FolderId, HistoryId, RequestId};
+pub use request::{
+    ApiKeyLocation, Auth, Body, BodyKind, GrpcRequest, HttpMethod, HttpOptions, HttpRequest, KeyValue, MultipartField,
+    Protocol, RawType, Request, RequestKind, WsRequest,
+};
+pub use response::{RequestError, Response, ResponseStatus, Timing};
+pub use settings::Settings;
+pub use testing::{TestRun, TestStep, TestSuite};
+pub use variables::{Segment, VariableScope};

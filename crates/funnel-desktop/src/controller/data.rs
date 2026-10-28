@@ -1,0 +1,848 @@
+//! Creating, importing, renaming and deleting things — with Undo.
+
+use super::{Controller, UNDO_WINDOW};
+use crate::actions::NewKind;
+use crate::runtime::AppEvent;
+use crate::state::{
+    AppState, DeleteDialog, DeleteTarget, Dialog, ImportDialog, ImportTarget, RenameDialog, RenameTarget, Section,
+    TabId, Toast, Undo,
+};
+use funnel_application::import::{ImportFile, SourceKind};
+use funnel_application::sample;
+use funnel_domain::{
+    Collection, CollectionId, Folder, FolderId, HistoryId, HttpRequest, Node, Request, RequestError, RequestId,
+    RequestKind, Variable, WsRequest,
+};
+use std::path::PathBuf;
+use std::time::Instant;
+
+impl Controller {
+    /// The collection new things go into: the active tab's, else the first.
+    fn target_collection(&mut self, state: &mut AppState) -> CollectionId {
+        if let Some(cid) = state.active_tab().map(|t| t.collection) {
+            return cid;
+        }
+        if let Some(c) = state.collections.first() {
+            return c.id;
+        }
+        let c = Collection::new("My Collection");
+        let id = c.id;
+        state.collections.push(c);
+        state.mark_collection_dirty(id);
+        id
+    }
+
+    fn add_and_open(&mut self, state: &mut AppState, request: Request) {
+        let cid = self.target_collection(state);
+        let rid = request.id;
+        if let Some(c) = state.collection_mut(cid) {
+            c.nodes.push(Node::Request(request));
+        }
+        state.mark_collection_dirty(cid);
+        self.open_request(state, cid, rid, false);
+    }
+
+    fn blank_http(state: &AppState) -> Request {
+        let url = if state.envs.variables.iter().any(|v| v.name == "api") {
+            "{{api}}/".to_string()
+        } else {
+            String::new()
+        };
+        Request::new(
+            "New request",
+            RequestKind::Http(HttpRequest {
+                url,
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn blank_ws() -> Request {
+        Request::new(
+            "New WebSocket",
+            RequestKind::WebSocket(WsRequest {
+                url: "wss://".into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    pub(super) fn new_http(&mut self, state: &mut AppState) {
+        let request = Self::blank_http(state);
+        self.add_and_open(state, request);
+    }
+
+    pub(super) fn new_ws(&mut self, state: &mut AppState) {
+        self.add_and_open(state, Self::blank_ws());
+    }
+
+    /// "New …" from a tree row: created inside that folder, which is expanded
+    /// so the new item is visible. Folders are named right away.
+    pub(super) fn new_in(&mut self, state: &mut AppState, cid: CollectionId, folder: Option<FolderId>, kind: NewKind) {
+        let node = match kind {
+            NewKind::Http => Node::Request(Self::blank_http(state)),
+            NewKind::WebSocket => Node::Request(Self::blank_ws()),
+            NewKind::Folder => Node::Folder(Folder::new("New folder")),
+        };
+        let created = match &node {
+            Node::Request(r) => RenameOrOpen::Open(r.id),
+            Node::Folder(f) => RenameOrOpen::Rename(f.id),
+        };
+        let Some(c) = state.collection_mut(cid) else {
+            return;
+        };
+        if !c.add_node(folder, node) {
+            state.toast_error("That folder no longer exists.");
+            return;
+        }
+        if let Some(fid) = folder {
+            state.tree.collapsed.remove(&fid.to_string());
+        }
+        state.mark_collection_dirty(cid);
+        state.section = Section::Collections;
+        match created {
+            RenameOrOpen::Open(rid) => self.open_request(state, cid, rid, false),
+            RenameOrOpen::Rename(fid) => self.ask_rename(
+                state,
+                RenameTarget::Folder {
+                    collection: cid,
+                    id: fid,
+                },
+            ),
+        }
+    }
+
+    pub(super) fn duplicate(&mut self, state: &mut AppState, cid: CollectionId, id: RequestId) {
+        let Some(copy) = state.collection_mut(cid).and_then(|c| c.duplicate_request(id)) else {
+            return;
+        };
+        state.mark_collection_dirty(cid);
+        self.open_request(state, cid, copy, false);
+    }
+
+    pub(super) fn new_folder(&mut self, state: &mut AppState) {
+        let cid = self.target_collection(state);
+        let folder = Folder::new("New folder");
+        let fid = folder.id;
+        if let Some(c) = state.collection_mut(cid) {
+            c.nodes.push(Node::Folder(folder));
+        }
+        state.mark_collection_dirty(cid);
+        state.section = Section::Collections;
+        self.ask_rename(
+            state,
+            RenameTarget::Folder {
+                collection: cid,
+                id: fid,
+            },
+        );
+    }
+
+    pub(super) fn new_collection(&mut self, state: &mut AppState) {
+        let c = Collection::new("New collection");
+        let id = c.id;
+        state.collections.push(c);
+        state.mark_collection_dirty(id);
+        state.section = Section::Collections;
+        self.ask_rename(state, RenameTarget::Collection(id));
+    }
+
+    pub(super) fn new_environment(&mut self, state: &mut AppState) {
+        let id = state.envs.add_environment("New environment");
+        state.mark_envs_dirty();
+        state.section = Section::Env;
+        self.ask_rename(state, RenameTarget::Environment(id));
+    }
+
+    pub(super) fn new_variable(&mut self, state: &mut AppState) {
+        let mut name = "new_variable".to_string();
+        let mut n = 2;
+        while state.envs.variables.iter().any(|v| v.name == name) {
+            name = format!("new_variable_{n}");
+            n += 1;
+        }
+        state.envs.variables.push(Variable::new(&name));
+        state.env_view.focus_variable = Some(name);
+        state.section = Section::Env;
+        state.mark_envs_dirty();
+    }
+
+    // ------------------------------------------------------------ import
+
+    pub(super) fn open_import(&mut self, state: &mut AppState, files: Vec<PathBuf>) {
+        let target = state
+            .active_tab()
+            .map(|t| t.collection)
+            .or_else(|| state.collections.first().map(|c| c.id))
+            .map(ImportTarget::Existing)
+            .unwrap_or(ImportTarget::New);
+        let mut dialog = ImportDialog {
+            files: Vec::new(),
+            sources: Vec::new(),
+            paste: String::new(),
+            pasted: None,
+            target,
+            new_name: "Imported".into(),
+            server: Default::default(),
+        };
+        self.add_import_files(&mut dialog, files);
+        state.dialog = Some(Dialog::Import(dialog));
+    }
+
+    fn add_import_files(&mut self, dialog: &mut ImportDialog, files: Vec<PathBuf>) {
+        for f in files {
+            if !dialog.files.contains(&f) {
+                dialog.files.push(f);
+            }
+        }
+        let inputs = dialog
+            .files
+            .iter()
+            .map(|path| ImportFile {
+                path: path.clone(),
+                contents: if path.extension().is_some_and(|e| e == "proto") {
+                    Ok(String::new()) // protox reads these itself
+                } else {
+                    std::fs::read_to_string(path).map_err(|e| format!("Can't read this file: {e}"))
+                },
+            })
+            .collect();
+        dialog.sources = self.services.import.detect(inputs);
+    }
+
+    pub(super) fn browse_import(&mut self, state: &mut AppState) {
+        let picked = rfd::FileDialog::new()
+            .add_filter(
+                "Funnel can import",
+                &["proto", "json", "yaml", "yml", "env", "txt", "sh"],
+            )
+            .add_filter("All files", &["*"])
+            .pick_files();
+        let Some(files) = picked else {
+            return;
+        };
+        match &mut state.dialog {
+            Some(Dialog::Import(dialog)) => self.add_import_files(dialog, files),
+            _ => self.open_import(state, files),
+        }
+    }
+
+    /// Read the services of the server typed in the Import dialog (reflection).
+    pub(super) fn import_from_server(&mut self, state: &mut AppState) {
+        let scope = state.envs.scope();
+        let Some(Dialog::Import(dialog)) = &mut state.dialog else {
+            return;
+        };
+        let typed = dialog.server.address.trim().to_string();
+        if typed.is_empty() || dialog.server.loading {
+            return;
+        }
+        let address = scope.interpolate(&typed).0;
+        let tls = dialog.server.tls;
+        dialog.server.loading = true;
+        let timeout = std::time::Duration::from_secs(state.settings.timeout_secs.max(1) as u64);
+        let service = self.services.requests.clone();
+        let emitter = self.runtime.emitter();
+        self.runtime.spawn(async move {
+            let result = service.reflect(&address, tls, timeout).await;
+            emitter.emit(AppEvent::Reflected { address, tls, result });
+        });
+    }
+
+    /// From a gRPC tab: open Import with that tab's server and load it.
+    pub(super) fn load_services_from_server(&mut self, state: &mut AppState, tab_id: TabId) {
+        let Some(tab) = state.tab_mut(tab_id) else {
+            return;
+        };
+        let RequestKind::Grpc(g) = &tab.draft.kind else {
+            return;
+        };
+        let (address, tls) = (g.address.clone(), g.tls);
+        let collection = tab.collection;
+        self.open_import(state, Vec::new());
+        if let Some(Dialog::Import(dialog)) = &mut state.dialog {
+            dialog.target = ImportTarget::Existing(collection);
+            dialog.server.address = address;
+            dialog.server.tls = tls;
+        }
+        self.import_from_server(state);
+    }
+
+    pub(super) fn on_reflected(
+        &mut self,
+        state: &mut AppState,
+        address: String,
+        tls: bool,
+        result: Result<Vec<u8>, RequestError>,
+    ) {
+        let source = match result {
+            Ok(bytes) => {
+                let file = format!("{}.binpb", file_safe(&address));
+                match self.services.workspace.store_proto(&file, &bytes) {
+                    Ok(path) => self.services.import.detect_reflected(&address, tls, path),
+                    Err(e) => self.services.import.reflection_failed(&address, e.to_string()),
+                }
+            }
+            Err(e) => self.services.import.reflection_failed(&address, e.sentence()),
+        };
+        let Some(Dialog::Import(dialog)) = &mut state.dialog else {
+            return;
+        };
+        dialog.server.loading = false;
+        dialog.server.sources.retain(|s| s.title != address);
+        dialog.server.sources.push(source);
+    }
+
+    /// Re-detect the paste box of the Import dialog.
+    pub fn refresh_import_paste(&mut self, state: &mut AppState) {
+        if let Some(Dialog::Import(dialog)) = &mut state.dialog {
+            dialog.pasted = self.services.import.detect_text(&dialog.paste);
+        }
+    }
+
+    pub fn import_summary(&self, dialog: &ImportDialog) -> String {
+        let a = self.services.import.summarize(&dialog.sources);
+        let b = self.services.import.summarize(dialog.pasted.as_slice());
+        let s = self.services.import.summarize(&dialog.server.sources);
+        funnel_application::import::ImportSummary {
+            requests: a.requests + b.requests + s.requests,
+            environments: a.environments + b.environments + s.environments,
+            proto_files: a.proto_files + b.proto_files + s.proto_files,
+        }
+        .sentence()
+    }
+
+    pub(super) fn apply_import(&mut self, state: &mut AppState) {
+        let importable = match &state.dialog {
+            Some(Dialog::Import(d)) => d
+                .sources
+                .iter()
+                .chain(d.pasted.iter())
+                .chain(d.server.sources.iter())
+                .any(|s| s.is_importable()),
+            _ => false,
+        };
+        // Nothing to import: keep the dialog open rather than create an empty collection.
+        if !importable {
+            return;
+        }
+        let Some(Dialog::Import(dialog)) = state.dialog.take() else {
+            return;
+        };
+        let cid = match &dialog.target {
+            ImportTarget::Existing(id) if state.collection(*id).is_some() => *id,
+            _ => {
+                let name = if dialog.new_name.trim().is_empty() {
+                    "Imported"
+                } else {
+                    dialog.new_name.trim()
+                };
+                let c = Collection::new(name);
+                let id = c.id;
+                state.collections.push(c);
+                id
+            }
+        };
+        let before: Vec<_> = state
+            .collection(cid)
+            .map(|c| c.requests().iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        let envs_before = state.envs.environments.len();
+
+        let mut summary = funnel_application::import::ImportSummary::default();
+        {
+            let AppState { collections, envs, .. } = state;
+            let Some(collection) = collections.iter_mut().find(|c| c.id == cid) else {
+                return;
+            };
+            for list in [
+                &dialog.sources[..],
+                dialog.pasted.as_slice(),
+                &dialog.server.sources[..],
+            ] {
+                let s = self.services.import.apply(list, collection, envs);
+                summary.requests += s.requests;
+                summary.environments += s.environments;
+                summary.proto_files += s.proto_files;
+            }
+        }
+        state.mark_collection_dirty(cid);
+        if state.envs.environments.len() != envs_before {
+            state.mark_envs_dirty();
+        }
+        state.section = Section::Collections;
+        let added = state
+            .collection(cid)
+            .and_then(|c| c.requests().into_iter().find(|r| !before.contains(&r.id)).map(|r| r.id));
+        if let Some(rid) = added {
+            self.open_request(state, cid, rid, false);
+        }
+        let text = summary.sentence().replacen("Adds", "Imported", 1);
+        state.toast(text);
+        self.flush(state);
+    }
+
+    pub(super) fn import_pasted(&mut self, state: &mut AppState, text: String) {
+        match self.services.import.detect_text(&text) {
+            Some(source) if source.kind == SourceKind::Curl && source.is_importable() => {
+                let cid = self.target_collection(state);
+                let before: Vec<_> = state
+                    .collection(cid)
+                    .map(|c| c.requests().iter().map(|r| r.id).collect())
+                    .unwrap_or_default();
+                {
+                    let AppState { collections, envs, .. } = state;
+                    if let Some(c) = collections.iter_mut().find(|c| c.id == cid) {
+                        self.services.import.apply(std::slice::from_ref(&source), c, envs);
+                    }
+                }
+                state.mark_collection_dirty(cid);
+                state.welcome_paste.clear();
+                let added = state
+                    .collection(cid)
+                    .and_then(|c| c.requests().into_iter().find(|r| !before.contains(&r.id)).map(|r| r.id));
+                if let Some(rid) = added {
+                    self.open_request(state, cid, rid, false);
+                }
+            }
+            other => {
+                self.open_import(state, Vec::new());
+                if let Some(Dialog::Import(d)) = &mut state.dialog {
+                    d.paste = text;
+                    d.pasted = other;
+                }
+            }
+        }
+    }
+
+    pub(super) fn create_sample(&mut self, state: &mut AppState) {
+        let (collection, envs) = sample::create(&self.services.workspace);
+        let cid = collection.id;
+        let first = collection.requests().first().map(|r| r.id);
+        state.collections.push(collection);
+        state.mark_collection_dirty(cid);
+        if state.envs.environments.is_empty() {
+            state.envs = envs;
+            state.mark_envs_dirty();
+        }
+        state.section = Section::Collections;
+        if let Some(rid) = first {
+            self.open_request(state, cid, rid, false);
+        }
+        self.flush(state);
+        state.toast("Sample collection added — try Send");
+    }
+
+    pub(super) fn import_dotenv(&mut self, state: &mut AppState, env: funnel_domain::EnvironmentId) {
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let n = state.envs.import_dotenv(env, &text);
+                let name = state.envs.get(env).map(|e| e.name.clone()).unwrap_or_default();
+                state.mark_envs_dirty();
+                state.toast(format!("Imported {n} variables into {name}"));
+            }
+            Err(e) => state.toast_error(format!("Can't read {}: {e}", path.display())),
+        }
+    }
+
+    // ------------------------------------------------------------ history
+
+    pub(super) fn resend(&mut self, state: &mut AppState, id: HistoryId) {
+        if self.open_history(state, id) {
+            if let Some(tab) = state.active_tab().map(|t| t.id) {
+                self.send(state, tab, false);
+            }
+        }
+    }
+
+    pub(super) fn open_history(&mut self, state: &mut AppState, id: HistoryId) -> bool {
+        let Some(entry) = self.services.history.get(id) else {
+            return false;
+        };
+        let found = entry.request_id.and_then(|rid| {
+            state
+                .collections
+                .iter()
+                .find(|c| c.find_request(rid).is_some())
+                .map(|c| (c.id, rid))
+        });
+        match found {
+            Some((cid, rid)) => {
+                self.open_request(state, cid, rid, false);
+                true
+            }
+            None => {
+                state.toast_error("That request no longer exists in a collection.");
+                false
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ delete
+
+    pub(super) fn ask_delete(&mut self, state: &mut AppState, target: DeleteTarget) {
+        let not_affected_req = "Not affected: other requests, environments and history.".to_string();
+        let dialog = match &target {
+            DeleteTarget::Request { collection, id } => {
+                let Some(c) = state.collection(*collection) else { return };
+                let Some(r) = c.find_request(*id) else { return };
+                let mut place = vec![c.name.clone()];
+                place.extend(c.folder_trail(*id).unwrap_or_default());
+                let tests: Vec<String> = state
+                    .tests
+                    .suites
+                    .iter()
+                    .filter(|s| s.steps.iter().any(|st| st.request == *id))
+                    .map(|s| s.name.clone())
+                    .collect();
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", r.name),
+                    body: format!(
+                        "This removes the request from {}. You can undo for 10 seconds, and its history is kept.",
+                        place.join(" › ")
+                    ),
+                    impact: (!tests.is_empty())
+                        .then(|| {
+                            format!(
+                                "Used by the test {} — that step will fail until you pick another request",
+                                tests.join(", ")
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    not_affected: not_affected_req,
+                    confirm: "Delete request".into(),
+                }
+            }
+            DeleteTarget::Folder { collection, id } => {
+                let Some(c) = state.collection(*collection) else { return };
+                let Some(f) = find_folder(&c.nodes, *id) else { return };
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", f.name),
+                    body: "This removes the folder and everything in it. You can undo for 10 seconds.".into(),
+                    impact: vec![format!("{} requests inside will be removed", f.request_count())],
+                    not_affected: "Not affected: .proto files on disk, environments and history.".into(),
+                    confirm: "Delete folder".into(),
+                }
+            }
+            DeleteTarget::Collection(id) => {
+                let Some(c) = state.collection(*id) else { return };
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", c.name),
+                    body: "This removes the collection file from the workspace. You can undo for 10 seconds.".into(),
+                    impact: vec![format!("{} requests will be removed", c.requests().len())],
+                    not_affected: "Not affected: environments and history.".into(),
+                    confirm: "Delete collection".into(),
+                }
+            }
+            DeleteTarget::Environment(id) => {
+                let Some(e) = state.envs.get(*id) else { return };
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", e.name),
+                    body: "Its variable values are removed. You can undo for 10 seconds.".into(),
+                    impact: Vec::new(),
+                    not_affected: "Not affected: requests, other environments and history.".into(),
+                    confirm: "Delete environment".into(),
+                }
+            }
+            DeleteTarget::TestSuite(id) => {
+                let Some(s) = state.tests.suite(*id) else { return };
+                let runs = state.tests.runs.iter().filter(|r| r.suite == *id).count();
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", s.name),
+                    body: "This removes the test and its steps. You can undo for 10 seconds.".into(),
+                    impact: (runs > 0)
+                        .then(|| {
+                            format!(
+                                "{} stay readable under Recent runs",
+                                crate::ui::kit::plural(runs, "report")
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    not_affected: "Not affected: the requests it uses, environments and history.".into(),
+                    confirm: "Delete test".into(),
+                }
+            }
+            DeleteTarget::Variable(name) => {
+                let uses = count_variable_uses(state, name);
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete {{{{{name}}}}}?"),
+                    body: "Its value is removed from every environment. You can undo for 10 seconds.".into(),
+                    impact: (uses > 0)
+                        .then(|| format!("Used in {uses} requests — they will show it as Missing"))
+                        .into_iter()
+                        .collect(),
+                    not_affected: "Not affected: requests themselves, history.".into(),
+                    confirm: "Delete variable".into(),
+                }
+            }
+        };
+        state.dialog = Some(Dialog::Delete(dialog));
+    }
+
+    pub(super) fn confirm_delete(&mut self, state: &mut AppState) {
+        let Some(Dialog::Delete(dialog)) = state.dialog.take() else {
+            return;
+        };
+        let (title, detail, undo) = match dialog.target {
+            DeleteTarget::Request { collection, id } => {
+                let Some(c) = state.collection_mut(collection) else {
+                    return;
+                };
+                let snapshot = c.clone();
+                let Some((removed, _)) = c.remove_request(id) else {
+                    return;
+                };
+                self.drop_tabs_for(state, |t| t.request_id == id);
+                state.mark_collection_dirty(collection);
+                (
+                    format!("Deleted \"{}\"", removed.name),
+                    None,
+                    Undo::Collection(snapshot),
+                )
+            }
+            DeleteTarget::Folder { collection, id } => {
+                let Some(c) = state.collection_mut(collection) else {
+                    return;
+                };
+                let snapshot = c.clone();
+                let name = find_folder(&c.nodes, id).map(|f| f.name.clone()).unwrap_or_default();
+                c.remove_folder(id);
+                let remaining: Vec<_> = c.requests().iter().map(|r| r.id).collect();
+                self.drop_tabs_for(state, |t| {
+                    t.collection == collection && !remaining.contains(&t.request_id)
+                });
+                state.mark_collection_dirty(collection);
+                (format!("Deleted \"{name}\""), None, Undo::Collection(snapshot))
+            }
+            DeleteTarget::Collection(id) => {
+                let Some(pos) = state.collections.iter().position(|c| c.id == id) else {
+                    return;
+                };
+                let removed = state.collections.remove(pos);
+                self.drop_tabs_for(state, |t| t.collection == id);
+                if let Err(e) = self.services.workspace.delete(id) {
+                    state.toast_error(e.to_string());
+                }
+                (format!("Deleted \"{}\"", removed.name), None, Undo::Collection(removed))
+            }
+            DeleteTarget::Environment(id) => {
+                let snapshot = state.envs.clone();
+                let name = state.envs.get(id).map(|e| e.name.clone()).unwrap_or_default();
+                state.envs.remove_environment(id);
+                state.mark_envs_dirty();
+                (format!("Deleted \"{name}\""), None, Undo::Environments(snapshot))
+            }
+            DeleteTarget::TestSuite(id) => {
+                if state.tests.is_running(id) {
+                    state.toast_error("Stop the run before deleting this test.");
+                    return;
+                }
+                let Some(pos) = state.tests.suites.iter().position(|s| s.id == id) else {
+                    return;
+                };
+                let removed = state.tests.suites.remove(pos);
+                if state.tests.selected == Some(id) {
+                    state.tests.selected = None;
+                    state.tests.report = None;
+                }
+                if let Err(e) = self.services.tests.delete_suite(id) {
+                    state.toast_error(e.to_string());
+                }
+                (format!("Deleted \"{}\"", removed.name), None, Undo::Suite(removed))
+            }
+            DeleteTarget::Variable(name) => {
+                let snapshot = state.envs.clone();
+                state.envs.variables.retain(|v| v.name != name);
+                state.mark_envs_dirty();
+                let uses = count_variable_uses(state, &name);
+                let detail = (uses > 0).then(|| format!("{uses} requests now show it as missing"));
+                (format!("Deleted {{{{{name}}}}}"), detail, Undo::Environments(snapshot))
+            }
+        };
+        state.toasts.push(Toast {
+            title,
+            detail,
+            undo: Some(undo),
+            created: Instant::now(),
+            ttl: UNDO_WINDOW,
+            error: false,
+        });
+        self.flush(state);
+    }
+
+    pub(super) fn undo(&mut self, state: &mut AppState) {
+        let Some(pos) = state.toasts.iter().rposition(|t| t.undo.is_some()) else {
+            return;
+        };
+        let toast = state.toasts.remove(pos);
+        match toast.undo {
+            Some(Undo::Collection(snapshot)) => {
+                let id = snapshot.id;
+                match state.collections.iter_mut().find(|c| c.id == id) {
+                    Some(c) => *c = snapshot,
+                    None => state.collections.push(snapshot),
+                }
+                state.mark_collection_dirty(id);
+            }
+            Some(Undo::Environments(snapshot)) => {
+                state.envs = snapshot;
+                state.mark_envs_dirty();
+            }
+            Some(Undo::Suite(suite)) => {
+                let id = suite.id;
+                state.tests.suites.push(suite);
+                state.mark_suite_dirty(id);
+            }
+            None => {}
+        }
+        self.flush(state);
+        state.toast("Restored");
+    }
+
+    fn drop_tabs_for(&mut self, state: &mut AppState, matches: impl Fn(&crate::state::Tab) -> bool) {
+        let active = state.active_tab().map(|t| t.id);
+        state.tabs.retain(|t| !matches(t));
+        state.active = active
+            .and_then(|id| state.tab_index(id))
+            .or_else(|| (!state.tabs.is_empty()).then(|| state.tabs.len() - 1));
+        state.sync_tree_selection();
+    }
+
+    // ------------------------------------------------------------ rename
+
+    pub(super) fn ask_rename(&mut self, state: &mut AppState, target: RenameTarget) {
+        let name = match &target {
+            RenameTarget::Request { collection, id } => state
+                .collection(*collection)
+                .and_then(|c| c.find_request(*id))
+                .map(|r| r.name.clone()),
+            RenameTarget::Folder { collection, id } => state
+                .collection(*collection)
+                .and_then(|c| find_folder(&c.nodes, *id))
+                .map(|f| f.name.clone()),
+            RenameTarget::Collection(id) => state.collection(*id).map(|c| c.name.clone()),
+            RenameTarget::Environment(id) => state.envs.get(*id).map(|e| e.name.clone()),
+            RenameTarget::TestSuite(id) => state.tests.suite(*id).map(|s| s.name.clone()),
+        };
+        if let Some(name) = name {
+            state.dialog = Some(Dialog::Rename(RenameDialog { target, name }));
+        }
+    }
+
+    pub(super) fn confirm_rename(&mut self, state: &mut AppState) {
+        let Some(Dialog::Rename(dialog)) = state.dialog.take() else {
+            return;
+        };
+        let name = dialog.name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match dialog.target {
+            RenameTarget::Request { collection, id } => {
+                if let Some(r) = state.collection_mut(collection).and_then(|c| c.find_request_mut(id)) {
+                    r.name = name.clone();
+                }
+                for tab in state.tabs.iter_mut().filter(|t| t.request_id == id) {
+                    tab.draft.name = name.clone();
+                    tab.saved.name = name.clone();
+                }
+                state.mark_collection_dirty(collection);
+            }
+            RenameTarget::Folder { collection, id } => {
+                if let Some(c) = state.collection_mut(collection) {
+                    if let Some(f) = find_folder_mut(&mut c.nodes, id) {
+                        f.name = name;
+                    }
+                }
+                state.mark_collection_dirty(collection);
+            }
+            RenameTarget::Collection(id) => {
+                if let Some(c) = state.collection_mut(id) {
+                    c.name = name;
+                }
+                state.mark_collection_dirty(id);
+            }
+            RenameTarget::Environment(id) => {
+                if let Some(e) = state.envs.environments.iter_mut().find(|e| e.id == id) {
+                    e.name = name;
+                }
+                state.mark_envs_dirty();
+            }
+            RenameTarget::TestSuite(id) => {
+                if let Some(s) = state.tests.suite_mut(id) {
+                    s.name = name;
+                }
+                state.mark_suite_dirty(id);
+            }
+        }
+        self.flush(state);
+    }
+}
+
+pub fn find_folder(nodes: &[Node], id: funnel_domain::FolderId) -> Option<&Folder> {
+    nodes.iter().find_map(|n| match n {
+        Node::Folder(f) if f.id == id => Some(f),
+        Node::Folder(f) => find_folder(&f.children, id),
+        Node::Request(_) => None,
+    })
+}
+
+fn find_folder_mut(nodes: &mut [Node], id: funnel_domain::FolderId) -> Option<&mut Folder> {
+    for n in nodes {
+        if let Node::Folder(f) = n {
+            if f.id == id {
+                return Some(f);
+            }
+            if let Some(found) = find_folder_mut(&mut f.children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Requests whose saved text mentions `{{name}}`.
+pub fn count_variable_uses(state: &AppState, name: &str) -> usize {
+    variable_users(state, name).len()
+}
+
+pub fn variable_users(state: &AppState, name: &str) -> Vec<String> {
+    let needle = format!("{{{{{name}}}}}");
+    state
+        .collections
+        .iter()
+        .flat_map(|c| c.requests())
+        .filter(|r| serde_json::to_string(&r.kind).is_ok_and(|s| s.contains(&needle)))
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+enum RenameOrOpen {
+    Open(RequestId),
+    Rename(FolderId),
+}
+
+/// `grpcb.in:9001` → `grpcb.in-9001`, for the stored descriptor set's file name.
+fn file_safe(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}

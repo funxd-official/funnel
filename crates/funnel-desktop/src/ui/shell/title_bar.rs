@@ -1,0 +1,201 @@
+use super::menu;
+use crate::actions::Action;
+use crate::state::{AppState, Section};
+use crate::ui::kit::{dashed_rect, small_link};
+use crate::ui::theme::{c, font, stroke, tint, BORDER_45, FILL_8};
+use egui::{vec2, Align2, Frame, Margin, RichText, Sense, StrokeKind, Ui};
+
+pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
+    egui::TopBottomPanel::top("title_bar")
+        .exact_height(40.0)
+        .frame(Frame::new().fill(c::CHROME).inner_margin(Margin::symmetric(14, 0)))
+        .show(ctx, |ui| {
+            // Empty space drags the window (the native title bar is hidden on macOS).
+            let bg = ui.interact(ui.max_rect(), ui.id().with("drag"), Sense::click_and_drag());
+            if bg.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if bg.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
+            ui.horizontal_centered(|ui| {
+                if cfg!(target_os = "macos") {
+                    ui.add_space(62.0); // traffic lights
+                }
+                ui.label(RichText::new("Funnel").font(font::strong(13.0)).color(c::TEXT));
+                ui.add_space(6.0);
+                // `menu::bar` claims the full row; give it only what the menus need.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(236.0, 40.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| menu::bar(ui, state, out),
+                );
+                ui.add_space(6.0);
+                let r = ui.max_rect();
+                let x = ui.cursor().min.x;
+                ui.painter()
+                    .vline(x, r.center().y - 9.0..=r.center().y + 9.0, stroke(1.0, c::LINE));
+                ui.add_space(12.0);
+                breadcrumb(ui, state);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    env_chip(ui, state, out);
+                    ui.label(RichText::new("Environment").font(font::sans(font::BODY)).color(c::DIM));
+                });
+            });
+        });
+}
+
+fn breadcrumb(ui: &mut Ui, state: &AppState) {
+    let parts: Vec<String> = match state.section {
+        Section::Collections => match state.active_tab() {
+            Some(tab) => {
+                let mut v = Vec::new();
+                if let Some(col) = state.collection(tab.collection) {
+                    v.push(col.name.clone());
+                    v.extend(col.folder_trail(tab.request_id).unwrap_or_default());
+                }
+                v.push(tab.draft.name.clone());
+                v
+            }
+            None => vec!["Welcome".into()],
+        },
+        Section::History => {
+            let mut v = vec!["History".into()];
+            if let Some(e) = state
+                .history
+                .selected
+                .and_then(|id| state.history.entries.iter().find(|e| e.id == id))
+            {
+                v.push(format!(
+                    "{} · {}",
+                    e.name,
+                    e.at.with_timezone(&chrono::Local).format("%H:%M")
+                ));
+            }
+            v
+        }
+        Section::Env => vec!["Environments".into()],
+        Section::Tests => {
+            let mut v = vec!["Tests".to_string()];
+            if let Some(s) = state.tests.selected.and_then(|id| state.tests.suite(id)) {
+                v.push(s.name.clone());
+            }
+            if let Some(r) = state.tests.report.and_then(|id| state.tests.run(id)) {
+                v.push(format!("Run #{}", r.number));
+            }
+            v
+        }
+        Section::Git => vec!["Git".into()],
+        Section::Settings => vec!["Settings".into(), state.settings_page.title().into()],
+    };
+    let last = parts.len().saturating_sub(1);
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            ui.label(RichText::new("›").font(font::sans(font::BODY)).color(c::DIM));
+        }
+        let color = if i == last { c::TEXT } else { c::SOFT };
+        ui.label(RichText::new(p).font(font::sans(font::BODY)).color(color));
+    }
+}
+
+/// Coloured dot + name (rule: Staging = accent, protected = danger).
+fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let popup = ui.make_persistent_id("env_popup");
+    let active = state.envs.active_env();
+    let (label, color) = match active {
+        Some(e) if e.protected => (e.name.clone(), c::ERR),
+        Some(e) => (e.name.clone(), c::ACCENT),
+        None => ("No environment".to_string(), c::MUTED),
+    };
+    let galley = ui.painter().layout_no_wrap(label, font::strong(font::BODY), c::TEXT);
+    let size = vec2(galley.size().x + 52.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if active.is_some() {
+        ui.painter().rect(
+            rect,
+            4,
+            tint(color, FILL_8),
+            stroke(1.0, tint(color, BORDER_45)),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .circle_filled(rect.left_center() + vec2(14.0, 0.0), 3.5, color);
+    } else {
+        dashed_rect(ui, rect, c::LINE_STRONG);
+    }
+    let text_x = if active.is_some() { 26.0 } else { 12.0 };
+    ui.painter().galley(
+        rect.left_center() + vec2(text_x, -galley.size().y / 2.0),
+        galley,
+        c::TEXT,
+    );
+    ui.painter().text(
+        rect.right_center() - vec2(12.0, 0.0),
+        Align2::CENTER_CENTER,
+        "▾",
+        font::sans(11.0),
+        c::MUTED,
+    );
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(220.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for env in &state.envs.environments {
+            let dot = if env.protected {
+                c::ERR
+            } else if Some(env.id) == state.envs.active {
+                c::ACCENT
+            } else {
+                c::MUTED
+            };
+            let (r, resp) = ui.allocate_exact_size(vec2(220.0, 28.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 3, c::INPUT);
+            }
+            ui.painter().circle_filled(r.left_center() + vec2(12.0, 0.0), 3.5, dot);
+            ui.painter().text(
+                r.left_center() + vec2(24.0, 0.0),
+                Align2::LEFT_CENTER,
+                &env.name,
+                font::sans(font::BODY),
+                c::TEXT,
+            );
+            if Some(env.id) == state.envs.active {
+                crate::ui::kit::icons::mark(ui.painter(), r.right_center() - vec2(14.0, 0.0), true, c::ACCENT);
+            }
+            if resp.clicked() {
+                out.push(Action::SetActiveEnv(Some(env.id)));
+            }
+        }
+        if state.envs.active.is_some() {
+            let (r, resp) = ui.allocate_exact_size(vec2(220.0, 28.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 3, c::INPUT);
+            }
+            ui.painter().text(
+                r.left_center() + vec2(24.0, 0.0),
+                Align2::LEFT_CENTER,
+                "No environment",
+                font::sans(font::BODY),
+                c::MUTED,
+            );
+            if resp.clicked() {
+                out.push(Action::SetActiveEnv(None));
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            if small_link(ui, "Manage environments…", c::ACCENT).clicked() {
+                out.push(Action::Section(Section::Env));
+            }
+        });
+        ui.add_space(6.0);
+    });
+}

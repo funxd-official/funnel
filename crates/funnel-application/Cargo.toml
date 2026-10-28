@@ -1,0 +1,18 @@
+[package]
+name = "funnel-application"
+description = "Funnel use cases and the ports (traits) that infrastructure implements."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+funnel-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

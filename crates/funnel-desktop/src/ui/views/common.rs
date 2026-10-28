@@ -1,0 +1,288 @@
+//! Pieces shared by the REST, gRPC and WebSocket workspaces.
+
+use crate::ui::kit::{field_label, input, input_with_vars, mono, muted, toggle};
+use crate::ui::theme::{c, font, stroke};
+use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
+use funnel_domain::variables::mask_value;
+use funnel_domain::{ApiKeyLocation, Auth, VariableScope};
+
+pub const PAD: i8 = 14;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Split the remaining area into a left and right pane with a divider.
+/// `pane` is called once per side, so it can borrow the same state.
+pub fn split(ui: &mut Ui, ratio: f32, mut pane: impl FnMut(&mut Ui, Side)) {
+    let rect = ui.available_rect_before_wrap();
+    let x = (rect.min.x + rect.width() * ratio).round();
+    let l = Rect::from_min_max(rect.min, pos2(x, rect.max.y));
+    let r = Rect::from_min_max(pos2(x + 1.0, rect.min.y), rect.max);
+    ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, c::LINE));
+    let mut lu = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(l)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    lu.set_clip_rect(l);
+    pane(&mut lu, Side::Left);
+    let mut ru = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    ru.set_clip_rect(r);
+    pane(&mut ru, Side::Right);
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+/// Pane header (36 px): tabs on the left, small actions on the right.
+pub fn pane_header(ui: &mut Ui, tabs: impl FnOnce(&mut Ui), actions: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let inner = rect.shrink2(vec2(PAD as f32, 0.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    tabs(&mut child);
+    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        actions(ui);
+    });
+}
+
+pub fn padded(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        add(ui);
+    });
+}
+
+/// Auth tab, shared by REST and gRPC. Returns true when edited.
+pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool {
+    let mut changed = false;
+    let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(120.0, 30.0), Sense::hover());
+            ui.painter().text(
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                label,
+                font::sans(font::BODY),
+                c::SOFT,
+            );
+            add(ui);
+        });
+    };
+    let current = auth.label();
+    row(ui, "Type", &mut |ui| {
+        egui::ComboBox::from_id_salt("auth_type")
+            .icon(crate::ui::kit::caret)
+            .selected_text(RichText::new(current).font(font::mono(font::BODY)))
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                for option in [
+                    Auth::None,
+                    Auth::bearer(),
+                    Auth::Basic {
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                    Auth::ApiKey {
+                        key: "X-API-Key".into(),
+                        value: String::new(),
+                        location: ApiKeyLocation::Header,
+                    },
+                ] {
+                    let label = option.label();
+                    if ui.selectable_label(current == label, label).clicked() && current != label {
+                        *auth = option;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(128.0);
+        muted(ui, "None · Bearer token · Basic · API key");
+    });
+    ui.add_space(4.0);
+
+    let field_w = (ui.available_width() - 128.0).max(120.0);
+    match auth {
+        Auth::None => {
+            ui.add_space(6.0);
+            muted(ui, "This request is sent without credentials.");
+        }
+        Auth::Bearer { token, prefix } => {
+            row(ui, "Token", &mut |ui| {
+                changed |= input_with_vars(ui, token, field_w, "{{token}}", font::BODY).changed()
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(128.0);
+                muted(ui, "Comes from your variables — set it in Env.");
+            });
+            row(ui, "Prefix", &mut |ui| {
+                changed |= input(ui, prefix, 120.0, true, "Bearer").changed()
+            });
+        }
+        Auth::Basic { username, password } => {
+            row(ui, "Username", &mut |ui| {
+                changed |= input_with_vars(ui, username, field_w, "user", font::BODY).changed()
+            });
+            row(ui, "Password", &mut |ui| {
+                let hide = !password.contains("{{");
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(password)
+                            .password(hide)
+                            .font(font::mono(font::BODY))
+                            .desired_width(field_w)
+                            .margin(Margin::symmetric(10, 6)),
+                    )
+                    .changed()
+            });
+        }
+        Auth::ApiKey { key, value, location } => {
+            row(ui, "Key", &mut |ui| {
+                changed |= input(ui, key, field_w, true, "X-API-Key").changed()
+            });
+            row(ui, "Value", &mut |ui| {
+                changed |= input_with_vars(ui, value, field_w, "{{api_key}}", font::BODY).changed()
+            });
+            row(ui, "Add to", &mut |ui| {
+                changed |= crate::ui::kit::segmented(
+                    ui,
+                    location,
+                    &[(ApiKeyLocation::Header, "Header"), (ApiKeyLocation::Query, "Query")],
+                );
+            });
+        }
+    }
+
+    if let Some(preview) = will_send(auth, scope) {
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(c::CHROME)
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Will send").font(font::sans(11.0)).color(c::DIM));
+                mono(ui, preview, c::TEXT);
+            });
+    }
+    ui.add_space(8.0);
+    Frame::new()
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            muted(
+                ui,
+                "Secrets are masked on screen and in history, and stored in the OS keychain.",
+            );
+        });
+    changed
+}
+
+fn will_send(auth: &Auth, scope: &VariableScope) -> Option<String> {
+    let resolve = |s: &str| scope.interpolate(s).0;
+    match auth {
+        Auth::None => None,
+        Auth::Bearer { token, prefix } => Some(format!("Authorization: {} {}", prefix, mask_value(&resolve(token)))),
+        Auth::Basic { username, .. } => Some(format!("Authorization: Basic ({}:••••••)", resolve(username))),
+        Auth::ApiKey { key, value, location } => Some(match location {
+            ApiKeyLocation::Header => format!("{key}: {}", mask_value(&resolve(value))),
+            ApiKeyLocation::Query => format!("?{key}={}", mask_value(&resolve(value))),
+        }),
+    }
+}
+
+/// Timeout field with a "changed" marker when it overrides Settings.
+pub fn timeout_row(ui: &mut Ui, timeout: &mut Option<u32>, default: u32) -> bool {
+    let mut changed = false;
+    crate::ui::kit::setting_row(ui, "Timeout", "Give up if there's no response in time", |ui| {
+        let mut text = timeout.map(|t| t.to_string()).unwrap_or_default();
+        let resp = crate::ui::kit::unit_input(ui, &mut text, "s", &default.to_string());
+        if resp.changed() {
+            *timeout = text.trim().parse().ok().filter(|v| *v > 0);
+            changed = true;
+        }
+        if timeout.is_some() {
+            ui.label(RichText::new("changed").font(font::sans(10.5)).color(c::ACCENT));
+        }
+    });
+    changed
+}
+
+pub fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) -> bool {
+    let mut changed = false;
+    crate::ui::kit::setting_row(ui, title, desc, |ui| {
+        changed = toggle(ui, value).changed();
+    });
+    changed
+}
+
+/// Request bar: the Send/Cancel column is placed first from the right, then
+/// `rest` lays out left-to-right in the remaining width.
+pub fn request_bar(ui: &mut Ui, sending: bool, on_send: &mut dyn FnMut(bool), rest: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAD,
+            right: PAD,
+            top: 10,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let hint = if sending {
+                        "Esc".to_string()
+                    } else {
+                        crate::ui::theme::shortcut(" Enter")
+                    };
+                    field_label(ui, &hint);
+                    let label = if sending { "  Cancel  " } else { "   Send   " };
+                    if crate::ui::kit::primary_button(ui, label).clicked() {
+                        on_send(sending);
+                    }
+                });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    rest(ui);
+                });
+            });
+        });
+    crate::ui::kit::hline(ui);
+}
+
+/// Label above a control, top-aligned in a horizontal bar.
+pub fn labeled(ui: &mut Ui, label: &str, right_label: Option<&str>, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        match right_label {
+            Some(r) => {
+                ui.horizontal(|ui| {
+                    field_label(ui, label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        field_label(ui, r)
+                    });
+                });
+            }
+            None => field_label(ui, label),
+        }
+        add(ui);
+    });
+}

@@ -1,0 +1,125 @@
+//! Funnel desktop entry point and composition root: the only place that
+//! knows every layer and wires concrete adapters into the use cases.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod actions;
+mod app;
+mod controller;
+#[cfg(feature = "screenshot")]
+mod debug;
+mod runtime;
+mod services;
+mod state;
+mod ui;
+
+use funnel_application::import::ImportService;
+use funnel_application::{
+    EnvironmentService, HistoryService, RequestService, SettingsService, TestService, WorkspaceService,
+};
+use funnel_infrastructure::{
+    AppPaths, FileTestRepository, JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository,
+    KeyringSecretStore, MemorySecretStore, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport,
+    TungsteniteWsTransport, YamlCollectionRepository,
+};
+use std::sync::Arc;
+
+fn build_services() -> (services::Services, funnel_domain::Settings) {
+    let paths = AppPaths::resolve();
+    let protos = Arc::new(ProtoxRegistry::new());
+
+    let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
+        paths.config_dir.join("settings.json"),
+    )));
+    let loaded_settings = settings.load();
+    let history = Arc::new(HistoryService::new(
+        Arc::new(JsonlHistoryRepository::new(paths.data_dir.join("history.jsonl"))),
+        loaded_settings.history_days,
+    ));
+    let requests = Arc::new(RequestService::new(
+        Arc::new(ReqwestHttpTransport),
+        Arc::new(TonicGrpcTransport::new(protos.clone())),
+        Arc::new(TungsteniteWsTransport),
+        protos.clone(),
+        history.clone(),
+    ));
+    let workspace = WorkspaceService::new(Arc::new(YamlCollectionRepository::new(paths.workspace_dir.clone())));
+    let secrets: Arc<dyn funnel_application::ports::SecretStore> =
+        if std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory") {
+            Arc::new(MemorySecretStore::default())
+        } else {
+            Arc::new(KeyringSecretStore::new())
+        };
+    let environments = EnvironmentService::new(
+        Arc::new(JsonEnvironmentRepository::new(paths.data_dir.join("environments.json"))),
+        secrets,
+    );
+    let import = ImportService::new(protos);
+    let tests = Arc::new(TestService::new(
+        Arc::new(FileTestRepository::new(
+            paths.workspace_dir.clone(),
+            paths.data_dir.join("test_runs.jsonl"),
+        )),
+        requests.clone(),
+    ));
+
+    let services = services::Services {
+        requests,
+        workspace,
+        environments,
+        history,
+        settings,
+        import,
+        tests,
+        paths,
+    };
+    (services, loaded_settings)
+}
+
+/// `imam@imam-macbook`: signed-in user @ device hostname.
+fn user_at_host() -> String {
+    let host = whoami::fallible::hostname().unwrap_or_else(|_| "localhost".into());
+    let host = host.trim_end_matches(".local").to_lowercase();
+    format!("{}@{}", whoami::username(), host)
+}
+
+fn main() -> eframe::Result {
+    let (services, settings) = build_services();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Funnel")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([1024.0, 640.0]);
+    if cfg!(target_os = "macos") {
+        // Content runs under the traffic lights, like the mockups.
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Funnel",
+        options,
+        Box::new(move |cc| {
+            ui::theme::install(&cc.egui_ctx);
+            let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
+            let (collections, load_error) = match services.workspace.load_all() {
+                Ok(c) => (c, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
+            let envs = services.environments.load();
+            let mut state = state::AppState::new(collections, envs, settings, user_at_host());
+            state.tests.suites = services.tests.load_suites();
+            state.tests.runs = services.tests.load_runs();
+            if let Some(e) = load_error {
+                state.toast_error(format!("Some collections couldn't be read: {e}"));
+            }
+            let controller = controller::Controller::new(services, runtime);
+            Ok(Box::new(app::FunnelApp::new(state, controller)))
+        }),
+    )
+}

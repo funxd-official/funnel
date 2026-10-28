@@ -1,0 +1,98 @@
+use funnel_application::ports::ProtoRegistry;
+use funnel_infrastructure::ProtoxRegistry;
+use std::path::PathBuf;
+
+const ORDERS: &str = r#"syntax = "proto3";
+package orders.v1;
+
+service OrderService {
+  rpc CreateOrder(CreateOrderRequest) returns (Order);
+  rpc WatchOrders(CreateOrderRequest) returns (stream Order);
+}
+
+message Item {
+  string sku = 1;
+  int32 qty = 2;
+}
+
+message CreateOrderRequest {
+  string customer_id = 1;
+  repeated Item items = 2;
+  Currency currency = 3;
+}
+
+enum Currency {
+  EUR = 0;
+  USD = 1;
+}
+
+message Order {
+  string order_id = 1;
+}
+"#;
+
+fn write_proto() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("funnel-proto-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("orders.proto");
+    std::fs::write(&path, ORDERS).unwrap();
+    path
+}
+
+#[test]
+fn loads_services_examples_and_validates() {
+    let files = vec![write_proto()];
+    let registry = ProtoxRegistry::new();
+
+    let schema = registry.load(&files).unwrap();
+    assert_eq!(schema.services.len(), 1);
+    let svc = &schema.services[0];
+    assert_eq!(
+        (svc.file.as_str(), svc.full_name.as_str()),
+        ("orders.proto", "orders.v1.OrderService")
+    );
+    assert!(svc.methods[1].server_streaming);
+
+    let example = registry
+        .example_message(&files, "orders.v1.OrderService", "CreateOrder")
+        .unwrap();
+    assert!(example.contains("\"customer_id\""));
+    assert!(example.contains("\"EUR\""));
+
+    // Funnel adds no rules of its own: whatever proto-JSON accepts is sent
+    // ("1" is a valid int32 in proto-JSON).
+    let quoted = "{\n  \"customer_id\": \"cus_1\",\n  \"items\": [ { \"sku\": \"CAP\", \"qty\": \"1\" } ]\n}";
+    registry
+        .validate(&files, "orders.v1.OrderService", "CreateOrder", quoted)
+        .unwrap();
+
+    // What the proto itself rules out is still caught, with its line.
+    let unknown = registry
+        .validate(&files, "orders.v1.OrderService", "CreateOrder", "{\n  \"nope\": 1\n}")
+        .unwrap_err();
+    assert_eq!(unknown.line, 2, "{unknown:?}");
+    assert!(unknown.message.contains("nope"), "{unknown:?}");
+    let wrong_type = registry
+        .validate(
+            &files,
+            "orders.v1.OrderService",
+            "CreateOrder",
+            "{\n  \"customer_id\": 5\n}",
+        )
+        .unwrap_err();
+    assert_eq!(wrong_type.line, 2, "{wrong_type:?}");
+}
+
+#[test]
+fn reports_parse_errors() {
+    let dir = std::env::temp_dir().join(format!("funnel-proto-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("payments.proto");
+    std::fs::write(
+        &path,
+        "syntax = \"proto3\";\nmessage Charge {\n  string id = 1\n  int64 amount = 2;\n}\n",
+    )
+    .unwrap();
+    let err = ProtoxRegistry::new().load(&[path]).unwrap_err();
+    assert!(err.contains("payments.proto"), "{err}");
+}

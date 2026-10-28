@@ -1,0 +1,573 @@
+use crate::ids::RequestId;
+use crate::url;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Protocol {
+    Http,
+    Grpc,
+    WebSocket,
+}
+
+impl Protocol {
+    /// Short family label shown next to folders ("REST", "gRPC", "WS").
+    pub fn family_label(self) -> &'static str {
+        match self {
+            Protocol::Http => "REST",
+            Protocol::Grpc => "gRPC",
+            Protocol::WebSocket => "WS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl HttpMethod {
+    pub const ALL: [HttpMethod; 7] = [
+        HttpMethod::Get,
+        HttpMethod::Post,
+        HttpMethod::Put,
+        HttpMethod::Patch,
+        HttpMethod::Delete,
+        HttpMethod::Head,
+        HttpMethod::Options,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Patch => "PATCH",
+            HttpMethod::Delete => "DELETE",
+            HttpMethod::Head => "HEAD",
+            HttpMethod::Options => "OPTIONS",
+        }
+    }
+
+    /// Badge text; DELETE is shortened to fit the 3–4 character badge column.
+    pub fn badge(self) -> &'static str {
+        match self {
+            HttpMethod::Delete => "DEL",
+            HttpMethod::Options => "OPT",
+            other => other.as_str(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Methods that change server state; Production protection asks before these.
+    pub fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
+        )
+    }
+
+    pub fn usually_has_body(self) -> bool {
+        matches!(self, HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeyValue {
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+impl KeyValue {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            key: key.into(),
+            value: value.into(),
+            description: String::new(),
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.key.trim().is_empty() && self.value.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyKind {
+    #[default]
+    None,
+    Json,
+    Form,
+    Multipart,
+    Raw,
+}
+
+impl BodyKind {
+    pub const ALL: [BodyKind; 5] = [
+        BodyKind::None,
+        BodyKind::Json,
+        BodyKind::Form,
+        BodyKind::Multipart,
+        BodyKind::Raw,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BodyKind::None => "None",
+            BodyKind::Json => "JSON",
+            BodyKind::Form => "Form",
+            BodyKind::Multipart => "Multipart",
+            BodyKind::Raw => "Raw",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawType {
+    #[default]
+    Text,
+    Xml,
+    Html,
+    JavaScript,
+    Yaml,
+}
+
+impl RawType {
+    pub const ALL: [RawType; 5] = [
+        RawType::Text,
+        RawType::Xml,
+        RawType::Html,
+        RawType::JavaScript,
+        RawType::Yaml,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RawType::Text => "Text",
+            RawType::Xml => "XML",
+            RawType::Html => "HTML",
+            RawType::JavaScript => "JavaScript",
+            RawType::Yaml => "YAML",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            RawType::Text => "text/plain",
+            RawType::Xml => "application/xml",
+            RawType::Html => "text/html",
+            RawType::JavaScript => "application/javascript",
+            RawType::Yaml => "application/yaml",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MultipartField {
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+    pub key: String,
+    /// Text value, or the file path when `is_file` is set.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub is_file: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Body {
+    #[serde(default)]
+    pub kind: BodyKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub json: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw: String,
+    #[serde(default)]
+    pub raw_type: RawType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart: Vec<MultipartField>,
+}
+
+impl Body {
+    /// Content-Type that Funnel sets automatically for this body, if any.
+    /// Multipart's boundary is only known at send time, so it is elided.
+    pub fn content_type(&self) -> Option<&'static str> {
+        match self.kind {
+            BodyKind::None => None,
+            BodyKind::Json => Some("application/json"),
+            BodyKind::Form => Some("application/x-www-form-urlencoded"),
+            BodyKind::Multipart => Some("multipart/form-data; boundary=…"),
+            BodyKind::Raw => Some(self.raw_type.content_type()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Auth {
+    #[default]
+    None,
+    Bearer {
+        token: String,
+        #[serde(default = "bearer_prefix")]
+        prefix: String,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
+    ApiKey {
+        key: String,
+        value: String,
+        #[serde(default)]
+        location: ApiKeyLocation,
+    },
+}
+
+fn bearer_prefix() -> String {
+    "Bearer".into()
+}
+
+impl Auth {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auth::None => "None",
+            Auth::Bearer { .. } => "Bearer token",
+            Auth::Basic { .. } => "Basic",
+            Auth::ApiKey { .. } => "API key",
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Auth::None)
+    }
+
+    pub fn bearer() -> Self {
+        Auth::Bearer {
+            token: String::new(),
+            prefix: bearer_prefix(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HttpOptions {
+    /// `None` means "use the Settings › Requests default".
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    #[serde(default = "enabled_default")]
+    pub follow_redirects: bool,
+    #[serde(default = "enabled_default")]
+    pub verify_tls: bool,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            timeout_secs: None,
+            follow_redirects: true,
+            verify_tls: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    /// Full URL including the query string. Params are kept in sync with it.
+    pub url: String,
+    /// Query parameters, including disabled ones and descriptions that the
+    /// URL itself cannot carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<KeyValue>,
+    #[serde(default)]
+    pub body: Body,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default)]
+    pub options: HttpOptions,
+}
+
+impl Default for HttpRequest {
+    fn default() -> Self {
+        Self {
+            method: HttpMethod::Get,
+            url: String::new(),
+            params: Vec::new(),
+            headers: Vec::new(),
+            body: Body::default(),
+            auth: Auth::None,
+            options: HttpOptions::default(),
+        }
+    }
+}
+
+/// A header Funnel adds on its own, derived from the Body or Auth tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedHeader {
+    pub name: String,
+    pub value: String,
+    pub source: &'static str,
+}
+
+impl HttpRequest {
+    /// Re-read the query string from `url` into `params`, keeping disabled
+    /// params and descriptions the user already wrote.
+    pub fn sync_params_from_url(&mut self) {
+        let (_, query) = url::split_query(&self.url);
+        let mut next: Vec<KeyValue> = query
+            .into_iter()
+            .map(|(key, value)| {
+                let description = self
+                    .params
+                    .iter()
+                    .find(|p| p.enabled && p.key == key)
+                    .map(|p| p.description.clone())
+                    .unwrap_or_default();
+                KeyValue {
+                    enabled: true,
+                    key,
+                    value,
+                    description,
+                }
+            })
+            .collect();
+        next.extend(self.params.iter().filter(|p| !p.enabled).cloned());
+        self.params = next;
+    }
+
+    /// Rewrite the query string of `url` from the enabled `params`.
+    pub fn sync_url_from_params(&mut self) {
+        let (base, _) = url::split_query(&self.url);
+        let pairs: Vec<(String, String)> = self
+            .params
+            .iter()
+            .filter(|p| p.enabled && !p.key.is_empty())
+            .map(|p| (p.key.clone(), p.value.clone()))
+            .collect();
+        self.url = url::join_query(base, &pairs);
+    }
+
+    /// Headers Funnel sets for the user. A user header with the same name
+    /// overrides the derived one.
+    pub fn derived_headers(&self) -> Vec<DerivedHeader> {
+        let mut out = Vec::new();
+        if let Some(ct) = self.body.content_type() {
+            out.push(DerivedHeader {
+                name: "Content-Type".into(),
+                value: ct.into(),
+                source: "Body",
+            });
+        }
+        match &self.auth {
+            Auth::None => {}
+            Auth::Bearer { token, prefix } => out.push(DerivedHeader {
+                name: "Authorization".into(),
+                value: format!("{} {}", prefix.trim(), token).trim().to_string(),
+                source: "Auth",
+            }),
+            Auth::Basic { username, .. } => out.push(DerivedHeader {
+                name: "Authorization".into(),
+                value: format!("Basic {username}:••••••"),
+                source: "Auth",
+            }),
+            Auth::ApiKey {
+                key,
+                value,
+                location: ApiKeyLocation::Header,
+            } => out.push(DerivedHeader {
+                name: key.clone(),
+                value: value.clone(),
+                source: "Auth",
+            }),
+            Auth::ApiKey { .. } => {}
+        }
+        out.retain(|d| {
+            !self
+                .headers
+                .iter()
+                .any(|h| h.enabled && h.key.eq_ignore_ascii_case(&d.name))
+        });
+        out
+    }
+
+    /// Path variables like `/users/:id` found in the URL.
+    pub fn path_variables(&self) -> Vec<String> {
+        url::path_variables(&self.url)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GrpcRequest {
+    /// `host:port`, may contain variables like `{{host}}`.
+    pub address: String,
+    /// .proto files that define the service.
+    #[serde(default)]
+    pub proto_files: Vec<PathBuf>,
+    /// Fully qualified service name, e.g. `orders.v1.OrderService`.
+    pub service: String,
+    pub method: String,
+    /// Request message as JSON.
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<KeyValue>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WsRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<KeyValue>,
+    #[serde(default)]
+    pub compose: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_messages: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "protocol", rename_all = "snake_case")]
+pub enum RequestKind {
+    Http(HttpRequest),
+    Grpc(GrpcRequest),
+    #[serde(rename = "websocket")]
+    WebSocket(WsRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub id: RequestId,
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: RequestKind,
+}
+
+impl Request {
+    pub fn new(name: impl Into<String>, kind: RequestKind) -> Self {
+        Self {
+            id: RequestId::new(),
+            name: name.into(),
+            kind,
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self.kind {
+            RequestKind::Http(_) => Protocol::Http,
+            RequestKind::Grpc(_) => Protocol::Grpc,
+            RequestKind::WebSocket(_) => Protocol::WebSocket,
+        }
+    }
+
+    /// Badge text shown in trees, tabs and history.
+    pub fn badge(&self) -> &'static str {
+        match &self.kind {
+            RequestKind::Http(h) => h.method.badge(),
+            RequestKind::Grpc(_) => "RPC",
+            RequestKind::WebSocket(_) => "WS",
+        }
+    }
+
+    /// The URL / address line as the user wrote it (unresolved).
+    pub fn target(&self) -> String {
+        match &self.kind {
+            RequestKind::Http(h) => h.url.clone(),
+            RequestKind::Grpc(g) => format!("{}/{}/{}", g.address, g.service, g.method),
+            RequestKind::WebSocket(w) => w.url.clone(),
+        }
+    }
+
+    pub fn is_mutating(&self) -> bool {
+        match &self.kind {
+            RequestKind::Http(h) => h.method.is_mutating(),
+            RequestKind::Grpc(_) => true,
+            RequestKind::WebSocket(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_follow_url_and_keep_disabled() {
+        let mut r = HttpRequest {
+            url: "{{api}}/v2/sessions?remember=true".into(),
+            params: vec![KeyValue {
+                enabled: false,
+                key: "locale".into(),
+                value: "id-ID".into(),
+                description: String::new(),
+            }],
+            ..Default::default()
+        };
+        r.sync_params_from_url();
+        assert_eq!(r.params.len(), 2);
+        assert_eq!(r.params[0].key, "remember");
+        assert!(!r.params[1].enabled);
+
+        r.params[1].enabled = true;
+        r.sync_url_from_params();
+        assert_eq!(r.url, "{{api}}/v2/sessions?remember=true&locale=id-ID");
+    }
+
+    #[test]
+    fn user_header_overrides_derived() {
+        let mut r = HttpRequest {
+            body: Body {
+                kind: BodyKind::Json,
+                ..Default::default()
+            },
+            auth: Auth::Bearer {
+                token: "{{token}}".into(),
+                prefix: "Bearer".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(r.derived_headers().len(), 2);
+        r.headers.push(KeyValue::new("content-type", "text/plain"));
+        let derived = r.derived_headers();
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].value, "Bearer {{token}}");
+    }
+}

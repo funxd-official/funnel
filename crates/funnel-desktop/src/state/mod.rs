@@ -1,0 +1,296 @@
+//! Presentation state: what is open, selected and in flight.
+//! Entities live in the domain; this only describes the screen.
+
+mod dialogs;
+mod tabs;
+mod tests;
+mod ws;
+
+pub use dialogs::*;
+pub use tabs::*;
+pub use tests::*;
+pub use ws::*;
+
+use funnel_domain::{Collection, CollectionId, EnvironmentSet, HistoryEntry, HistoryId, Protocol, Settings};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Collections,
+    Tests,
+    History,
+    Env,
+    Git,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Appearance,
+    Requests,
+    DataPrivacy,
+    Shortcuts,
+    About,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 6] = [
+        SettingsPage::General,
+        SettingsPage::Appearance,
+        SettingsPage::Requests,
+        SettingsPage::DataPrivacy,
+        SettingsPage::Shortcuts,
+        SettingsPage::About,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsPage::General => "General",
+            SettingsPage::Appearance => "Appearance",
+            SettingsPage::Requests => "Requests",
+            SettingsPage::DataPrivacy => "Data & privacy",
+            SettingsPage::Shortcuts => "Keyboard shortcuts",
+            SettingsPage::About => "About Funnel",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TreeState {
+    pub collapsed: HashSet<String>,
+    pub search: String,
+    pub selected: Option<funnel_domain::RequestId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryPane {
+    #[default]
+    Sent,
+    Response,
+    Timing,
+}
+
+#[derive(Default)]
+pub struct HistoryState {
+    pub entries: Vec<HistoryEntry>,
+    pub revision: u64,
+    pub selected: Option<HistoryId>,
+    pub filter: HistoryFilter,
+    pub protocol: Option<Protocol>,
+    pub search: String,
+    pub pane: HistoryPane,
+    pub banner_closed: bool,
+}
+
+#[derive(Default)]
+pub struct EnvViewState {
+    pub search: String,
+    pub banner_closed: bool,
+    pub focus_variable: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Normal,
+    Busy,
+    Error,
+}
+
+pub struct Status {
+    pub text: String,
+    pub kind: StatusKind,
+}
+
+/// Changes waiting to be written; flushed shortly after editing stops.
+#[derive(Default)]
+pub struct Dirty {
+    pub collections: HashSet<CollectionId>,
+    pub suites: HashSet<funnel_domain::testing::SuiteId>,
+    pub envs: bool,
+    pub settings: bool,
+    pub since: Option<Instant>,
+}
+
+impl Dirty {
+    pub fn touch(&mut self) {
+        self.since = Some(Instant::now());
+    }
+
+    pub fn is_due(&self) -> bool {
+        self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(700))
+    }
+}
+
+pub struct Toast {
+    pub title: String,
+    pub detail: Option<String>,
+    pub undo: Option<Undo>,
+    pub created: Instant,
+    pub ttl: Duration,
+    pub error: bool,
+}
+
+/// Snapshot to restore when the user clicks Undo.
+pub enum Undo {
+    Collection(Collection),
+    Environments(EnvironmentSet),
+    Suite(funnel_domain::TestSuite),
+}
+
+pub struct AppState {
+    pub section: Section,
+    pub collections: Vec<Collection>,
+    pub envs: EnvironmentSet,
+    pub settings: Settings,
+    pub tabs: Vec<Tab>,
+    pub active: Option<usize>,
+    pub tree: TreeState,
+    pub history: HistoryState,
+    pub env_view: EnvViewState,
+    pub tests: TestsState,
+    pub settings_page: SettingsPage,
+    pub dialog: Option<Dialog>,
+    pub toasts: Vec<Toast>,
+    pub status: Status,
+    pub user_host: String,
+    pub dirty: Dirty,
+    pub welcome_paste: String,
+    next_tab: u64,
+    next_job: u64,
+}
+
+impl AppState {
+    pub fn new(collections: Vec<Collection>, envs: EnvironmentSet, settings: Settings, user_host: String) -> Self {
+        Self {
+            section: Section::Collections,
+            collections,
+            envs,
+            settings,
+            tabs: Vec::new(),
+            active: None,
+            tree: TreeState::default(),
+            history: HistoryState::default(),
+            env_view: EnvViewState::default(),
+            tests: TestsState::default(),
+            settings_page: SettingsPage::Requests,
+            dialog: None,
+            toasts: Vec::new(),
+            status: Status {
+                text: "Ready".into(),
+                kind: StatusKind::Normal,
+            },
+            user_host,
+            dirty: Dirty::default(),
+            welcome_paste: String::new(),
+            next_tab: 1,
+            next_job: 1,
+        }
+    }
+
+    pub fn next_tab_id(&mut self) -> TabId {
+        self.next_tab += 1;
+        TabId(self.next_tab)
+    }
+
+    pub fn next_job_id(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active.and_then(|i| self.tabs.get(i))
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.active.and_then(|i| self.tabs.get_mut(i))
+    }
+
+    pub fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn collection(&self, id: CollectionId) -> Option<&Collection> {
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    pub fn collection_mut(&mut self, id: CollectionId) -> Option<&mut Collection> {
+        self.collections.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The tree highlights the request of the active tab (or nothing).
+    pub fn sync_tree_selection(&mut self) {
+        self.tree.selected = self.active_tab().map(|t| t.request_id);
+    }
+
+    pub fn mark_collection_dirty(&mut self, id: CollectionId) {
+        self.dirty.collections.insert(id);
+        self.dirty.touch();
+    }
+
+    pub fn mark_suite_dirty(&mut self, id: funnel_domain::testing::SuiteId) {
+        self.dirty.suites.insert(id);
+        self.dirty.touch();
+    }
+
+    pub fn mark_envs_dirty(&mut self) {
+        self.dirty.envs = true;
+        self.dirty.touch();
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.dirty.settings = true;
+        self.dirty.touch();
+    }
+
+    pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
+        self.status = Status {
+            text: text.into(),
+            kind,
+        };
+    }
+
+    pub fn toast(&mut self, title: impl Into<String>) {
+        self.toasts.push(Toast {
+            title: title.into(),
+            detail: None,
+            undo: None,
+            created: Instant::now(),
+            ttl: Duration::from_secs(4),
+            error: false,
+        });
+    }
+
+    pub fn toast_error(&mut self, title: impl Into<String>) {
+        self.toasts.push(Toast {
+            title: title.into(),
+            detail: None,
+            undo: None,
+            created: Instant::now(),
+            ttl: Duration::from_secs(7),
+            error: true,
+        });
+    }
+
+    /// How many requests are in flight or connected (status bar "● N running").
+    pub fn running_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| matches!(t.view.run, RunState::Sending { .. }) || t.view.ws.is_live())
+            .count()
+            + usize::from(self.tests.running.is_some())
+    }
+}

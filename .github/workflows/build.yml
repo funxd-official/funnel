@@ -1,0 +1,61 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  release-macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal binary (Apple Silicon + Intel)
+        run: |
+          cargo build --release -p funnel-desktop --target aarch64-apple-darwin
+          cargo build --release -p funnel-desktop --target x86_64-apple-darwin
+          mkdir -p dist/Funnel.app/Contents/MacOS
+          lipo -create -output dist/Funnel.app/Contents/MacOS/funnel \
+            target/aarch64-apple-darwin/release/funnel \
+            target/x86_64-apple-darwin/release/funnel
+          cp packaging/macos/Info.plist dist/Funnel.app/Contents/Info.plist
+          cd dist && zip -qry Funnel-macos-universal.zip Funnel.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Funnel-macos-universal
+          path: dist/Funnel-macos-universal.zip
+
+  release-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p funnel-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Funnel-windows-x64
+          path: target/release/funnel.exe

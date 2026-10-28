@@ -1,0 +1,11 @@
+//! The shell shared by every screen: title bar, rail, sidebar, tab bar,
+//! status bar.
+
+pub mod menu;
+pub mod rail;
+pub mod sidebar;
+pub mod status_bar;
+pub mod tab_bar;
+pub mod tests_sidebar;
+pub mod title_bar;
+pub mod tree_menu;

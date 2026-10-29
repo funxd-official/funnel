@@ -11,10 +11,13 @@ use std::time::SystemTime;
 #[derive(Default)]
 pub struct ProtoxRegistry {
     cache: Mutex<HashMap<CacheKey, DescriptorPool>>,
+    /// Folders the user pointed at for imports (Import › Choose folder…).
+    search_folders: Mutex<Vec<PathBuf>>,
 }
 
-/// Each file with its modification time, so edits invalidate the cache.
-type CacheKey = Vec<(PathBuf, Option<SystemTime>)>;
+/// Each file with its modification time (edits invalidate the cache), and
+/// the extra search folders.
+type CacheKey = (Vec<(PathBuf, Option<SystemTime>)>, Vec<PathBuf>);
 
 impl ProtoxRegistry {
     pub fn new() -> Self {
@@ -22,10 +25,14 @@ impl ProtoxRegistry {
     }
 
     pub fn pool(&self, files: &[PathBuf]) -> Result<DescriptorPool, String> {
-        let key: Vec<_> = files
-            .iter()
-            .map(|p| (p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok()))
-            .collect();
+        let folders = self.search_folders.lock().expect("search folders").clone();
+        let key: CacheKey = (
+            files
+                .iter()
+                .map(|p| (p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok()))
+                .collect(),
+            folders.clone(),
+        );
         if let Some(pool) = self.cache.lock().expect("proto cache").get(&key) {
             return Ok(pool.clone());
         }
@@ -38,8 +45,17 @@ impl ProtoxRegistry {
         let mut pool = if sources.is_empty() {
             DescriptorPool::new()
         } else {
-            let includes: BTreeSet<&Path> = sources.iter().filter_map(|p| p.parent()).collect();
-            let mut compiler = protox::Compiler::new(includes).map_err(|e| e.to_string())?;
+            let plan = imports::plan(&sources, &folders);
+            if let Some((_, import)) = plan.missing.first() {
+                return Err(imports::missing_message(import));
+            }
+            let mut resolver = protox::file::ChainFileResolver::new();
+            resolver.add(imports::Resolver {
+                roots: plan.roots,
+                skip: plan.skip,
+            });
+            resolver.add(protox::file::GoogleFileResolver::new());
+            let mut compiler = protox::Compiler::with_file_resolver(resolver);
             compiler.include_imports(true);
             compiler.open_files(&sources).map_err(|e| describe(&e))?;
             compiler.descriptor_pool()
@@ -53,6 +69,11 @@ impl ProtoxRegistry {
         Ok(pool)
     }
 
+    /// Extra folders to look for imported .proto files in.
+    pub fn set_search_folders(&self, dirs: Vec<PathBuf>) {
+        *self.search_folders.lock().expect("search folders") = dirs;
+    }
+
     pub fn method(&self, files: &[PathBuf], service: &str, method: &str) -> Result<MethodDescriptor, String> {
         let pool = self.pool(files)?;
         let svc = pool
@@ -64,6 +85,10 @@ impl ProtoxRegistry {
 }
 
 impl ProtoRegistry for ProtoxRegistry {
+    fn set_search_folders(&self, dirs: Vec<PathBuf>) {
+        ProtoxRegistry::set_search_folders(self, dirs);
+    }
+
     fn load(&self, files: &[PathBuf]) -> Result<ProtoSchema, String> {
         let pool = self.pool(files)?;
         let wanted: BTreeSet<String> = files
@@ -348,5 +373,312 @@ fn field_example(field: &FieldDescriptor, depth: usize) -> Value {
         json!([single])
     } else {
         single
+    }
+}
+
+/// Finding the files a .proto imports, the way `protoc -I` / buf would,
+/// without asking the user for include paths.
+mod imports {
+    use protox::file::{File, FileResolver};
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    /// Option-only protos: they only annotate (HTTP routes, validation
+    /// rules, docs). When their files aren't around, the options are left
+    /// out; the messages and calls are the same without them.
+    const OPTION_ONLY: [(&str, &str); 5] = [
+        ("google/api/", "google.api."),
+        ("validate/", "validate."),
+        ("buf/validate/", "buf.validate."),
+        ("protoc-gen-openapiv2/", "grpc.gateway.protoc_gen_openapiv2."),
+        ("gogoproto/", "gogoproto."),
+    ];
+
+    pub struct Plan {
+        /// Where imports are looked up, most general first.
+        pub roots: Vec<PathBuf>,
+        /// Option-only imports that aren't on disk.
+        pub skip: HashSet<String>,
+        /// `(file, import)` found nowhere.
+        pub missing: Vec<(String, String)>,
+    }
+
+    /// Follow the imports from `sources`. An import that isn't next to the
+    /// file is looked for in the folders above it (`proto/orders/v1/x.proto`
+    /// importing `common/v1/money.proto` finds `proto/`), then in `extra`.
+    pub fn plan(sources: &[&PathBuf], extra: &[PathBuf]) -> Plan {
+        let own: Vec<PathBuf> = sources
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        let mut found_roots: Vec<PathBuf> = Vec::new();
+        let mut skip = HashSet::new();
+        let mut missing = Vec::new();
+        let mut queue: Vec<PathBuf> = sources.iter().map(|p| (*p).clone()).collect();
+        let mut seen = HashSet::new();
+        while let Some(file) = queue.pop() {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let here = file.parent().map(Path::to_path_buf).unwrap_or_default();
+            for import in imports_of(&text) {
+                if import.starts_with("google/protobuf/") {
+                    continue; // built into the compiler
+                }
+                let known = std::iter::once(&here)
+                    .chain(&found_roots)
+                    .chain(extra)
+                    .chain(&own)
+                    .map(|r| r.join(&import))
+                    .find(|p| p.is_file());
+                if let Some(path) = known {
+                    queue.push(path);
+                    continue;
+                }
+                if let Some(root) = here.ancestors().skip(1).find(|a| a.join(&import).is_file()) {
+                    found_roots.push(root.to_path_buf());
+                    queue.push(root.join(&import));
+                    continue;
+                }
+                if OPTION_ONLY.iter().any(|(dir, _)| import.starts_with(dir)) {
+                    skip.insert(import);
+                    continue;
+                }
+                let name = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                missing.push((name, import));
+            }
+        }
+        // The widest folder first, so a file has one name however it's reached.
+        found_roots.sort_by_key(|r| r.components().count());
+        found_roots.dedup();
+        let mut roots = found_roots;
+        for r in extra.iter().chain(&own) {
+            if !roots.contains(r) {
+                roots.push(r.clone());
+            }
+        }
+        Plan { roots, skip, missing }
+    }
+
+    pub fn missing_message(import: &str) -> String {
+        format!("Can't find {import}: it isn't next to the file or in a folder above it.")
+    }
+
+    /// `import "a/b.proto";` lines (also `public` / `weak`).
+    pub fn imports_of(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("import")?;
+                if !rest.starts_with(char::is_whitespace) && !rest.starts_with('"') {
+                    return None;
+                }
+                let rest = rest.trim_start();
+                let rest = rest
+                    .strip_prefix("public")
+                    .or_else(|| rest.strip_prefix("weak"))
+                    .unwrap_or(rest)
+                    .trim_start();
+                let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                let body = &rest[1..];
+                Some(body[..body.find(quote)?].to_string())
+            })
+            .collect()
+    }
+
+    /// Looks files up in `roots`; leaves out option-only imports in `skip`.
+    pub struct Resolver {
+        pub roots: Vec<PathBuf>,
+        pub skip: HashSet<String>,
+    }
+
+    impl FileResolver for Resolver {
+        fn resolve_path(&self, path: &Path) -> Option<String> {
+            self.roots.iter().find_map(|r| {
+                let rel = path.strip_prefix(r).ok()?;
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            })
+        }
+
+        fn open_file(&self, name: &str) -> Result<File, protox::Error> {
+            let Some(path) = self.roots.iter().map(|r| r.join(name)).find(|p| p.is_file()) else {
+                return Err(protox::Error::file_not_found(name));
+            };
+            let source = std::fs::read_to_string(&path)
+                .map_err(|e| protox::Error::new(std::io::Error::other(format!("{name}: {e}"))))?;
+            let skipped: Vec<&str> = imports_of(&source)
+                .iter()
+                .filter(|i| self.skip.contains(*i))
+                .filter_map(|i| OPTION_ONLY.iter().find(|(dir, _)| i.starts_with(dir)).map(|(_, p)| *p))
+                .collect();
+            if skipped.is_empty() {
+                return File::open(name, &path);
+            }
+            File::from_source(name, &without_options(&source, &self.skip, &skipped))
+        }
+    }
+
+    /// The source without the skipped imports and the options they define
+    /// (`option (google.api.http) = {…};`, `[(validate.rules).string.min_len = 1]`).
+    pub fn without_options(source: &str, imports: &HashSet<String>, prefixes: &[&str]) -> String {
+        let is_option = |s: &str| {
+            let s = s.trim_start();
+            s.strip_prefix('(')
+                .is_some_and(|r| prefixes.iter().any(|p| r.starts_with(p)))
+        };
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = String::with_capacity(source.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let rest: String = chars[i..chars.len().min(i + 64)].iter().collect();
+            // Comments and strings are copied as they are.
+            if rest.starts_with("//") {
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with("/*") {
+                let end = (i + 2..chars.len().saturating_sub(1))
+                    .find(|&j| chars[j] == '*' && chars[j + 1] == '/')
+                    .map_or(chars.len(), |j| j + 2);
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            if chars[i] == '"' || chars[i] == '\'' {
+                let end = string_end(&chars, i);
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            let word_start = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+            if word_start && rest.starts_with("import") {
+                let line_end = (i..chars.len())
+                    .find(|&j| chars[j] == ';')
+                    .map_or(chars.len(), |j| j + 1);
+                let stmt: String = chars[i..line_end].iter().collect();
+                if imports_of(&stmt).first().is_some_and(|imp| imports.contains(imp)) {
+                    i = line_end;
+                    continue;
+                }
+            }
+            if word_start && rest.starts_with("option") && is_option(&rest[6..]) {
+                i = statement_end(&chars, i);
+                continue;
+            }
+            if chars[i] == '[' {
+                let end = bracket_end(&chars, i);
+                let inner: String = chars[i + 1..end.saturating_sub(1)].iter().collect();
+                let kept: Vec<String> = split_top(&inner)
+                    .into_iter()
+                    .filter(|e| !is_option(e))
+                    .map(|e| e.trim().to_string())
+                    .collect();
+                if !kept.is_empty() {
+                    out.push('[');
+                    out.push_str(&kept.join(", "));
+                    out.push(']');
+                }
+                i = end;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn string_end(chars: &[char], start: usize) -> usize {
+        let quote = chars[start];
+        let mut j = start + 1;
+        while j < chars.len() {
+            match chars[j] {
+                '\\' => j += 2,
+                c if c == quote => return j + 1,
+                _ => j += 1,
+            }
+        }
+        chars.len()
+    }
+
+    /// Index after the `;` that ends the statement at `start` (braces nest).
+    fn statement_end(chars: &[char], start: usize) -> usize {
+        let mut depth = 0i32;
+        let mut j = start;
+        while j < chars.len() {
+            match chars[j] {
+                '"' | '\'' => {
+                    j = string_end(chars, j);
+                    continue;
+                }
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ';' if depth <= 0 => return j + 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        chars.len()
+    }
+
+    /// Index after the `]` matching the `[` at `start`.
+    fn bracket_end(chars: &[char], start: usize) -> usize {
+        let mut depth = 0i32;
+        let mut j = start;
+        while j < chars.len() {
+            match chars[j] {
+                '"' | '\'' => {
+                    j = string_end(chars, j);
+                    continue;
+                }
+                '[' | '{' => depth += 1,
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        chars.len()
+    }
+
+    /// Split at commas that aren't inside braces, brackets or strings.
+    fn split_top(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let (mut parts, mut cur, mut depth, mut j) = (Vec::new(), String::new(), 0i32, 0);
+        while j < chars.len() {
+            match chars[j] {
+                '"' | '\'' => {
+                    let end = string_end(&chars, j);
+                    cur.extend(&chars[j..end]);
+                    j = end;
+                    continue;
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                    j += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(chars[j]);
+            j += 1;
+        }
+        if !cur.trim().is_empty() {
+            parts.push(cur);
+        }
+        parts
     }
 }

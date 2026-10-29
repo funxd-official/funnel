@@ -139,6 +139,34 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                     crate::ui::kit::hline(ui);
                                 }
                                 source_row(ui, s);
+                                // A missing import: point at the folder that has it.
+                                let missing = s
+                                    .error
+                                    .as_deref()
+                                    .and_then(|e| e.strip_prefix("Can't find "))
+                                    .and_then(|e| e.split_once(": it isn't next to"))
+                                    .map(|(import, _)| import.to_string());
+                                if let Some(import) = missing {
+                                    let top = import.split('/').next().unwrap_or(&import).to_string();
+                                    Frame::new()
+                                        .inner_margin(Margin {
+                                            left: 124,
+                                            right: 12,
+                                            top: 0,
+                                            bottom: 10,
+                                        })
+                                        .show(ui, |ui| {
+                                            let label = format!("Choose the folder that has {top}/…");
+                                            if crate::ui::kit::small_link(ui, &label, c::ACCENT)
+                                                .on_hover_text(format!(
+                                                    "The folder that {import} is inside, like protoc -I"
+                                                ))
+                                                .clicked()
+                                            {
+                                                out.push(Action::ChooseProtoFolder);
+                                            }
+                                        });
+                                }
                             }
                         });
                 }

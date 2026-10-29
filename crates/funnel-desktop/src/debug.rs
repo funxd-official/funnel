@@ -233,6 +233,7 @@ impl Screenshot {
                 }
                 out.push(Action::ConfirmRename);
             }
+            s if s.starts_with("protofolder:") => out.push(Action::AddProtoFolder(PathBuf::from(&s[12..]))),
             "newenv" => out.push(Action::NewEnvironment),
             "newvar" => out.push(Action::NewVariable),
             "newtest" => out.push(Action::NewTestSuite),

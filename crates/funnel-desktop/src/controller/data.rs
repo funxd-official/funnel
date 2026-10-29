@@ -210,6 +210,45 @@ impl Controller {
         dialog.sources = self.services.import.detect(inputs);
     }
 
+    /// An import isn't next to the .proto or above it: let the user point
+    /// at the folder that has it, remember it, and read the files again.
+    pub(super) fn choose_proto_folder(&mut self, state: &mut AppState) {
+        let start = match &state.dialog {
+            Some(Dialog::Import(d)) => d
+                .files
+                .iter()
+                .find_map(|f| f.parent().map(std::path::Path::to_path_buf)),
+            _ => None,
+        };
+        let mut picker = rfd::FileDialog::new().set_title("Choose the folder your .proto imports start from");
+        if let Some(dir) = start {
+            picker = picker.set_directory(dir);
+        }
+        let Some(folder) = picker.pick_folder() else {
+            return;
+        };
+        self.add_proto_folder(state, folder);
+    }
+
+    pub(super) fn add_proto_folder(&mut self, state: &mut AppState, folder: PathBuf) {
+        if !state.settings.proto_folders.contains(&folder) {
+            state.settings.proto_folders.push(folder.clone());
+            state.mark_settings_dirty();
+        }
+        self.services
+            .requests
+            .protos()
+            .set_search_folders(state.settings.proto_folders.clone());
+        if let Some(Dialog::Import(dialog)) = &mut state.dialog {
+            self.add_import_files(dialog, Vec::new());
+        }
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        state.toast(format!("Imports are also looked for in {name}"));
+    }
+
     pub(super) fn browse_import(&mut self, state: &mut AppState) {
         let picked = rfd::FileDialog::new()
             .add_filter(

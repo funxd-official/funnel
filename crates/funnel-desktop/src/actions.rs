@@ -79,6 +79,12 @@ pub enum Action {
     /// Load the services of the server typed in the Import dialog.
     ImportFromServer,
     ApplyImport,
+    /// A folder to find imported .proto files in (when an import is missing).
+    ChooseProtoFolder,
+    /// The same with the folder already known (the e2e scripts use it).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    AddProtoFolder(PathBuf),
+    RemoveProtoFolder(PathBuf),
     CreateSample,
     ImportPasted(String),
     AskDelete(DeleteTarget),

@@ -125,6 +125,8 @@ pub trait ProtoRegistry: Send + Sync {
     /// The compiled schema (with every import) as one encoded
     /// `FileDescriptorSet`, so it works without the original .proto tree.
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String>;
+    /// Extra folders where imported files are looked for (chosen by the user).
+    fn set_search_folders(&self, _dirs: Vec<PathBuf>) {}
 }
 
 // ---------------------------------------------------------------- WebSocket

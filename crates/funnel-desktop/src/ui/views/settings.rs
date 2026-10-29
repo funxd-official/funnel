@@ -58,6 +58,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 SettingsPage::General => {
                     workspace(ui, &state.workspace, out);
                     ui.add_space(18.0);
+                    proto_folders(ui, &state.settings.proto_folders, out);
+                    ui.add_space(18.0);
                     caption(ui, "Privacy");
                     ui.add_space(4.0);
                     general(ui, &mut state.settings);
@@ -221,6 +223,39 @@ fn workspace(ui: &mut Ui, ws: &crate::state::WorkspaceInfo, out: &mut Vec<Action
         ui,
         "Collections, tests and imported protos are saved here as YAML — put it in a Git repo to share them. Environments, secrets, history and test reports stay on this computer.",
     );
+}
+
+/// Folders imported .proto files are looked for in, besides the file's
+/// own folder and the ones above it.
+fn proto_folders(ui: &mut Ui, folders: &[std::path::PathBuf], out: &mut Vec<Action>) {
+    caption(ui, "Proto imports");
+    ui.add_space(4.0);
+    setting_row(
+        ui,
+        "Also look for imports in",
+        "Funnel finds imports next to a .proto and in the folders above it; add a folder for the rest",
+        |ui| {
+            if crate::ui::kit::secondary_button(ui, "Add folder…").clicked() {
+                out.push(Action::ChooseProtoFolder);
+            }
+        },
+    );
+    for dir in folders {
+        let path = dir.display().to_string();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let g = crate::ui::kit::elided(ui, &path, font::mono(12.0), c::SOFT, ui.available_width() - 120.0);
+            let (rect, resp) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+            ui.painter().galley(rect.min, g, c::SOFT);
+            resp.on_hover_text(&path);
+            if small_link(ui, "Remove", c::MUTED).clicked() {
+                out.push(Action::RemoveProtoFolder(dir.clone()));
+            }
+        });
+    }
+    if folders.is_empty() {
+        muted(ui, "None yet. Kept on this computer only.");
+    }
 }
 
 fn general(ui: &mut Ui, s: &mut Settings) {

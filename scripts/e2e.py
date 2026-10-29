@@ -407,6 +407,48 @@ def git_edge_cases(tmp):
     return results
 
 
+def proto_import_cases(tmp):
+    """.proto files that import others: roots above the file, option-only
+    protos that aren't around, and a folder chosen by the user."""
+    base = os.path.join(tmp, "protos-src")
+
+    def write(rel, text):
+        p = os.path.join(base, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    write("repo/proto/common/v1/money.proto",
+          'syntax = "proto3";\npackage common.v1;\nmessage Money { int64 units = 1; }\n')
+    orders = write("repo/proto/orders/v1/orders.proto",
+                   'syntax = "proto3";\npackage orders.v1;\nimport "common/v1/money.proto";\n'
+                   'import "google/api/annotations.proto";\nimport "validate/validate.proto";\n'
+                   'service Orders {\n  rpc Create (Req) returns (common.v1.Money) {\n'
+                   '    option (google.api.http) = { post: "/v1/orders" body: "*" };\n  }\n}\n'
+                   'message Req { string id = 1 [(validate.rules).string.min_len = 1]; common.v1.Money total = 2; }\n')
+    lost = write("elsewhere/svc.proto",
+                 'syntax = "proto3";\nimport "shared/types.proto";\nservice S { rpc A (shared.T) returns (shared.T); }\n')
+    write("libs/shared/types.proto", 'syntax = "proto3";\npackage shared;\nmessage T { string v = 1; }\n')
+
+    results = []
+    home = os.path.join(tmp, "73")
+    s = run_app(home, "importfile:%s,x,apply,x,dump" % orders)
+    results.append(("73 Import a .proto whose imports start above it (google.api / validate options too)",
+                    "Create" in s and bool(glob.glob(os.path.join(home, "workspace", "protos", "*.binpb"))),
+                    s, home))
+    home = os.path.join(tmp, "74")
+    s = run_app(home, "importfile:%s,x,dump" % lost)
+    results.append(("74 A missing import says which file and what to choose",
+                    "Can't find shared/types.proto" in field(s, "dialog"),
+                    s, home))
+    s = run_app(home, "importfile:%s,x,protofolder:%s,x,dump" % (lost, os.path.join(base, "libs")))
+    results.append(("75 Choosing the folder fixes it and is remembered on this computer",
+                    "errors=[]" in field(s, "dialog") and "libs" in read(os.path.join(home, "settings.json")),
+                    s, home))
+    return results
+
+
 def edge_server():
     """Local HTTP server for negative and edge cases (no network needed)."""
     import http.server
@@ -671,6 +713,8 @@ def main():
         results += git_edge_cases(tmp)
     if not args.k or args.k.lower() in ("windows", "edge", "negative"):
         results += edge_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("proto", "imports"):
+        results += proto_import_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):

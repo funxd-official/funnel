@@ -29,12 +29,14 @@ use std::sync::Arc;
 fn build_services() -> (services::Services, funnel_domain::Settings) {
     let mut paths = AppPaths::resolve();
     let protos = Arc::new(ProtoxRegistry::new());
+    // (search folders are set below, once the settings are read)
 
     let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
         paths.config_dir.join("settings.json"),
     )));
     let loaded_settings = settings.load();
     paths.use_saved_workspace(loaded_settings.workspace_dir.as_deref());
+    protos.set_search_folders(loaded_settings.proto_folders.clone());
     let history = Arc::new(HistoryService::new(
         Arc::new(JsonlHistoryRepository::new(paths.data_dir.join("history.jsonl"))),
         loaded_settings.history_days,

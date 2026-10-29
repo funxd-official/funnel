@@ -27,6 +27,8 @@ pub struct Settings {
     // Workspace: where collections and tests live (e.g. a Git repo).
     // `None` = the default folder in the app's data directory.
     pub workspace_dir: Option<PathBuf>,
+    /// Extra folders to find imported .proto files in (this computer only).
+    pub proto_folders: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             mask_secrets: true,
             ui_scale: 1.0,
             workspace_dir: None,
+            proto_folders: Vec::new(),
         }
     }
 }

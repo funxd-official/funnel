@@ -119,6 +119,16 @@ impl Controller {
             Action::LoadServicesFromServer(tab) => self.load_services_from_server(state, tab),
             Action::SelectGrpcMethod { tab, service, method } => self.select_grpc_method(state, tab, service, method),
             Action::ApplyImport => self.apply_import(state),
+            Action::ChooseProtoFolder => self.choose_proto_folder(state),
+            Action::AddProtoFolder(dir) => self.add_proto_folder(state, dir),
+            Action::RemoveProtoFolder(dir) => {
+                state.settings.proto_folders.retain(|d| *d != dir);
+                state.mark_settings_dirty();
+                self.services
+                    .requests
+                    .protos()
+                    .set_search_folders(state.settings.proto_folders.clone());
+            }
             Action::CreateSample => self.create_sample(state),
             Action::ImportPasted(text) => self.import_pasted(state, text),
             Action::AskDelete(target) => self.ask_delete(state, target),

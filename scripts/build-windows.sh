@@ -29,7 +29,7 @@ echo "› Packaging $ZIP"
 rm -rf dist/windows "$ZIP"
 mkdir -p "$STAGE"
 cp "target/$TARGET/release/funnel.exe" "$STAGE/Funnel.exe"
-cp packaging/windows/README.txt "$STAGE/Read me first.txt"
+sed "s/{{VERSION}}/$VERSION/g" packaging/windows/README.txt > "$STAGE/Read me first.txt"
 (cd dist/windows && zip -qr "../$(basename "$ZIP")" Funnel)
 
 echo

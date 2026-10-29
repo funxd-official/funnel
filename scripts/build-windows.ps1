@@ -22,7 +22,9 @@ Remove-Item -Recurse -Force "dist\windows" -ErrorAction SilentlyContinue
 Remove-Item -Force $zip -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "target\release\funnel.exe" "$stage\Funnel.exe"
-Copy-Item "packaging\windows\README.txt" "$stage\Read me first.txt"
+# Same text with the version filled in; WriteAllText keeps the CRLF line endings.
+$readme = (Get-Content -Raw "packaging\windows\README.txt").Replace("{{VERSION}}", $version)
+[System.IO.File]::WriteAllText("$PWD\$stage\Read me first.txt", $readme)
 Compress-Archive -Path $stage -DestinationPath $zip
 
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)

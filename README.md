@@ -131,16 +131,16 @@ Environment variables for development:
 
 ```bash
 ./scripts/build-macos.sh
-# → dist/Funnel.app and dist/Funnel-<version>-macos.zip
+# → dist/Funnel.app and dist/Funnel-<version>-macos.zip  (Funnel/Funnel.app + "Read me first.txt")
 ```
 
-The script builds both architectures, joins them with `lipo`, signs the app ad-hoc and zips it with `ditto` (which keeps the signature intact). Copy the `.zip` to the other Mac (AirDrop, drive, chat), unzip it and move `Funnel.app` to Applications.
+The script builds both architectures, joins them with `lipo`, signs the app ad-hoc and zips it with `ditto` (which keeps the signature intact). Copy the `.zip` to the other Mac (AirDrop, drive, chat), unzip it and move `Funnel.app` to Applications. Both zips carry a **Read me first.txt** (`packaging/macos/README.txt`, `packaging/windows/README.txt`) with *About Funnel*, the first-launch steps and where data lives; the build fills in the version.
 
 The app is not notarized by Apple, so the **first** launch on another Mac needs one of these:
 
-- Right-click `Funnel.app` › **Open** › **Open**, or
-- System Settings › Privacy & Security › **Open Anyway** (after a blocked launch), or
-- In Terminal: `xattr -dr com.apple.quarantine /Applications/Funnel.app`
+- System Settings › Privacy & Security › **Open Anyway** (after a blocked launch; the only way on macOS 15 and later), or
+- On macOS 14 and earlier: right-click `Funnel.app` › **Open** › **Open**, or
+- In Terminal (when macOS says the app "is damaged"): `xattr -dr com.apple.quarantine /Applications/Funnel.app`
 
 After that it opens normally. Each Mac keeps its own data (collections, environments, history) in `~/Library/Application Support/app.Funnel.Funnel`; secrets go to that Mac's Keychain. To bring collections and tests along, copy the `workspace` folder or keep it in a Git repo and point `FUNNEL_WORKSPACE` at it.
 

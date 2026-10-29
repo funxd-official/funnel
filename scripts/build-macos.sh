@@ -2,9 +2,10 @@
 # Build Funnel.app for any Mac (Apple Silicon + Intel, macOS 11+) and zip it.
 #
 #   ./scripts/build-macos.sh          → dist/Funnel.app + dist/Funnel-<version>-macos.zip
+#                                       (Funnel/Funnel.app and Funnel/Read me first.txt)
 #
 # The app is signed ad-hoc (no Apple Developer account needed). On another
-# Mac, the first launch needs right-click › Open (see README › Building).
+# Mac, the first launch needs Privacy & Security › Open Anyway (see "Read me first.txt").
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,9 +38,15 @@ codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
 ZIP="dist/Funnel-$VERSION-macos.zip"
-rm -f "$ZIP"
-# ditto keeps the bundle's permissions and signature intact (plain zip can break them).
-ditto -c -k --keepParent "$APP" "$ZIP"
+STAGE=dist/macos/Funnel
+rm -rf "$ZIP" dist/macos
+mkdir -p "$STAGE"
+# ditto keeps the bundle's permissions and signature intact (cp -R / plain zip can break them).
+ditto "$APP" "$STAGE/Funnel.app"
+sed "s/{{VERSION}}/$VERSION/g" packaging/macos/README.txt > "$STAGE/Read me first.txt"
+codesign --verify --deep --strict "$STAGE/Funnel.app"
+# No ._ metadata files: they only clutter the zip on other systems.
+ditto -c -k --norsrc --noextattr --keepParent "$STAGE" "$ZIP"
 
 echo
 lipo -info "$APP/Contents/MacOS/funnel"

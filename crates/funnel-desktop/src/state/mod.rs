@@ -187,6 +187,8 @@ pub struct AppState {
     pub user_host: String,
     pub dirty: Dirty,
     pub welcome_paste: String,
+    /// Quit was refused once (unsaved edits during a merge).
+    pub quit_asked: Option<Instant>,
     next_tab: u64,
     next_job: u64,
 }
@@ -216,6 +218,7 @@ impl AppState {
             user_host,
             dirty: Dirty::default(),
             welcome_paste: String::new(),
+            quit_asked: None,
             next_tab: 1,
             next_job: 1,
         }

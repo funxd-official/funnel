@@ -212,6 +212,15 @@ impl GitService {
             .collect()
     }
 
+    /// Your version of a conflicted collection, to show while the merge is
+    /// open (the file on disk has conflict markers and can't be read).
+    pub fn merge_ours_collection(&self, file: &MergeFile) -> Option<Collection> {
+        if file.ours_deleted || !file.path.ends_with(".yaml") {
+            return None;
+        }
+        self.format.parse_collection(&file.side(true)).ok()
+    }
+
     /// `(badge, name)` of a conflicted file, from your version of it.
     pub fn merge_label(&self, file: &MergeFile) -> (String, String) {
         let text = file.side(true);

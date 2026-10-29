@@ -119,6 +119,8 @@ impl Controller {
         let request = ws.clone();
         let url = scope.mask(&scope.interpolate(&request.url).0);
         tab.preview = false;
+        tab.view.ws.attempt += 1;
+        let attempt = tab.view.ws.attempt;
         tab.view.ws.status = WsStatus::Connecting;
         tab.view
             .ws
@@ -128,9 +130,19 @@ impl Controller {
         let emitter = self.runtime.emitter();
         let events_emitter = emitter.clone();
         self.runtime.spawn(async move {
-            let events: WsEventSink = Arc::new(move |event| events_emitter.emit(AppEvent::Ws { tab: tab_id, event }));
+            let events: WsEventSink = Arc::new(move |event| {
+                events_emitter.emit(AppEvent::Ws {
+                    tab: tab_id,
+                    attempt,
+                    event,
+                })
+            });
             let result = service.connect_ws(&request, &scope, events).await;
-            emitter.emit(AppEvent::WsConnected { tab: tab_id, result });
+            emitter.emit(AppEvent::WsConnected {
+                tab: tab_id,
+                attempt,
+                result,
+            });
         });
     }
 
@@ -143,6 +155,8 @@ impl Controller {
                 tab.view.ws.status = WsStatus::Closed {
                     reason: "Cancelled".into(),
                 };
+                // Whatever that attempt still reports is ignored.
+                tab.view.ws.attempt += 1;
             }
         }
     }
@@ -357,9 +371,15 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     }
 }
 
-pub(super) fn on_ws_connected(state: &mut AppState, tab: TabId, result: Result<Box<dyn WsConnection>, RequestError>) {
+pub(super) fn on_ws_connected(
+    state: &mut AppState,
+    tab: TabId,
+    attempt: u64,
+    result: Result<Box<dyn WsConnection>, RequestError>,
+) {
     let keep = state.settings.ws_keep_messages;
-    let Some(t) = state.tab_mut(tab) else {
+    let Some(t) = state.tab_mut(tab).filter(|t| t.view.ws.attempt == attempt) else {
+        // The tab closed, or this attempt was cancelled / replaced.
         if let Ok(conn) = result {
             conn.close();
         }
@@ -385,9 +405,9 @@ pub(super) fn on_ws_connected(state: &mut AppState, tab: TabId, result: Result<B
     }
 }
 
-pub(super) fn on_ws_event(state: &mut AppState, tab: TabId, event: WsEvent) {
+pub(super) fn on_ws_event(state: &mut AppState, tab: TabId, attempt: u64, event: WsEvent) {
     let keep = state.settings.ws_keep_messages;
-    let Some(t) = state.tab_mut(tab) else {
+    let Some(t) = state.tab_mut(tab).filter(|t| t.view.ws.attempt == attempt) else {
         return;
     };
     let ws = &mut t.view.ws;
@@ -432,4 +452,76 @@ fn carry_over(old: &str, example: &str) -> String {
         }
     }
     serde_json::to_string_pretty(&serde_json::Value::Object(new)).unwrap_or_else(|_| example.to_string())
+}
+
+#[cfg(test)]
+mod ws_attempts {
+    use super::*;
+    use crate::state::{Tab, TabId};
+    use funnel_domain::{Collection, EnvironmentSet, Request, RequestKind, Settings, WsRequest};
+
+    fn state_with_ws_tab() -> (AppState, TabId) {
+        let mut state = AppState::new(
+            Vec::new(),
+            EnvironmentSet::default(),
+            Settings::default(),
+            String::new(),
+        );
+        let request = Request::new("Feed", RequestKind::WebSocket(WsRequest::default()));
+        let id = state.next_tab_id();
+        state.tabs.push(Tab::new(id, Collection::new("C").id, request, false));
+        (state, id)
+    }
+
+    #[test]
+    fn a_cancelled_attempt_cant_reopen_the_tab() {
+        let (mut state, tab) = state_with_ws_tab();
+        let t = state.tab_mut(tab).unwrap();
+        t.view.ws.attempt = 1;
+        t.view.ws.status = WsStatus::Connecting;
+        // Disconnect while connecting: the attempt is cancelled.
+        t.view.ws.status = WsStatus::Closed {
+            reason: "Cancelled".into(),
+        };
+        t.view.ws.attempt = 2;
+        on_ws_event(&mut state, tab, 1, WsEvent::Opened);
+        assert!(matches!(
+            state.tab_mut(tab).unwrap().view.ws.status,
+            WsStatus::Closed { .. }
+        ));
+    }
+
+    #[test]
+    fn the_old_connection_closing_late_doesnt_close_the_new_one() {
+        let (mut state, tab) = state_with_ws_tab();
+        let t = state.tab_mut(tab).unwrap();
+        t.view.ws.attempt = 3;
+        t.view.ws.status = WsStatus::Open {
+            since: std::time::Instant::now(),
+        };
+        on_ws_event(
+            &mut state,
+            tab,
+            2,
+            WsEvent::Closed {
+                reason: "Closed by you".into(),
+            },
+        );
+        assert!(matches!(
+            state.tab_mut(tab).unwrap().view.ws.status,
+            WsStatus::Open { .. }
+        ));
+        on_ws_event(
+            &mut state,
+            tab,
+            3,
+            WsEvent::Closed {
+                reason: "Server closed".into(),
+            },
+        );
+        assert!(matches!(
+            state.tab_mut(tab).unwrap().view.ws.status,
+            WsStatus::Closed { .. }
+        ));
+    }
 }

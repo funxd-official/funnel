@@ -141,6 +141,14 @@ impl AccountService {
         });
     }
 
+    /// The server refused `token`: expire the account only if it still uses
+    /// that token (it may have been reconnected meanwhile).
+    pub fn mark_expired_if(&self, key: &str, token: &str) {
+        if self.tokens.get(key).as_deref() == Some(token) {
+            self.mark_expired(key);
+        }
+    }
+
     /// The server refused the token: push and pull wait for Reconnect.
     pub fn mark_expired(&self, key: &str) {
         let today = chrono::Local::now().format("%-d %b").to_string();
@@ -165,8 +173,10 @@ impl AccountService {
                 continue;
             };
             if let Err(HostError::Unauthorized) = self.api.user(account.provider, &account.server, &token).await {
-                self.mark_expired(&key);
-                expired.push(key);
+                if self.tokens.get(&key).as_deref() == Some(token.as_str()) {
+                    self.mark_expired(&key);
+                    expired.push(key);
+                }
             }
         }
         expired
@@ -204,7 +214,7 @@ impl AccountService {
         let token = self.tokens.get(key).ok_or(HostError::Unauthorized)?;
         let mut repos = self.api.repos(account.provider, &account.server, &token, query).await;
         if let Err(HostError::Unauthorized) = repos {
-            self.mark_expired(key);
+            self.mark_expired_if(key, &token);
         }
         if let Ok(list) = &mut repos {
             // Stable: the provider's order (most recently updated) within each group.
@@ -333,6 +343,17 @@ mod tests {
         assert!(s.list().is_empty());
         s.restore(before, token);
         assert_eq!(s.list().len(), 1);
+    }
+
+    #[test]
+    fn an_old_token_refused_late_doesnt_expire_a_new_sign_in() {
+        let s = service();
+        let a = block(s.sign_in_with_token(Provider::GitLab, "git.company.id", "good", SignInMethod::Token)).unwrap();
+        // A check of "old-token" comes back refused after a new sign-in.
+        s.mark_expired_if(&a.key(), "old-token");
+        assert_eq!(s.list()[0].status, AccountStatus::Connected);
+        s.mark_expired_if(&a.key(), "good");
+        assert_eq!(s.list()[0].status, AccountStatus::Expired);
     }
 
     #[test]

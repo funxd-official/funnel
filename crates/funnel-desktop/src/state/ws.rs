@@ -63,6 +63,9 @@ pub struct WsSession {
     pub inspector_raw: bool,
     pub sent: usize,
     pub received: usize,
+    /// Which connection attempt the events belong to; events of an older
+    /// one (cancelled, or replaced by a reconnect) are ignored.
+    pub attempt: u64,
     next_id: u64,
 }
 

@@ -463,6 +463,11 @@ impl GitPort for GitCli {
         let mut out = Vec::new();
         for entry in text.split('\0').filter(|e| e.len() > 3) {
             let (xy, path) = entry.split_at(3);
+            // Funnel's own half-written temp files (`.name.123-4.tmp`) aren't changes.
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if name.starts_with('.') && name.ends_with(".tmp") {
+                continue;
+            }
             let (x, y) = (xy.as_bytes()[0], xy.as_bytes()[1]);
             let state = match (x, y) {
                 (b'?', b'?') => FileState::Added,

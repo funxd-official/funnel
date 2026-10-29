@@ -118,6 +118,24 @@ impl Controller {
         let Some(root) = self.git_root(state) else { return };
         match self.services.git.merge_files(&root, &info) {
             Ok(files) => {
+                // Opened in the middle of a merge: conflicted collections can't
+                // be read from disk, so show your version of them meanwhile.
+                let mut shown = Vec::new();
+                for f in &files {
+                    if let Some(c) = self.services.git.merge_ours_collection(f) {
+                        if state.collection(c.id).is_none() {
+                            shown.push(c.name.clone());
+                            state.collections.push(c);
+                        }
+                        state.toasts.retain(|t| !t.title.contains(&f.path));
+                    }
+                }
+                if !shown.is_empty() {
+                    state.toast(format!(
+                        "A pull is waiting in Git: {} shows your version until the merge is finished.",
+                        shown.join(", ")
+                    ));
+                }
                 let labels = files.iter().map(|f| self.services.git.merge_label(f)).collect();
                 state.git.merge = Some(MergeView {
                     files,
@@ -136,6 +154,19 @@ impl Controller {
         let due = state.git.fetched_at.is_none_or(|t| t.elapsed() > FETCH_EVERY);
         if has_remote && due && state.git.busy.is_none() {
             self.git_start_op(state, GitOp::Fetch { quiet: true });
+        }
+    }
+
+    /// Work done right away on the repository waits for a running Git
+    /// operation, so two Git processes never fight over the index.
+    pub(super) fn git_wait_first(&mut self, state: &mut AppState) -> bool {
+        match &state.git.busy {
+            Some(op) if state.git.working() => {
+                let label = op.busy_label().to_lowercase();
+                state.toast(format!("Wait a moment: {label}"));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -169,8 +200,8 @@ impl Controller {
         if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) {
             self.flush(state);
         }
-        let blocked = matches!(op, GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Commit { .. });
-        if state.git.merging() && blocked {
+        // Only the background check may run while a merge is open.
+        if state.git.merging() && !matches!(op, GitOp::Fetch { .. }) {
             state.toast_error("Finish or abort the merge first.");
             return;
         }
@@ -326,7 +357,7 @@ impl Controller {
                         GitOp::Pull | GitOp::PullPush | GitOp::Switch { .. } | GitOp::NewBranch { .. }
                     )
                 {
-                    self.reload_from_disk(state);
+                    self.reload_after_git(state);
                     state.git.branches.clear();
                     state.git.banner_closed = false;
                 }
@@ -504,6 +535,9 @@ impl Controller {
     }
 
     pub(super) fn git_finish_merge(&mut self, state: &mut AppState) {
+        if self.git_wait_first(state) {
+            return;
+        }
         let (Some(root), Some(m)) = (self.git_root(state), &state.git.merge) else {
             return;
         };
@@ -519,7 +553,7 @@ impl Controller {
                     snap.state.merging = None;
                     snap.state.ahead += 1;
                 }
-                self.reload_from_disk(state);
+                self.reload_after_git(state);
                 state.toast("Merge finished. Your changes and theirs are both in.");
                 if std::mem::take(&mut state.git.push_after_pull) {
                     self.git_refresh(state);
@@ -533,6 +567,9 @@ impl Controller {
     }
 
     pub(super) fn git_abort_merge(&mut self, state: &mut AppState) {
+        if self.git_wait_first(state) {
+            return;
+        }
         let Some(root) = self.git_root(state) else { return };
         match self.services.git.abort_merge(&root) {
             Ok(()) => {
@@ -541,7 +578,7 @@ impl Controller {
                 if let Some(snap) = &mut state.git.snapshot {
                     snap.state.merging = None;
                 }
-                self.reload_from_disk(state);
+                self.reload_after_git(state);
                 state.toast("Pull undone. Everything is as it was before it.");
             }
             Err(e) => state.toast_error(e.0),
@@ -688,6 +725,9 @@ impl Controller {
     // ------------------------------------------------------------ history (23)
 
     pub(super) fn git_restore_version(&mut self, state: &mut AppState, hash: String) {
+        if self.git_wait_first(state) {
+            return;
+        }
         let Some(root) = self.git_root(state) else { return };
         self.flush(state);
         let workspace = self.services.paths.workspace_dir.clone();
@@ -888,6 +928,9 @@ impl Controller {
     /// collections are changed in the app (so other edits in the same file
     /// stay); other files are restored by Git. Undo brings the change back.
     pub(super) fn git_discard(&mut self, state: &mut AppState, key: ItemKey) {
+        if self.git_wait_first(state) {
+            return;
+        }
         let (Some(root), Some(change)) = (
             self.git_root(state),
             state.git.changes().iter().find(|c| c.item.key == key).cloned(),
@@ -1101,6 +1144,10 @@ impl Controller {
         }
         if state.workspace.from_env {
             state.toast_error("FUNNEL_WORKSPACE is set, so the workspace folder can't change here.");
+            return;
+        }
+        if state.tests.running.is_some() || state.tests.load.running.is_some() {
+            state.toast_error("Stop the running test before opening another workspace.");
             return;
         }
         let branch = Some(d.clone_branch.trim().to_string()).filter(|b| !b.is_empty() && *b != default_branch);

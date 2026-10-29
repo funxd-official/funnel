@@ -35,6 +35,13 @@ impl eframe::App for FunnelApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.controller.tick(&mut self.state);
+        // Closing the window (red button, Alt+F4 by the system) while a merge
+        // holds unsaved edits: say so once; a second close leaves.
+        // (Scripted screenshot runs close themselves when done.)
+        let scripted = cfg!(feature = "screenshot");
+        if !scripted && ctx.input(|i| i.viewport().close_requested()) && !self.controller.may_quit(&mut self.state) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if self.zoom != self.state.settings.ui_scale {
             self.zoom = self.state.settings.ui_scale;
             ctx.set_zoom_factor(self.zoom);
@@ -76,7 +83,7 @@ impl eframe::App for FunnelApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.controller.flush(&mut self.state);
+        self.controller.before_exit(&mut self.state);
     }
 }
 

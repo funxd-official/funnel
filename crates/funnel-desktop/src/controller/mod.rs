@@ -21,11 +21,17 @@ use std::time::{Duration, Instant};
 pub struct Controller {
     pub services: Services,
     pub runtime: Runtime,
+    /// Set to stop the browser sign-in that is waiting for approval.
+    device_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Controller {
     pub fn new(services: Services, runtime: Runtime) -> Self {
-        Self { services, runtime }
+        Self {
+            services,
+            runtime,
+            device_cancel: Default::default(),
+        }
     }
 
     pub fn dispatch(&mut self, state: &mut AppState, action: Action, ctx: &egui::Context) {
@@ -305,8 +311,9 @@ impl Controller {
             Action::ReloadWorkspace => self.reload_workspace(state),
             Action::SaveNow => self.flush(state),
             Action::Quit => {
-                self.flush(state);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.may_quit(state) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
@@ -341,8 +348,118 @@ impl Controller {
         state.toasts.retain(|t| t.created.elapsed() < t.ttl);
     }
 
+    /// Edits that can't be saved yet (a merge is open) would be lost by
+    /// quitting: the first try says so, a second one within 10 s quits.
+    pub fn may_quit(&mut self, state: &mut AppState) -> bool {
+        let unsaved = state.tabs.iter().any(crate::state::Tab::is_dirty)
+            || !state.dirty.collections.is_empty()
+            || !state.dirty.suites.is_empty()
+            || !state.dirty.loads.is_empty();
+        if !(state.git.merging() && unsaved) {
+            return true;
+        }
+        if state.quit_asked.is_some_and(|t| t.elapsed() < UNDO_WINDOW) {
+            return true;
+        }
+        state.quit_asked = Some(Instant::now());
+        state.toasts.push(crate::state::Toast {
+            title: "Unsaved edits wait for the merge".into(),
+            detail: Some("Finish or abort the merge in Git to save them. Quit again to leave without them.".into()),
+            undo: None,
+            action: None,
+            created: Instant::now(),
+            ttl: UNDO_WINDOW,
+            error: true,
+        });
+        false
+    }
+
+    /// Leaving: a Git operation that is changing the workspace finishes
+    /// first (up to 20 s), so edits made meanwhile are saved on top of it.
+    pub fn before_exit(&mut self, state: &mut AppState) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while state.git.busy.as_ref().is_some_and(crate::state::GitOp::changes_files) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            for event in self.runtime.drain() {
+                self.apply_event(state, event);
+            }
+        }
+        self.flush(state);
+    }
+
+    /// After Git changed the workspace (pull, switch, new branch, merge):
+    /// read it again without writing first. Edits made meanwhile in open
+    /// tabs stay as unsaved drafts on top of the new version; other edits
+    /// made meanwhile (a rename in the tree…) were made to the old version
+    /// and are left out, with a word about it.
+    pub(super) fn reload_after_git(&mut self, state: &mut AppState) {
+        let drafts: Vec<(funnel_domain::RequestId, funnel_domain::Request)> = state
+            .tabs
+            .iter()
+            .filter(|t| t.is_dirty())
+            .map(|t| (t.request_id, t.draft.clone()))
+            .collect();
+        let dropped =
+            !state.dirty.collections.is_empty() || !state.dirty.suites.is_empty() || !state.dirty.loads.is_empty();
+        state.dirty.collections.clear();
+        state.dirty.suites.clear();
+        state.dirty.loads.clear();
+        // Tabs show the new version; their drafts come back below.
+        for t in &mut state.tabs {
+            t.draft = t.saved.clone();
+        }
+        self.load_from_disk(state);
+        let mut kept = 0;
+        for (id, draft) in drafts {
+            if let Some(tab) = state.tabs.iter_mut().find(|t| t.request_id == id) {
+                tab.draft = draft;
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            state.dirty.touch();
+        }
+        if dropped {
+            state.toasts.push(crate::state::Toast {
+                title: "Some edits made while Git was working were left out".into(),
+                detail: Some(
+                    "They changed the version from before Git updated the files. Edits in open tabs are kept.".into(),
+                ),
+                undo: None,
+                action: None,
+                created: Instant::now(),
+                ttl: Duration::from_secs(10),
+                error: true,
+            });
+        }
+    }
+
     /// Write every pending change: tab drafts into collections, then files.
     pub fn flush(&mut self, state: &mut AppState) {
+        // While Git changes the workspace, edits wait in memory: writing
+        // them now could clobber what Git is writing (see `reload_after_git`).
+        if state.git.files_locked() {
+            let waiting = state.tabs.iter().any(crate::state::Tab::is_dirty)
+                || !state.dirty.collections.is_empty()
+                || !state.dirty.suites.is_empty()
+                || !state.dirty.loads.is_empty()
+                || state.dirty.envs;
+            if std::mem::take(&mut state.dirty.settings) {
+                if let Err(e) = self.services.settings.save(&state.settings) {
+                    state.toast_error(e.to_string());
+                }
+            }
+            state.dirty.since = None;
+            if waiting && state.status.kind == StatusKind::Normal {
+                let when = if state.git.merging() {
+                    "after the merge"
+                } else {
+                    "when Git is done"
+                };
+                state.set_status(format!("Edits are saved {when}"), StatusKind::Normal);
+            }
+            return;
+        }
         let mut touched = Vec::new();
         for i in 0..state.tabs.len() {
             if !state.tabs[i].is_dirty() {
@@ -415,8 +532,8 @@ impl Controller {
         match event {
             AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
             AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
-            AppEvent::WsConnected { tab, result } => requests::on_ws_connected(state, tab, result),
-            AppEvent::Ws { tab, event } => requests::on_ws_event(state, tab, event),
+            AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
+            AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),

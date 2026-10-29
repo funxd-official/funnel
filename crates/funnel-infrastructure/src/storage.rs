@@ -33,13 +33,36 @@ fn err(context: &str, e: impl std::fmt::Display) -> StorageError {
 }
 
 /// Write via a temp file + rename so a crash never leaves half a file.
+/// Each write has its own temp file, so two writes of the same file (from
+/// two threads) never mix.
 fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| err("Can't create folder", e))?;
     }
-    let tmp = path.with_extension("tmp");
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| err("Can't write file", e))?;
-    fs::rename(&tmp, path).map_err(|e| err("Can't replace file", e))
+    // Windows refuses to replace a file another program has open for a
+    // moment (an editor saving, git status reading it): try a few times.
+    let mut tries = 0;
+    loop {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40 * tries));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err("Can't replace file", e));
+            }
+        }
+    }
 }
 
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
@@ -600,11 +623,16 @@ impl EnvironmentRepository for JsonEnvironmentRepository {
 /// One JSON object per line; appends are cheap and a bad line is skipped.
 pub struct JsonlHistoryRepository {
     path: PathBuf,
+    /// Appends and rewrites (clear, trim) never overlap.
+    writing: std::sync::Mutex<()>,
 }
 
 impl JsonlHistoryRepository {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writing: Default::default(),
+        }
     }
 }
 
@@ -622,15 +650,19 @@ impl HistoryRepository for JsonlHistoryRepository {
             fs::create_dir_all(dir).map_err(|e| err("Can't create folder", e))?;
         }
         let line = serde_json::to_string(entry).map_err(|e| err("Can't encode history", e))?;
+        // One line in one write: requests finishing together never mix lines.
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| err("Can't open history", e))?;
-        writeln!(file, "{line}").map_err(|e| err("Can't write history", e))
+        file.write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| err("Can't write history", e))
     }
 
     fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()> {
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let mut text = String::new();
         for e in entries.iter().rev() {
             text.push_str(&serde_json::to_string(e).map_err(|e| err("Can't encode history", e))?);
@@ -690,6 +722,64 @@ impl funnel_application::ports::AccountRepository for JsonAccountRepository {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[test]
+    fn history_appends_from_many_threads_stay_whole_lines() {
+        let path = std::env::temp_dir().join(format!("funnel-hist-{}.jsonl", CollectionId::new()));
+        let repo = std::sync::Arc::new(JsonlHistoryRepository::new(path.clone()));
+        let entry = HistoryEntry {
+            id: funnel_domain::HistoryId::new(),
+            at: chrono::Utc::now(),
+            request_id: None,
+            name: "Get user".into(),
+            protocol: funnel_domain::Protocol::Http,
+            badge: "GET".into(),
+            environment: None,
+            sent: funnel_domain::SentRequest::default(),
+            outcome: funnel_domain::HistoryOutcome::Failed(funnel_domain::RequestError::Other("x".repeat(3000))),
+            duration_ms: 1.0,
+        };
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (repo, entry) = (repo.clone(), entry.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        repo.append(&entry).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(repo.load().unwrap().len(), 320);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn writes_of_one_file_from_two_threads_never_mix() {
+        let dir = std::env::temp_dir().join(format!("funnel-atomic-{}", CollectionId::new()));
+        let path = dir.join("same.json");
+        let threads: Vec<_> = (0..6)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let text = format!("{i}").repeat(20_000);
+                    for _ in 0..25 {
+                        write_atomic(&path, text.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let first = text.chars().next().unwrap();
+        assert!(text.len() == 20_000 && text.chars().all(|c| c == first), "a mixed file");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp files left");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn file_names_stay_short_and_plain() {

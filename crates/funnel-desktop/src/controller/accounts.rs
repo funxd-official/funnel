@@ -167,6 +167,7 @@ impl Controller {
         if let Some(Dialog::SignIn(d)) = &mut state.dialog {
             d.job = job;
         }
+        self.device_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Continue in browser / Sign in with the token.
@@ -204,6 +205,10 @@ impl Controller {
                     return;
                 }
                 d.stage = SignInStage::Checking;
+                // A new flag per sign-in: cancelling this one doesn't stop the next.
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.device_cancel = cancel.clone();
+                let cancelled = move || cancel.load(std::sync::atomic::Ordering::Relaxed);
                 self.runtime.spawn(async move {
                     let code = match accounts.start_device(provider, &server).await {
                         Ok(code) => code,
@@ -220,6 +225,9 @@ impl Controller {
                     let every = Duration::from_secs(code.interval_secs.max(1));
                     loop {
                         tokio::time::sleep(every).await;
+                        if cancelled() {
+                            return;
+                        }
                         if Instant::now() > until {
                             emit.emit(AppEvent::SignedIn {
                                 job,

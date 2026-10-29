@@ -59,6 +59,12 @@ pub enum GitOp {
 }
 
 impl GitOp {
+    /// Changes (or reads into a commit) the files in the workspace, so
+    /// nothing else may write them meanwhile.
+    pub fn changes_files(&self) -> bool {
+        !matches!(self, GitOp::Push | GitOp::Fetch { .. })
+    }
+
     pub fn busy_label(&self) -> String {
         match self {
             GitOp::Commit { push: true, .. } => "Committing and pushing…".into(),
@@ -200,6 +206,19 @@ impl GitState {
             .filter(on_host)
             .find(|a| a.status == AccountStatus::Connected)
             .or_else(|| self.accounts.iter().find(on_host))
+    }
+
+    /// Autosave waits: Git is changing the workspace, or a merge is open
+    /// (the in-memory collections are the version from before the pull).
+    pub fn files_locked(&self) -> bool {
+        self.busy.as_ref().is_some_and(GitOp::changes_files) || self.merging()
+    }
+
+    /// Git is working on something other than the quiet background check.
+    pub fn working(&self) -> bool {
+        self.busy
+            .as_ref()
+            .is_some_and(|op| !matches!(op, GitOp::Fetch { quiet: true }))
     }
 
     pub fn merging(&self) -> bool {

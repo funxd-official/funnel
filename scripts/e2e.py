@@ -496,6 +496,75 @@ def git_flow_cases(tmp, platform=None):
     return results
 
 
+def race_cases(tmp, platform=None):
+    """Editing while Git works: a slow pull (a post-merge hook sleeps) must
+    neither lose the teammate's change nor the user's edit."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    d = os.path.join(tmp, "race" + tag)
+    os.makedirs(d, exist_ok=True)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("R%s%d " % (tag, n)) + text
+
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    app("a", "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:Add Shop,gitcommitpush,gitwait,x" % remote)
+    app("b", "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x" % remote)
+    hook = os.path.join(d, "a", "workspace", ".git", "hooks", "post-merge")
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\nsleep 4\n")
+    os.chmod(hook, 0o755)
+
+    # R1: an edit in a tab while the pull runs is kept on top of the pulled version.
+    app("b", "tab:1,seturl:{{api}}/teammate-1,x,x,git,gitwait,gitmsg:Teammate 1,gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitpull,x,tab:2,seturl:{{api}}/during-pull,x,x,gitwait,x,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(1, "An edit made during a pull is kept and the pull isn't undone"),
+                    "/teammate-1" in y and "/during-pull" in y and "left out" not in field(s, "toasts"), s + y, d))
+
+    # R2: a tree edit (rename) during the pull doesn't overwrite the pulled files.
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:1,seturl:{{api}}/teammate-2,x,x,git,gitwait,gitmsg:Teammate 2,"
+             "gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitmsg:Mine,gitcommit,gitwait,x,gitpull,x,renamecol:Shop Backend:Shop Renamed,x,x,"
+                 "gitwait,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(2, "A rename during a pull is left out (with a word) instead of undoing the pull"),
+                    "/teammate-2" in y and "left out" in field(s, "toasts"), s + y, d))
+
+    # R3: Git work that runs right away waits for the running operation.
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:1,seturl:{{api}}/teammate-3,x,x,git,gitwait,gitmsg:Teammate 3,"
+             "gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitcommits,x,gitselcommit:99,x,gitpull,x,gitrestore,x,dump")
+    results.append((name(3, "Restore during a pull waits instead of fighting over the index"),
+                    "Wait a moment" in field(s, "toasts"), s, d))
+    app("a", "git,gitwait,x,x,x,x")
+
+    # R4: quitting while a merge holds unsaved edits asks first.
+    os.remove(hook)
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:2,seturl:{{api}}/theirs-4,x,x,git,gitwait,gitmsg:Theirs 4,"
+             "gitcommitpush,gitwait,x")
+    app("a", "git,gitwait,x,gitpull,gitwait,x,tab:2,seturl:{{api}}/mine-4,x,x,git,gitwait,gitmsg:Mine 4,gitcommit,gitwait,x")
+    s = app("a", "git,gitwait,x,gitpull,gitwait,x,gitwait,x,tab:1,seturl:{{api}}/while-merging,x,x,key:cmd+q,x,dump")
+    restart = app("a", "x,x,dump")
+    on_disk = "".join(read(p) for p in glob.glob(os.path.join(d, "a", "workspace", "collections", "*.yaml")))
+    results.append((name(4, "Edits during a merge wait (the conflicted file isn't overwritten); Quit asks first"),
+                    "Unsaved edits wait for the merge" in field(s, "toasts") and "<<<<<<<" in on_disk
+                    and field(s, "git_merge") != "None", s, d))
+    results.append((name(6, "Opened again mid-merge: collections show your version, no read error"),
+                    "tree Shop Backend" in restart and "couldn't be read" not in field(restart, "toasts"),
+                    restart, d))
+    s = app("a", "git,gitwait,x,gitchoose:0:0:theirs,x,gitfinish,gitwait,x,gitwait,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(5, "After the merge the result is saved, conflict markers gone"),
+                    "/theirs-4" in y and "<<<<<<<" not in y and field(s, "git_merge") == "None", s + y, d))
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -1028,6 +1097,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "race"):
+        results += race_cases(tmp)
+        results += race_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += privacy_cases(tmp, not args.offline)
 

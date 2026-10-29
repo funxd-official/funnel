@@ -822,6 +822,19 @@ impl Controller {
                 }
                 self.git_refresh(state);
             }
+            Some(Undo::Files(files)) if self.git_wait_first(state) => {
+                // Not now: keep the toast so Undo can be pressed again.
+                state.toasts.push(Toast {
+                    title: "Undo waits for Git".into(),
+                    detail: Some("Press Undo again once Git is done.".into()),
+                    undo: Some(Undo::Files(files)),
+                    action: None,
+                    created: Instant::now(),
+                    ttl: UNDO_WINDOW,
+                    error: false,
+                });
+                return;
+            }
             Some(Undo::Files(files)) => {
                 for (path, bytes) in files {
                     let restored = match bytes {

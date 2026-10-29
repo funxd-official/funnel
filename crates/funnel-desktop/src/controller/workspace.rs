@@ -23,8 +23,11 @@ impl Controller {
             state.toast_error("FUNNEL_WORKSPACE is set, so the workspace can't be changed here.");
             return;
         }
-        if state.tests.running.is_some() {
+        if state.tests.running.is_some() || state.tests.load.running.is_some() {
             state.toast_error("Stop the running test before switching workspace.");
+            return;
+        }
+        if self.git_wait_first(state) {
             return;
         }
         if path == state.workspace.path {
@@ -97,6 +100,11 @@ impl Controller {
     /// open tabs show the version on disk, or close if it's gone.
     pub(super) fn reload_from_disk(&mut self, state: &mut AppState) -> bool {
         self.flush(state);
+        self.load_from_disk(state)
+    }
+
+    /// Read collections, tests and load tests as they are on disk now.
+    pub(super) fn load_from_disk(&mut self, state: &mut AppState) -> bool {
         let collections = match self.services.workspace.load_all() {
             Ok(c) => c,
             Err(e) => {

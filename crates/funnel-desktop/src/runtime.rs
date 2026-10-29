@@ -20,10 +20,12 @@ pub enum AppEvent {
     },
     WsConnected {
         tab: TabId,
+        attempt: u64,
         result: Result<Box<dyn WsConnection>, RequestError>,
     },
     Ws {
         tab: TabId,
+        attempt: u64,
         event: WsEvent,
     },
     /// A test run after each step, and once more when it ends.

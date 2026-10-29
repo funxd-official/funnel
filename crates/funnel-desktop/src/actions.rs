@@ -160,6 +160,8 @@ pub enum Action {
 
     // App
     OpenPalette,
+    /// ⌘P: the sidebar's search box (Collections when the page has none).
+    FocusSearch,
     OpenUrl(String),
     OpenShortcuts,
     CloseDialog,

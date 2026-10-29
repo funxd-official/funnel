@@ -53,7 +53,7 @@ fn header(ui: &mut Ui, search: &mut String, hint: &str, out: &mut Vec<Action>) {
                 new_menu(ui, out);
             });
             let w = ui.available_width();
-            input(ui, search, w, false, hint);
+            crate::ui::kit::search_input(ui, search, w, hint);
         });
     });
 }

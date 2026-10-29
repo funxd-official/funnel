@@ -191,6 +191,12 @@ impl Controller {
             Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
+            Action::FocusSearch => {
+                if matches!(state.section, Section::Git | Section::Settings) {
+                    state.section = Section::Collections;
+                }
+                crate::ui::kit::focus_search(ctx);
+            }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),

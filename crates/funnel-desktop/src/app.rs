@@ -108,6 +108,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::K)) {
             out.push(Action::OpenPalette);
         }
+        if i.consume_shortcut(&cmd(Key::P)) {
+            out.push(Action::FocusSearch);
+        }
         if i.consume_shortcut(&cmd(Key::E)) {
             out.push(Action::CycleEnv);
         }

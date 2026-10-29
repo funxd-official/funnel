@@ -5,10 +5,10 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{GrpcPane, Tab};
 use crate::ui::kit::{
-    banner, code_editor, input_with_vars, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
+    banner, code_editor, highlight_inline, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, stroke};
-use egui::{vec2, Align2, Id, Sense, StrokeKind, Ui};
+use egui::{pos2, vec2, Align2, Id, Sense, StrokeKind, Ui};
 use funnel_domain::RequestKind;
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
@@ -38,14 +38,57 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     common::request_bar(ui, sending, &mut on_send, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
         labeled(ui, "Server & method", None, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                // host:port is short; leave the room to service / method.
-                let addr_w = (total * 0.28).clamp(150.0, 260.0);
-                input_with_vars(ui, &mut req.address, addr_w, "localhost:50051", 13.0);
-                ui.add_space(26.0);
-                picked = method_picker(ui, &req.service, &req.method, &methods, total - addr_w - 26.0);
-            });
+            // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
+            let (field, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
+            let bg = ui.painter().add(egui::Shape::Noop);
+            // The address takes what it needs (within limits); service / method get the rest.
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(
+                    if req.address.is_empty() {
+                        "localhost:50051".into()
+                    } else {
+                        req.address.clone()
+                    },
+                    font::mono(13.0),
+                    c::TEXT,
+                )
+                .size()
+                .x;
+            let addr_w = (text_w + 26.0).clamp(90.0, total * 0.4);
+            let addr = egui::Rect::from_min_size(field.min, vec2(addr_w, field.height()));
+            let mut layouter = |ui: &Ui, s: &str, _w: f32| {
+                let job = highlight_inline(s, font::mono(13.0), c::TEXT);
+                ui.fonts(|f| f.layout_job(job))
+            };
+            let resp = ui.put(
+                addr,
+                egui::TextEdit::singleline(&mut req.address)
+                    .frame(false)
+                    .font(font::mono(13.0))
+                    .margin(egui::Margin::symmetric(10, 6))
+                    .desired_width(addr_w - 20.0)
+                    .hint_text(egui::RichText::new("localhost:50051").color(c::DIM))
+                    .layouter(&mut layouter),
+            );
+            ui.painter().text(
+                pos2(addr.max.x + 4.0, field.center().y),
+                Align2::CENTER_CENTER,
+                "/",
+                font::mono(13.0),
+                c::DIM,
+            );
+            let rest = egui::Rect::from_min_max(pos2(addr.max.x + 14.0, field.min.y), field.max);
+            picked = method_picker(ui, rest, &req.service, &req.method, &methods);
+            let border = if resp.has_focus() {
+                stroke(1.0, c::ACCENT)
+            } else {
+                egui::Stroke::NONE
+            };
+            ui.painter().set(
+                bg,
+                egui::epaint::RectShape::new(field, 3, c::INPUT, border, StrokeKind::Inside),
+            );
         });
         labeled(ui, "Connection", None, |ui| {
             let label = if req.tls { "TLS on" } else { "TLS off" };
@@ -83,17 +126,20 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 /// Returns the `(service, method)` the user picked.
 fn method_picker(
     ui: &mut Ui,
+    rect: egui::Rect,
     service: &str,
     method: &str,
     methods: &[(String, String)],
-    width: f32,
 ) -> Option<(String, String)> {
     let mut picked = None;
     let popup = ui.make_persistent_id("grpc_method");
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(160.0), 30.0), Sense::click());
-    ui.painter().rect_filled(rect, 3, c::INPUT);
-    // The method must stay readable: the package is dropped (it's in the
-    // tooltip and the picker), then the service, when space runs out.
+    let resp = ui.interact(rect, popup.with("field"), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect.shrink(2.0), 2, c::LINE.gamma_multiply(0.6));
+    }
+    // The method must stay readable: when space runs out the package is
+    // dropped (it's in the tooltip and the picker), then the service.
     let f = font::mono(13.0);
     let short = service.rsplit('.').next().unwrap_or(service);
     let fits = |svc: &str| {
@@ -104,12 +150,15 @@ fn method_picker(
         ui.fonts(|fo| fo.layout_job(job))
     };
     let room = rect.width() - 36.0;
-    let mut galley = fits(short);
+    let mut galley = fits(service);
+    if galley.size().x > room {
+        galley = fits(short);
+    }
     if galley.size().x > room {
         galley = fits("…");
     }
     ui.painter().with_clip_rect(rect.shrink(2.0)).galley(
-        rect.left_center() + vec2(10.0, -galley.size().y / 2.0),
+        rect.left_center() + vec2(4.0, -galley.size().y / 2.0),
         galley,
         c::TEXT,
     );
@@ -120,7 +169,9 @@ fn method_picker(
         font::sans(10.0),
         c::DIM,
     );
-    let resp = resp.on_hover_text(format!("{service} / {method}"));
+    let resp = resp
+        .on_hover_text(format!("{service} / {method} — click to pick another method"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }

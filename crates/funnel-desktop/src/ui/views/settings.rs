@@ -299,6 +299,7 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         (shortcut("↵"), "Send request / message"),
         ("Esc".into(), "Cancel request, close dialog"),
         (shortcut("K"), "Command palette"),
+        (shortcut("P"), "Search the sidebar"),
         (shortcut("E"), "Switch environment"),
         (shortcut("N"), "New HTTP request"),
         (shortcut("I"), "Import"),

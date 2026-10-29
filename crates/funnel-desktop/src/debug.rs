@@ -542,6 +542,7 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
+        format!("search={:?} tests_search={:?}", state.tree.search, state.tests.search),
         format!(
             "suites={:?}",
             state

@@ -4,7 +4,7 @@
 use super::menu;
 use crate::actions::Action;
 use crate::state::{AppState, DeleteTarget, RenameTarget};
-use crate::ui::kit::{caption, elided, input, primary_button};
+use crate::ui::kit::{caption, elided, primary_button};
 use crate::ui::theme::{c, font, tint};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, ScrollArea, Sense, Ui};
 use funnel_domain::loadtest::LoadRun;
@@ -32,7 +32,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 }
             });
             let w = ui.available_width();
-            input(ui, &mut state.tests.search, w, false, "Search tests…");
+            crate::ui::kit::search_input(ui, &mut state.tests.search, w, "Search tests…");
         });
     });
     let query = state.tests.search.trim().to_lowercase();

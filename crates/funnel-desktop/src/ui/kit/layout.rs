@@ -45,6 +45,44 @@ pub fn input(ui: &mut Ui, text: &mut String, width: f32, mono: bool, hint: &str)
     )
 }
 
+/// The sidebar's search box (one per section, one shown at a time).
+const SEARCH_ID: &str = "sidebar_search";
+
+/// Ask the sidebar search box to take the keyboard on its next frame (⌘P).
+pub fn focus_search(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_ID).with("focus"), true));
+}
+
+/// Sidebar search box with its shortcut (`⌘P` / `Ctrl+P`) shown on the
+/// right while it's empty, as in the mock.
+pub fn search_input(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> Response {
+    let id = egui::Id::new(SEARCH_ID);
+    let keys = crate::ui::theme::shortcut("P");
+    // Same box as `input`, so the sidebar headers keep their layout.
+    let resp = ui.add(
+        TextEdit::singleline(text)
+            .id(id)
+            .font(font::sans(font::BODY))
+            .desired_width(width)
+            .margin(Margin::symmetric(10, 6))
+            .hint_text(egui::RichText::new(hint).color(c::DIM)),
+    );
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(id.with("focus"))).is_some() {
+        resp.request_focus();
+    }
+    if text.is_empty() && !resp.has_focus() {
+        ui.painter().text(
+            // The box is drawn a little wider than the response rect.
+            resp.rect.right_center() - vec2(2.0, 0.0),
+            Align2::RIGHT_CENTER,
+            keys,
+            font::sans(font::SMALL),
+            c::DIM,
+        );
+    }
+    resp
+}
+
 /// Single-line mono input that renders `{{variables}}` in accent.
 pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, size: f32) -> Response {
     let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {

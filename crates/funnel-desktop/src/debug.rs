@@ -188,6 +188,32 @@ impl Screenshot {
                 }
             }
             "newcol" => out.push(Action::NewCollection),
+            // pastetext:PATH — paste the file's text into the focused field.
+            s if s.starts_with("pastetext:") => {
+                let text = std::fs::read_to_string(&s[10..]).unwrap_or_default();
+                self.pending.push(egui::Event::Paste(text));
+            }
+            // Headers / metadata as JSON: `kvjson:on|off`, `kvjsonfile:PATH` (types the file in).
+            s if s.starts_with("kvjson:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.http_pane = crate::state::HttpPane::Headers;
+                    tab.view.grpc_pane = crate::state::GrpcPane::Metadata;
+                    tab.view.kv_json = (&s[7..] == "on").then(|| crate::state::KvJson {
+                        text: funnel_domain::kv_to_json(kv_rows(&mut tab.draft.kind)),
+                        error: None,
+                    });
+                }
+            }
+            s if s.starts_with("kvjsonfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(tab) = state.active_tab_mut() {
+                    let crate::state::Tab { draft, view, .. } = tab;
+                    if let Some(json) = view.kv_json.as_mut() {
+                        json.text = text;
+                        crate::ui::views::common::apply_kv_json(kv_rows(&mut draft.kind), json);
+                    }
+                }
+            }
             // Load tests (screens 19–20).
             s if s.starts_with("newload:") => {
                 let target = s[8..].parse::<usize>().ok().and_then(|i| {
@@ -565,6 +591,18 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         if let crate::state::RunState::Failed(e) = &t.view.run {
             lines.push(format!("error={}", e.sentence()));
         }
+        let mut kind = t.draft.kind.clone();
+        lines.push(format!(
+            "kv_rows={:?}",
+            kv_rows(&mut kind)
+                .iter()
+                .map(|r| format!("{}{}={}", if r.enabled { "" } else { "off:" }, r.key, r.value))
+                .collect::<Vec<_>>()
+        ));
+        lines.push(format!(
+            "kv_json={:?}",
+            t.view.kv_json.as_ref().map(|j| j.error.clone())
+        ));
         lines.push(format!(
             "ws_log={:?}",
             t.view
@@ -690,6 +728,15 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
     ));
     if let Some(home) = std::env::var_os("FUNNEL_HOME") {
         let _ = std::fs::write(PathBuf::from(home).join("state.txt"), lines.join("\n"));
+    }
+}
+
+/// The headers (REST) or metadata (gRPC) of a request.
+fn kv_rows(kind: &mut funnel_domain::RequestKind) -> &mut Vec<funnel_domain::KeyValue> {
+    match kind {
+        funnel_domain::RequestKind::Http(h) => &mut h.headers,
+        funnel_domain::RequestKind::Grpc(g) => &mut g.metadata,
+        funnel_domain::RequestKind::WebSocket(w) => &mut w.headers,
     }
 }
 

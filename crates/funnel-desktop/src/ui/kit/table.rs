@@ -3,7 +3,7 @@ use super::code::highlight_inline;
 use super::controls::checkbox;
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Margin, Rect, Sense, StrokeKind, TextEdit, Ui};
-use funnel_domain::KeyValue;
+use funnel_domain::{kv_from_json, KeyValue};
 
 /// Which optional columns a key–value table shows.
 #[derive(Clone, Copy, Default)]
@@ -158,6 +158,21 @@ pub fn kv_table(
     if let Some(i) = remove {
         rows.remove(i);
         changed = true;
+    }
+    // A JSON object pasted into a key (e.g. copied metadata) becomes rows.
+    if let Some(i) = rows
+        .iter()
+        .position(|r| r.value.is_empty() && r.key.trim_start().starts_with('{') && r.key.trim_end().ends_with('}'))
+    {
+        if let Ok(parsed) = kv_from_json(&rows[i].key, &[]) {
+            let fresh: Vec<KeyValue> = parsed
+                .into_iter()
+                .filter(|p| !rows.iter().any(|r| r.enabled && r.key == p.key && r.value == p.value))
+                .collect();
+            rows.splice(i..=i, fresh);
+            ui.ctx().memory_mut(|m| m.surrender_focus(id.with(("k", i))));
+            changed = true;
+        }
     }
 
     // Add row

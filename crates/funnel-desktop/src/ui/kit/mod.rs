@@ -16,7 +16,7 @@ pub use buttons::{
     small_link,
 };
 pub use code::{code_editor, code_view, highlight_inline, message_editor, Lang};
-pub use controls::{caret, checkbox, segmented, tab_strip, toggle, TabItem};
+pub use controls::{caret, checkbox, segmented, segmented_sized, tab_strip, toggle, TabItem};
 pub use empty::empty_state;
 pub use layout::{dashed_rect, field_label, hline, input, input_with_vars, setting_row, unit_input};
 pub use table::{kv_table, KvColumns};

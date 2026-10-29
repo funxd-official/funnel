@@ -140,6 +140,19 @@ CASES = [
          lambda h, s: "tree New collection = Get user" in s
          and re.search(r'"New collection", "(\w+)"', field(s, "collection_ids")).group(1) in field(s, "steps")),
     Case("44 Click still opens a request", "sample,click:170:235,x,dump", lambda h, s: field(s, "active") == 'Some("Get user")'),
+    Case("66 gRPC metadata from JSON, saved like typed rows",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,x,x,dump" % fx("metadata.json"),
+         lambda h, s: field(s, "kv_rows") == '["authorization=Bearer {{token}}", "x-tenant=shop-a", "x-tenant=shop-b", "x-retries=3"]'
+         and "key: x-tenant" in yaml_in(h)),
+    Case("67 Broken metadata JSON says where and keeps the rows",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,kvjsonfile:%s,x,dump" % (fx("metadata.json"), fx("metadata-broken.json")),
+         lambda h, s: "Line 4" in field(s, "kv_json") and field(s, "kv_rows").count("=") == 4),
+    Case("68 REST headers from JSON",
+         "sample,tab:1,kvjson:on,kvjsonfile:%s,x,dump" % fx("metadata.json"),
+         lambda h, s: "x-retries=3" in field(s, "kv_rows") and field(s, "kv_rows").count("x-tenant") == 2),
+    Case("69 gRPC with JSON metadata still sends",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,x,send,x,x,x,dump" % fx("metadata.json"),
+         lambda h, s: '"hello Funnel"' in field(s, "response"), online=True),
     Case("65 Delete an environment from its column header",
          "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
@@ -334,8 +347,15 @@ def pointer_cases(tmp):
     # The row's ⋯ menu must stay open while the pointer moves into it.
     s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
                       "click:1095:416,x,confirm,x,dump")
-    return [("64 Delete a variable from its row menu",
-             field(s, "variables") == '["host", "api", "token"]', s, home)]
+    results = [("64 Delete a variable from its row menu",
+                field(s, "variables") == '["host", "api", "token"]', s, home)]
+    # A JSON object pasted into an empty key cell becomes rows.
+    home = os.path.join(tmp, "70")
+    s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:243,x,click:448:243,x,pastetext:%s,x,x,dump"
+                % fx("metadata.json"))
+    results.append(("70 Paste a JSON object into the metadata table",
+                    field(s, "kv_rows").count("=") == 4, s, home))
+    return results
 
 
 def load_server():
@@ -422,7 +442,7 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
-    if not args.k or args.k.lower() in "64 delete a variable from its row menu":
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)

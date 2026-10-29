@@ -1,10 +1,11 @@
 //! Pieces shared by the REST, gRPC and WebSocket workspaces.
 
+use crate::state::KvJson;
 use crate::ui::kit::{field_label, input, input_with_vars, mono, muted, toggle};
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
 use funnel_domain::variables::mask_value;
-use funnel_domain::{ApiKeyLocation, Auth, VariableScope};
+use funnel_domain::{kv_from_json, kv_to_json, ApiKeyLocation, Auth, KeyValue, VariableScope};
 
 pub const PAD: i8 = 14;
 
@@ -288,4 +289,61 @@ pub fn labeled(ui: &mut Ui, label: &str, right_label: Option<&str>, add: impl Fn
         }
         add(ui);
     });
+}
+
+/// `Table | JSON` for a key–value pane (headers, gRPC metadata), in the
+/// pane header's action area.
+pub fn kv_mode_switch(ui: &mut Ui, rows: &[KeyValue], json: &mut Option<KvJson>) {
+    let mut as_json = json.is_some();
+    if crate::ui::kit::segmented_sized(ui, &mut as_json, &[(false, "Table"), (true, "JSON")], 11.5) {
+        *json = as_json.then(|| KvJson {
+            text: kv_to_json(rows),
+            error: None,
+        });
+    }
+}
+
+/// Use the JSON text if it's a valid object (true when the rows changed);
+/// otherwise remember why not and leave the rows alone.
+pub fn apply_kv_json(rows: &mut Vec<KeyValue>, json: &mut KvJson) -> bool {
+    match kv_from_json(&json.text, rows) {
+        Ok(next) => {
+            json.error = None;
+            let changed = next != *rows;
+            *rows = next;
+            changed
+        }
+        Err(e) => {
+            json.error = Some(e);
+            false
+        }
+    }
+}
+
+/// The rows as an editable JSON object. Every valid edit replaces the rows
+/// (so sending and autosave follow at once); an invalid one leaves them and
+/// says why. Returns true when the rows changed.
+pub fn kv_json_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &mut Vec<KeyValue>, json: &mut KvJson) -> bool {
+    let mut changed = false;
+    // Leave room under the editor for the hint or the error.
+    let area = ui.available_rect_before_wrap();
+    let editor = Rect::from_min_max(area.min, pos2(area.max.x, (area.max.y - 40.0).max(area.min.y + 160.0)));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(editor));
+    if crate::ui::kit::code_editor(&mut child, id_salt, &mut json.text, crate::ui::kit::Lang::Json, 160.0) {
+        changed = apply_kv_json(rows, json);
+    }
+    ui.allocate_rect(editor, Sense::hover());
+    ui.add_space(8.0);
+    match &json.error {
+        Some(e) => {
+            ui.label(RichText::new(e).font(font::sans(11.5)).color(c::ERR));
+        }
+        None => {
+            muted(
+                ui,
+                "Paste a JSON object. {{variables}} work in values; an array sends the key once per item.",
+            );
+        }
+    }
+    changed
 }

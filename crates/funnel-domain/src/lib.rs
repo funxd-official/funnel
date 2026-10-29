@@ -22,8 +22,8 @@ pub use environment::{Environment, EnvironmentSet, EnvironmentTemplate, Variable
 pub use history::{HistoryEntry, HistoryOutcome, SentRequest};
 pub use ids::{CollectionId, EnvironmentId, FolderId, HistoryId, RequestId};
 pub use request::{
-    ApiKeyLocation, Auth, Body, BodyKind, GrpcRequest, HttpMethod, HttpOptions, HttpRequest, KeyValue, MultipartField,
-    Protocol, RawType, Request, RequestKind, WsRequest,
+    kv_from_json, kv_to_json, ApiKeyLocation, Auth, Body, BodyKind, GrpcRequest, HttpMethod, HttpOptions, HttpRequest,
+    KeyValue, MultipartField, Protocol, RawType, Request, RequestKind, WsRequest,
 };
 pub use response::{RequestError, Response, ResponseStatus, Timing};
 pub use settings::Settings;

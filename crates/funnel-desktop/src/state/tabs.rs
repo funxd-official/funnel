@@ -61,6 +61,16 @@ pub struct RequestView {
     pub methods: Vec<(String, String)>,
     /// The proto files `methods` was read from, to reload when they change.
     pub methods_from: Option<Vec<std::path::PathBuf>>,
+    /// Headers / metadata shown as JSON instead of the table (`None`: table).
+    pub kv_json: Option<KvJson>,
+}
+
+/// Key–value rows being edited as a JSON object.
+#[derive(Clone, Debug, Default)]
+pub struct KvJson {
+    pub text: String,
+    /// Why the text isn't a usable object yet; the rows stay as they were.
+    pub error: Option<String>,
 }
 
 impl Default for RequestView {
@@ -79,6 +89,7 @@ impl Default for RequestView {
             show_full_body: false,
             methods: Vec::new(),
             methods_from: None,
+            kv_json: None,
         }
     }
 }

@@ -20,7 +20,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         Side::Left => {
             let Tab { draft, view, .. } = &mut *tab;
             if let RequestKind::Http(req) = &mut draft.kind {
-                left_pane(ui, req, &mut view.http_pane, cx, out);
+                left_pane(ui, req, &mut view.http_pane, &mut view.kv_json, cx, out);
             }
         }
         Side::Right => response::show(ui, tab, cx, out, tab_id),
@@ -85,11 +85,19 @@ fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
     });
 }
 
-fn left_pane(ui: &mut Ui, req: &mut HttpRequest, pane: &mut HttpPane, cx: &Cx, out: &mut Vec<Action>) {
+fn left_pane(
+    ui: &mut Ui,
+    req: &mut HttpRequest,
+    pane: &mut HttpPane,
+    kv_json: &mut Option<crate::state::KvJson>,
+    cx: &Cx,
+    out: &mut Vec<Action>,
+) {
     let params = req.params.iter().filter(|p| p.enabled && !p.key.is_empty()).count();
     let headers = req.headers.iter().filter(|h| h.enabled && !h.key.is_empty()).count() + req.derived_headers().len();
     let auth_set = req.auth.is_set();
     let show_format = *pane == HttpPane::Body && req.body.kind == BodyKind::Json;
+    let on_headers = *pane == HttpPane::Headers;
     let mut format_clicked = false;
     pane_header(
         ui,
@@ -110,6 +118,9 @@ fn left_pane(ui: &mut Ui, req: &mut HttpRequest, pane: &mut HttpPane, cx: &Cx, o
             if show_format {
                 format_clicked = small_link(ui, "Format", c::SOFT).clicked();
             }
+            if on_headers {
+                common::kv_mode_switch(ui, &req.headers, kv_json);
+            }
         },
     );
     if format_clicked {
@@ -123,7 +134,12 @@ fn left_pane(ui: &mut Ui, req: &mut HttpRequest, pane: &mut HttpPane, cx: &Cx, o
         .show(ui, |ui| {
             padded(ui, |ui| match pane {
                 HttpPane::Params => params_pane(ui, req),
-                HttpPane::Headers => headers_pane(ui, req),
+                HttpPane::Headers => match kv_json.as_mut() {
+                    Some(json) => {
+                        common::kv_json_editor(ui, "http_headers_json", &mut req.headers, json);
+                    }
+                    None => headers_pane(ui, req),
+                },
                 HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
                 HttpPane::Auth => {
                     auth_editor(ui, &mut req.auth, &cx.envs.scope());

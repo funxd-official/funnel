@@ -155,6 +155,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     };
     let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
     let on_message = view.grpc_pane == GrpcPane::Message;
+    let on_metadata = view.grpc_pane == GrpcPane::Metadata;
     let mut format_clicked = false;
     let mut fill_example = false;
     pane_header(
@@ -175,6 +176,9 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             if on_message {
                 format_clicked = small_link(ui, "Format", c::SOFT).clicked();
                 fill_example = small_link(ui, "Fill example", c::SOFT).clicked();
+            }
+            if on_metadata {
+                super::common::kv_mode_switch(ui, &req.metadata, &mut view.kv_json);
             }
         },
     );
@@ -229,6 +233,13 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     view.schema_closed = true;
                 }
             }
+        }
+        GrpcPane::Metadata if view.kv_json.is_some() => {
+            padded(ui, |ui| {
+                if let Some(json) = view.kv_json.as_mut() {
+                    super::common::kv_json_editor(ui, ("grpc_meta_json", tab_id.0), &mut req.metadata, json);
+                }
+            });
         }
         GrpcPane::Metadata => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

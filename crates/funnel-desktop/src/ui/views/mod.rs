@@ -1,6 +1,6 @@
 //! Work-area views, one per screen family.
 
-mod common;
+pub mod common;
 pub mod environments;
 pub mod git;
 pub mod grpc;

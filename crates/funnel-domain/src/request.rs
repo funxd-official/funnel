@@ -114,6 +114,107 @@ impl KeyValue {
     }
 }
 
+/// Key–value rows (headers, gRPC metadata) as a JSON object, e.g. to copy
+/// them or edit them as text. Enabled rows only, in order; a key that
+/// appears more than once becomes an array.
+pub fn kv_to_json(rows: &[KeyValue]) -> String {
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    for r in rows.iter().filter(|r| r.enabled && !r.is_blank()) {
+        match pairs.iter_mut().find(|(k, _)| *k == r.key) {
+            Some((_, values)) => values.push(r.value.clone()),
+            None => pairs.push((r.key.clone(), vec![r.value.clone()])),
+        }
+    }
+    if pairs.is_empty() {
+        return "{}".into();
+    }
+    let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(k, values)| {
+            let value = match values.as_slice() {
+                [one] => quote(one),
+                many => format!("[{}]", many.iter().map(|v| quote(v)).collect::<Vec<_>>().join(", ")),
+            };
+            format!("  {}: {value}", quote(k))
+        })
+        .collect();
+    format!("{{\n{}\n}}", body.join(",\n"))
+}
+
+/// Rows from a JSON object such as `{"authorization": "Bearer {{token}}"}`.
+/// Order is kept. Strings are used as they are (variables keep working),
+/// numbers and booleans become text, an array gives one row per item and a
+/// nested object stays JSON. Descriptions and switched-off rows of `old`
+/// are kept.
+pub fn kv_from_json(text: &str, old: &[KeyValue]) -> Result<Vec<KeyValue>, String> {
+    let pairs: OrderedObject = serde_json::from_str(text).map_err(|e| {
+        if e.is_data() {
+            "Expected an object like {\"key\": \"value\"}.".to_string()
+        } else {
+            format!("Line {}, column {}: {}", e.line(), e.column(), plain_json_error(&e))
+        }
+    })?;
+    let as_text = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let mut rows = Vec::new();
+    for (key, value) in pairs.0 {
+        let values = match &value {
+            serde_json::Value::Array(items) => items.iter().map(as_text).collect(),
+            v => vec![as_text(v)],
+        };
+        for value in values {
+            let description = old
+                .iter()
+                .find(|o| o.enabled && o.key == key)
+                .map(|o| o.description.clone())
+                .unwrap_or_default();
+            rows.push(KeyValue {
+                enabled: true,
+                key: key.clone(),
+                value,
+                description,
+            });
+        }
+    }
+    rows.extend(old.iter().filter(|o| !o.enabled).cloned());
+    Ok(rows)
+}
+
+/// serde's message without its trailing "at line … column …".
+fn plain_json_error(e: &serde_json::Error) -> String {
+    let msg = e.to_string();
+    msg.split(" at line ").next().unwrap_or(&msg).to_string()
+}
+
+/// A JSON object read in the order it was written.
+struct OrderedObject(Vec<(String, serde_json::Value)>);
+
+impl<'de> Deserialize<'de> for OrderedObject {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = OrderedObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<OrderedObject, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                    out.push((k, v));
+                }
+                Ok(OrderedObject(out))
+            }
+        }
+        d.deserialize_map(Visit)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyKind {
     #[default]
@@ -569,5 +670,49 @@ mod tests {
         let derived = r.derived_headers();
         assert_eq!(derived.len(), 1);
         assert_eq!(derived[0].value, "Bearer {{token}}");
+    }
+
+    #[test]
+    fn key_values_round_trip_through_json() {
+        let old = vec![
+            KeyValue {
+                description: "who".into(),
+                ..KeyValue::new("authorization", "x")
+            },
+            KeyValue {
+                enabled: false,
+                ..KeyValue::new("x-debug", "1")
+            },
+        ];
+        let rows = kv_from_json(
+            r#"{"x-tenant": ["a", "b"], "authorization": "Bearer {{token}}", "retries": 3, "beta": true}"#,
+            &old,
+        )
+        .unwrap();
+        let keys: Vec<_> = rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.value.as_str(), r.enabled))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("x-tenant", "a", true),
+                ("x-tenant", "b", true),
+                ("authorization", "Bearer {{token}}", true),
+                ("retries", "3", true),
+                ("beta", "true", true),
+                ("x-debug", "1", false),
+            ]
+        );
+        assert_eq!(rows[2].description, "who");
+        let json = kv_to_json(&rows);
+        assert_eq!(
+            json,
+            "{\n  \"x-tenant\": [\"a\", \"b\"],\n  \"authorization\": \"Bearer {{token}}\",\n  \"retries\": \"3\",\n  \"beta\": \"true\"\n}"
+        );
+        assert_eq!(kv_from_json(&json, &[]).unwrap().len(), 5);
+        assert_eq!(kv_to_json(&[]), "{}");
+        assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
+        assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
     }
 }

@@ -83,6 +83,8 @@ impl eframe::App for FunnelApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Exiting waits for Git work still running; don't wait on a stuck one.
+        funnel_infrastructure::stop_quiet_git_on_exit();
         self.controller.before_exit(&mut self.state);
     }
 }

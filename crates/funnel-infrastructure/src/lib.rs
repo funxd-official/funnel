@@ -14,7 +14,7 @@ pub mod secrets;
 pub mod storage;
 pub mod ws;
 
-pub use git::GitCli;
+pub use git::{stop_quiet_git_on_exit, GitCli};
 pub use git_hosts::HttpGitHosts;
 pub use grpc::TonicGrpcTransport;
 pub use http::ReqwestHttpTransport;

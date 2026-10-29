@@ -36,6 +36,18 @@ const STALL_LIMIT: Option<Duration> = if cfg!(windows) {
     None
 };
 
+/// Funnel is closing (`stop_quiet_git_on_exit`): Git that has been quiet
+/// this long is stopped so the app can exit; a transfer still reporting
+/// progress is left to finish.
+const CLOSING_LIMIT: Duration = Duration::from_secs(3);
+static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call when the app closes. Without it, a push stuck behind a sign-in
+/// window keeps the closed app running until `STALL_LIMIT`.
+pub fn stop_quiet_git_on_exit() {
+    CLOSING.store(true, Ordering::Relaxed);
+}
+
 impl GitCli {
     pub fn new(credentials: Arc<dyn GitCredentials>) -> Self {
         Self {
@@ -155,6 +167,11 @@ fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitR
         let quiet = start
             .elapsed()
             .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
+        let limit = if CLOSING.load(Ordering::Relaxed) {
+            limit.min(CLOSING_LIMIT)
+        } else {
+            limit
+        };
         if quiet >= limit {
             tree.kill(&mut child);
             let _ = child.wait();

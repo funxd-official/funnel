@@ -104,6 +104,12 @@ impl Controller {
         if root.is_none() && !matches!(op, GitOp::Connect { .. }) {
             return;
         }
+        // Push / pull need somewhere to go: say so instead of running Git.
+        let needs_remote = matches!(op, GitOp::Push | GitOp::Pull | GitOp::Fetch { quiet: false });
+        if needs_remote && state.git.repo().is_some_and(|r| r.remote.is_none()) {
+            state.toast_error("This repository has no remote yet. Add one with Git › Add a remote….");
+            return;
+        }
         let root = root.unwrap_or_default();
         // What's on screen goes to disk first, so Git sees it.
         if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) {

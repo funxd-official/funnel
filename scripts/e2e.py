@@ -35,9 +35,10 @@ class Case:
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
 
 
-def run_app(home, script, wait=800, timeout=120):
+def run_app(home, script, wait=800, timeout=120, env=None):
     """Run one scripted session in `home`; return the dumped state text."""
     os.makedirs(home, exist_ok=True)
+    extra = env or {}
     env = dict(
         os.environ,
         FUNNEL_HOME=home,
@@ -47,6 +48,7 @@ def run_app(home, script, wait=800, timeout=120):
         FUNNEL_WAIT=str(wait),
     )
     env.pop("FUNNEL_WORKSPACE", None)
+    env.update(extra)
     try:
         subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -364,6 +366,220 @@ def pointer_cases(tmp):
     return results
 
 
+def git_edge_cases(tmp):
+    """Git when things go wrong: one repository, one step after another."""
+    results = []
+    home = os.path.join(tmp, "G")
+    s = run_app(home, "sample,git,x,gitconnect,x,gitconfirm,gitwait,dump,gitwho,gitwait,x")
+    results.append(("G1 Git connect without a remote: local repository, push hidden",
+                    "git_repo=true" in s and "git_remote=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitmsg:,gitcommit,x,dump")
+    results.append(("G2 Commit without a message is refused, nothing committed",
+                    "commit message first" in field(s, "toasts") and "head=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitmsg:First,gitcommit,gitwait,x,gitcommit,x,dump")
+    results.append(("G3 Commit with nothing changed says so",
+                    "Nothing to commit" in field(s, "toasts") and '("First", false)' in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitpush,gitwait,x,dump")
+    results.append(("G4 Push without a remote explains it",
+                    "no remote yet" in field(s, "toasts") and "busy=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitbranch:has space,gitwait,x,dump")
+    results.append(("G5 Invalid branch name is refused",
+                    "can't be a branch name" in field(s, "toasts") and 'branch=Some("main")' in s, s, home))
+    other = os.path.join(tmp, "G-clone")
+    s = run_app(other, "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,x,dump" % os.path.join(tmp, "no-such-repo.git"))
+    results.append(("G6 Connecting to a repository that doesn't exist fails clearly",
+                    "didn't finish" in field(s, "toasts") and "dialog=git-connect" in s, s, other))
+    nogit = os.path.join(tmp, "G-nogit")
+    s = run_app(nogit, "sample,git,x,dump", env={"PATH": "/nonexistent"})
+    results.append(("G7 Without Git installed the Git page says so and nothing breaks",
+                    "git_installed=false" in s and "tree Shop Backend" in s, s, nogit))
+    ws = os.path.join(tmp, "K", "brand", "new", "folder")
+    kh = os.path.join(tmp, "K-home")
+    s = run_app(kh, "sample,workspace:%s,confirmws,x,dump" % ws)
+    results.append(("K1 Workspace in a folder that doesn't exist yet is created",
+                    ws in field(s, "workspace") and bool(glob.glob(os.path.join(ws, "collections", "*.yaml"))), s, kh))
+    mac = run_app(os.path.join(tmp, "P-mac"), "x,dump")
+    win = run_app(os.path.join(tmp, "P-win"), "x,dump", env={"FUNNEL_PLATFORM": "windows"})
+    results.append(("P1 Labels follow the platform (Mac: ⌘, Windows: Ctrl, Exit, Credential Manager)",
+                    field(mac, "labels").startswith("⌘K ⌫") and
+                    field(win, "labels") == 'Ctrl+K Del ("Exit", "Alt+F4") Windows Credential Manager',
+                    mac + win, tmp))
+    return results
+
+
+def edge_server():
+    """Local HTTP server for negative and edge cases (no network needed)."""
+    import http.server
+    import threading
+    import time
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def reply(self, code, body, ctype="application/json", extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/status/500":
+                self.reply(500, b'{"error":"boom"}')
+            elif path == "/html":
+                self.reply(200, b"<html><body>hi</body></html>", "text/html")
+            elif path == "/slow":
+                time.sleep(4)
+                self.reply(200, b'{"slow":true}')
+            elif path == "/redirect":
+                self.reply(302, b"", extra=(("Location", "/ok"),))
+            elif path == "/big":
+                self.reply(200, b'{"data":"' + b"x" * (3 * 1024 * 1024) + b'"}')
+            elif path == "/empty":
+                self.reply(204, b"")
+            else:
+                self.reply(200, b'{"ok":true}')
+
+        do_POST = do_GET
+        do_DELETE = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def edge_cases(tmp, platform=None):
+    """Negative and edge cases for every feature. With `platform="windows"`
+    the same flows run with the Windows look (labels, title bar)."""
+    base = edge_server()
+    closed = "127.0.0.1:9"  # nothing listens there
+    tag = "W" if platform else "E"
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    cases = [
+        # --- REST
+        ("01 REST invalid URL says why", "sample,tab:1,seturl:not a url,send,x,dump",
+         lambda h, s: "not a valid URL" in field(s, "error") or "valid" in field(s, "error")),
+        ("02 REST closed port: refused", "sample,tab:1,seturl:http://%s/x,send,x,x,dump" % closed,
+         lambda h, s: "refused" in field(s, "error")),
+        ("03 REST 500 is a response, not a failure", "sample,tab:1,seturl:%s/status/500,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("500")),
+        ("04 REST HTML body", "sample,tab:1,seturl:%s/html,send,x,x,dump" % base,
+         lambda h, s: "<html>" in field(s, "response")),
+        ("05 REST timeout after the request's limit", "sample,tab:1,seturl:%s/slow,timeout:1,send,x,x,x,dump" % base,
+         lambda h, s: "No response after 1 s" in field(s, "error")),
+        ("06 REST redirect followed", "sample,tab:1,seturl:%s/redirect,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("200")),
+        ("07 REST redirect not followed when off", "sample,tab:1,seturl:%s/redirect,noredirect,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("302")),
+        ("08 REST 3 MB response doesn't hang", "sample,tab:1,seturl:%s/big,send,x,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("200")),
+        ("09 REST 204 empty body", "sample,tab:1,seturl:%s/empty,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("204")),
+        ("10 REST empty URL", "sample,tab:1,seturl:,send,x,dump",
+         lambda h, s: field(s, "error") != ""),
+        # --- gRPC
+        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,dump" % closed,
+         lambda h, s: "refused" in field(s, "error") or "connect" in field(s, "error").lower()),
+        ("12 gRPC message of the wrong type names the field, before sending",
+         "sample,tab:0,setaddr:%s,setmsgfile:%s,send,x,dump" % (closed, fx("grpc-bad-message.json")),
+         lambda h, s: field(s, "error") == "greeting must be text (string), not a number."),
+        ("13 gRPC empty address", "sample,tab:0,setaddr:,send,x,dump",
+         lambda h, s: field(s, "error") != ""),
+        # --- WebSocket
+        ("14 WebSocket closed port", "sample,tab:4,seturl:ws://%s/x,send,x,x,dump" % closed,
+         lambda h, s: "Connected" not in field(s, "ws_log") and field(s, "ws_log") != "[]"),
+        # --- Import
+        ("15 Import a broken .proto says where", "importfile:%s,x,dump" % fx("broken.proto"),
+         lambda h, s: "broken.proto" in field(s, "dialog") and "errors=[]" not in field(s, "dialog")),
+        ("16 Import a broken Postman file", "importfile:%s,x,dump" % fx("postman-broken.json"),
+         lambda h, s: "errors=[]" not in field(s, "dialog")),
+        ("17 Import an empty file", "importfile:%s,x,dump" % fx("empty.json"),
+         lambda h, s: "errors=[]" not in field(s, "dialog")),
+        ("18 Paste text that isn't cURL", "pastefile:%s,x,dump" % fx("garbage.txt"),
+         lambda h, s: field(s, "tabs") == "[]"),
+        ("19 Import the same .proto twice: no duplicates",
+         "importfile:%s,x,apply,x,importfile:%s,x,apply,x,dump" % (fx("orders.proto"), fx("orders.proto")),
+         lambda h, s: len([l for l in s.splitlines() if l.startswith("tree ")]) == 1
+         and field(s, "collection_ids").count("(") == 1),
+        # --- Collections
+        ("20 Rename to an empty name keeps the dialog and the old name", "sample,tab:1,key:F2,x,renameto:,x,dump",
+         lambda h, s: '"Get user"' in collection_line(s) and field(s, "dialog").startswith("rename")),
+        ("21 Rename to spaces keeps the dialog and the old name", "sample,tab:1,key:F2,x,renameto:   ,x,dump",
+         lambda h, s: '"Get user"' in collection_line(s) and field(s, "dialog").startswith("rename")),
+        ("22 Delete a collection then Undo", "sample,deletecol:Shop Backend,x,confirm,x,undo,x,dump",
+         lambda h, s: "tree Shop Backend" in s),
+        ("23 Deleted collection leaves no file", "sample,deletecol:Shop Backend,x,confirm,x,x,x,x,x,x,x,x,x,x,x,dump",
+         lambda h, s: "tree Shop Backend" not in s and yaml_in(h) == ""),
+        # --- Environments
+        ("24 New environment gets a unique name", "sample,env,newenv,close,newenv,close,x,dump",
+         lambda h, s: len(set(json_list(field(s, "envs")))) == len(json_list(field(s, "envs")))),
+        ("25 Rename an environment to a taken name is refused", "sample,env,newenv,renameto:staging,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "New environment"]'
+         and "already called" in field(s, "toasts")),
+        ("26 Production: cancel doesn't send", "sample,tab:2,envname:Production,send,x,close,x,dump",
+         lambda h, s: field(s, "history") == "0" and field(s, "dialog") == "none"),
+        # --- History
+        ("27 Clear history", "sample,tab:1,seturl:%s/ok,send,x,x,clearhistory,x,dump" % base,
+         lambda h, s: field(s, "history") == "0"),
+        ("28 Resend after the request was deleted",
+         "sample,tab:1,seturl:%s/ok,send,x,x,delete,confirm,x,resend,x,x,dump" % base,
+         lambda h, s: int(field(s, "history") or 0) >= 1),
+        # --- Tests
+        ("29 Run an empty test", "sample,newtest,close,x,runtest,x,x,dump",
+         lambda h, s: "running=" not in field(s, "status") and field(s, "dialog") == "none"),
+        ("30 Test whose request was deleted", "sample,addtest:1,tab:1,delete,confirm,x,runtest,x,x,x,dump",
+         lambda h, s: field(s, "runs") != "[]"),
+        # --- Load tests
+        ("31 Load test with a missing variable can't start", "sample,tab:1,seturl:{{nope}}/x,x,newload:1,close,x,dump",
+         lambda h, s: "nope" in field(s, "load_preview")),
+        ("32 Load test to a closed port reports the errors",
+         "sample,tab:1,seturl:http://%s/x,x,newload:1,close,loadcmd:oha -n 20 -c 2,x,runload,loadwait,x,dump" % closed,
+         lambda h, s: "count=20 failed=20" in field(s, "load_runs") and "Failed" in field(s, "load_runs")),
+        ("33 Load test data file missing", "sample,tab:1,seturl:%s/ok,x,newload:1,close,loaddata:nope.csv,x,runload,loadwait,x,dump" % base,
+         lambda h, s: "Didn't start" in field(s, "load_runs") and "nope.csv" in field(s, "load_runs")),
+        ("34 Load test isn't offered for WebSocket", "sample,newload:4,x,dump",
+         lambda h, s: field(s, "load_tests") == "[]"),
+        ("35 Delete a load test while it runs is refused",
+         "sample,tab:1,seturl:%s/slow,x,newload:1,close,loadcmd:oha -n 4 -c 1,x,runload,x,deleteload,confirm,x,dump" % base,
+         lambda h, s: "Get user · load" in field(s, "load_tests")),
+    ]
+    results = []
+
+    def run(case):
+        name, script, check = case
+        home = os.path.join(tmp, "%s%s" % (tag, name.split()[0]))
+        state = run_app(home, script, env=env)
+        try:
+            ok = bool(state) and bool(check(home, state))
+        except (OSError, ValueError):
+            ok = False
+        return ("%s%s" % (tag, name), ok, state, home)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results += list(pool.map(run, cases))
+    return results
+
+
+def collection_line(state):
+    """`collection <name> = [...]` of the first collection."""
+    return next((l for l in state.splitlines() if l.startswith("collection ")), "")
+
+
+def json_list(text):
+    import json
+    try:
+        return json.loads(text)
+    except ValueError:
+        return []
+
+
 def load_server():
     """A local HTTP server for load tests: every 25th call is a 503."""
     import http.server
@@ -450,6 +666,11 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
         results += pointer_cases(tmp)
+    if not args.k or args.k.lower() in ("edge", "negative"):
+        results += edge_cases(tmp)
+        results += git_edge_cases(tmp)
+    if not args.k or args.k.lower() in ("windows", "edge", "negative"):
+        results += edge_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):

@@ -142,9 +142,159 @@ pub fn parse_message(desc: MessageDescriptor, json: &str) -> Result<DynamicMessa
         message: humanize(&e.to_string()),
         fix: None,
     };
-    let msg = DynamicMessage::deserialize(desc, &mut de).map_err(issue)?;
+    let msg = DynamicMessage::deserialize(desc.clone(), &mut de).map_err(|e| {
+        // Valid JSON that doesn't fit the message: name the field, like the
+        // mock ("qty must be a number (int32), not text").
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| type_issue(&desc, &v, text))
+            .unwrap_or_else(|| issue(e))
+    })?;
     de.end().map_err(issue)?;
     Ok(msg)
+}
+
+/// The first field whose JSON value can't be its proto type, as a banner
+/// issue with its line, and a fix when quoting the value is all it takes.
+fn type_issue(desc: &MessageDescriptor, value: &Value, text: &str) -> Option<SchemaIssue> {
+    let (path, key, expected, got, quote_fix) = mismatch(desc, value, "")?;
+    let line = key_line(text, &key);
+    let fix = quote_fix.then(|| quote_value(text, line, &key)).flatten();
+    Some(SchemaIssue {
+        line,
+        message: format!("{path} must be {expected}, not {got}."),
+        fix,
+    })
+}
+
+type Mismatch = (String, String, String, &'static str, bool);
+
+fn mismatch(desc: &MessageDescriptor, value: &Value, prefix: &str) -> Option<Mismatch> {
+    let Value::Object(map) = value else { return None };
+    for (key, v) in map {
+        let Some(field) = desc.get_field_by_json_name(key).or_else(|| desc.get_field_by_name(key)) else {
+            continue; // unknown fields: serde's own message says it well
+        };
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if v.is_null() {
+            continue;
+        }
+        if field.is_map() {
+            if !v.is_object() {
+                return Some((path, key.clone(), "an object".into(), kind_of(v), false));
+            }
+            continue;
+        }
+        if field.is_list() {
+            let Value::Array(items) = v else {
+                return Some((path, key.clone(), "a list".into(), kind_of(v), false));
+            };
+            for (i, item) in items.iter().enumerate() {
+                if let Some(m) = scalar_mismatch(&field, item, &format!("{path}[{i}]"), key) {
+                    return Some(m);
+                }
+            }
+            continue;
+        }
+        if let Some(m) = scalar_mismatch(&field, v, &path, key) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn scalar_mismatch(field: &FieldDescriptor, v: &Value, path: &str, key: &str) -> Option<Mismatch> {
+    let numeric_text = |s: &str| s.trim().parse::<f64>().is_ok() || matches!(s, "NaN" | "Infinity" | "-Infinity");
+    let wrong = |expected: String, quote: bool| Some((path.to_string(), key.to_string(), expected, kind_of(v), quote));
+    match field.kind() {
+        Kind::String => match v {
+            Value::String(_) => None,
+            Value::Number(_) | Value::Bool(_) => wrong("text (string)".into(), true),
+            _ => wrong("text (string)".into(), false),
+        },
+        Kind::Bytes => (!v.is_string())
+            .then(|| wrong("base64 text (bytes)".into(), false))
+            .flatten(),
+        Kind::Bool => (!v.is_boolean())
+            .then(|| wrong("true or false (bool)".into(), false))
+            .flatten(),
+        Kind::Enum(e) => match v {
+            Value::String(_) | Value::Number(_) => None,
+            _ => wrong(format!("one of the {} names", e.name()), false),
+        },
+        Kind::Message(m) => {
+            // Well-known types have their own JSON forms (timestamps as text…).
+            if m.full_name().starts_with("google.protobuf.") {
+                return None;
+            }
+            match v {
+                Value::Object(_) => mismatch(&m, v, path),
+                _ => wrong(format!("an object ({})", m.name()), false),
+            }
+        }
+        kind => {
+            let name = format!("{kind:?}").to_lowercase();
+            match v {
+                Value::Number(_) => None,
+                Value::String(s) if numeric_text(s) => None,
+                _ => wrong(format!("a number ({name})"), false),
+            }
+        }
+    }
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::String(_) => "text",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true/false",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+        Value::Null => "null",
+    }
+}
+
+/// 1-based line of the first `"key":` in the text.
+fn key_line(text: &str, key: &str) -> usize {
+    let needle = format!("\"{key}\"");
+    text.lines()
+        .position(|l| l.contains(&needle) && l.split(&needle).nth(1).is_some_and(|r| r.trim_start().starts_with(':')))
+        .map_or(1, |i| i + 1)
+}
+
+/// The text with the value of `"key"` on `line` put in quotes.
+fn quote_value(text: &str, line: usize, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut done = false;
+    for (i, l) in text.lines().enumerate() {
+        if i + 1 == line && !done {
+            let at = l.find(&needle)? + needle.len();
+            let (head, tail) = l.split_at(at);
+            let colon = tail.find(':')?;
+            let (sep, rest) = tail.split_at(colon + 1);
+            let value_start = rest.len() - rest.trim_start().len();
+            let (space, value) = rest.split_at(value_start);
+            let end = value.find([',', '}', ' ', ']']).unwrap_or(value.len());
+            let (token, after) = value.split_at(end);
+            if token.is_empty() || token.starts_with('"') {
+                return None;
+            }
+            out.push(format!("{head}{sep}{space}\"{token}\"{after}"));
+            done = true;
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    let mut fixed = out.join("\n");
+    if text.ends_with('\n') {
+        fixed.push('\n');
+    }
+    done.then_some(fixed)
 }
 
 /// serde's wording → the plain sentence style used in the banners.

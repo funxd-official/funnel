@@ -1,0 +1,5 @@
+syntax = "proto3";
+package broken;
+service Broken {
+  rpc Do (Missing) returns (
+}

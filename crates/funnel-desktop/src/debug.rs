@@ -189,6 +189,86 @@ impl Screenshot {
             }
             // systemlight — what the OS switching to Light Mode does to egui.
             "systemlight" => ctx.set_theme(egui::Theme::Light),
+            // Edge-case helpers: edit the active request like the user would.
+            s if s.starts_with("setaddr:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Grpc(g) = &mut tab.draft.kind {
+                        g.address = s[8..].to_string();
+                    }
+                }
+            }
+            s if s.starts_with("setmsgfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(tab) = state.active_tab_mut() {
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Grpc(g) => g.message = text,
+                        funnel_domain::RequestKind::Http(h) => {
+                            h.body.kind = funnel_domain::BodyKind::Json;
+                            h.body.json = text;
+                        }
+                        funnel_domain::RequestKind::WebSocket(w) => w.compose = text,
+                    }
+                }
+            }
+            s if s.starts_with("timeout:") => {
+                let secs = s[8..].parse().ok();
+                if let Some(tab) = state.active_tab_mut() {
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Http(h) => h.options.timeout_secs = secs,
+                        funnel_domain::RequestKind::Grpc(g) => g.timeout_secs = secs,
+                        funnel_domain::RequestKind::WebSocket(_) => {}
+                    }
+                }
+            }
+            "noredirect" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.options.follow_redirects = false;
+                    }
+                }
+            }
+            s if s.starts_with("renameto:") => {
+                if let Some(crate::state::Dialog::Rename(r)) = &mut state.dialog {
+                    r.name = s[9..].to_string();
+                }
+                out.push(Action::ConfirmRename);
+            }
+            "newenv" => out.push(Action::NewEnvironment),
+            "newvar" => out.push(Action::NewVariable),
+            "newtest" => out.push(Action::NewTestSuite),
+            "clearhistory" => out.push(Action::ClearHistory),
+            "fullbody" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.show_full_body = true;
+                }
+            }
+            s if s.starts_with("deletecol:") => {
+                let id = state.collections.iter().find(|c| c.name == s[10..]).map(|c| c.id);
+                out.extend(id.map(|id| Action::AskDelete(DeleteTarget::Collection(id))));
+            }
+            s if s.starts_with("loaddata:") => {
+                if let Some(t) = state.tests.load.selected.and_then(|id| state.tests.load.test_mut(id)) {
+                    t.data_file = Some(s[9..].to_string());
+                }
+            }
+            "deleteload" => {
+                out.extend(
+                    state
+                        .tests
+                        .load
+                        .selected
+                        .map(|id| Action::AskDelete(DeleteTarget::LoadTest(id))),
+                );
+            }
+            s if s.starts_with("renametest:") => {
+                out.extend(
+                    state
+                        .tests
+                        .selected
+                        .map(|id| Action::AskRename(crate::state::RenameTarget::TestSuite(id))),
+                );
+                let _ = &s[11..];
+            }
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {
@@ -284,8 +364,10 @@ impl Screenshot {
             // seturl:URL — edit the active HTTP request like typing would.
             s if s.starts_with("seturl:") => {
                 if let Some(tab) = state.active_tab_mut() {
-                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
-                        h.url = s[7..].to_string();
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Http(h) => h.url = s[7..].to_string(),
+                        funnel_domain::RequestKind::WebSocket(w) => w.url = s[7..].to_string(),
+                        funnel_domain::RequestKind::Grpc(_) => {}
                     }
                 }
             }
@@ -542,6 +624,13 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
+        format!(
+            "labels={} {} {:?} {}",
+            crate::platform::shortcut("K"),
+            crate::platform::delete_key(),
+            crate::platform::quit_item(),
+            crate::platform::secret_store()
+        ),
         format!("search={:?} tests_search={:?}", state.tree.search, state.tests.search),
         format!(
             "suites={:?}",
@@ -630,6 +719,7 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
     }
     lines.push(format!("toast_area={:?}", toast_area));
     let git = &state.git;
+    lines.push(format!("git_installed={}", git.version.is_some()));
     lines.push(format!(
         "git_repo={} not_a_repo={} branch={:?} busy={:?}",
         git.snapshot.is_some(),

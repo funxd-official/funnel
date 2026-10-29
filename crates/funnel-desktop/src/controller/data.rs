@@ -824,8 +824,24 @@ impl Controller {
             return;
         };
         let name = dialog.name.trim().to_string();
+        // Nothing to rename to: the dialog stays (its button is off meanwhile).
         if name.is_empty() {
+            state.dialog = Some(Dialog::Rename(dialog));
             return;
+        }
+        if let RenameTarget::Environment(id) = dialog.target {
+            let clash = state
+                .envs
+                .environments
+                .iter()
+                .any(|e| e.id != id && e.name.eq_ignore_ascii_case(&name));
+            if clash {
+                state.toast_error(format!(
+                    "Another environment is already called \"{name}\". Names identify environments when they're shared."
+                ));
+                state.dialog = Some(Dialog::Rename(dialog));
+                return;
+            }
         }
         match dialog.target {
             RenameTarget::Request { collection, id } => {

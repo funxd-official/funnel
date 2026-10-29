@@ -81,6 +81,24 @@ fn loads_services_examples_and_validates() {
         )
         .unwrap_err();
     assert_eq!(wrong_type.line, 2, "{wrong_type:?}");
+    // Named like the mock, with a fix when quoting is all it takes.
+    assert_eq!(wrong_type.message, "customer_id must be text (string), not a number.");
+    assert_eq!(wrong_type.fix.as_deref(), Some("{\n  \"customer_id\": \"5\"\n}"));
+    let fixed = wrong_type.fix.unwrap();
+    registry
+        .validate(&files, "orders.v1.OrderService", "CreateOrder", &fixed)
+        .unwrap();
+    let nested = registry
+        .validate(
+            &files,
+            "orders.v1.OrderService",
+            "CreateOrder",
+            "{\n  \"customer_id\": \"c\",\n  \"items\": [\n    { \"sku\": \"CAP\", \"qty\": \"one\" }\n  ]\n}",
+        )
+        .unwrap_err();
+    assert_eq!(nested.message, "items[0].qty must be a number (int32), not text.");
+    assert_eq!(nested.line, 4);
+    assert_eq!(nested.fix, None);
 }
 
 #[test]

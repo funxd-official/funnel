@@ -236,7 +236,19 @@ impl EnvironmentSet {
         added
     }
 
+    /// Adds an environment. Names identify environments when they're shared
+    /// (`environments.yaml`), so a taken name gets a number: "Staging 2".
     pub fn add_environment(&mut self, name: impl Into<String>) -> EnvironmentId {
+        let base = name.into();
+        let taken = |n: &str| self.environments.iter().any(|e| e.name.eq_ignore_ascii_case(n));
+        let name = if taken(&base) {
+            (2..)
+                .map(|i| format!("{base} {i}"))
+                .find(|n| !taken(n))
+                .expect("some name is free")
+        } else {
+            base
+        };
         let env = Environment::new(name);
         let id = env.id;
         self.environments.push(env);

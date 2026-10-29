@@ -9,7 +9,7 @@ mod workspace;
 use crate::actions::Action;
 use crate::controller::Controller;
 use crate::state::{AppState, Dialog};
-use crate::ui::kit::{danger_button, link, muted, primary_button, secondary_button};
+use crate::ui::kit::{danger_button, link, muted, secondary_button};
 use crate::ui::theme::{c, font, stroke, tint};
 use egui::{Frame, Margin, RichText, Ui};
 
@@ -190,7 +190,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     ui,
                     |_| {},
                     |ui| {
-                        if primary_button(ui, "Rename").clicked() {
+                        let ready = !r.name.trim().is_empty();
+                        if crate::ui::kit::primary_button_enabled(ui, "Rename", ready).clicked() && ready {
                             submit = true;
                         }
                         if secondary_button(ui, "Cancel").clicked() {

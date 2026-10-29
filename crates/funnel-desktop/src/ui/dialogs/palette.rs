@@ -51,9 +51,11 @@ fn entries(state: &AppState) -> Vec<Entry> {
             "Git: Commit changes…",
             Action::GitTab(crate::state::GitTab::Changes),
         ));
-        list.push(cmd("Git: Pull", Action::GitPull));
-        list.push(cmd("Git: Push", Action::GitPush));
-        list.push(cmd("Git: Check the remote for new commits", Action::GitFetch));
+        if state.git.repo().is_some_and(|r| r.remote.is_some()) {
+            list.push(cmd("Git: Pull", Action::GitPull));
+            list.push(cmd("Git: Push", Action::GitPush));
+            list.push(cmd("Git: Check the remote for new commits", Action::GitFetch));
+        }
         list.push(cmd("Git: Show commits", Action::GitTab(crate::state::GitTab::Commits)));
         list.push(cmd("Git: Change remote…", Action::OpenGitConnect));
     } else {

@@ -64,6 +64,9 @@ fn two_people_share_a_workspace() {
     let snap = git.snapshot(&ws_a, &[]).unwrap().unwrap();
     assert_eq!(snap.changes.len(), 1, "{:#?}", snap.changes);
     assert_eq!(snap.changes[0].item.summary, "New collection · 1 request");
+    // Raw view of a file Git doesn't know yet (uses /dev/null, also on Windows).
+    let raw_new = git.raw_diff(&root_a, None, &snap.changes[0].file).unwrap();
+    assert!(raw_new.contains("+name: Shop"), "{raw_new}");
     assert!(snap.state.head.is_none());
 
     git.commit(&root_a, &ws_a, "Add Shop collection").unwrap();

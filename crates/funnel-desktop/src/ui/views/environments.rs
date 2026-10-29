@@ -229,6 +229,25 @@ fn matrix(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         if resp.clicked() {
             out.push(Action::SetActiveEnv(Some(e.id)));
         }
+        // Same menu as the environment in the sidebar.
+        let id = e.id;
+        resp.on_hover_text("Click to make active · right-click for more")
+            .context_menu(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if menu::item(ui, "Set active", "", state.envs.active != Some(id)) {
+                    out.push(Action::SetActiveEnv(Some(id)));
+                }
+                if menu::item(ui, "Rename", "", true) {
+                    out.push(Action::AskRename(crate::state::RenameTarget::Environment(id)));
+                }
+                if menu::item(ui, "Import .env file…", "", true) {
+                    out.push(Action::ImportDotEnv(id));
+                }
+                menu::sep(ui);
+                if menu::danger_item(ui, "Delete environment…", "") {
+                    out.push(Action::AskDelete(DeleteTarget::Environment(id)));
+                }
+            });
     }
     p.hline(outer.x_range(), outer.min.y + 34.0, stroke(1.0, c::LINE));
 
@@ -317,14 +336,27 @@ fn matrix(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             }
         }
 
-        // Row menu.
-        let more = Rect::from_center_size(pos2(outer.max.x - 16.0, y + ROW_H / 2.0), vec2(20.0, 20.0));
-        let hovered = ui.rect_contains_pointer(row_rect);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(more));
-        if hovered || child.memory(|m| m.any_popup_open()) {
-            let name = var.name.clone();
-            let secret = var.secret;
-            child.menu_button(RichText::new("⋯").color(c::DIM), |ui| {
+        // Row menu: `⋯` while the row is hovered or its menu is open, so
+        // the menu stays while the pointer moves from the row into it.
+        let popup = ui.id().with(("var_menu", vi));
+        let open = ui.memory(|m| m.is_popup_open(popup));
+        if open || ui.rect_contains_pointer(row_rect) {
+            let more = Rect::from_center_size(pos2(outer.max.x - 16.0, y + ROW_H / 2.0), vec2(22.0, 20.0));
+            let resp = ui
+                .interact(more, popup.with("btn"), Sense::click())
+                .on_hover_text("More actions")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() || open {
+                ui.painter().rect_filled(more, 3, c::LINE);
+            }
+            ui.painter()
+                .text(more.center(), Align2::CENTER_CENTER, "⋯", font::sans(13.0), c::SOFT);
+            if resp.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup));
+            }
+            let (name, secret) = (var.name.clone(), var.secret);
+            egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(236.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if menu::item(
                     ui,
@@ -335,7 +367,7 @@ fn matrix(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     var.secret = !secret;
                     changed = true;
                 }
-                if menu::item(ui, "Delete variable…", "", true) {
+                if menu::danger_item(ui, "Delete variable…", "") {
                     out.push(Action::AskDelete(DeleteTarget::Variable(name.clone())));
                 }
             });

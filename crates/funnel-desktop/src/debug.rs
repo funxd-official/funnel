@@ -488,6 +488,10 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ),
         format!("unfilled={:?}", state.envs.unfilled()),
         format!(
+            "variables={:?}",
+            state.envs.variables.iter().map(|v| v.name.clone()).collect::<Vec<_>>()
+        ),
+        format!(
             "workspace={} git={:?}",
             state.workspace.path.display(),
             state.workspace.git

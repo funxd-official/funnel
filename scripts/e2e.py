@@ -140,6 +140,9 @@ CASES = [
          lambda h, s: "tree New collection = Get user" in s
          and re.search(r'"New collection", "(\w+)"', field(s, "collection_ids")).group(1) in field(s, "steps")),
     Case("44 Click still opens a request", "sample,click:170:235,x,dump", lambda h, s: field(s, "active") == 'Some("Get user")'),
+    Case("65 Delete an environment from its column header",
+         "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
     Case("23 cmd+N new request", "sample,key:cmd+N,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
@@ -324,6 +327,17 @@ def git_cases(tmp):
     return results
 
 
+def pointer_cases(tmp):
+    """Cases that need the pointer to rest on something for a few seconds:
+    run one at a time, so no other app window takes the mouse meanwhile."""
+    home = os.path.join(tmp, "64")
+    # The row's ⋯ menu must stay open while the pointer moves into it.
+    s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
+                      "click:1095:416,x,confirm,x,dump")
+    return [("64 Delete a variable from its row menu",
+             field(s, "variables") == '["host", "api", "token"]', s, home)]
+
+
 def load_server():
     """A local HTTP server for load tests: every 25th call is a 503."""
     import http.server
@@ -408,6 +422,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu":
+        results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):

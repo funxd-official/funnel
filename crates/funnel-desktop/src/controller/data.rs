@@ -605,7 +605,12 @@ impl Controller {
                     title: format!("Delete {{{{{name}}}}}?"),
                     body: "Its value is removed from every environment. You can undo for 10 seconds.".into(),
                     impact: (uses > 0)
-                        .then(|| format!("Used in {uses} requests — they will show it as Missing"))
+                        .then(|| {
+                            format!(
+                                "Used in {} — they will show it as Missing",
+                                crate::ui::kit::plural(uses, "request")
+                            )
+                        })
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: requests themselves, history.".into(),

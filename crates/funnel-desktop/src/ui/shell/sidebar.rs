@@ -790,7 +790,8 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             if menu::item(ui, "Import .env file…", "", true) {
                 out.push(Action::ImportDotEnv(id));
             }
-            if menu::item(ui, "Delete environment…", "", true) {
+            menu::sep(ui);
+            if menu::danger_item(ui, "Delete environment…", "") {
                 out.push(Action::AskDelete(DeleteTarget::Environment(id)));
             }
         });

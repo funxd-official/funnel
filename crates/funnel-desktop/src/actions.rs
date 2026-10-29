@@ -149,8 +149,40 @@ pub enum Action {
     GitPush,
     GitPull,
     GitFetch,
+    /// Pull, then push (after a rejected push, 22.1).
+    GitPullPush,
+    /// Close the banner above the Git view (rejected / not published / pull paused).
+    GitCloseBanner,
+    /// Ask before discarding (22.4).
+    GitAskDiscard(ItemKey),
     /// Put an item back as it is in the last commit.
     GitDiscard(ItemKey),
+    /// Restore this version (23).
+    GitRestoreVersion(String),
+    /// Compare with now (23); `None` goes back to the commit.
+    GitCompare(Option<String>),
+    /// "Push later": keep the commits queued (22.2).
+    GitPushLater,
+    /// "Sign in & push" (22.2); `true` for another account.
+    GitSignInToPush(bool),
+    GitOpenPullRequest,
+    /// The merge view (26–28).
+    GitMergeSelect(usize),
+    GitMergeChoose {
+        file: usize,
+        block: usize,
+        choice: funnel_domain::merge::Choice,
+    },
+    GitMergeReopen {
+        file: usize,
+        block: usize,
+    },
+    GitMergeEditor(bool),
+    GitFinishMerge,
+    GitAbortMerge,
+    OpenNewBranch,
+    ConfirmNewBranch,
+    ConfirmGitSwitch,
     /// Open the request or test a change is about.
     GitOpenItem(ItemKey),
     GitLoadBranches,
@@ -158,11 +190,39 @@ pub enum Action {
         branch: String,
         remote: Option<String>,
     },
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     GitCreateBranch(String),
     GitSaveIdentity,
     OpenGitConnect,
     GitChooseConnectFolder,
     ConfirmGitConnect,
+    /// Load an account's repositories (connect / clone).
+    LoadRepos {
+        key: String,
+        query: String,
+    },
+    ChooseCloneFolder,
+    ConfirmClone,
+    /// 21.11: save the values typed in; Skip closes the dialog.
+    SaveEnvValues,
+
+    // Accounts (21.1–21.9)
+    /// Sign in; `provider` and `server` preset, e.g. for Reconnect.
+    OpenSignIn {
+        provider: Option<funnel_domain::accounts::Provider>,
+        server: Option<String>,
+    },
+    /// Continue in browser / Sign in with the token.
+    StartSignIn,
+    /// Back to the method choice (Try again / Use a token instead).
+    SignInAgain {
+        token: bool,
+    },
+    /// Done: back to where sign-in started.
+    SignInDone,
+    AskSignOut(String),
+    AskRemoveAccount(String),
+    ConfirmAccount,
 
     // App
     OpenPalette,

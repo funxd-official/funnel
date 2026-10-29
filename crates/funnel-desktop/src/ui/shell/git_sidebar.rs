@@ -4,9 +4,7 @@
 use super::menu;
 use crate::actions::Action;
 use crate::state::{AppState, GitTab};
-use crate::ui::kit::{
-    ago, caption, elided, input, muted, plural, primary_button_enabled, segmented, sized_button, small_link,
-};
+use crate::ui::kit::{ago, caption, elided, input, muted, plural, segmented, sized_button, small_link};
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
 use funnel_domain::changes::{ChangeKind, ItemKey};
@@ -156,6 +154,40 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             let w = ui.available_width();
+            // GitHub  acme/shop-backend-api  ↗
+            if let Some(remote) = state.git.remote_repo() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::click());
+                let who = state
+                    .git
+                    .provider()
+                    .map_or(remote.host.clone(), |p| p.name().to_string());
+                let g = ui.painter().layout_no_wrap(who, font::strong(12.0), c::TEXT);
+                let gw = g.size().x;
+                ui.painter()
+                    .galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, c::TEXT);
+                let path = elided(ui, &remote.path, font::mono(11.5), c::MUTED, w - gw - 32.0);
+                ui.painter().galley(
+                    pos2(rect.left() + gw + 8.0, rect.center().y - path.size().y / 2.0),
+                    path,
+                    c::MUTED,
+                );
+                ui.painter().text(
+                    pos2(rect.right() - 2.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "↗",
+                    font::sans(12.5),
+                    if resp.hovered() { c::ACCENT } else { c::MUTED },
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(remote.web_url())
+                    .clicked()
+                {
+                    out.push(Action::OpenUrl(remote.web_url()));
+                }
+                ui.add_space(-2.0);
+                crate::ui::kit::hline(ui);
+            }
             ui.allocate_ui_with_layout(vec2(w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let label = format!("⎇ {} ▾", state.git.branch_label().unwrap_or_default());
                 let g = elided(ui, &label, font::mono_strong(12.5), c::TEXT, w - 40.0);
@@ -217,31 +249,67 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             });
 
             let w = ui.available_width();
+            let merging = state.git.merging();
+            let unpublished = state.git.unpublished();
             match &repo.remote {
                 Some(_) => {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let half = (w - 8.0) / 2.0;
                         let pull = format!("↓ Pull {}", repo.behind);
-                        let resp = sized_button(ui, &pull, half, false, !busy).on_hover_text(match repo.behind {
+                        let resp = outlined_button(
+                            ui,
+                            &pull,
+                            half,
+                            repo.behind > 0 && state.git.push_rejected,
+                            !busy && !merging,
+                        )
+                        .on_hover_text(match repo.behind {
                             0 => "Nothing new on the remote (as of the last check)".to_string(),
                             n => format!("{} on the remote you don't have yet", plural(n, "commit")),
                         });
                         if resp.clicked() {
                             out.push(Action::GitPull);
                         }
-                        let push = format!("↑ Push {}", repo.ahead);
-                        let resp =
-                            sized_button(ui, &push, half, repo.ahead > 0, !busy).on_hover_text(match repo.ahead {
-                                0 => "Nothing to push".to_string(),
-                                n => format!("{} only on this computer", plural(n, "commit")),
-                            });
+                        let (push, tip) = if unpublished {
+                            (
+                                "↑ Publish".to_string(),
+                                "Put this branch on the remote so teammates see it".to_string(),
+                            )
+                        } else {
+                            (
+                                format!("↑ Push {}", repo.ahead),
+                                match repo.ahead {
+                                    0 => "Nothing to push".to_string(),
+                                    n => format!("{} only on this computer", plural(n, "commit")),
+                                },
+                            )
+                        };
+                        let primary = (repo.ahead > 0 || unpublished) && !merging;
+                        let resp = sized_button(ui, &push, half, primary, !busy && !merging).on_hover_text(tip);
                         if resp.clicked() {
                             out.push(Action::GitPush);
                         }
                     });
+                    let upstream = repo.upstream.clone().unwrap_or_else(|| "the remote".into());
                     let (text, color) = match (&state.git.busy, &state.git.fetch_error, state.git.fetched_at) {
                         (Some(op), _, _) => (op.busy_label(), c::ACCENT),
+                        _ if merging => ("Merging… Pull and Push are paused until you finish".to_string(), c::ERR),
+                        _ if unpublished => ("Only on this computer".to_string(), c::ACCENT),
+                        _ if state.git.push_queued && repo.ahead > 0 => {
+                            ("Push waits for sign-in or the network".to_string(), c::ACCENT)
+                        }
+                        _ if repo.behind > 0 => (
+                            format!(
+                                "{} new {} on {upstream}",
+                                repo.behind,
+                                if repo.behind == 1 { "commit" } else { "commits" }
+                            ),
+                            c::ACCENT,
+                        ),
+                        (None, None, Some(t)) if state.git.last_push.is_some() && t.elapsed().as_secs() < 60 => {
+                            ("Pushed just now".to_string(), c::DIM)
+                        }
                         (None, Some(_), _) => ("Couldn't reach the remote · retry with ↻".to_string(), c::ERR),
                         (None, None, Some(t)) => {
                             let secs = t.elapsed().as_secs();
@@ -253,7 +321,7 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                         }
                         (None, None, None) => ("Not checked yet".into(), c::DIM),
                     };
-                    let resp = ui.label(RichText::new(text).font(font::sans(11.0)).color(color));
+                    let resp = ui.add(egui::Label::new(RichText::new(text).font(font::sans(11.0)).color(color)).wrap());
                     if let Some(e) = &state.git.fetch_error {
                         resp.on_hover_text(e);
                     }
@@ -411,37 +479,19 @@ fn branch_popup(ui: &mut Ui, state: &mut AppState, popup: egui::Id, out: &mut Ve
     Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(W - 24.0);
         ui.spacing_mut().item_spacing.y = 6.0;
-        match &mut state.git.new_branch {
-            None => {
-                if small_link(ui, &format!("+ New branch from {current}…"), c::TEXT).clicked() {
-                    state.git.new_branch = Some(String::new());
-                }
-            }
-            Some(name) => {
-                let mut create = false;
-                ui.horizontal(|ui| {
-                    let resp = input(ui, name, W - 24.0 - 76.0, true, "feature/my-change");
-                    if !resp.has_focus() && !resp.lost_focus() {
-                        resp.request_focus();
-                    }
-                    create |= resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    create |= primary_button_enabled(ui, "Create", !name.trim().is_empty()).clicked();
-                });
-                if create && !name.trim().is_empty() {
-                    out.push(Action::GitCreateBranch(name.clone()));
-                    close = true;
-                }
-            }
+        if small_link(ui, &format!("+ New branch from {current}…"), c::TEXT).clicked() {
+            out.push(Action::OpenNewBranch);
+            close = true;
         }
         if changes > 0 {
             let what = if changes == 1 {
-                "Your uncommitted change comes along".to_string()
+                "You have 1 uncommitted change:".to_string()
             } else {
-                format!("Your {changes} uncommitted changes come along")
+                format!("You have {changes} uncommitted changes:")
             };
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!("{what} to the branch you switch to."))
+                    RichText::new(format!("{what} Funnel asks what to do with them when you switch."))
                         .font(font::sans(11.0))
                         .color(c::ACCENT),
                 )
@@ -461,6 +511,17 @@ fn branch_popup(ui: &mut Ui, state: &mut AppState, popup: egui::Id, out: &mut Ve
     }
 }
 
+/// Like [`sized_button`], with an accent outline when it's the next step
+/// (Pull after a rejected push).
+fn outlined_button(ui: &mut Ui, label: &str, w: f32, highlight: bool, enabled: bool) -> egui::Response {
+    let resp = sized_button(ui, label, w, false, enabled);
+    if highlight && enabled {
+        ui.painter()
+            .rect_stroke(resp.rect, 3, stroke(1.0, c::ACCENT), StrokeKind::Inside);
+    }
+    resp
+}
+
 fn kind_color(kind: ChangeKind) -> egui::Color32 {
     match kind {
         ChangeKind::Added => c::OK,
@@ -471,6 +532,76 @@ fn kind_color(kind: ChangeKind) -> egui::Color32 {
 
 fn changes_list(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let changes = state.git.changes();
+    if let Some(m) = &state.git.merge {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(format!("CONFLICTS · {}", m.files.len()))
+                    .font(font::strong(font::CAPTION))
+                    .color(c::ERR),
+            );
+        });
+        ui.add_space(4.0);
+        for (i, f) in m.files.iter().enumerate() {
+            let selected = state.git.selected.is_none() && m.selected == i;
+            let (badge, name) = m.labels.get(i).cloned().unwrap_or_default();
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + 6.0), Sense::click());
+            if selected {
+                ui.painter().rect_filled(rect, 0, c::INPUT);
+                ui.painter()
+                    .rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, c::ERR);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+            }
+            let top = rect.top() + 15.0;
+            ui.painter().text(
+                pos2(rect.left() + 12.0, top),
+                Align2::LEFT_CENTER,
+                "!",
+                font::mono_strong(11.0),
+                c::ERR,
+            );
+            ui.painter().text(
+                pos2(rect.left() + 28.0, top),
+                Align2::LEFT_CENTER,
+                &badge,
+                font::mono_strong(font::CAPTION),
+                badge_color(&badge),
+            );
+            let nx = rect.left() + 64.0;
+            let g = elided(ui, &name, font::sans(font::BODY), c::TEXT, rect.right() - 12.0 - nx);
+            ui.painter().galley(pos2(nx, top - g.size().y / 2.0), g, c::TEXT);
+            let left = f.unresolved();
+            let summary = if left == 0 {
+                "Resolved · ready to finish".to_string()
+            } else {
+                f.summary()
+            };
+            let g = elided(
+                ui,
+                &summary,
+                font::sans(11.0),
+                if left == 0 { c::OK } else { c::ERR },
+                rect.right() - 12.0 - nx,
+            );
+            ui.painter().galley(pos2(nx, rect.top() + 27.0), g, c::ERR);
+            if resp.on_hover_text(&f.path).clicked() {
+                out.push(Action::GitMergeSelect(i));
+            }
+        }
+        if !changes.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                caption(ui, "Other changes");
+            });
+            ui.add_space(4.0);
+        }
+    }
+    if changes.is_empty() && state.git.merge.is_some() {
+        return;
+    }
     if changes.is_empty() {
         Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -543,8 +674,8 @@ fn changes_list(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             }
             if can_discard(change) {
                 menu::sep(ui);
-                if menu::danger_item(ui, "Discard changes", "") {
-                    out.push(Action::GitDiscard(item.key.clone()));
+                if menu::danger_item(ui, "Discard changes…", "") {
+                    out.push(Action::GitAskDiscard(item.key.clone()));
                 }
             }
         });
@@ -714,11 +845,13 @@ fn commit_box(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             .margin(Margin::symmetric(8, 6))
             .hint_text(RichText::new("What changed, e.g. Raise checkout timeout").color(c::DIM)),
     );
-    let ready = count > 0 && !busy && !state.git.message.trim().is_empty();
+    let merging = state.git.merging();
+    let ready = count > 0 && !busy && !merging && !state.git.message.trim().is_empty();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let label = match &state.git.busy {
             Some(crate::state::GitOp::Commit { .. }) => "Committing…".to_string(),
+            _ if merging => "Finish merge first".to_string(),
             _ if count == 0 => "Nothing to commit".to_string(),
             _ => format!("Commit {}", plural(count, "change")),
         };

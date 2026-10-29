@@ -4,15 +4,103 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use funnel_application::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, Remote, RepoState, Version,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo,
+    PullOutcome, Remote, RepoState, Version, GIT_REJECTED, GIT_SIGN_IN_FAILED, GIT_UNREACHABLE,
 };
+use funnel_domain::accounts::RemoteRepo;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
+/// HTTPS remotes on a host with a signed-in account (Settings › Accounts)
+/// get its token; everything else uses the computer's own Git sign-in.
 #[derive(Default)]
-pub struct GitCli;
+pub struct GitCli {
+    credentials: Option<Arc<dyn GitCredentials>>,
+    /// "Use SSH keys from your system" is off.
+    no_ssh: std::sync::atomic::AtomicBool,
+}
+
+impl GitCli {
+    pub fn new(credentials: Arc<dyn GitCredentials>) -> Self {
+        Self {
+            credentials: Some(credentials),
+            no_ssh: Default::default(),
+        }
+    }
+
+    /// Like `run`, for commands that reach `url`: SSH is told not to prompt,
+    /// and an account token is sent to its HTTPS server.
+    fn run_remote(&self, dir: &Path, url: Option<&str>, args: &[&str]) -> GitResult<String> {
+        let mut c = command(dir);
+        // Respect an ssh command the user configured; otherwise never prompt.
+        let configured = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || run(dir, &["config", "--get", "core.sshCommand"]).is_ok_and(|s| !s.is_empty());
+        if !configured {
+            c.env(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+            );
+        }
+        let parsed = url.and_then(RemoteRepo::parse);
+        if parsed.as_ref().is_some_and(|r| !r.is_https()) && self.no_ssh.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(GitError(
+                "SSH keys are turned off in Settings › Accounts. Turn them on, or use the HTTPS address.".into(),
+            ));
+        }
+        let repo = parsed.filter(RemoteRepo::is_https);
+        if let (Some(repo), Some(creds)) = (repo, &self.credentials) {
+            if let Some((user, token)) = creds.for_host(&repo.host) {
+                // Through the environment, so the token never shows in a process list.
+                let scheme = repo.scheme.as_deref().unwrap_or("https");
+                c.env("GIT_CONFIG_COUNT", "1")
+                    .env(
+                        "GIT_CONFIG_KEY_0",
+                        format!("http.{scheme}://{}/.extraHeader", repo.host),
+                    )
+                    .env(
+                        "GIT_CONFIG_VALUE_0",
+                        format!("Authorization: Basic {}", base64(format!("{user}:{token}").as_bytes())),
+                    );
+            }
+        }
+        let out = c
+            .args(args)
+            .output()
+            .map_err(|e| GitError(format!("Can't run git: {e}")))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        } else {
+            Err(explain(
+                &String::from_utf8_lossy(&out.stderr),
+                &String::from_utf8_lossy(&out.stdout),
+            ))
+        }
+    }
+
+    fn remote_url(root: &Path, remote: &str) -> Option<String> {
+        run(root, &["remote", "get-url", remote]).ok()
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
 
 /// Fields and records in `--format` output.
 const FS: char = '\u{1f}';
@@ -58,32 +146,6 @@ fn run(dir: &Path, args: &[&str]) -> GitResult<String> {
     }
 }
 
-/// Like `run`, for commands that reach a remote: SSH is told not to prompt.
-fn run_remote(dir: &Path, args: &[&str]) -> GitResult<String> {
-    let mut c = command(dir);
-    // Respect an ssh command the user configured; otherwise never prompt.
-    let configured = std::env::var_os("GIT_SSH_COMMAND").is_some()
-        || run(dir, &["config", "--get", "core.sshCommand"]).is_ok_and(|s| !s.is_empty());
-    if !configured {
-        c.env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
-        );
-    }
-    let out = c
-        .args(args)
-        .output()
-        .map_err(|e| GitError(format!("Can't run git: {e}")))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        Err(explain(
-            &String::from_utf8_lossy(&out.stderr),
-            &String::from_utf8_lossy(&out.stdout),
-        ))
-    }
-}
-
 /// Git's message in plain words where we know it; its own words otherwise.
 fn explain(stderr: &str, stdout: &str) -> GitError {
     let all = format!("{stderr}\n{stdout}");
@@ -95,15 +157,22 @@ fn explain(stderr: &str, stdout: &str) -> GitError {
         || has("terminal prompts disabled")
         || has("Host key verification failed")
     {
-        "Git couldn't sign in to the remote. Funnel uses this computer's Git sign-in: set up an SSH key, \
-         or run git push once in a terminal to sign in, then try again."
-            .to_string()
-    } else if has("Could not resolve host") || has("unable to access") && has("resolve") {
-        "Can't reach the remote. Check the internet connection and the repository URL.".into()
+        format!(
+            "{GIT_SIGN_IN_FAILED} Sign in under Settings › Accounts, or set up an SSH key or this \
+             computer's Git sign-in, then try again."
+        )
+    } else if has("Could not resolve host")
+        || has("unable to access") && (has("resolve") || has("connect") || has("timed out"))
+        || has("Could not connect")
+        || has("Connection refused")
+        || has("Network is unreachable")
+        || has("Operation timed out")
+    {
+        GIT_UNREACHABLE.into()
     } else if has("Repository not found") || has("does not appear to be a git repository") {
         "The remote repository wasn't found. Check the URL and that you have access to it.".into()
     } else if has("[rejected]") || has("non-fast-forward") || has("fetch first") {
-        "The remote has commits you don't have yet. Pull first, then push.".into()
+        GIT_REJECTED.into()
     } else if has("Please tell me who you are") || has("empty ident") {
         "Git needs your name and email for commits.".into()
     } else if has("would be overwritten by merge") || has("would be overwritten by checkout") {
@@ -250,17 +319,23 @@ impl GitPort for GitCli {
         Ok(())
     }
 
-    fn clone_repo(&self, url: &str, dir: &Path) -> GitResult<()> {
+    fn clone_repo(&self, url: &str, dir: &Path, wanted: Option<&str>) -> GitResult<()> {
         // Not `git clone`: the folder may already hold Funnel's own files
         // (e.g. environments.yaml), which clone refuses. Same result.
         std::fs::create_dir_all(dir).map_err(|e| GitError(format!("Can't create the folder: {e}")))?;
         run(dir, &["init", "--quiet"])?;
         self.set_remote(dir, url)?;
-        run_remote(dir, &["fetch", "--quiet", "origin"])?;
+        self.run_remote(dir, Some(url), &["fetch", "--quiet", "origin"])?;
         let _ = run(dir, &["remote", "set-head", "origin", "--auto"]);
-        let branch = run(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-            .ok()
-            .and_then(|s| s.strip_prefix("origin/").map(str::to_string));
+        let branch = match wanted {
+            Some(b) if run(dir, &["rev-parse", "--verify", "--quiet", &format!("origin/{b}")]).is_ok() => {
+                Some(b.to_string())
+            }
+            Some(b) => return Err(GitError(format!("The repository has no branch named {b}."))),
+            None => run(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                .ok()
+                .and_then(|s| s.strip_prefix("origin/").map(str::to_string)),
+        };
         match branch {
             // The team's files win over the ones Funnel created here.
             Some(b) => run(
@@ -313,14 +388,54 @@ impl GitPort for GitCli {
         } else if remote.is_some() && head.is_some() {
             ahead = unpushed(root, "HEAD").len();
         }
+        let branch = current_branch(root);
+        let published = upstream.is_some()
+            || match (&remote, &branch) {
+                (Some(r), Some(b)) => run(
+                    root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/remotes/{}/{b}", r.name),
+                    ],
+                )
+                .is_ok(),
+                _ => false,
+            };
+        let mut incoming_by = Vec::new();
+        if behind > 0 {
+            for name in run(root, &["log", "--format=%an", "HEAD..@{upstream}"])
+                .unwrap_or_default()
+                .lines()
+            {
+                if !incoming_by.iter().any(|n| n == name) {
+                    incoming_by.push(name.to_string());
+                }
+            }
+        }
+        let merging = run(root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+            .is_ok()
+            .then(|| MergeInfo {
+                files: run(root, &["diff", "--name-only", "--diff-filter=U"])
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+                theirs: upstream.clone().unwrap_or_else(|| "the remote".into()),
+                theirs_author: run(root, &["log", "-1", "--format=%an", "MERGE_HEAD"]).unwrap_or_default(),
+            });
         Ok(RepoState {
             root: root.to_path_buf(),
-            branch: current_branch(root),
+            branch,
             head,
             upstream,
             ahead,
             behind,
             remote,
+            published,
+            incoming_by,
+            merging,
         })
     }
 
@@ -492,21 +607,27 @@ impl GitPort for GitCli {
     fn push(&self, root: &Path) -> GitResult<()> {
         let branch = current_branch(root)
             .ok_or_else(|| GitError("You're not on a branch. Switch to one before pushing.".into()))?;
+        let remote =
+            main_remote(root).ok_or_else(|| GitError("There's no remote to push to. Add one with Connect…".into()))?;
+        let url = Self::remote_url(root, &remote);
         if upstream(root).is_some() {
-            run_remote(root, &["push", "--quiet"])?;
+            self.run_remote(root, url.as_deref(), &["push", "--quiet"])?;
         } else {
-            let remote = main_remote(root)
-                .ok_or_else(|| GitError("There's no remote to push to. Add one with Connect…".into()))?;
-            run_remote(root, &["push", "--quiet", "--set-upstream", &remote, &branch])?;
+            self.run_remote(
+                root,
+                url.as_deref(),
+                &["push", "--quiet", "--set-upstream", &remote, &branch],
+            )?;
         }
         Ok(())
     }
 
-    fn pull(&self, root: &Path) -> GitResult<usize> {
+    fn pull(&self, root: &Path) -> GitResult<PullOutcome> {
         let remote = main_remote(root).ok_or_else(|| GitError("There's no remote to pull from.".into()))?;
         let branch = current_branch(root)
             .ok_or_else(|| GitError("You're not on a branch. Switch to one before pulling.".into()))?;
-        run_remote(root, &["fetch", "--quiet", "--prune", &remote])?;
+        let url = Self::remote_url(root, &remote);
+        self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", &remote])?;
         if upstream(root).is_none() {
             let tracking = format!("{remote}/{branch}");
             if run(root, &["rev-parse", "--verify", "--quiet", &tracking]).is_err() {
@@ -520,7 +641,18 @@ impl GitPort for GitCli {
         }
         let before = run(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
         let result = if before.is_some() {
-            run(root, &["merge", "--no-edit", "--quiet", "@{upstream}"])
+            // Plain markers, whatever the user's diff3 / zdiff3 setting.
+            run(
+                root,
+                &[
+                    "-c",
+                    "merge.conflictStyle=merge",
+                    "merge",
+                    "--no-edit",
+                    "--quiet",
+                    "@{upstream}",
+                ],
+            )
         } else {
             // Nothing committed here yet: take the remote branch as it is.
             run(
@@ -538,17 +670,12 @@ impl GitPort for GitCli {
         if let Err(e) = result {
             let conflicted = run(root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
             if !conflicted.is_empty() {
-                let _ = run(root, &["merge", "--abort"]);
-                let files: Vec<&str> = conflicted.lines().take(3).collect();
-                return Err(GitError(format!(
-                    "Pull stopped: {} changed both here and on {remote}. Nothing was changed. \
-                     Commit your work, then pull in a terminal to resolve it.",
-                    files.join(", ")
-                )));
+                // The merge stays open: the conflicts are resolved in Funnel (26–28).
+                return Ok(PullOutcome::Conflicts(conflicted.lines().map(str::to_string).collect()));
             }
             return Err(e);
         }
-        Ok(match before {
+        Ok(PullOutcome::Merged(match before {
             // The teammates' commits, not the merge commit that joins them.
             Some(b) => run(root, &["rev-list", "--count", "--no-merges", &format!("{b}..HEAD")])
                 .ok()
@@ -558,12 +685,16 @@ impl GitPort for GitCli {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
-        })
+        }))
     }
 
     fn fetch(&self, root: &Path) -> GitResult<()> {
         match main_remote(root) {
-            Some(remote) => run_remote(root, &["fetch", "--quiet", "--prune", &remote]).map(drop),
+            Some(remote) => {
+                let url = Self::remote_url(root, &remote);
+                self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", &remote])
+                    .map(drop)
+            }
             None => Ok(()),
         }
     }
@@ -655,8 +786,12 @@ impl GitPort for GitCli {
         Ok(())
     }
 
-    fn create_branch(&self, root: &Path, name: &str) -> GitResult<()> {
-        run(root, &["checkout", "--quiet", "-b", name]).map(drop)
+    fn create_branch(&self, root: &Path, name: &str, start: Option<&str>) -> GitResult<()> {
+        match start {
+            // Not tracking the start: the new branch is published under its own name.
+            Some(start) => run(root, &["checkout", "--quiet", "--no-track", "-b", name, start]).map(drop),
+            None => run(root, &["checkout", "--quiet", "-b", name]).map(drop),
+        }
     }
 
     fn identity(&self, root: &Path) -> Option<(String, String)> {
@@ -686,6 +821,131 @@ impl GitPort for GitCli {
         }
         Ok(())
     }
+    fn discard_all(&self, root: &Path, within: &Path) -> GitResult<()> {
+        let prefix = prefix(within)?;
+        let spec = pathspec(&prefix);
+        if has_head(root) {
+            run(root, &["checkout", "HEAD", "--", spec])?;
+        } else {
+            run(
+                root,
+                &["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", spec],
+            )?;
+        }
+        // New files Git doesn't ignore.
+        run(root, &["clean", "-fdq", "--", spec])?;
+        Ok(())
+    }
+
+    fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()> {
+        let prefix = prefix(within)?;
+        run(
+            root,
+            &[
+                "stash",
+                "push",
+                "--quiet",
+                "--include-untracked",
+                "--message",
+                message,
+                "--",
+                pathspec(&prefix),
+            ],
+        )
+        .map(drop)
+    }
+
+    fn unstash(&self, root: &Path, message: &str) -> GitResult<bool> {
+        let list = run(root, &["stash", "list", "--format=%gd%x1f%s"]).unwrap_or_default();
+        // "On main: funnel: left on main"
+        let found = list.lines().find_map(|l| {
+            let (name, subject) = l.split_once(FS)?;
+            subject.ends_with(message).then(|| name.to_string())
+        });
+        let Some(name) = found else {
+            return Ok(false);
+        };
+        run(root, &["stash", "pop", "--quiet", &name]).map_err(|e| {
+            GitError(format!(
+                "Your changes set aside earlier couldn't come back on their own ({e}). They're kept in Git's stash."
+            ))
+        })?;
+        Ok(true)
+    }
+
+    fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>> {
+        let prefix = prefix(within)?;
+        let text = run(root, &["diff", "--name-only", "-z", a, b, "--", pathspec(&prefix)])?;
+        Ok(text.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
+    }
+
+    fn changed_since(&self, root: &Path, rev: &str, within: &Path) -> GitResult<Vec<ChangedFile>> {
+        let prefix = prefix(within)?;
+        let spec = pathspec(&prefix);
+        let text = run(root, &["diff", "--name-status", "-z", "--no-renames", rev, "--", spec])?;
+        let mut out = parse_name_status(&text, &prefix);
+        let untracked = run(root, &["ls-files", "--others", "--exclude-standard", "-z", "--", spec])?;
+        for path in untracked.split('\0').filter(|s| !s.is_empty()) {
+            out.extend(changed(path.to_string(), &prefix, FileState::Added));
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()> {
+        let versions = self.read_files(root, Version::Commit(rev), paths)?;
+        for (path, bytes) in paths.iter().zip(versions) {
+            let full = root.join(path);
+            let result = match bytes {
+                Some(b) => full
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&full, b)),
+                None => match std::fs::remove_file(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    r => r,
+                },
+            };
+            result.map_err(|e| GitError(format!("Can't write {path}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn conflict_versions(
+        &self,
+        root: &Path,
+        path: &str,
+    ) -> GitResult<(Option<String>, Option<String>, Option<String>)> {
+        let text = |b: Option<Vec<u8>>| b.and_then(|b| String::from_utf8(b).ok());
+        let working = text(std::fs::read(root.join(path)).ok());
+        let paths = [path.to_string()];
+        let ours = text(self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten());
+        let theirs = text(self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten());
+        Ok((working, ours, theirs))
+    }
+
+    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()> {
+        for (path, text) in files {
+            let full = root.join(path);
+            match text {
+                Some(t) => std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?,
+                None => {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+            run(root, &["add", "--all", "--", path])?;
+        }
+        run(root, &["commit", "--no-edit", "--quiet"])?;
+        Ok(())
+    }
+
+    fn abort_merge(&self, root: &Path) -> GitResult<()> {
+        run(root, &["merge", "--abort"]).map(drop)
+    }
+
+    fn set_system_ssh(&self, on: bool) {
+        self.no_ssh.store(!on, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -699,10 +959,18 @@ mod tests {
             "",
         );
         assert!(e.0.starts_with("Git couldn't sign in"));
+        assert_eq!(e.kind(), funnel_application::ports::GitErrorKind::SignIn);
         let e = explain(" ! [rejected]        main -> main (fetch first)", "");
         assert_eq!(e.0, "The remote has commits you don't have yet. Pull first, then push.");
         let e = explain("fatal: something odd\nhint: try this", "");
         assert_eq!(e.0, "something odd");
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b"x-access-token:abc"), "eC1hY2Nlc3MtdG9rZW46YWJj");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"a"), "YQ==");
     }
 
     #[test]

@@ -2,8 +2,11 @@
 //! through a bare "remote" on disk (no network needed).
 
 use funnel_application::ports::{CollectionRepository, FileState};
+use funnel_application::ports::{GitErrorKind, PullOutcome};
+use funnel_application::services::git::SwitchMode;
 use funnel_application::GitService;
 use funnel_domain::changes::ChangeKind;
+use funnel_domain::merge::Choice;
 use funnel_domain::{Collection, HttpRequest, KeyValue, Node, Request, RequestKind};
 use funnel_infrastructure::{GitCli, YamlCollectionRepository, YamlFormat};
 use std::path::{Path, PathBuf};
@@ -11,7 +14,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 fn service() -> GitService {
-    GitService::new(Arc::new(GitCli), Arc::new(YamlFormat))
+    GitService::new(Arc::new(GitCli::default()), Arc::new(YamlFormat))
 }
 
 fn repo(ws: &Path, base: &Path, who: &str) -> YamlCollectionRepository {
@@ -102,7 +105,7 @@ fn two_people_share_a_workspace() {
     git.fetch(&root_a).unwrap();
     let state = git.snapshot(&ws_a, &[]).unwrap().unwrap().state;
     assert_eq!(state.behind, 1);
-    assert_eq!(git.pull(&root_a).unwrap(), 1);
+    assert_eq!(git.pull(&root_a).unwrap(), PullOutcome::Merged(1));
     let loaded = repo_a.load_all().unwrap();
     let Node::Request(r) = &loaded[0].nodes[0] else {
         panic!()
@@ -147,21 +150,103 @@ fn two_people_share_a_workspace() {
     git.switch(&root_b, "feature/refresh-token", Some("origin")).unwrap();
     git.switch(&root_b, "main", None).unwrap();
 
-    // Both change the same header: pulling stops and changes nothing.
+    // Both change the same header: the push is rejected, the pull stops on
+    // a conflict that is resolved here (screens 22.1, 26–28).
     edit_header(&repo_b, "rina");
     git.commit(&root_b, &ws_b, "Rina's header").unwrap();
     git.push(&root_b).unwrap();
     edit_header(&repo_a, "imam");
     git.commit(&root_a, &ws_a, "Imam's header").unwrap();
     let err = git.push(&root_a).unwrap_err();
-    assert_eq!(
-        err.0,
-        "The remote has commits you don't have yet. Pull first, then push."
-    );
-    let err = git.pull(&root_a).unwrap_err();
-    assert!(err.0.starts_with("Pull stopped:"), "{}", err.0);
-    assert!(!root_a.join(".git/MERGE_HEAD").exists());
-    assert!(git.snapshot(&ws_a, &[]).unwrap().unwrap().changes.is_empty());
+    assert_eq!(err.kind(), GitErrorKind::Rejected);
+    git.fetch(&root_a).unwrap();
+    let state = git.snapshot(&ws_a, &[]).unwrap().unwrap().state;
+    assert_eq!((state.ahead, state.behind), (1, 1));
+    assert_eq!(state.incoming_by, ["Rina"]);
+    let PullOutcome::Conflicts(files) = git.pull(&root_a).unwrap() else {
+        panic!("expected a conflict")
+    };
+    assert_eq!(files.len(), 1);
+    let snap = git.snapshot(&ws_a, &[]).unwrap().unwrap();
+    let merging = snap.state.merging.clone().expect("merge in progress");
+    assert_eq!(merging.theirs_author, "Rina");
+    assert!(snap.changes.is_empty(), "conflicted files aren't listed as changes");
+    let mut merge = git.merge_files(&root_a, &merging).unwrap();
+    assert_eq!(merge[0].total(), 1);
+    let conflict = merge[0].conflicts().next().unwrap().clone();
+    assert!(conflict.ours.iter().any(|l| l.contains("imam")), "{conflict:?}");
+    assert!(conflict.theirs.iter().any(|l| l.contains("rina")), "{conflict:?}");
+    assert!(git.finish_merge(&root_a, &merge).is_err(), "unresolved");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Custom("broken: [".into()));
+    assert!(git
+        .finish_merge(&root_a, &merge)
+        .unwrap_err()
+        .0
+        .contains("isn't a valid collection"));
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&root_a, &merge).unwrap();
+    let state = git.snapshot(&ws_a, &[]).unwrap().unwrap().state;
+    assert!(state.merging.is_none());
+    assert_eq!((state.ahead, state.behind), (2, 0));
+    git.push(&root_a).unwrap();
+
+    // Abort puts everything back as it was before the pull.
+    edit_header(&repo_b, "rina-2");
+    git.commit(&root_b, &ws_b, "Rina again").unwrap();
+    git.pull(&root_b).unwrap();
+    git.push(&root_b).unwrap();
+    edit_header(&repo_a, "imam-2");
+    git.commit(&root_a, &ws_a, "Imam again").unwrap();
+    assert!(matches!(git.pull(&root_a).unwrap(), PullOutcome::Conflicts(_)));
+    git.abort_merge(&root_a).unwrap();
+    let snap = git.snapshot(&ws_a, &[]).unwrap().unwrap();
+    assert!(snap.state.merging.is_none());
+    assert!(snap.changes.is_empty());
+
+    // Switching with changes: set aside, and back when returning (screen 25).
+    git.switch(&root_a, "feature/refresh-token", None).unwrap();
+    git.switch(&root_a, "main", None).unwrap();
+    std::fs::write(ws_a.join("notes.txt"), "draft").unwrap();
+    let back = git
+        .switch_with(&root_a, &ws_a, "feature/refresh-token", None, SwitchMode::Stash)
+        .unwrap();
+    assert!(!back);
+    assert!(!ws_a.join("notes.txt").exists());
+    let back = git
+        .switch_with(&root_a, &ws_a, "main", None, SwitchMode::Bring)
+        .unwrap();
+    assert!(back, "the changes left on main come back");
+    assert_eq!(std::fs::read_to_string(ws_a.join("notes.txt")).unwrap(), "draft");
+    // Discard: gone.
+    git.switch_with(&root_a, &ws_a, "feature/refresh-token", None, SwitchMode::Discard)
+        .unwrap();
+    assert!(!ws_a.join("notes.txt").exists());
+    git.switch(&root_a, "main", None).unwrap();
+
+    // New branch from a start point, leaving the changes on main (24.1).
+    std::fs::write(ws_a.join("notes.txt"), "keep on main").unwrap();
+    git.create_branch_with(&root_a, &ws_a, "feature/order-retry", Some("origin/main"), true, true)
+        .unwrap();
+    let state = git.snapshot(&ws_a, &[]).unwrap().unwrap().state;
+    assert_eq!(state.branch.as_deref(), Some("feature/order-retry"));
+    assert!(state.published, "published right away");
+    assert!(!ws_a.join("notes.txt").exists());
+    git.create_branch_with(&root_a, &ws_a, "local-only", None, false, false)
+        .unwrap();
+    assert!(!git.snapshot(&ws_a, &[]).unwrap().unwrap().state.published);
+    assert!(git
+        .switch_with(&root_a, &ws_a, "main", None, SwitchMode::Bring)
+        .unwrap());
+    assert!(ws_a.join("notes.txt").exists());
+    std::fs::remove_file(ws_a.join("notes.txt")).unwrap();
+
+    // Restore this version (23): the item comes back as an uncommitted change.
+    let log = git.log(&root_a, 20).unwrap();
+    let first = log.last().unwrap().hash.clone();
+    let before = git.restore_version(&root_a, &ws_a, &log[0].hash).unwrap();
+    assert!(!before.is_empty());
+    let compare = git.compare_with_now(&root_a, &ws_a, &first, &[]).unwrap();
+    assert!(!compare.is_empty(), "the header changed since the first commit");
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -200,7 +285,7 @@ fn init_commits_only_the_workspace_folder() {
     assert_eq!(snap.changes.len(), 1);
     assert_eq!(snap.changes[0].item.name, "notes.txt");
     assert_eq!(snap.changes[0].file, "ws/notes.txt");
-    let files = funnel_infrastructure::GitCli;
+    let files = funnel_infrastructure::GitCli::default();
     let changed = funnel_application::ports::GitPort::working_changes(&files, &root, &ws).unwrap();
     assert!(changed.iter().all(|f| f.state != FileState::Deleted));
 

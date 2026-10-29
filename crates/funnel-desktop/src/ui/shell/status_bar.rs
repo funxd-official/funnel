@@ -94,15 +94,38 @@ fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         (Some(branch), Some(repo)) => {
             add(&format!("⎇ {branch}"), c::SOFT, true);
             let changes = state.git.changes().len();
+            if let Some(m) = &state.git.merge {
+                add(" · ", c::DIM, false);
+                let left = m.unresolved();
+                let text = if left == 0 {
+                    "merging · ready to finish".to_string()
+                } else if m.total() == left {
+                    format!("merging · {}", crate::ui::kit::plural(left, "conflict"))
+                } else {
+                    format!("merging · {left} left")
+                };
+                add(&text, c::ERR, false);
+            } else if repo.merging.is_some() {
+                add(" · merging", c::ERR, false);
+            }
             if changes > 0 {
                 add(" · ", c::DIM, false);
                 add(&crate::ui::kit::plural(changes, "change"), c::ACCENT, false);
             }
-            if repo.ahead > 0 {
-                add(&format!(" · ↑{}", repo.ahead), c::SOFT, false);
-            }
-            if repo.behind > 0 {
-                add(&format!(" · ↓{}", repo.behind), c::SOFT, false);
+            if state.git.unpublished() {
+                add(" · not published", c::MUTED, false);
+            } else {
+                if repo.ahead > 0 {
+                    add(&format!(" · ↑{}", repo.ahead), c::SOFT, false);
+                }
+                if repo.behind > 0 {
+                    add(&format!(" · ↓{}", repo.behind), c::SOFT, false);
+                }
+                let clean = changes == 0 && repo.ahead == 0 && repo.behind == 0 && repo.merging.is_none();
+                if clean && repo.upstream.is_some() {
+                    add(" · ", c::DIM, false);
+                    add("✓ up to date", c::OK, false);
+                }
             }
         }
         _ if state.git.version.is_none() => return,

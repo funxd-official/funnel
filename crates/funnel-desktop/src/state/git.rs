@@ -2,8 +2,10 @@
 //! selected, the commit message and the operation in flight.
 
 use funnel_application::ports::{BranchInfo, CommitInfo, RepoState};
-use funnel_application::services::git::{Change, GitSnapshot};
+use funnel_application::services::git::{Change, GitSnapshot, SwitchMode};
+use funnel_domain::accounts::{Account, AccountStatus, Provider, RemoteRepo};
 use funnel_domain::changes::ItemKey;
+use funnel_domain::merge::MergeFile;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,8 @@ pub enum GitOp {
     },
     Push,
     Pull,
+    /// Pull, then push (after a rejected push, 22.1).
+    PullPush,
     /// `quiet`: the automatic fetch, which only reports in the sidebar.
     Fetch {
         quiet: bool,
@@ -34,12 +38,23 @@ pub enum GitOp {
     Switch {
         branch: String,
         remote: Option<String>,
+        mode: SwitchMode,
     },
     NewBranch {
         branch: String,
+        start: Option<String>,
+        leave: bool,
+        publish: bool,
     },
     Connect {
         folder: PathBuf,
+    },
+    /// Open a collection from Git (21.10).
+    Clone {
+        url: String,
+        folder: PathBuf,
+        branch: Option<String>,
+        repo: String,
     },
 }
 
@@ -50,10 +65,12 @@ impl GitOp {
             GitOp::Commit { .. } => "Committing…".into(),
             GitOp::Push => "Pushing…".into(),
             GitOp::Pull => "Pulling…".into(),
+            GitOp::PullPush => "Pulling, then pushing…".into(),
             GitOp::Fetch { .. } => "Checking the remote…".into(),
             GitOp::Switch { branch, .. } => format!("Switching to {branch}…"),
-            GitOp::NewBranch { branch } => format!("Creating {branch}…"),
+            GitOp::NewBranch { branch, .. } => format!("Creating {branch}…"),
             GitOp::Connect { .. } => "Connecting to Git…".into(),
+            GitOp::Clone { repo, .. } => format!("Downloading {repo}…"),
         }
     }
 }
@@ -89,6 +106,54 @@ pub struct GitState {
     pub new_branch: Option<String>,
     pub identity_name: String,
     pub identity_email: String,
+    /// Settings › Accounts, as last read.
+    pub accounts: Vec<Account>,
+    /// The last push was rejected because the remote is ahead (22.1).
+    pub push_rejected: bool,
+    /// A push waits for the remote (offline) or a sign-in (22.2).
+    pub push_queued: bool,
+    /// Push once the pull (or the merge it started) is done.
+    pub push_after_pull: bool,
+    /// What was just pushed, for "Everything is pushed" (22.3).
+    pub last_push: Option<LastPush>,
+    /// "Compare with now" for the selected commit (23).
+    pub compare: Option<(String, Vec<Change>)>,
+    /// Pull conflicts being resolved (26–28).
+    pub merge: Option<MergeView>,
+    /// The banner above a change was closed (not published / rejected).
+    pub banner_closed: bool,
+}
+
+pub struct LastPush {
+    pub commit: CommitInfo,
+    /// Items the commit changed.
+    pub items: usize,
+}
+
+/// Screens 26–28: the conflicted files and the choices made so far.
+#[derive(Default)]
+pub struct MergeView {
+    pub files: Vec<MergeFile>,
+    /// `(badge, name)` per file: `COL`, `Shop Backend`.
+    pub labels: Vec<(String, String)>,
+    pub selected: usize,
+    /// Merge editor (28) instead of the readable view (26/27).
+    pub editor: bool,
+    /// Values typed in "Custom" / "Edit", per `(file, block)`.
+    pub drafts: std::collections::HashMap<(usize, usize), String>,
+    /// Blocks reopened with "Change".
+    pub reopened: std::collections::HashSet<(usize, usize)>,
+    pub banner_closed: bool,
+}
+
+impl MergeView {
+    pub fn unresolved(&self) -> usize {
+        self.files.iter().map(MergeFile::unresolved).sum()
+    }
+
+    pub fn total(&self) -> usize {
+        self.files.iter().map(MergeFile::total).sum()
+    }
 }
 
 impl GitState {
@@ -108,6 +173,43 @@ impl GitState {
     pub fn selected_commit(&self) -> Option<&CommitInfo> {
         let hash = self.commit.as_deref()?;
         self.commits.iter().find(|c| c.hash == hash)
+    }
+
+    /// Where the remote lives (`github.com`, `acme/api`), when it's a web host.
+    pub fn remote_repo(&self) -> Option<RemoteRepo> {
+        RemoteRepo::parse(&self.repo()?.remote.as_ref()?.url)
+    }
+
+    /// GitHub / GitLab / Bitbucket for the remote: from a signed-in account
+    /// on its host, or the host's name.
+    pub fn provider(&self) -> Option<Provider> {
+        let host = self.remote_repo()?.host;
+        self.accounts
+            .iter()
+            .find(|a| a.host() == host)
+            .map(|a| a.provider)
+            .or_else(|| Provider::guess(&host))
+    }
+
+    /// The account the remote's host uses, a connected one first.
+    pub fn remote_account(&self) -> Option<&Account> {
+        let host = self.remote_repo()?.host;
+        let on_host = |a: &&Account| a.host() == host;
+        self.accounts
+            .iter()
+            .filter(on_host)
+            .find(|a| a.status == AccountStatus::Connected)
+            .or_else(|| self.accounts.iter().find(on_host))
+    }
+
+    pub fn merging(&self) -> bool {
+        self.repo().is_some_and(|r| r.merging.is_some())
+    }
+
+    /// The branch is only on this computer and could be published.
+    pub fn unpublished(&self) -> bool {
+        self.repo()
+            .is_some_and(|r| r.remote.is_some() && r.branch.is_some() && r.head.is_some() && !r.published)
     }
 
     /// `main`, or the short commit when HEAD is detached.

@@ -1,12 +1,20 @@
-//! Git (screens 21–24): read the repository in the background, commit,
-//! push, pull and switch branches, and put single changes back.
+//! Git (screens 21–28): read the repository in the background, commit,
+//! push, pull and switch branches, put single changes back, and resolve
+//! pull conflicts.
 
 use super::Controller;
+use crate::actions::Action;
 use crate::runtime::AppEvent;
-use crate::state::{AppState, Dialog, GitConnectDialog, GitOp, GitTab, Section, StatusKind, Toast, Undo, FETCH_EVERY};
+use crate::state::{
+    AppState, ConnectMode, Dialog, GitConnectDialog, GitOp, GitTab, LastPush, MergeView, NewBranchDialog, RemoteChoice,
+    RepoList, Section, StatusKind, SwitchDialog, Toast, Undo, FETCH_EVERY,
+};
 use crate::ui::kit::plural;
-use funnel_application::services::git::GitSnapshot;
+use funnel_application::ports::{GitError, GitErrorKind, PullOutcome};
+use funnel_application::services::git::{GitSnapshot, SwitchMode};
+use funnel_domain::accounts::{Provider, RemoteRepo};
 use funnel_domain::changes::{ChangeKind, ItemKey};
+use funnel_domain::merge::Choice;
 use funnel_domain::{Node, NodeKey};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,6 +23,8 @@ impl Controller {
     /// Check that Git is installed, then read the repository.
     pub fn git_start(&mut self, state: &mut AppState) {
         state.git.version = self.services.git.version();
+        self.refresh_accounts(state);
+        self.validate_accounts();
         self.git_refresh(state);
     }
 
@@ -35,7 +45,10 @@ impl Controller {
         let collections = state.collections.clone();
         let emit = self.runtime.emitter();
         self.runtime.spawn_blocking(move || {
-            let result = git.snapshot(&workspace, &collections).map_err(|e| e.0);
+            let result = git
+                .snapshot(&workspace, &collections)
+                .map(|s| s.map(Box::new))
+                .map_err(|e| e.0);
             emit.emit(AppEvent::GitSnapshot { job, result });
         });
     }
@@ -44,7 +57,7 @@ impl Controller {
         &mut self,
         state: &mut AppState,
         job: u64,
-        result: Result<Option<GitSnapshot>, String>,
+        result: Result<Option<Box<GitSnapshot>>, String>,
     ) {
         if state.git.refreshing != Some(job) {
             return;
@@ -53,11 +66,17 @@ impl Controller {
         match result {
             Ok(Some(snapshot)) => {
                 let keys: Vec<&ItemKey> = snapshot.changes.iter().map(|c| &c.item.key).collect();
+                let merging = snapshot.state.merging.is_some();
                 if !state.git.selected.as_ref().is_some_and(|k| keys.contains(&k)) {
-                    state.git.selected = keys.first().map(|k| (*k).clone());
+                    // While merging, the conflicts are shown first.
+                    state.git.selected = if merging {
+                        None
+                    } else {
+                        keys.first().map(|k| (*k).clone())
+                    };
                 }
                 state.git.not_a_repo = false;
-                state.git.snapshot = Some(snapshot);
+                state.git.snapshot = Some(*snapshot);
                 state.workspace.git = state
                     .git
                     .branch_label()
@@ -66,8 +85,10 @@ impl Controller {
                 if state.git.raw {
                     self.git_load_raw(state);
                 }
+                self.sync_merge(state);
             }
             Ok(None) => {
+                state.git.merge = None;
                 state.git.snapshot = None;
                 state.git.not_a_repo = true;
                 state.workspace.git = None;
@@ -80,6 +101,36 @@ impl Controller {
     }
 
     /// Every frame: check the remote for new commits now and then.
+    /// Open the merge view when a pull stopped on conflicts (also after a
+    /// restart in the middle of one), close it when the merge is gone.
+    fn sync_merge(&mut self, state: &mut AppState) {
+        let Some(info) = state.git.repo().and_then(|r| r.merging.clone()) else {
+            state.git.merge = None;
+            return;
+        };
+        let same =
+            state.git.merge.as_ref().is_some_and(|m| {
+                m.files.len() == info.files.len() && m.files.iter().all(|f| info.files.contains(&f.path))
+            });
+        if same {
+            return;
+        }
+        let Some(root) = self.git_root(state) else { return };
+        match self.services.git.merge_files(&root, &info) {
+            Ok(files) => {
+                let labels = files.iter().map(|f| self.services.git.merge_label(f)).collect();
+                state.git.merge = Some(MergeView {
+                    files,
+                    labels,
+                    ..Default::default()
+                });
+                state.git.tab = GitTab::Changes;
+                state.git.selected = None;
+            }
+            Err(e) => state.toast_error(e.0),
+        }
+    }
+
     pub(super) fn git_tick(&mut self, state: &mut AppState) {
         let has_remote = state.git.repo().is_some_and(|r| r.remote.is_some());
         let due = state.git.fetched_at.is_none_or(|t| t.elapsed() > FETCH_EVERY);
@@ -101,11 +152,14 @@ impl Controller {
             return;
         }
         let root = self.git_root(state);
-        if root.is_none() && !matches!(op, GitOp::Connect { .. }) {
+        if root.is_none() && !matches!(op, GitOp::Connect { .. } | GitOp::Clone { .. }) {
             return;
         }
         // Push / pull need somewhere to go: say so instead of running Git.
-        let needs_remote = matches!(op, GitOp::Push | GitOp::Pull | GitOp::Fetch { quiet: false });
+        let needs_remote = matches!(
+            op,
+            GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Fetch { quiet: false }
+        );
         if needs_remote && state.git.repo().is_some_and(|r| r.remote.is_none()) {
             state.toast_error("This repository has no remote yet. Add one with Git › Add a remote….");
             return;
@@ -115,6 +169,12 @@ impl Controller {
         if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) {
             self.flush(state);
         }
+        let blocked = matches!(op, GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Commit { .. });
+        if state.git.merging() && blocked {
+            state.toast_error("Finish or abort the merge first.");
+            return;
+        }
+        self.services.git.set_system_ssh(state.settings.git_ssh);
         let git = self.services.git.clone();
         let workspace = self.services.paths.workspace_dir.clone();
         let message = state.git.message.clone();
@@ -124,6 +184,11 @@ impl Controller {
             .and_then(|r| r.upstream.clone().or_else(|| r.remote.as_ref().map(|r| r.name.clone())))
             .unwrap_or_else(|| "the remote".into());
         let ahead = state.git.repo().map_or(0, |r| r.ahead);
+        let on = state
+            .git
+            .provider()
+            .map(|p| format!(" on {}", p.name()))
+            .unwrap_or_default();
         let connect = match (&op, &state.dialog) {
             (GitOp::Connect { .. }, Some(Dialog::GitConnect(d))) => {
                 Some((d.url.clone(), d.branch.clone(), d.folder_is_empty))
@@ -137,61 +202,104 @@ impl Controller {
         let emit = self.runtime.emitter();
         self.runtime.spawn_blocking(move || {
             let commits = |n: usize| plural(n, "commit");
+            let pulled = |o: PullOutcome| match o {
+                PullOutcome::Merged(0) => "Already up to date".to_string(),
+                PullOutcome::Merged(n) => format!("Pulled {} from {remote}", commits(n)),
+                // The merge view takes over; nothing to say in a toast.
+                PullOutcome::Conflicts(_) => String::new(),
+            };
+            // A push failure the app reacts to keeps its kind; others say the commit is safe.
+            let push_failed = |e: GitError| match e.kind() {
+                GitErrorKind::Other => GitError(format!("Committed, but the push failed. {e}")),
+                _ => e,
+            };
             let result = match &op {
                 GitOp::Commit { push, count } => git.commit(&root, &workspace, &message).and_then(|()| {
                     let what = plural(*count, "change");
                     if *push {
                         git.push(&root)
-                            .map(|()| format!("Committed {what} and pushed to {remote}"))
-                            .map_err(|e| {
-                                funnel_application::ports::GitError(format!("Committed, but the push failed. {e}"))
-                            })
+                            .map(|()| format!("Pushed {} to {remote}{on}", commits(ahead + 1)))
+                            .map_err(push_failed)
                     } else {
                         Ok(format!("Committed {what}"))
                     }
                 }),
                 GitOp::Push => git
                     .push(&root)
-                    .map(|()| format!("Pushed {} to {remote}", commits(ahead.max(1)))),
-                GitOp::Pull => git.pull(&root).map(|n| match n {
-                    0 => "Already up to date".to_string(),
-                    n => format!("Pulled {} from {remote}", commits(n)),
+                    .map(|()| format!("Pushed {} to {remote}{on}", commits(ahead.max(1)))),
+                GitOp::Pull => git.pull(&root).map(pulled),
+                GitOp::PullPush => git.pull(&root).and_then(|o| match o {
+                    PullOutcome::Conflicts(_) => Ok(String::new()),
+                    PullOutcome::Merged(_) => {
+                        let ahead = git
+                            .snapshot(&workspace, &[])
+                            .ok()
+                            .flatten()
+                            .map_or(1, |s| s.state.ahead.max(1));
+                        git.push(&root)
+                            .map(|()| format!("Pushed {} to {remote}{on}", commits(ahead)))
+                    }
                 }),
                 GitOp::Fetch { .. } => git.fetch(&root).map(|()| String::new()),
-                GitOp::Switch { branch, remote } => git
-                    .switch(&root, branch, remote.as_deref())
-                    .map(|()| format!("Switched to {branch}")),
-                GitOp::NewBranch { branch } => git
-                    .create_branch(&root, branch)
-                    .map(|()| format!("Created {branch} and switched to it")),
+                GitOp::Switch { branch, remote, mode } => git
+                    .switch_with(&root, &workspace, branch, remote.as_deref(), *mode)
+                    .map(|back| match back {
+                        true => format!("Switched to {branch} · the changes you left there are back"),
+                        false => format!("Switched to {branch}"),
+                    }),
+                GitOp::NewBranch {
+                    branch,
+                    start,
+                    leave,
+                    publish,
+                } => git
+                    .create_branch_with(&root, &workspace, branch, start.as_deref(), *leave, *publish)
+                    .map(|()| match publish {
+                        true => format!("Created {branch} and published it"),
+                        false => format!("Created {branch} and switched to it"),
+                    }),
                 GitOp::Connect { folder } => {
                     let (url, branch, empty) = connect.unwrap_or_default();
                     git.connect(folder, &url, &branch, empty).map(|_| String::new())
                 }
+                GitOp::Clone {
+                    url, folder, branch, ..
+                } => git
+                    .clone_repository(url, folder, branch.as_deref())
+                    .map(|_| String::new()),
             };
-            emit.emit(AppEvent::GitDone {
-                op,
-                result: result.map_err(|e| e.0),
-            });
+            emit.emit(AppEvent::GitDone { op, result });
         });
     }
 
-    pub(super) fn on_git_done(&mut self, state: &mut AppState, op: GitOp, result: Result<String, String>) {
+    pub(super) fn on_git_done(&mut self, state: &mut AppState, op: GitOp, result: Result<String, GitError>) {
         state.git.busy = None;
         if !matches!(op, GitOp::Fetch { quiet: true }) {
             state.set_status("Ready", StatusKind::Normal);
         }
         let ok = result.is_ok();
+        let pushes = matches!(op, GitOp::Push | GitOp::PullPush | GitOp::Commit { push: true, .. });
         match (&op, result) {
             (GitOp::Fetch { quiet }, result) => {
                 state.git.fetched_at = Some(Instant::now());
-                state.git.fetch_error = result.err();
+                state.git.fetch_error = result.err().map(|e| e.0);
                 if !quiet {
                     match &state.git.fetch_error {
                         Some(e) => state.toast_error(e.clone()),
                         None => state.toast("Checked the remote"),
                     }
                 }
+                // The remote is back: run the push that waited (state 41).
+                let ahead = state.git.repo().map_or(0, |r| r.ahead);
+                if state.git.fetch_error.is_none() && state.git.push_queued && ahead > 0 {
+                    self.git_refresh(state);
+                    self.git_start_op(state, GitOp::Push);
+                    return;
+                }
+            }
+            (GitOp::Clone { folder, repo, .. }, Ok(_)) => {
+                state.dialog = None;
+                self.open_cloned_workspace(state, folder.clone(), repo.clone());
             }
             (GitOp::Connect { folder }, Ok(_)) => {
                 state.dialog = None;
@@ -209,21 +317,47 @@ impl Controller {
                 if matches!(op, GitOp::Commit { .. }) {
                     state.git.message.clear();
                 }
-                if matches!(op, GitOp::Pull | GitOp::Switch { .. } | GitOp::NewBranch { .. }) {
+                // A pull that stopped on conflicts says nothing: the merge view opens.
+                let paused = message.is_empty() && matches!(op, GitOp::Pull | GitOp::PullPush);
+                // Files with conflict markers aren't read until the merge is done.
+                if !paused
+                    && matches!(
+                        op,
+                        GitOp::Pull | GitOp::PullPush | GitOp::Switch { .. } | GitOp::NewBranch { .. }
+                    )
+                {
                     self.reload_from_disk(state);
                     state.git.branches.clear();
+                    state.git.banner_closed = false;
                 }
-                if matches!(op, GitOp::Push | GitOp::Pull | GitOp::Commit { push: true, .. }) {
+                if matches!(
+                    op,
+                    GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Commit { push: true, .. }
+                ) {
                     state.git.fetched_at = Some(Instant::now());
                     state.git.fetch_error = None;
+                    state.git.push_rejected = false;
                 }
-                state.toast(message);
+                if paused {
+                    state.git.push_after_pull = matches!(op, GitOp::PullPush);
+                } else if pushes {
+                    self.pushed(state, message);
+                } else if !message.is_empty() {
+                    state.toast(message);
+                }
+            }
+            (_, Err(e)) if pushes && e.kind() != GitErrorKind::Other => {
+                if matches!(op, GitOp::Commit { .. }) {
+                    state.git.message.clear();
+                }
+                self.push_failed(state, e);
             }
             (_, Err(e)) => {
                 state.toasts.push(Toast {
                     title: format!("{} didn't finish", op_name(&op)),
-                    detail: Some(e),
+                    detail: Some(e.0),
                     undo: None,
+                    action: None,
                     created: Instant::now(),
                     ttl: Duration::from_secs(10),
                     error: true,
@@ -234,6 +368,366 @@ impl Controller {
             self.git_load_commits(state);
         }
         self.git_refresh(state);
+    }
+
+    /// 22.3: the toast with "Create pull request ↗", and what was pushed.
+    fn pushed(&mut self, state: &mut AppState, message: String) {
+        state.git.push_queued = false;
+        state.git.push_after_pull = false;
+        let provider = state.git.provider();
+        if let Some(repo) = state.git.remote_repo() {
+            let name = state
+                .workspace
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.services
+                .accounts
+                .note_workspace(&repo.host, &name, &format!("{}/{}", repo.host, repo.path));
+        }
+        if let Some(head) = state.git.repo().and_then(|r| r.head.clone()) {
+            let root = self.git_root(state).unwrap_or_default();
+            let items = self
+                .services
+                .git
+                .commit_details(
+                    &root,
+                    &self.services.paths.workspace_dir,
+                    &head.hash,
+                    &state.collections,
+                )
+                .map_or(0, |c| c.len());
+            state.git.last_push = Some(LastPush { commit: head, items });
+        }
+        let action = provider.map(|p| {
+            (
+                format!("Create {} ↗", p.pr_label().to_lowercase()),
+                Action::GitOpenPullRequest,
+            )
+        });
+        state.toasts.push(Toast {
+            title: message,
+            detail: None,
+            undo: None,
+            action,
+            created: Instant::now(),
+            ttl: Duration::from_secs(10),
+            error: false,
+        });
+        self.refresh_accounts(state);
+    }
+
+    /// 22.1 rejected, 22.2 sign-in needed, 41 offline.
+    fn push_failed(&mut self, state: &mut AppState, e: GitError) {
+        match e.kind() {
+            GitErrorKind::Rejected => {
+                state.git.push_rejected = true;
+                state.git.banner_closed = false;
+                state.toast_error("Push rejected: someone pushed first. Pull & push from the Git panel.");
+                // Count what came in and who made it, for the banner.
+                self.git_start_op(state, GitOp::Fetch { quiet: true });
+            }
+            GitErrorKind::SignIn if state.git.remote_repo().is_some_and(|r| r.is_https()) => {
+                if let Some(key) = state.git.remote_account().filter(|a| a.active()).map(|a| a.key()) {
+                    self.services.accounts.mark_expired(&key);
+                    self.refresh_accounts(state);
+                }
+                state.git.push_queued = true;
+                state.dialog = Some(Dialog::PushSignIn);
+            }
+            GitErrorKind::Unreachable => {
+                state.git.push_queued = true;
+                let host = state.git.remote_repo().map_or("the remote".into(), |r| r.host);
+                state.toasts.push(Toast {
+                    title: "Offline: the push is queued".into(),
+                    detail: Some(format!(
+                        "Your commits are saved. They're pushed when {host} can be reached."
+                    )),
+                    undo: None,
+                    action: None,
+                    created: Instant::now(),
+                    ttl: Duration::from_secs(10),
+                    error: true,
+                });
+            }
+            _ => state.toast_error(e.0),
+        }
+    }
+
+    pub(super) fn git_open_pull_request(&mut self, state: &mut AppState) {
+        let (Some(repo), Some(provider), Some(branch)) = (
+            state.git.remote_repo(),
+            state.git.provider(),
+            state.git.repo().and_then(|r| r.branch.clone()),
+        ) else {
+            return;
+        };
+        self.runtime
+            .ctx()
+            .open_url(egui::OpenUrl::new_tab(repo.pr_url(provider, &branch)));
+    }
+
+    pub(super) fn git_push_later(&mut self, state: &mut AppState) {
+        state.dialog = None;
+        state.git.push_queued = true;
+        state.toast("The push waits. Sign in, then push from the Git panel.");
+    }
+
+    /// "Sign in & push" (22.2), or another account.
+    pub(super) fn git_sign_in_to_push(&mut self, state: &mut AppState, other: bool) {
+        let repo = state.git.remote_repo();
+        let provider = state.git.provider();
+        let server = repo.map(|r| format!("{}://{}", r.scheme.as_deref().unwrap_or("https"), r.host));
+        self.open_sign_in(
+            state,
+            if other { None } else { provider },
+            if other { None } else { server },
+            crate::state::AfterSignIn::Push,
+        );
+    }
+
+    // ------------------------------------------------------------ merge (26–28)
+
+    pub(super) fn git_merge_choose(&mut self, state: &mut AppState, file: usize, block: usize, choice: Choice) {
+        let Some(m) = &mut state.git.merge else { return };
+        if let Some(c) = m.files.get_mut(file).and_then(|f| f.conflict_mut(block)) {
+            c.choice = Some(choice);
+        }
+        m.reopened.remove(&(file, block));
+        // On to the next file with open blocks.
+        if m.files.get(file).is_some_and(|f| f.unresolved() == 0) {
+            if let Some(next) = m.files.iter().position(|f| f.unresolved() > 0) {
+                m.selected = next;
+            }
+        }
+    }
+
+    pub(super) fn git_finish_merge(&mut self, state: &mut AppState) {
+        let (Some(root), Some(m)) = (self.git_root(state), &state.git.merge) else {
+            return;
+        };
+        if m.unresolved() > 0 {
+            state.toast_error(format!("Resolve {} first.", plural(m.unresolved(), "conflict")));
+            return;
+        }
+        match self.services.git.finish_merge(&root, &m.files) {
+            Ok(()) => {
+                state.git.merge = None;
+                // Until the repository is read again, it's no longer merging.
+                if let Some(snap) = &mut state.git.snapshot {
+                    snap.state.merging = None;
+                    snap.state.ahead += 1;
+                }
+                self.reload_from_disk(state);
+                state.toast("Merge finished. Your changes and theirs are both in.");
+                if std::mem::take(&mut state.git.push_after_pull) {
+                    self.git_refresh(state);
+                    self.git_start_op(state, GitOp::Push);
+                    return;
+                }
+            }
+            Err(e) => state.toast_error(e.0),
+        }
+        self.git_refresh(state);
+    }
+
+    pub(super) fn git_abort_merge(&mut self, state: &mut AppState) {
+        let Some(root) = self.git_root(state) else { return };
+        match self.services.git.abort_merge(&root) {
+            Ok(()) => {
+                state.git.merge = None;
+                state.git.push_after_pull = false;
+                if let Some(snap) = &mut state.git.snapshot {
+                    snap.state.merging = None;
+                }
+                self.reload_from_disk(state);
+                state.toast("Pull undone. Everything is as it was before it.");
+            }
+            Err(e) => state.toast_error(e.0),
+        }
+        self.git_refresh(state);
+    }
+
+    // ------------------------------------------------------------ branches (24–25)
+
+    /// Switch now, or ask what to do with uncommitted changes first (25).
+    pub(super) fn git_switch(&mut self, state: &mut AppState, branch: String, remote: Option<String>) {
+        if state.git.merging() {
+            state.toast_error("Finish or abort the merge before switching branch.");
+            return;
+        }
+        if state.git.changes().is_empty() {
+            self.git_start_op(
+                state,
+                GitOp::Switch {
+                    branch,
+                    remote,
+                    mode: SwitchMode::Bring,
+                },
+            );
+            return;
+        }
+        self.flush(state);
+        let target = match &remote {
+            Some(r) => format!("{r}/{branch}"),
+            None => branch.clone(),
+        };
+        let conflicts = match self.git_root(state) {
+            Some(root) => self
+                .services
+                .git
+                .switch_conflicts(&root, &self.services.paths.workspace_dir, &target),
+            None => Vec::new(),
+        };
+        let mode = if conflicts.is_empty() {
+            SwitchMode::Bring
+        } else {
+            SwitchMode::Stash
+        };
+        state.dialog = Some(Dialog::GitSwitch(SwitchDialog {
+            branch,
+            remote,
+            mode,
+            conflicts,
+        }));
+    }
+
+    pub(super) fn confirm_git_switch(&mut self, state: &mut AppState) {
+        let Some(Dialog::GitSwitch(d)) = state.dialog.take() else {
+            return;
+        };
+        self.git_start_op(
+            state,
+            GitOp::Switch {
+                branch: d.branch,
+                remote: d.remote,
+                mode: d.mode,
+            },
+        );
+    }
+
+    /// 24.1: name, start point, the uncommitted changes, publish now.
+    pub(super) fn open_new_branch(&mut self, state: &mut AppState) {
+        if state.git.branches.is_empty() {
+            self.git_load_branches(state);
+        }
+        let Some(repo) = state.git.repo().cloned() else { return };
+        let current = state.git.branch_label().unwrap_or_default();
+        let status = match (&repo.upstream, repo.ahead, repo.behind) {
+            (Some(_), 0, 0) => " · up to date with origin".to_string(),
+            (Some(_), a, 0) => format!(" · {a} to push"),
+            (Some(_), _, b) => format!(" · {b} behind origin"),
+            (None, _, _) if repo.remote.is_some() => " · not published".into(),
+            _ => String::new(),
+        };
+        let mut starts = vec![(format!("{current}{status}"), String::new())];
+        for b in &state.git.branches {
+            if b.current {
+                continue;
+            }
+            match &b.remote {
+                None => starts.push((b.name.clone(), b.name.clone())),
+                Some(r) => starts.push((format!("{r}/{}", b.name), format!("{r}/{}", b.name))),
+            }
+        }
+        if let Some(u) = &repo.upstream {
+            if !starts.iter().any(|(_, rev)| rev == u) {
+                starts.insert(1, (u.clone(), u.clone()));
+            }
+        }
+        state.dialog = Some(Dialog::GitNewBranch(NewBranchDialog {
+            name: String::new(),
+            starts,
+            start: 0,
+            leave: false,
+            publish: repo.remote.is_some(),
+        }));
+    }
+
+    pub(super) fn confirm_new_branch(&mut self, state: &mut AppState) {
+        let Some(Dialog::GitNewBranch(d)) = &state.dialog else {
+            return;
+        };
+        let name = d.name.trim().replace(' ', "-");
+        let branch = match self.services.git.check_branch_name(&name) {
+            Ok(b) => b,
+            Err(e) => {
+                state.toast_error(e.0);
+                return;
+            }
+        };
+        if state
+            .git
+            .branches
+            .iter()
+            .any(|b| b.remote.is_none() && b.name == branch)
+        {
+            state.toast_error(format!("There's already a branch named {branch}."));
+            return;
+        }
+        let start = d
+            .starts
+            .get(d.start)
+            .map(|(_, rev)| rev.clone())
+            .filter(|r| !r.is_empty());
+        let has_remote = state.git.repo().is_some_and(|r| r.remote.is_some());
+        let (leave, publish) = (d.leave, d.publish && has_remote);
+        state.dialog = None;
+        self.git_start_op(
+            state,
+            GitOp::NewBranch {
+                branch,
+                start,
+                leave,
+                publish,
+            },
+        );
+    }
+
+    // ------------------------------------------------------------ history (23)
+
+    pub(super) fn git_restore_version(&mut self, state: &mut AppState, hash: String) {
+        let Some(root) = self.git_root(state) else { return };
+        self.flush(state);
+        let workspace = self.services.paths.workspace_dir.clone();
+        match self.services.git.restore_version(&root, &workspace, &hash) {
+            Ok(before) if before.is_empty() => state.toast("That commit didn't change anything in the workspace."),
+            Ok(before) => {
+                let n = before.len();
+                self.reload_from_disk(state);
+                let short: String = hash.chars().take(7).collect();
+                state.toasts.push(Toast {
+                    title: format!("Restored {} from {short}", plural(n, "file")),
+                    detail: Some("They're uncommitted changes now: review them in Changes.".into()),
+                    undo: Some(Undo::Files(before)),
+                    action: None,
+                    created: Instant::now(),
+                    ttl: super::UNDO_WINDOW,
+                    error: false,
+                });
+                state.git.tab = GitTab::Changes;
+            }
+            Err(e) => state.toast_error(e.0),
+        }
+        self.git_refresh(state);
+    }
+
+    pub(super) fn git_compare(&mut self, state: &mut AppState, hash: Option<String>) {
+        let (Some(root), Some(hash)) = (self.git_root(state), hash) else {
+            state.git.compare = None;
+            return;
+        };
+        self.flush(state);
+        let workspace = self.services.paths.workspace_dir.clone();
+        match self
+            .services
+            .git
+            .compare_with_now(&root, &workspace, &hash, &state.collections)
+        {
+            Ok(changes) => state.git.compare = Some((hash, changes)),
+            Err(e) => state.toast_error(e.0),
+        }
     }
 
     pub(super) fn git_set_tab(&mut self, state: &mut AppState, tab: GitTab) {
@@ -274,6 +768,7 @@ impl Controller {
         state.git.tab = GitTab::Commits;
         if state.git.commit.as_deref() != Some(&hash) {
             state.git.commit_open.clear();
+            state.git.compare = None;
         }
         let workspace = self.services.paths.workspace_dir.clone();
         match self
@@ -512,6 +1007,7 @@ impl Controller {
             title: format!("Discarded changes to {name}"),
             detail: Some("Back to how it is in the last commit.".into()),
             undo,
+            action: None,
             created: Instant::now(),
             ttl: super::UNDO_WINDOW,
             error: false,
@@ -529,8 +1025,163 @@ impl Controller {
         let folder = self.services.paths.workspace_dir.clone();
         let current_url = state.git.repo().and_then(|r| r.remote.as_ref()).map(|r| r.url.clone());
         let mut d = connect_dialog_for(folder, current_url.clone().unwrap_or_default());
-        d.current_url = current_url;
+        d.current_url = current_url.clone();
+        // The card that fits: the current remote's provider, else a signed-in one.
+        let from_remote = current_url.as_deref().and_then(RemoteRepo::parse);
+        d.remote = match &from_remote {
+            Some(r) if r.is_https() => Provider::guess(&r.host).map_or(RemoteChoice::Url, RemoteChoice::Provider),
+            Some(_) => RemoteChoice::Url,
+            None => state
+                .git
+                .accounts
+                .iter()
+                .find(|a| a.active())
+                .map_or(RemoteChoice::Url, |a| RemoteChoice::Provider(a.provider)),
+        };
+        if let (RemoteChoice::Provider(_), Some(r)) = (d.remote, &from_remote) {
+            d.repo = r.path.clone();
+        }
+        d.clone_from = state.git.accounts.iter().find(|a| a.active()).map(|a| a.provider);
         state.dialog = Some(Dialog::GitConnect(d));
+        self.load_repos_for_dialog(state);
+    }
+
+    /// Load the repositories of the account behind the chosen card / tab.
+    pub(super) fn load_repos_for_dialog(&mut self, state: &mut AppState) {
+        let Some(Dialog::GitConnect(d)) = &mut state.dialog else {
+            return;
+        };
+        let provider = match d.mode {
+            ConnectMode::Connect => match d.remote {
+                RemoteChoice::Provider(p) => Some(p),
+                RemoteChoice::Url => None,
+            },
+            ConnectMode::Clone => d.clone_from,
+        };
+        let account = provider.and_then(|p| state.git.accounts.iter().find(|a| a.provider == p && a.active()));
+        let Some(key) = account.map(|a| a.key()) else {
+            d.repos = RepoList::default();
+            return;
+        };
+        if d.repos.key == key && (d.repos.loading || !d.repos.items.is_empty()) {
+            return;
+        }
+        d.repos = RepoList {
+            key: key.clone(),
+            loading: true,
+            ..Default::default()
+        };
+        self.load_repos(key, String::new());
+    }
+
+    /// "Open from Git": download the team's repository into a new folder.
+    pub(super) fn confirm_clone(&mut self, state: &mut AppState) {
+        let Some(Dialog::GitConnect(d)) = &state.dialog else {
+            return;
+        };
+        let (url, repo, default_branch) = match (&d.clone_from, &d.clone_pick) {
+            (Some(_), Some((path, url, branch))) => (url.clone(), path.clone(), branch.clone()),
+            (None, _) if !d.clone_url.trim().is_empty() => {
+                let url = d.clone_url.trim().to_string();
+                let repo = RemoteRepo::parse(&url).map_or_else(|| url.clone(), |r| r.path);
+                (url, repo, String::new())
+            }
+            _ => {
+                state.toast_error("Choose a repository first.");
+                return;
+            }
+        };
+        let folder = d.clone_folder.clone();
+        if !folder_is_empty(&folder) {
+            state.toast_error(format!(
+                "{} already has files. Choose an empty or new folder.",
+                folder.display()
+            ));
+            return;
+        }
+        if state.workspace.from_env {
+            state.toast_error("FUNNEL_WORKSPACE is set, so the workspace folder can't change here.");
+            return;
+        }
+        let branch = Some(d.clone_branch.trim().to_string()).filter(|b| !b.is_empty() && *b != default_branch);
+        self.git_start_op(
+            state,
+            GitOp::Clone {
+                url,
+                folder,
+                branch,
+                repo,
+            },
+        );
+    }
+
+    pub(super) fn choose_clone_folder(&mut self, state: &mut AppState) {
+        let Some(Dialog::GitConnect(d)) = &mut state.dialog else {
+            return;
+        };
+        let start = d.clone_folder.parent().map(Path::to_path_buf).unwrap_or_default();
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Where to save the collection")
+            .set_directory(start)
+            .pick_folder()
+        {
+            d.clone_folder = folder;
+        }
+    }
+
+    /// After a clone: the workspace moves there, then 21.11 asks for values.
+    fn open_cloned_workspace(&mut self, state: &mut AppState, folder: PathBuf, repo: String) {
+        self.flush(state);
+        let parts = (self.services.open_workspace)(&folder);
+        self.services.workspace = parts.workspace;
+        self.services.tests = parts.tests;
+        self.services.load = parts.load;
+        self.services.paths.workspace_dir = folder.clone();
+        state.settings.workspace_dir = (folder != self.services.paths.default_workspace()).then_some(folder);
+        state.mark_settings_dirty();
+        self.reload_from_disk(state);
+        state.workspace = crate::state::WorkspaceInfo::read(&self.services.paths);
+        self.sync_env_template(state);
+        state.git.fetched_at = None;
+        state.git.snapshot = None;
+        self.git_refresh(state);
+        state.toast(format!(
+            "Opened {repo}: {}, {}",
+            plural(state.collections.len(), "collection"),
+            plural(state.tests.suites.len(), "test")
+        ));
+        let env = state.envs.active.or(state.envs.environments.first().map(|e| e.id));
+        if env.is_some_and(|e| state.envs.empty_in(e) > 0) {
+            state.dialog = Some(Dialog::FillEnv(crate::state::FillEnvDialog {
+                repo,
+                env: state.envs.active.or(state.envs.environments.first().map(|e| e.id)),
+                values: Default::default(),
+                shown: Default::default(),
+            }));
+        }
+    }
+
+    /// 21.11: keep what was typed; empty fields stay missing.
+    pub(super) fn save_env_values(&mut self, state: &mut AppState) {
+        let Some(Dialog::FillEnv(d)) = state.dialog.take() else {
+            return;
+        };
+        let mut n = 0;
+        for ((env, name), value) in d.values {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                continue;
+            }
+            if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == name) {
+                v.values.insert(env, value);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            state.mark_envs_dirty();
+            self.flush(state);
+            state.toast(format!("Saved {}", plural(n, "value")));
+        }
     }
 
     pub(super) fn git_choose_connect_folder(&mut self, state: &mut AppState) {
@@ -551,9 +1202,12 @@ impl Controller {
     }
 
     pub(super) fn confirm_git_connect(&mut self, state: &mut AppState) {
-        let Some(Dialog::GitConnect(d)) = &state.dialog else {
+        let accounts = state.git.accounts.clone();
+        let Some(Dialog::GitConnect(d)) = &mut state.dialog else {
             return;
         };
+        // The provider card's repository becomes the URL Git uses.
+        d.url = d.remote_url(&accounts);
         if d.repo_branch.is_some() && d.url.trim().is_empty() && d.folder == self.services.paths.workspace_dir {
             state.dialog = None;
             self.git_refresh(state);
@@ -574,6 +1228,8 @@ fn op_name(op: &GitOp) -> &'static str {
         GitOp::Commit { .. } => "Commit",
         GitOp::Push => "Push",
         GitOp::Pull => "Pull",
+        GitOp::PullPush => "Pull & push",
+        GitOp::Clone { .. } => "Open from Git",
         GitOp::Fetch { .. } => "Fetch",
         GitOp::Switch { .. } => "Switching branch",
         GitOp::NewBranch { .. } => "New branch",
@@ -582,12 +1238,23 @@ fn op_name(op: &GitOp) -> &'static str {
 }
 
 fn connect_dialog_for(folder: PathBuf, url: String) -> GitConnectDialog {
+    let parent = folder.parent().map(Path::to_path_buf).unwrap_or_else(|| folder.clone());
     GitConnectDialog {
         repo_branch: funnel_infrastructure::paths::git_info(&folder).map(|(_, b)| b),
         folder_is_empty: folder_is_empty(&folder),
         url,
         branch: "main".into(),
         current_url: None,
+        mode: ConnectMode::Connect,
+        remote: RemoteChoice::Url,
+        repo: String::new(),
+        repos: RepoList::default(),
+        clone_from: None,
+        clone_query: String::new(),
+        clone_pick: None,
+        clone_url: String::new(),
+        clone_folder: parent.join("team-workspace"),
+        clone_branch: String::new(),
         folder,
     }
 }
@@ -595,7 +1262,7 @@ fn connect_dialog_for(folder: PathBuf, url: String) -> GitConnectDialog {
 /// Nothing of the user's in the folder yet: no collections or tests, at
 /// most the files Funnel creates on its own. The team's repository can go
 /// there.
-fn folder_is_empty(folder: &Path) -> bool {
+pub(super) fn folder_is_empty(folder: &Path) -> bool {
     let has_yaml = |dir: &Path| {
         std::fs::read_dir(dir)
             .into_iter()

@@ -5,7 +5,8 @@ use crate::actions::Action;
 use crate::state::{AppState, GitTab};
 use crate::ui::kit::icons::Icon;
 use crate::ui::kit::{
-    ago, caption, dashed_rect, elided, empty_state, hline, link, muted, plural, secondary_button, segmented, small_link,
+    ago, banner, caption, dashed_rect, elided, empty_state, hline, link, muted, plural, secondary_button, segmented,
+    small_link, BannerKind,
 };
 use crate::ui::shell::git_sidebar::{can_discard, open_label};
 use crate::ui::theme::{badge_color, c, font, stroke, tint};
@@ -16,7 +17,16 @@ use funnel_domain::changes::{ChangeKind, ItemKey, Line, LineKind, Section};
 
 const PAD: i8 = 20;
 
-pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
+    let merge_view = state.git.tab == GitTab::Changes && state.git.selected_change().is_none();
+    if merge_view && state.git.merge.is_some() {
+        let who = super::merge::Sides::of(&state.git);
+        if let Some(m) = state.git.merge.as_mut() {
+            super::merge::show(ui, &who, m, out);
+        }
+        return;
+    }
+    let state: &AppState = state;
     if state.git.version.is_none() {
         ui.add_space(ui.available_height() * 0.28);
         let (primary, _) = empty_state(
@@ -58,12 +68,83 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         return;
     }
     match state.git.tab {
-        GitTab::Changes => match state.git.selected_change() {
-            Some(change) => change_detail(ui, state, change, out),
-            None => all_committed(ui, state, out),
+        GitTab::Changes => match (state.git.selected_change(), &state.git.merge) {
+            (Some(change), _) => {
+                top_banner(ui, state, out);
+                change_detail(ui, state, change, out)
+            }
+            (None, _) => {
+                top_banner(ui, state, out);
+                all_committed(ui, state, out)
+            }
         },
         GitTab::Commits => commit_detail(ui, state, out),
     }
+}
+
+/// PUSH REJECTED (22.1) or NOT PUBLISHED (24.2), above the work area.
+fn top_banner(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    if state.git.banner_closed || state.git.busy.is_some() {
+        return;
+    }
+    let Some(repo) = state.git.repo() else { return };
+    let branch = state.git.branch_label().unwrap_or_default();
+    let (kind, label, sentence, action, act) = if state.git.push_rejected && repo.ahead > 0 {
+        let who = match repo.incoming_by.as_slice() {
+            [] => String::new(),
+            [one] => format!(" by {one}"),
+            [one, two] => format!(" by {one} and {two}"),
+            [one, rest @ ..] => format!(" by {one} and {} others", rest.len()),
+        };
+        let what = match repo.behind {
+            0 => String::new(),
+            n => format!(" ({} {}{who})", n, if n == 1 { "new commit" } else { "new commits" }),
+        };
+        (
+            BannerKind::Error,
+            "PUSH REJECTED",
+            format!(
+                "Someone pushed to {branch} first{what}. Your commit is saved locally. Pull their changes, then \
+                 push again."
+            ),
+            "Pull & push",
+            Action::GitPullPush,
+        )
+    } else if state.git.unpublished() {
+        let pr = state.git.provider().map_or("a pull request", |p| {
+            if p == funnel_domain::accounts::Provider::GitLab {
+                "a merge request"
+            } else {
+                "a pull request"
+            }
+        });
+        (
+            BannerKind::Warning,
+            "NOT PUBLISHED",
+            format!("{branch} exists only on this computer. Publish it so teammates can see it and you can open {pr}."),
+            "Publish branch",
+            Action::GitPush,
+        )
+    } else {
+        return;
+    };
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAD,
+            right: PAD,
+            top: 14,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let o = banner(ui, kind, label, &sentence, None, Some(action), true);
+            if o.action {
+                out.push(act);
+            }
+            if o.closed {
+                out.push(Action::GitCloseBanner);
+            }
+        });
 }
 
 fn kind_color(kind: ChangeKind) -> egui::Color32 {
@@ -126,7 +207,7 @@ fn change_detail(ui: &mut Ui, state: &AppState, change: &Change, out: &mut Vec<A
                         .on_hover_text("Put it back as it is in the last commit (you can undo)")
                         .clicked()
                 {
-                    out.push(Action::GitDiscard(item.key.clone()));
+                    out.push(Action::GitAskDiscard(item.key.clone()));
                 }
                 let mut raw = state.git.raw;
                 if segmented(ui, &mut raw, &[(false, "Readable"), (true, "Raw file")]) {
@@ -362,8 +443,13 @@ fn secrets_note(ui: &mut Ui) {
 }
 
 fn all_committed(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
-    ui.add_space(ui.available_height() * 0.26);
     let repo = state.git.repo();
+    let up_to_date = repo.is_some_and(|r| r.upstream.is_some() && r.ahead == 0 && r.merging.is_none());
+    if up_to_date {
+        everything_pushed(ui, state, out);
+        return;
+    }
+    ui.add_space(ui.available_height() * 0.26);
     let head = repo.and_then(|r| r.head.as_ref());
     let ahead = repo.map_or(0, |r| r.ahead);
     let has_remote = repo.is_some_and(|r| r.remote.is_some());
@@ -405,6 +491,98 @@ fn all_committed(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     }
 }
 
+/// 22.3: the branch matches the remote; what went last, and the next steps.
+fn everything_pushed(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let Some(repo) = state.git.repo() else { return };
+    let branch = state.git.branch_label().unwrap_or_default();
+    let upstream = repo.upstream.clone().unwrap_or_default();
+    let provider = state.git.provider();
+    let last = state.git.last_push.as_ref();
+    let head = last.map(|l| &l.commit).or(repo.head.as_ref());
+    ui.add_space(ui.available_height() * 0.24);
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(
+            RichText::new("Everything is pushed")
+                .font(font::strong(17.0))
+                .color(c::TEXT),
+        );
+        let mut job = LayoutJob::default();
+        let mut add = |t: &str, color: egui::Color32, mono: bool| {
+            job.append(
+                t,
+                0.0,
+                TextFormat {
+                    font_id: if mono {
+                        font::mono_strong(12.5)
+                    } else {
+                        font::sans(12.5)
+                    },
+                    color,
+                    ..Default::default()
+                },
+            );
+        };
+        add("Your branch ", c::MUTED, false);
+        add(&branch, c::TEXT, true);
+        add(" matches ", c::MUTED, false);
+        add(&upstream, c::TEXT, true);
+        if let Some(p) = provider {
+            add(&format!(" on {}.", p.name()), c::MUTED, false);
+        } else {
+            add(".", c::MUTED, false);
+        }
+        ui.label(job);
+        ui.add_space(6.0);
+        if let Some(h) = head {
+            let w = 470.0_f32.min(ui.available_width() - 40.0);
+            Frame::new()
+                .fill(c::PANEL)
+                .stroke(stroke(1.0, c::LINE))
+                .corner_radius(5)
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        caption(ui, if last.is_some() { "Just pushed" } else { "Last commit" });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(RichText::new(&h.short).font(font::mono(12.5)).color(c::ACCENT));
+                            let g = elided(ui, &h.subject, font::sans(12.5), c::TEXT, w - 140.0);
+                            ui.label(g);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(ago(h.when)).font(font::sans(11.0)).color(c::DIM));
+                            });
+                        });
+                        let items = last.map(|l| l.items).unwrap_or(0);
+                        let sub = if items > 0 {
+                            format!("{} changed · by {}", plural(items, "item"), h.author)
+                        } else {
+                            format!("by {}", h.author)
+                        };
+                        ui.label(RichText::new(sub).font(font::sans(11.5)).color(c::MUTED));
+                    });
+                });
+            ui.add_space(6.0);
+            let pr = provider.map(|p| format!("Create {} ↗", p.pr_label().to_lowercase()));
+            let hash = h.hash.clone();
+            let bw = 130.0 + if pr.is_some() { 170.0 } else { 0.0 };
+            ui.allocate_ui_with_layout(vec2(bw, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if secondary_button(ui, "View commit").clicked() {
+                    out.push(Action::GitSelectCommit(hash));
+                }
+                if let Some(pr) = pr {
+                    if secondary_button(ui, &pr).clicked() {
+                        out.push(Action::GitOpenPullRequest);
+                    }
+                }
+            });
+        }
+    });
+}
+
 fn commit_detail(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let Some(commit) = state.git.selected_commit() else {
         ui.add_space(ui.available_height() * 0.3);
@@ -418,9 +596,37 @@ fn commit_detail(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         );
         return;
     };
+    let comparing = state.git.compare.as_ref().filter(|(h, _)| *h == commit.hash);
     header(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.add(egui::Label::new(RichText::new(&commit.subject).font(font::strong(16.5)).color(c::TEXT)).wrap());
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width() - 290.0;
+            ui.allocate_ui_with_layout(
+                vec2(w.max(160.0), 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&commit.subject).font(font::strong(16.5)).color(c::TEXT)).wrap(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if secondary_button(ui, "Restore this version")
+                    .on_hover_text("Bring these items back as uncommitted changes (you can undo)")
+                    .clicked()
+                {
+                    out.push(Action::GitRestoreVersion(commit.hash.clone()));
+                }
+                let (label, action) = match comparing {
+                    Some(_) => ("Back to commit", Action::GitCompare(None)),
+                    None => ("Compare with now", Action::GitCompare(Some(commit.hash.clone()))),
+                };
+                if secondary_button(ui, label).clicked() {
+                    out.push(action);
+                }
+            });
+        });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let initials: String = commit
@@ -468,12 +674,25 @@ fn commit_detail(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let changes = &state.git.commit_changes;
+                let (changes, title) = match comparing {
+                    Some((_, now)) => (now, format!("{} differ from now", plural(now.len(), "item"))),
+                    None => (
+                        &state.git.commit_changes,
+                        format!("{} changed", plural(state.git.commit_changes.len(), "item")),
+                    ),
+                };
                 if changes.is_empty() {
-                    muted(ui, "This commit didn't change anything in the workspace.");
+                    muted(
+                        ui,
+                        if comparing.is_some() {
+                            "Nothing differs: the workspace is as it was in this commit."
+                        } else {
+                            "This commit didn't change anything in the workspace."
+                        },
+                    );
                     return;
                 }
-                caption(ui, &format!("{} changed", plural(changes.len(), "item")));
+                caption(ui, &title);
                 ui.add_space(8.0);
                 Frame::new()
                     .stroke(stroke(1.0, c::LINE))
@@ -488,6 +707,16 @@ fn commit_detail(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                             commit_row(ui, state, change, out);
                         }
                     });
+                if comparing.is_none() {
+                    ui.add_space(14.0);
+                    let text = "Restore this version brings these items back to how they were in this commit as \
+                                new, uncommitted changes. Nothing is lost — you can review before committing.";
+                    let w = ui.available_width();
+                    let g = ui.painter().layout(text.into(), font::sans(11.5), c::MUTED, w - 28.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, g.size().y + 20.0), Sense::hover());
+                    dashed_rect(ui, rect, c::LINE_STRONG);
+                    ui.painter().galley(rect.min + vec2(14.0, 10.0), g, c::MUTED);
+                }
             });
         });
 }

@@ -2,9 +2,11 @@
 
 mod body;
 pub mod git;
+pub mod git_hosts;
 pub mod grpc;
 pub mod http;
 pub mod load;
+pub mod oauth_apps;
 pub mod paths;
 pub mod proto;
 pub mod reflection;
@@ -13,6 +15,7 @@ pub mod storage;
 pub mod ws;
 
 pub use git::GitCli;
+pub use git_hosts::HttpGitHosts;
 pub use grpc::TonicGrpcTransport;
 pub use http::ReqwestHttpTransport;
 pub use load::NativeLoadTransport;
@@ -20,7 +23,7 @@ pub use paths::AppPaths;
 pub use proto::ProtoxRegistry;
 pub use secrets::{KeyringSecretStore, MemorySecretStore};
 pub use storage::{
-    FileLoadRepository, FileTestRepository, JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository,
-    YamlCollectionRepository, YamlFormat,
+    FileLoadRepository, FileTestRepository, JsonAccountRepository, JsonEnvironmentRepository, JsonSettingsRepository,
+    JsonlHistoryRepository, YamlCollectionRepository, YamlFormat,
 };
 pub use ws::TungsteniteWsTransport;

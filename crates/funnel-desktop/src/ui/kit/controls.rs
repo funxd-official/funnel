@@ -24,7 +24,7 @@ pub fn segmented_sized<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options:
         let w = galley.size().x + pad * 2.0;
         let seg = Rect::from_min_size(pos2(x, rect.min.y + 3.0), vec2(w, height - 6.0));
         let resp = ui
-            .interact(seg, ui.id().with(("seg", x as i32)), Sense::click())
+            .interact(seg, ui.id().with(("seg", x as i32, rect.min.y as i32)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = *value == *opt;
         if active {

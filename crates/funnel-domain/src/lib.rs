@@ -4,12 +4,14 @@
 //! pure rules that operate on them: variable interpolation, URL ↔ params sync,
 //! auto-derived headers and history diffs. Nothing here performs IO.
 
+pub mod accounts;
 pub mod changes;
 pub mod collection;
 pub mod environment;
 pub mod history;
 pub mod ids;
 pub mod loadtest;
+pub mod merge;
 pub mod request;
 pub mod response;
 pub mod settings;

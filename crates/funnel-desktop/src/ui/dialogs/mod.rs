@@ -1,6 +1,7 @@
 //! Dialogs and overlays. Every one has a × at the top right (rule 7).
 
 mod git_connect;
+mod git_flow;
 pub mod import;
 pub mod palette;
 pub mod toasts;
@@ -82,7 +83,42 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             close = workspace::show(ctx, d, out);
         }
         Some(Dialog::GitConnect(d)) => {
-            close = git_connect::show(ctx, d, state.git.busy.is_some(), out);
+            close = git_connect::show(ctx, d, &state.git, out);
+        }
+        Some(Dialog::SignIn(d)) => {
+            close = git_flow::sign_in(ctx, d, out);
+            if close {
+                out.push(Action::CloseDialog);
+                close = false;
+            }
+        }
+        Some(Dialog::AccountConfirm { key, remove }) => {
+            let account = state.git.accounts.iter().find(|a| a.key() == *key);
+            close = git_flow::account_confirm(ctx, account, *remove, out);
+        }
+        Some(Dialog::GitDiscard(key)) => {
+            close = git_flow::discard(ctx, &state.git, key, out);
+        }
+        Some(Dialog::PushSignIn) => {
+            close = git_flow::push_sign_in(ctx, &state.git, out);
+        }
+        Some(Dialog::GitNewBranch(d)) => {
+            close = git_flow::new_branch(ctx, d, &state.git, out);
+        }
+        Some(Dialog::GitSwitch(d)) => {
+            close = git_flow::switch(ctx, d, &state.git, out);
+        }
+        Some(Dialog::FillEnv(_)) => {
+            let users: std::collections::HashMap<String, usize> = state
+                .envs
+                .variables
+                .iter()
+                .map(|v| (v.name.clone(), crate::controller::variable_users(state, &v.name).len()))
+                .collect();
+            if let Some(Dialog::FillEnv(d)) = &mut state.dialog {
+                let count = |name: &str| users.get(name).copied().unwrap_or(0);
+                close = git_flow::fill_env(ctx, d, &state.envs, &count, out);
+            }
         }
         Some(Dialog::Import(_)) => {
             close = import::show(ctx, state, controller, out);

@@ -8,6 +8,7 @@ pub mod ports;
 pub mod sample;
 pub mod services;
 
+pub use services::accounts::AccountService;
 pub use services::environments::EnvironmentService;
 pub use services::git::GitService;
 pub use services::history::HistoryService;

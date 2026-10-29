@@ -231,6 +231,61 @@ pub struct GitError(pub String);
 
 pub type GitResult<T> = Result<T, GitError>;
 
+/// Fixed messages for the failures the app reacts to (push outcomes, 22.1–22.2).
+pub const GIT_SIGN_IN_FAILED: &str = "Git couldn't sign in to the remote.";
+pub const GIT_REJECTED: &str = "The remote has commits you don't have yet. Pull first, then push.";
+pub const GIT_UNREACHABLE: &str = "Can't reach the remote. Check the internet connection and the repository URL.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitErrorKind {
+    /// The token expired, or there's no sign-in for the server.
+    SignIn,
+    /// The remote is ahead (push rejected).
+    Rejected,
+    /// Offline, or the server is down.
+    Unreachable,
+    Other,
+}
+
+impl GitError {
+    pub fn kind(&self) -> GitErrorKind {
+        if self.0.starts_with(GIT_SIGN_IN_FAILED) {
+            GitErrorKind::SignIn
+        } else if self.0 == GIT_REJECTED {
+            GitErrorKind::Rejected
+        } else if self.0 == GIT_UNREACHABLE {
+            GitErrorKind::Unreachable
+        } else {
+            GitErrorKind::Other
+        }
+    }
+}
+
+/// HTTPS sign-in for Git, from the accounts in Settings › Accounts.
+pub trait GitCredentials: Send + Sync {
+    /// `(user, token)` for a host such as `github.com`, when signed in.
+    fn for_host(&self, host: &str) -> Option<(String, String)>;
+}
+
+/// A pull that stopped on conflicts (screens 26–28).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MergeInfo {
+    /// Conflicted files, relative to the repository root.
+    pub files: Vec<String>,
+    /// `origin/main`
+    pub theirs: String,
+    /// Who made the incoming commits.
+    pub theirs_author: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PullOutcome {
+    /// How many commits came in.
+    Merged(usize),
+    /// Stopped on conflicts; the merge is in progress.
+    Conflicts(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommitInfo {
     pub hash: String,
@@ -264,6 +319,12 @@ pub struct RepoState {
     pub behind: usize,
     /// `origin` if there is one, else the first remote.
     pub remote: Option<Remote>,
+    /// The branch exists on the remote (false: only on this computer).
+    pub published: bool,
+    /// Authors of the commits to pull, newest first.
+    pub incoming_by: Vec<String>,
+    /// A pull is waiting for conflicts to be resolved.
+    pub merging: Option<MergeInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +376,9 @@ pub trait GitPort: Send + Sync {
     /// The repository a folder is in.
     fn discover(&self, dir: &Path) -> Option<PathBuf>;
     fn init(&self, dir: &Path, branch: &str) -> GitResult<()>;
-    fn clone_repo(&self, url: &str, dir: &Path) -> GitResult<()>;
+    /// Get a repository into `dir` (which may hold Funnel's own files).
+    /// `branch`: check out this one instead of the remote's default.
+    fn clone_repo(&self, url: &str, dir: &Path, branch: Option<&str>) -> GitResult<()>;
     /// Add or update `origin`.
     fn set_remote(&self, root: &Path, url: &str) -> GitResult<()>;
     fn state(&self, root: &Path) -> GitResult<RepoState>;
@@ -331,22 +394,44 @@ pub trait GitPort: Send + Sync {
     fn commit(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Push the current branch; sets its upstream the first time.
     fn push(&self, root: &Path) -> GitResult<()>;
-    /// Fetch and merge the upstream. Returns how many commits came in.
-    /// Stops without changing anything when it would conflict.
-    fn pull(&self, root: &Path) -> GitResult<usize>;
+    /// Fetch and merge the upstream. On conflicts the merge stays open
+    /// (see [`MergeInfo`]) until it is finished or aborted.
+    fn pull(&self, root: &Path) -> GitResult<PullOutcome>;
     fn fetch(&self, root: &Path) -> GitResult<()>;
     fn log(&self, root: &Path, limit: usize) -> GitResult<Vec<CommitInfo>>;
     fn branches(&self, root: &Path) -> GitResult<Vec<BranchInfo>>;
     /// Switch to a local branch, or check out a remote one (`remote` set).
     fn switch(&self, root: &Path, branch: &str, remote: Option<&str>) -> GitResult<()>;
-    /// Create a branch from the current commit and switch to it.
-    fn create_branch(&self, root: &Path, name: &str) -> GitResult<()>;
+    /// Create a branch from `start` (default: the current commit) and switch
+    /// to it. Uncommitted changes come along.
+    fn create_branch(&self, root: &Path, name: &str, start: Option<&str>) -> GitResult<()>;
     /// `(name, email)` used for commits, when set.
     fn identity(&self, root: &Path) -> Option<(String, String)>;
     /// Set the commit identity for this repository.
     fn set_identity(&self, root: &Path, name: &str, email: &str) -> GitResult<()>;
     /// Put one file back as it is in HEAD (a new file is removed).
     fn discard(&self, root: &Path, path: &str) -> GitResult<()>;
+    /// Put every uncommitted change under `within` back (new files removed).
+    fn discard_all(&self, root: &Path, within: &Path) -> GitResult<()>;
+    /// Set the uncommitted changes under `within` aside, under `message`.
+    fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
+    /// Bring back the newest stash named `message`; false when there's none.
+    fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// Files under `within` that differ between two revisions.
+    fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>>;
+    /// Files under `within` that differ between `rev` and the files on disk.
+    fn changed_since(&self, root: &Path, rev: &str, within: &Path) -> GitResult<Vec<ChangedFile>>;
+    /// Write files as they were at `rev` (removing those it didn't have),
+    /// without committing.
+    fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()>;
+    /// `(working, ours, theirs)` texts of a conflicted file.
+    fn conflict_versions(&self, root: &Path, path: &str)
+        -> GitResult<(Option<String>, Option<String>, Option<String>)>;
+    /// Write the resolved files (`None`: delete) and commit the merge.
+    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
+    fn abort_merge(&self, root: &Path) -> GitResult<()>;
+    /// Settings › Accounts › "Use SSH keys from your system".
+    fn set_system_ssh(&self, _on: bool) {}
 }
 
 /// Reads the workspace file formats from text, e.g. a version from Git.
@@ -354,6 +439,96 @@ pub trait WorkspaceFormat: Send + Sync {
     fn parse_collection(&self, text: &str) -> StorageResult<Collection>;
     fn parse_suite(&self, text: &str) -> StorageResult<TestSuite>;
     fn parse_env_template(&self, text: &str) -> StorageResult<EnvironmentTemplate>;
+}
+
+// ---------------------------------------------------------------- accounts
+
+/// The account list (Settings › Accounts). Tokens are kept elsewhere.
+pub trait AccountRepository: Send + Sync {
+    fn load(&self) -> StorageResult<Vec<funnel_domain::accounts::Account>>;
+    fn save(&self, accounts: &[funnel_domain::accounts::Account]) -> StorageResult<()>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostUser {
+    pub login: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRepo {
+    /// `acme/shop-backend-api`
+    pub path: String,
+    pub clone_url: String,
+    pub default_branch: String,
+    pub updated: Option<chrono::DateTime<chrono::Utc>>,
+    /// Has Funnel files (`collections/` or `environments.yaml`); `None` when not checked.
+    pub funnel: Option<bool>,
+}
+
+/// Device authorization (screen 21.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub device_code: String,
+    pub interval_secs: u64,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DevicePoll {
+    Pending,
+    /// Wait longer between polls.
+    SlowDown,
+    Token(String),
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum HostError {
+    #[error("The token was refused.")]
+    Unauthorized,
+    #[error("The code expired before it was approved.")]
+    Expired,
+    #[error("Access was denied on the sign-in page.")]
+    Denied,
+    #[error("Can't reach {0}.")]
+    Unreachable(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// GitHub, GitLab and Bitbucket web APIs: who a token belongs to, its
+/// repositories, and the browser sign-in.
+#[async_trait]
+pub trait GitHostApi: Send + Sync {
+    async fn user(
+        &self,
+        provider: funnel_domain::accounts::Provider,
+        server: &str,
+        token: &str,
+    ) -> Result<HostUser, HostError>;
+    async fn repos(
+        &self,
+        provider: funnel_domain::accounts::Provider,
+        server: &str,
+        token: &str,
+        query: &str,
+    ) -> Result<Vec<HostRepo>, HostError>;
+    /// Browser sign-in is set up for this provider and server (it needs an
+    /// OAuth app's client id).
+    fn browser_sign_in(&self, provider: funnel_domain::accounts::Provider, server: &str) -> bool;
+    async fn start_device(
+        &self,
+        provider: funnel_domain::accounts::Provider,
+        server: &str,
+    ) -> Result<DeviceCode, HostError>;
+    async fn poll_device(
+        &self,
+        provider: funnel_domain::accounts::Provider,
+        server: &str,
+        code: &DeviceCode,
+    ) -> Result<DevicePoll, HostError>;
 }
 
 // ---------------------------------------------------------------- load tests

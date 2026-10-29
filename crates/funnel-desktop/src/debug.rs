@@ -10,6 +10,9 @@
 
 use crate::actions::Action;
 use crate::state::{AppState, DeleteTarget, Section, SettingsPage};
+use funnel_application::services::git::SwitchMode;
+use funnel_domain::accounts::Provider;
+use funnel_domain::merge::Choice;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -431,6 +434,173 @@ impl Screenshot {
             "gitbranches" => {
                 out.push(Action::GitLoadBranches);
             }
+            // Git flow (screens 21–28).
+            "gitaskdiscard" => out.extend(state.git.selected.clone().map(Action::GitAskDiscard)),
+            "gitpullpush" => out.push(Action::GitPullPush),
+            "gitdiscardok" => out.extend(state.git.selected.clone().map(Action::GitDiscard)),
+            // gitselcommit:N — the Nth commit of the list (past the end: the oldest).
+            s if s.starts_with("gitselcommit:") => {
+                let n = s[13..].parse::<usize>().unwrap_or(0);
+                let hash = state
+                    .git
+                    .commits
+                    .get(n)
+                    .or(state.git.commits.last())
+                    .map(|c| c.hash.clone());
+                out.extend(hash.map(Action::GitSelectCommit));
+            }
+            "gitswitchok" => out.push(Action::ConfirmGitSwitch),
+            s if s.starts_with("gitswitchmode:") => {
+                if let Some(crate::state::Dialog::GitSwitch(d)) = &mut state.dialog {
+                    d.mode = match &s[14..] {
+                        "stash" => SwitchMode::Stash,
+                        "discard" => SwitchMode::Discard,
+                        _ => SwitchMode::Bring,
+                    };
+                }
+            }
+            "gitnewbranch" => out.push(Action::OpenNewBranch),
+            // gitbranchset:NAME[+leave][+publish][+start=N]
+            s if s.starts_with("gitbranchset:") => {
+                if let Some(crate::state::Dialog::GitNewBranch(d)) = &mut state.dialog {
+                    let mut parts = s[13..].split('+');
+                    d.name = parts.next().unwrap_or_default().to_string();
+                    d.leave = false;
+                    d.publish = false;
+                    for p in parts {
+                        match p {
+                            "leave" => d.leave = true,
+                            "publish" => d.publish = true,
+                            p if p.starts_with("start=") => d.start = p[6..].parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "gitbranchok" => out.push(Action::ConfirmNewBranch),
+            // gitchoose:FILE:BLOCK:ours|theirs|both|custom=TEXT
+            s if s.starts_with("gitchoose:") => {
+                let parts: Vec<&str> = s[10..].splitn(3, ':').collect();
+                if let [file, block, how] = parts[..] {
+                    let choice = match how {
+                        "ours" => Some(Choice::Ours),
+                        "theirs" => Some(Choice::Theirs),
+                        "both" => Some(Choice::Both),
+                        h if h.starts_with("custom=") => Some(Choice::Custom(h[7..].replace("\\n", "\n"))),
+                        _ => None,
+                    };
+                    if let (Ok(file), Ok(block), Some(choice)) = (file.parse(), block.parse(), choice) {
+                        out.push(Action::GitMergeChoose { file, block, choice });
+                    }
+                }
+            }
+            "giteditor" => out.push(Action::GitMergeEditor(true)),
+            "gitreadable" => out.push(Action::GitMergeEditor(false)),
+            "gitfinish" => out.push(Action::GitFinishMerge),
+            "gitabort" => out.push(Action::GitAbortMerge),
+            "gitrestore" => out.extend(state.git.commit.clone().map(Action::GitRestoreVersion)),
+            "gitcompare" => out.push(Action::GitCompare(state.git.commit.clone())),
+            "gitpushlater" => out.push(Action::GitPushLater),
+            "gitsigninpush" => out.push(Action::GitSignInToPush(false)),
+            "accounts" => out.push(Action::OpenSettings(SettingsPage::Accounts)),
+            // signin:PROVIDER[:SERVER] — github / gitlab / bitbucket
+            s if s.starts_with("signin:") => {
+                let mut parts = s[7..].splitn(2, ':');
+                let provider = match parts.next() {
+                    Some("gitlab") => Provider::GitLab,
+                    Some("bitbucket") => Provider::Bitbucket,
+                    _ => Provider::GitHub,
+                };
+                out.push(Action::OpenSignIn {
+                    provider: Some(provider),
+                    server: parts.next().map(str::to_string),
+                });
+            }
+            s if s.starts_with("signintoken:") => {
+                if let Some(crate::state::Dialog::SignIn(d)) = &mut state.dialog {
+                    d.method = funnel_domain::accounts::SignInMethod::Token;
+                    d.token = s[12..].to_string();
+                }
+            }
+            "signinstart" => out.push(Action::StartSignIn),
+            "signindone" => out.push(Action::SignInDone),
+            "signinagain" => out.push(Action::SignInAgain { token: true }),
+            s if s.starts_with("signout:") => {
+                let key = s[8..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.accounts.get(i))
+                    .map(|a| a.key());
+                out.extend(key.map(Action::AskSignOut));
+            }
+            s if s.starts_with("removeacct:") => {
+                let key = s[11..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.accounts.get(i))
+                    .map(|a| a.key());
+                out.extend(key.map(Action::AskRemoveAccount));
+            }
+            "acctok" => out.push(Action::ConfirmAccount),
+            "gitclonetab" => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.mode = crate::state::ConnectMode::Clone;
+                    d.clone_from = None;
+                }
+            }
+            s if s.starts_with("gitclonefrom:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.mode = crate::state::ConnectMode::Clone;
+                    d.clone_from = match &s[13..] {
+                        "github" => Some(Provider::GitHub),
+                        "gitlab" => Some(Provider::GitLab),
+                        "bitbucket" => Some(Provider::Bitbucket),
+                        _ => None,
+                    };
+                    d.clone_pick = None;
+                    d.repos = Default::default();
+                }
+                out.push(Action::LoadRepos {
+                    key: String::new(),
+                    query: String::new(),
+                });
+            }
+            s if s.starts_with("gitcloneurl:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_from = None;
+                    d.clone_url = s[12..].to_string();
+                }
+            }
+            s if s.starts_with("gitclonefolder:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_folder = std::path::PathBuf::from(&s[15..]);
+                }
+            }
+            "gitclone" => out.push(Action::ConfirmClone),
+            // gitremote:PROVIDER:owner/repo — the Connect dialog's provider card.
+            s if s.starts_with("gitremote:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    let mut parts = s[10..].splitn(2, ':');
+                    d.remote = match parts.next() {
+                        Some("gitlab") => crate::state::RemoteChoice::Provider(Provider::GitLab),
+                        Some("github") => crate::state::RemoteChoice::Provider(Provider::GitHub),
+                        Some("bitbucket") => crate::state::RemoteChoice::Provider(Provider::Bitbucket),
+                        _ => crate::state::RemoteChoice::Url,
+                    };
+                    d.repo = parts.next().unwrap_or_default().to_string();
+                }
+            }
+            // fillenv:VAR=VALUE for the environment shown in 21.11.
+            s if s.starts_with("fillenv:") => {
+                if let (Some(crate::state::Dialog::FillEnv(d)), Some((k, v))) =
+                    (&mut state.dialog, s[8..].split_once('='))
+                {
+                    if let Some(env) = d.env {
+                        d.values.insert((env, k.to_string()), v.to_string());
+                    }
+                }
+            }
+            "fillenvsave" => out.push(Action::SaveEnvValues),
             // seturl:URL — edit the active HTTP request like typing would.
             s if s.starts_with("seturl:") => {
                 if let Some(tab) = state.active_tab_mut() {
@@ -647,11 +817,51 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             d.existing, d.current, d.copy, d.git_branch
         ),
         Some(Dialog::GitConnect(d)) => format!(
-            "git-connect folder={} repo={:?} empty={} url={:?}",
+            "git-connect mode={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            d.mode,
+            d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
+            d.clone_pick.as_ref().map(|p| p.0.clone()),
             d.folder.display(),
             d.repo_branch,
             d.folder_is_empty,
-            d.url
+            d.url,
+            d.remote,
+            d.repo
+        ),
+        Some(Dialog::SignIn(d)) => {
+            let stage = match &d.stage {
+                crate::state::SignInStage::Choose => "choose".to_string(),
+                crate::state::SignInStage::Waiting { code, .. } => format!("waiting {}", code.user_code),
+                crate::state::SignInStage::Checking => "checking".to_string(),
+                crate::state::SignInStage::Done(a) => format!("done @{}", a.user),
+                crate::state::SignInStage::Failed(l, s) => format!("failed {l}: {s}"),
+            };
+            format!(
+                "sign-in {} server={} method={:?} browser={} stage={stage}",
+                d.provider.name(),
+                d.server_url(),
+                d.method,
+                d.browser_ok()
+            )
+        }
+        Some(Dialog::AccountConfirm { key, remove }) => format!("account-confirm {key} remove={remove}"),
+        Some(Dialog::GitDiscard(key)) => format!("git-discard {key:?}"),
+        Some(Dialog::PushSignIn) => "push-sign-in".into(),
+        Some(Dialog::GitNewBranch(d)) => format!(
+            "new-branch name={:?} starts={:?} leave={} publish={}",
+            d.name,
+            d.starts.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+            d.leave,
+            d.publish
+        ),
+        Some(Dialog::GitSwitch(d)) => format!(
+            "git-switch {} mode={:?} conflicts={:?}",
+            d.branch, d.mode, d.conflicts
+        ),
+        Some(Dialog::FillEnv(d)) => format!(
+            "fill-env repo={} missing={}",
+            d.repo,
+            d.env.map_or(0, |e| state.envs.empty_in(e))
         ),
     };
     let mut lines = vec![
@@ -884,6 +1094,38 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         git.raw_diff.as_ref().map_or(0, |(_, _, t)| t.lines().count())
     ));
     lines.push(format!("git_fetch_error={:?}", git.fetch_error));
+    if let Some(r) = git.repo() {
+        lines.push(format!(
+            "git_flow published={} unpublished={} rejected={} queued={} incoming_by={:?} provider={:?} last_push={:?}",
+            r.published,
+            git.unpublished(),
+            git.push_rejected,
+            git.push_queued,
+            r.incoming_by,
+            git.provider().map(|p| p.name()),
+            git.last_push.as_ref().map(|l| l.commit.subject.clone())
+        ));
+        lines.push(format!(
+            "git_merge={:?}",
+            git.merge.as_ref().map(|m| (
+                m.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                m.labels.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+                m.unresolved(),
+                m.total(),
+                m.files
+                    .iter()
+                    .flat_map(|f| f.conflicts().map(|c| c.context.clone()))
+                    .collect::<Vec<_>>()
+            ))
+        ));
+    }
+    lines.push(format!(
+        "accounts={:?}",
+        git.accounts
+            .iter()
+            .map(|a| format!("{} {:?} {}", a.key(), a.status, a.name))
+            .collect::<Vec<_>>()
+    ));
     let load = &state.tests.load;
     lines.push(format!(
         "load_tests={:?}",

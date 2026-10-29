@@ -35,13 +35,30 @@ pub enum AppEvent {
     /// The repository was read again (job id of the refresh).
     GitSnapshot {
         job: u64,
-        result: Result<Option<funnel_application::services::git::GitSnapshot>, String>,
+        result: Result<Option<Box<funnel_application::services::git::GitSnapshot>>, String>,
     },
     /// A Git operation finished: a message for the user, or Git's error.
     GitDone {
         op: crate::state::GitOp,
-        result: Result<String, String>,
+        result: Result<String, funnel_application::ports::GitError>,
     },
+    /// Browser sign-in started: the code to type (21.2).
+    DeviceCode {
+        job: u64,
+        result: Result<funnel_application::ports::DeviceCode, funnel_application::ports::HostError>,
+    },
+    /// Sign-in finished (21.3 / 21.4).
+    SignedIn {
+        job: u64,
+        result: Result<funnel_domain::accounts::Account, funnel_application::ports::HostError>,
+    },
+    /// An account's repositories (21, 21.10).
+    Repos {
+        key: String,
+        result: Result<Vec<funnel_application::ports::HostRepo>, funnel_application::ports::HostError>,
+    },
+    /// Saved tokens were checked on start-up; these expired.
+    AccountsChecked(Vec<String>),
     /// A load test's numbers so far, and once more when it ends.
     LoadProgress {
         job: u64,
@@ -77,6 +94,10 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
     pub fn new(ctx: egui::Context) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

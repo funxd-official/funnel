@@ -112,6 +112,17 @@ pub fn secret_store() -> &'static str {
     }
 }
 
+/// Its product name, for sentences such as "Token is stored in macOS Keychain."
+pub fn keychain_name() -> &'static str {
+    if is_windows() {
+        "Windows Credential Manager"
+    } else if cfg!(target_os = "macos") {
+        "macOS Keychain"
+    } else {
+        "the system keyring"
+    }
+}
+
 /// The same, short: "(secrets in the keychain)".
 pub fn secret_store_short() -> &'static str {
     if is_windows() {

@@ -662,6 +662,30 @@ impl SettingsRepository for JsonSettingsRepository {
     }
 }
 
+/// Settings › Accounts, as JSON in the config folder (no tokens).
+pub struct JsonAccountRepository {
+    path: PathBuf,
+}
+
+impl JsonAccountRepository {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl funnel_application::ports::AccountRepository for JsonAccountRepository {
+    fn load(&self) -> StorageResult<Vec<funnel_domain::accounts::Account>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        read_json(&self.path)
+    }
+
+    fn save(&self, accounts: &[funnel_domain::accounts::Account]) -> StorageResult<()> {
+        write_json(&self.path, &accounts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

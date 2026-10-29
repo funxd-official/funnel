@@ -16,13 +16,14 @@ mod ui;
 
 use funnel_application::import::ImportService;
 use funnel_application::{
-    EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService, TestService,
-    WorkspaceService,
+    AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
+    TestService, WorkspaceService,
 };
 use funnel_infrastructure::{
-    AppPaths, FileLoadRepository, FileTestRepository, GitCli, JsonEnvironmentRepository, JsonSettingsRepository,
-    JsonlHistoryRepository, KeyringSecretStore, MemorySecretStore, NativeLoadTransport, ProtoxRegistry,
-    ReqwestHttpTransport, TonicGrpcTransport, TungsteniteWsTransport, YamlCollectionRepository, YamlFormat,
+    AppPaths, FileLoadRepository, FileTestRepository, GitCli, HttpGitHosts, JsonAccountRepository,
+    JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository, KeyringSecretStore, MemorySecretStore,
+    NativeLoadTransport, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport, TungsteniteWsTransport,
+    YamlCollectionRepository, YamlFormat,
 };
 use std::sync::Arc;
 
@@ -48,12 +49,23 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         protos.clone(),
         history.clone(),
     ));
-    let secrets: Arc<dyn funnel_application::ports::SecretStore> =
-        if std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory") {
-            Arc::new(MemorySecretStore::default())
-        } else {
-            Arc::new(KeyringSecretStore::new())
-        };
+    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
+    let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
+        Arc::new(MemorySecretStore::default())
+    } else {
+        Arc::new(KeyringSecretStore::new())
+    };
+    // Git account tokens: keychain service `funnel`, account `<provider>:<host>:<user>`.
+    let tokens: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
+        Arc::new(MemorySecretStore::default())
+    } else {
+        Arc::new(KeyringSecretStore::with_service("funnel"))
+    };
+    let accounts = Arc::new(AccountService::new(
+        Arc::new(JsonAccountRepository::new(paths.config_dir.join("accounts.json"))),
+        Arc::new(HttpGitHosts::default()),
+        tokens,
+    ));
     let environments = EnvironmentService::new(
         Arc::new(JsonEnvironmentRepository::new(paths.data_dir.join("environments.json"))),
         secrets,
@@ -95,7 +107,11 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         import,
         tests,
         load,
-        git: Arc::new(GitService::new(Arc::new(GitCli), Arc::new(YamlFormat))),
+        git: Arc::new(GitService::new(
+            Arc::new(GitCli::new(accounts.clone())),
+            Arc::new(YamlFormat),
+        )),
+        accounts,
         paths,
         open_workspace,
     };

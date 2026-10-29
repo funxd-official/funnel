@@ -1,7 +1,9 @@
 use crate::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, RepoState, Version, WorkspaceFormat,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, MergeInfo, PullOutcome, RepoState,
+    Version, WorkspaceFormat,
 };
 use funnel_domain::changes::{self, ChangeKind, ItemChange, ItemKey, LineKind, Section};
+use funnel_domain::merge::MergeFile;
 use funnel_domain::{Collection, CollectionId, EnvironmentTemplate, RequestId, TestSuite};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,21 @@ pub enum ConnectPlan {
     Init,
 }
 
+/// What happens to uncommitted changes when switching branch (screen 25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchMode {
+    /// They come along (Git refuses when they would be overwritten).
+    Bring,
+    /// Set aside on the branch you leave; back when you return to it.
+    Stash,
+    Discard,
+}
+
+/// Stash message for changes left on `branch`.
+fn left_on(branch: &str) -> String {
+    format!("funnel: left on {branch}")
+}
+
 impl GitService {
     pub fn new(git: Arc<dyn GitPort>, format: Arc<dyn WorkspaceFormat>) -> Self {
         Self { git, format }
@@ -73,7 +90,7 @@ impl GitService {
         let root = match self.plan_connect(folder, url, folder_is_empty) {
             ConnectPlan::Existing { root } => root,
             ConnectPlan::Clone => {
-                self.git.clone_repo(url, folder)?;
+                self.git.clone_repo(url, folder, None)?;
                 return self
                     .git
                     .discover(folder)
@@ -101,7 +118,11 @@ impl GitService {
             return Ok(None);
         };
         let state = self.git.state(&root)?;
-        let files = self.git.working_changes(&root, workspace)?;
+        let mut files = self.git.working_changes(&root, workspace)?;
+        // Conflicted files are shown by the merge view, not as changes.
+        if let Some(m) = &state.merging {
+            files.retain(|f| !m.files.contains(&f.path));
+        }
         let base = state.head.as_ref().map(|_| "HEAD");
         let changes = self.describe(&root, &files, base, Version::WorkingTree, collections)?;
         Ok(Some(GitSnapshot {
@@ -157,8 +178,227 @@ impl GitService {
         self.git.push(root)
     }
 
-    pub fn pull(&self, root: &Path) -> GitResult<usize> {
+    pub fn pull(&self, root: &Path) -> GitResult<PullOutcome> {
         self.git.pull(root)
+    }
+
+    /// Get a team's repository into a new (or empty) folder (screen 21.10).
+    pub fn clone_repository(&self, url: &str, folder: &Path, branch: Option<&str>) -> GitResult<PathBuf> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(GitError("Choose a repository first.".into()));
+        }
+        self.git
+            .clone_repo(url, folder, branch.filter(|b| !b.trim().is_empty()))?;
+        self.git
+            .discover(folder)
+            .ok_or_else(|| GitError("The repository was downloaded but can't be read.".into()))
+    }
+
+    /// The conflicted files of a pull in progress, ready to resolve.
+    pub fn merge_files(&self, root: &Path, merge: &MergeInfo) -> GitResult<Vec<MergeFile>> {
+        merge
+            .files
+            .iter()
+            .map(|path| {
+                let (working, ours, theirs) = self.git.conflict_versions(root, path)?;
+                Ok(MergeFile::read(
+                    path,
+                    working.as_deref(),
+                    ours.as_deref(),
+                    theirs.as_deref(),
+                ))
+            })
+            .collect()
+    }
+
+    /// `(badge, name)` of a conflicted file, from your version of it.
+    pub fn merge_label(&self, file: &MergeFile) -> (String, String) {
+        let text = file.side(true);
+        let path = file.path.as_str();
+        let in_dir = |d: &str| path.starts_with(&format!("{d}/")) || path.contains(&format!("/{d}/"));
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if path.ends_with("environments.yaml") {
+            ("ENV".into(), "Environments".into())
+        } else if in_dir("collections") {
+            match self.format.parse_collection(&text) {
+                Ok(c) => ("COL".into(), c.name),
+                Err(_) => ("COL".into(), name),
+            }
+        } else if in_dir("tests") && !in_dir("load") {
+            match self.format.parse_suite(&text) {
+                Ok(s) => ("TEST".into(), s.name),
+                Err(_) => ("TEST".into(), name),
+            }
+        } else {
+            ("FILE".into(), name)
+        }
+    }
+
+    /// Why a resolved file wouldn't load in Funnel, if it wouldn't.
+    pub fn check_merged(&self, path: &str, text: &str) -> Result<(), String> {
+        let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+        let in_dir = |d: &str| path.starts_with(&format!("{d}/")) || path.contains(&format!("/{d}/"));
+        let result = if !yaml {
+            Ok(())
+        } else if path.ends_with("environments.yaml") {
+            self.format
+                .parse_env_template(text)
+                .map(drop)
+                .map_err(|e| ("environment list", e))
+        } else if in_dir("collections") {
+            self.format
+                .parse_collection(text)
+                .map(drop)
+                .map_err(|e| ("collection", e))
+        } else if in_dir("tests") && !in_dir("load") {
+            self.format.parse_suite(text).map(drop).map_err(|e| ("test", e))
+        } else {
+            Ok(())
+        };
+        result.map_err(|(what, e)| format!("The result isn't a valid {what} yet: {e}"))
+    }
+
+    /// Write the chosen versions and commit the merge.
+    pub fn finish_merge(&self, root: &Path, files: &[MergeFile]) -> GitResult<()> {
+        let mut out = Vec::new();
+        for f in files {
+            let Some(result) = f.result() else {
+                return Err(GitError(format!("{} still has conflicts to resolve.", f.path)));
+            };
+            if let Some(text) = &result {
+                self.check_merged(&f.path, text).map_err(GitError)?;
+            }
+            out.push((f.path.clone(), result));
+        }
+        self.git.finish_merge(root, &out)
+    }
+
+    pub fn set_system_ssh(&self, on: bool) {
+        self.git.set_system_ssh(on);
+    }
+
+    pub fn abort_merge(&self, root: &Path) -> GitResult<()> {
+        self.git.abort_merge(root)
+    }
+
+    /// Uncommitted files that also changed on `target`: Git can't carry
+    /// them over when switching.
+    pub fn switch_conflicts(&self, root: &Path, workspace: &Path, target: &str) -> Vec<String> {
+        let dirty = self.git.working_changes(root, workspace).unwrap_or_default();
+        let changed = self
+            .git
+            .changed_between(root, "HEAD", target, workspace)
+            .unwrap_or_default();
+        dirty
+            .into_iter()
+            .filter(|f| changed.contains(&f.path))
+            .map(|f| f.local)
+            .collect()
+    }
+
+    /// Switch branch, doing `mode` with uncommitted changes first. Changes
+    /// left on the target branch earlier come back. Returns whether they did.
+    pub fn switch_with(
+        &self,
+        root: &Path,
+        workspace: &Path,
+        branch: &str,
+        remote: Option<&str>,
+        mode: SwitchMode,
+    ) -> GitResult<bool> {
+        let current = self.git.state(root)?.branch;
+        let dirty = !self.git.working_changes(root, workspace)?.is_empty();
+        match mode {
+            SwitchMode::Bring => {}
+            SwitchMode::Stash if dirty => {
+                let from = current.as_deref().unwrap_or("this commit");
+                self.git.stash(root, workspace, &left_on(from))?;
+            }
+            SwitchMode::Discard if dirty => self.git.discard_all(root, workspace)?,
+            _ => {}
+        }
+        if let Err(e) = self.git.switch(root, branch, remote) {
+            // Put the changes back where they were.
+            if mode == SwitchMode::Stash && dirty {
+                let _ = self
+                    .git
+                    .unstash(root, &left_on(current.as_deref().unwrap_or("this commit")));
+            }
+            return Err(e);
+        }
+        self.git.unstash(root, &left_on(branch))
+    }
+
+    /// New branch (screen 24.1): from `start`, with or without the
+    /// uncommitted changes, optionally published right away.
+    pub fn create_branch_with(
+        &self,
+        root: &Path,
+        workspace: &Path,
+        name: &str,
+        start: Option<&str>,
+        leave_changes: bool,
+        publish: bool,
+    ) -> GitResult<()> {
+        let name = self.check_branch_name(name)?;
+        let current = self.git.state(root)?.branch;
+        let dirty = !self.git.working_changes(root, workspace)?.is_empty();
+        let stashed = leave_changes && dirty;
+        if stashed {
+            self.git
+                .stash(root, workspace, &left_on(current.as_deref().unwrap_or("this commit")))?;
+        }
+        if let Err(e) = self.git.create_branch(root, &name, start.filter(|s| !s.is_empty())) {
+            if stashed {
+                let _ = self
+                    .git
+                    .unstash(root, &left_on(current.as_deref().unwrap_or("this commit")));
+            }
+            return Err(e);
+        }
+        if publish {
+            self.git
+                .push(root)
+                .map_err(|e| GitError(format!("Created {name}, but publishing it failed. {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Restore this version (screen 23): the commit's items go back to how
+    /// they were in it, as uncommitted changes. Returns what the files held
+    /// before, for Undo.
+    pub fn restore_version(
+        &self,
+        root: &Path,
+        workspace: &Path,
+        rev: &str,
+    ) -> GitResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
+        let paths: Vec<String> = self
+            .git
+            .commit_changes(root, rev, workspace)?
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let before = self.git.read_files(root, Version::WorkingTree, &paths)?;
+        self.git.restore(root, rev, &paths)?;
+        Ok(paths.iter().map(|p| root.join(p)).zip(before).collect())
+    }
+
+    /// Compare with now (screen 23): what differs between a commit and the
+    /// files on disk.
+    pub fn compare_with_now(
+        &self,
+        root: &Path,
+        workspace: &Path,
+        rev: &str,
+        collections: &[Collection],
+    ) -> GitResult<Vec<Change>> {
+        let files = self.git.changed_since(root, rev, workspace)?;
+        self.describe(root, &files, Some(rev), Version::WorkingTree, collections)
     }
 
     pub fn fetch(&self, root: &Path) -> GitResult<()> {
@@ -191,7 +431,7 @@ impl GitService {
 
     pub fn create_branch(&self, root: &Path, name: &str) -> GitResult<()> {
         let name = self.check_branch_name(name)?;
-        self.git.create_branch(root, &name)
+        self.git.create_branch(root, &name, None)
     }
 
     pub fn set_identity(&self, root: &Path, name: &str, email: &str) -> GitResult<()> {

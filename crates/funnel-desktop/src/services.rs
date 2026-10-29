@@ -1,7 +1,7 @@
 use funnel_application::import::ImportService;
 use funnel_application::{
-    EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService, TestService,
-    WorkspaceService,
+    AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
+    TestService, WorkspaceService,
 };
 use funnel_infrastructure::AppPaths;
 use std::path::Path;
@@ -29,6 +29,7 @@ pub struct Services {
     pub tests: Arc<TestService>,
     pub load: Arc<LoadService>,
     pub git: Arc<GitService>,
+    pub accounts: Arc<AccountService>,
     pub paths: AppPaths,
     pub open_workspace: WorkspaceFactory,
 }

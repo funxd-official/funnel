@@ -158,6 +158,14 @@ impl EnvironmentSet {
         out
     }
 
+    /// Variables with no value in `env` (its own or the global one).
+    pub fn empty_in(&self, env: EnvironmentId) -> usize {
+        self.variables
+            .iter()
+            .filter(|v| v.effective(Some(env)).is_empty())
+            .count()
+    }
+
     pub fn missing_count(&self, env: EnvironmentId) -> usize {
         self.missing_values().iter().filter(|m| m.environment == env).count()
     }

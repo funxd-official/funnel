@@ -16,6 +16,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             true,
         ),
         SettingsPage::General => ("How Funnel behaves on this computer.", false),
+        SettingsPage::Accounts => ("", false),
         SettingsPage::Appearance => ("Size of text and controls.", true),
         SettingsPage::DataPrivacy => ("What Funnel keeps, and for how long.", false),
         SettingsPage::Shortcuts => ("Everything in the menus is also in the command palette.", false),
@@ -33,10 +34,23 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(RichText::new(page.title()).font(font::strong(18.0)).color(c::TEXT));
+                    let subtitle = match page {
+                        SettingsPage::Accounts => format!(
+                            "Git providers Funnel can push and pull with. Tokens are stored in {}, never in \
+                             your workspace.",
+                            crate::platform::keychain_name()
+                        ),
+                        _ => subtitle.to_string(),
+                    };
                     if !subtitle.is_empty() {
                         ui.label(RichText::new(subtitle).font(font::sans(12.5)).color(c::MUTED));
                     }
                 });
+                if page == SettingsPage::Accounts {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        super::accounts::header_button(ui, out);
+                    });
+                }
                 if resettable {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
                         if small_link(ui, "Reset section", c::ACCENT).clicked() {
@@ -64,6 +78,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     ui.add_space(4.0);
                     general(ui, &mut state.settings);
                 }
+                SettingsPage::Accounts => super::accounts::page(ui, state, out),
                 SettingsPage::Appearance => appearance(ui, &mut state.settings),
                 SettingsPage::DataPrivacy => data(ui, state, out),
                 SettingsPage::Shortcuts => shortcuts_list(ui),

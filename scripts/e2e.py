@@ -348,6 +348,132 @@ def git_cases(tmp):
     return results
 
 
+def git_flow_cases(tmp, platform=None):
+    """The whole Git flow (screens 21–28): accounts, push outcomes, branches,
+    conflicts, restore and opening a collection from Git. With
+    `platform="windows"` the same flows run with the Windows look."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    base = edge_server()
+    d = os.path.join(tmp, "flow" + tag)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("F%s%d " % (tag, n)) + text
+
+    # 21.1–21.9 accounts, against a self-hosted GitLab on this computer.
+    s = app("acc", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,dump" % base)
+    results.append((name(1, "Sign in to a self-hosted GitLab with a token"),
+                    "stage=done @imam.h" in field(s, "dialog") and "Connected Imam Hidayat" in field(s, "accounts"),
+                    s, d))
+    s = app("acc-bad", "signin:gitlab:%s,x,signintoken:glpat-bad,signinstart,x,x,x,x,dump" % base)
+    results.append((name(2, "A refused token says why and adds no account"),
+                    "failed REFUSED" in field(s, "dialog") and field(s, "accounts") == "[]", s, d))
+    s = app("acc", "accounts,x,signout:0,x,acctok,x,dump")
+    results.append((name(3, "Sign out keeps the account in the list"),
+                    "SignedOut" in field(s, "accounts") and "Signed out of GitLab" in field(s, "toasts"), s, d))
+    s = app("acc", "accounts,x,removeacct:0,x,acctok,x,dump")
+    results.append((name(4, "Remove takes a signed-out account off the list"),
+                    field(s, "accounts") == "[]" and "Removed @imam.h" in field(s, "toasts"), s, d))
+    # Tokens live in memory during e2e, so these run in one session each.
+    s = app("acc2", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
+                    "signout:0,x,acctok,x,undo,x,x,dump" % base)
+    results.append((name(5, "Undo after sign out signs back in"),
+                    "Connected" in field(s, "accounts") and "Restored" in field(s, "toasts"), s, d))
+    s = app("acc3", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
+                    "git,x,gitconnect,x,gitclonefrom:gitlab,x,x,x,x,dump" % base)
+    results.append((name(21, "Open from Git lists the account's repositories, Funnel ones first"),
+                    "repos=[\"team/shop Some(true)\", \"team/plain Some(false)\"]" in s
+                    and 'clone_pick=Some("team/shop")' in s, s, d))
+
+    # Two teammates, one remote on disk.
+    remote = os.path.join(d, "remote.git")
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    app("a", "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:Add Shop,gitcommitpush,gitwait,x" % remote)
+    app("b", "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x" % remote)
+    app("b", "tab:2,seturl:{{api}}/v9/rina,x,x,git,gitwait,gitmsg:Rina URL,gitcommitpush,gitwait,x")
+    s = app("a", "tab:2,seturl:{{api}}/v2/imam,x,x,git,gitwait,gitmsg:Imam URL,gitcommitpush,gitwait,x,gitwait,x,x,dump")
+    results.append((name(6, "Push rejected: the commit stays, the banner offers Pull & push"),
+                    "rejected=true" in s and "ahead=1 behind=1" in s and "Push rejected" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitpullpush,gitwait,x,gitwait,x,dump")
+    merge = field(s, "git_merge")
+    results.append((name(7, "Pull & push stops on a conflict per field (not raw markers)"),
+                    "Shop Backend" in merge and "Create session · url" in merge and ", 1, 1," in merge
+                    and "Some collections couldn't be read" not in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitabort,gitwait,x,dump")
+    results.append((name(8, "Abort pull puts everything back"),
+                    field(s, "git_merge") == "None" and "Pull undone" in field(s, "toasts")
+                    and "git_changes=[]" in s, s, d))
+    s = app("a", "git,gitwait,x,gitpullpush,gitwait,x,gitwait,x,gitchoose:0:0:theirs,x,"
+                 "gitfinish,gitwait,x,gitwait,x,gitwait,x,dump")
+    log = subprocess.run(["git", "--git-dir", remote, "log", "--format=%s", "-3", "main"],
+                         capture_output=True, text=True).stdout
+    results.append((name(9, "Choosing theirs finishes the merge and the waiting push goes out"),
+                    "/v9/rina" in yaml_in(os.path.join(d, "a")) and "Merge" in log and "Imam URL" in log
+                    and field(s, "git_merge") == "None", s + log, d))
+    s = app("a", "tab:1,seturl:{{api}}/users/7,x,x,git,gitwait,x,gitnewbranch,x,gitbranchset:feature/retry+leave+publish,"
+                 "gitbranchok,gitwait,x,gitwait,x,dump")
+    remote_branches = subprocess.run(["git", "--git-dir", remote, "branch"], capture_output=True, text=True).stdout
+    results.append((name(10, "New branch: leave changes on main, publish now"),
+                    'branch=Some("feature/retry")' in s and "git_changes=[]" in s and "feature/retry" in remote_branches,
+                    s + remote_branches, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitwait,x,dump")
+    results.append((name(11, "Back on main the changes left there return"),
+                    'branch=Some("main")' in s and "M GET Get user | URL changed" in field(s, "git_changes"), s, d))
+    s = app("a", "git,gitwait,x,gitswitch:feature/retry,x,dump")
+    results.append((name(12, "Switching with changes asks what to do with them"),
+                    "git-switch feature/retry mode=Bring" in field(s, "dialog"), s, d))
+    s = app("a", "git,gitwait,x,gitswitch:feature/retry,x,gitswitchmode:stash,gitswitchok,gitwait,x,gitwait,x,dump")
+    results.append((name(22, "Stash sets the changes aside on the branch you leave"),
+                    'branch=Some("feature/retry")' in s and "git_changes=[]" in s, s, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitwait,x,gitnewbranch,x,gitbranchset:local-only,gitbranchok,gitwait,x,gitwait,x,dump")
+    results.append((name(13, "A branch that isn't published says so (Push becomes Publish)"),
+                    "unpublished=true" in s and 'branch=Some("local-only")' in s, s, d))
+    s = app("a", "git,gitwait,x,gitsel:0,gitaskdiscard,x,dump")
+    results.append((name(14, "Discard asks first and shows what goes"), "dialog=git-discard" in s, s, d))
+    s = app("a", "git,gitwait,x,gitsel:0,gitaskdiscard,x,gitdiscardok,gitwait,x,x,dump")
+    results.append((name(23, "Confirmed discard puts the request back"),
+                    "git_changes=[]" in s and "Discarded changes to Get user" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitcommits,x,gitselcommit:99,x,gitrestore,gitwait,x,"
+                 "undo,x,gitrefresh,gitwait,x,dump")
+    results.append((name(16, "Undo after restore puts the files back"),
+                    "git_changes=[]" in s and "Restored 1 file" not in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitcommits,x,gitselcommit:99,x,gitrestore,gitwait,x,dump")
+    results.append((name(15, "Restore this version brings a commit's items back as changes"),
+                    "Restored" in field(s, "toasts") and field(s, "git_changes") != "[]", s, d))
+
+    # 21.10–21.11: open the team's collection in a new folder, fill values.
+    target = os.path.join(d, "opened", "shop")
+    s = app("c", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,gitwait,x,gitwait,x,dump"
+            % (remote, target))
+    results.append((name(17, "Open from Git: new folder becomes the workspace, values are asked for"),
+                    target in field(s, "workspace") and "fill-env" in field(s, "dialog")
+                    and "tree Shop Backend" in s, s, d))
+    s = app("c", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,gitwait,x,dump"
+            % (remote, target))
+    results.append((name(18, "Opening into a folder that has files is refused"),
+                    "already has files" in field(s, "toasts"), s, d))
+
+    # 41 / 22.2: offline, and a remote that wants a sign-in.
+    ws_a = os.path.join(d, "a", "workspace")
+    subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", "http://127.0.0.1:9/team/shop.git"])
+    s = app("a", "tab:2,seturl:{{api}}/offline,x,x,git,gitwait,gitmsg:Offline,gitcommitpush,gitwait,x,dump")
+    results.append((name(19, "Offline: the commit is kept and the push is queued"),
+                    "queued=true" in s and "Offline: the push is queued" in field(s, "toasts"), s, d))
+    subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", base + "/team/locked.git"])
+    s = app("a", "git,gitwait,x,gitpush,gitwait,x,dump")
+    results.append((name(20, "A remote that wants a sign-in asks for one"),
+                    "dialog=push-sign-in" in s and "queued=true" in s, s, d))
+    s = app("a", "git,gitwait,x,gitpush,gitwait,x,gitpushlater,x,dump")
+    results.append((name(24, "Push later keeps the commits queued"),
+                    "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -594,6 +720,26 @@ def edge_server():
             elif path.startswith("/user/"):
                 name = path[6:]
                 self.reply(200 if name in ("ana", "bo") else 404, b'{"user":"%s"}' % name.encode())
+            # A self-hosted GitLab for Settings › Accounts (21.1–21.9).
+            elif path == "/api/v4/user":
+                ok = self.headers.get("Authorization") == "Bearer glpat-good"
+                body = b'{"username":"imam.h","name":"Imam Hidayat"}' if ok else b'{"message":"401 Unauthorized"}'
+                self.reply(200 if ok else 401, body)
+            elif path == "/api/v4/projects":
+                ok = self.headers.get("Authorization") == "Bearer glpat-good"
+                host = self.headers.get("Host")
+                body = ('[{"path_with_namespace":"team/plain","http_url_to_repo":"http://%s/team/plain.git",'
+                        '"default_branch":"main","last_activity_at":"2026-10-28T08:00:00Z"},'
+                        '{"path_with_namespace":"team/shop","http_url_to_repo":"http://%s/team/shop.git",'
+                        '"default_branch":"main","last_activity_at":"2026-10-20T08:00:00Z"}]' % (host, host))
+                self.reply(200 if ok else 401, body.encode() if ok else b'{"message":"401"}')
+            elif path.startswith("/api/v4/projects/team%2Fshop/repository/files/environments.yaml"):
+                self.reply(200, b'{"file_name":"environments.yaml"}')
+            elif path.startswith("/api/v4/projects/"):
+                self.reply(404, b'{"message":"404 Not Found"}')
+            # A Git remote over HTTP that wants a sign-in (22.2).
+            elif path.startswith("/team/locked.git/"):
+                self.reply(401, b"", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))
             else:
                 self.reply(200, b'{"ok":true}')
 
@@ -834,6 +980,10 @@ def main():
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):
         results += git_cases(tmp)
+    if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
+        results += git_flow_cases(tmp)
+    if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
+        results += git_flow_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += privacy_cases(tmp, not args.offline)
 

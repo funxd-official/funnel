@@ -762,6 +762,7 @@ impl Controller {
             title,
             detail,
             undo: Some(undo),
+            action: None,
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,
@@ -821,6 +822,20 @@ impl Controller {
                 }
                 self.git_refresh(state);
             }
+            Some(Undo::Files(files)) => {
+                for (path, bytes) in files {
+                    let restored = match bytes {
+                        Some(b) => std::fs::write(&path, b),
+                        None => std::fs::remove_file(&path),
+                    };
+                    if let Err(e) = restored {
+                        state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
+                    }
+                }
+                self.reload_from_disk(state);
+                self.git_refresh(state);
+            }
+            Some(Undo::Account(account, token)) => self.restore_account(state, account, token),
             None => {}
         }
         self.flush(state);
@@ -1050,6 +1065,7 @@ impl Controller {
             },
             detail: None,
             undo: Some(Undo::Collections(snapshots)),
+            action: None,
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,

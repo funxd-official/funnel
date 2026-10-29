@@ -2,6 +2,7 @@
 //! results to the state and autosaves. The only place where the UI touches
 //! services.
 
+mod accounts;
 mod data;
 mod git;
 mod load;
@@ -182,17 +183,93 @@ impl Controller {
             Action::GitCommit { push } => self.git_commit(state, push),
             Action::GitPush => self.git_start_op(state, crate::state::GitOp::Push),
             Action::GitPull => self.git_start_op(state, crate::state::GitOp::Pull),
+            Action::GitPullPush => {
+                state.git.push_after_pull = true;
+                self.git_start_op(state, crate::state::GitOp::PullPush)
+            }
+            Action::GitCloseBanner => {
+                state.git.banner_closed = true;
+                if let Some(m) = &mut state.git.merge {
+                    m.banner_closed = true;
+                }
+            }
+            Action::GitAskDiscard(key) => state.dialog = Some(crate::state::Dialog::GitDiscard(key)),
+            Action::GitRestoreVersion(hash) => self.git_restore_version(state, hash),
+            Action::GitCompare(hash) => self.git_compare(state, hash),
+            Action::GitPushLater => self.git_push_later(state),
+            Action::GitSignInToPush(other) => self.git_sign_in_to_push(state, other),
+            Action::GitOpenPullRequest => self.git_open_pull_request(state),
+            Action::GitMergeSelect(i) => {
+                state.section = Section::Git;
+                state.git.tab = crate::state::GitTab::Changes;
+                state.git.selected = None;
+                if let Some(m) = &mut state.git.merge {
+                    m.selected = i.min(m.files.len().saturating_sub(1));
+                }
+            }
+            Action::GitMergeChoose { file, block, choice } => self.git_merge_choose(state, file, block, choice),
+            Action::GitMergeReopen { file, block } => {
+                if let Some(m) = &mut state.git.merge {
+                    m.reopened.insert((file, block));
+                    if let Some(c) = m.files.get_mut(file).and_then(|f| f.conflict_mut(block)) {
+                        c.choice = None;
+                    }
+                }
+            }
+            Action::GitMergeEditor(on) => {
+                if let Some(m) = &mut state.git.merge {
+                    m.editor = on;
+                }
+            }
+            Action::GitFinishMerge => self.git_finish_merge(state),
+            Action::GitAbortMerge => self.git_abort_merge(state),
+            Action::OpenNewBranch => self.open_new_branch(state),
+            Action::ConfirmNewBranch => self.confirm_new_branch(state),
+            Action::ConfirmGitSwitch => self.confirm_git_switch(state),
+            // No key: whatever account the open dialog points at.
+            Action::LoadRepos { key, query } if key.is_empty() => {
+                let _ = query;
+                self.load_repos_for_dialog(state)
+            }
+            Action::LoadRepos { key, query } => self.load_repos(key, query),
+            Action::ChooseCloneFolder => self.choose_clone_folder(state),
+            Action::ConfirmClone => self.confirm_clone(state),
+            Action::SaveEnvValues => self.save_env_values(state),
+            Action::OpenSignIn { provider, server } => {
+                let then = match state.dialog.take() {
+                    Some(crate::state::Dialog::GitConnect(d)) => crate::state::AfterSignIn::Connect(Box::new(d)),
+                    _ => crate::state::AfterSignIn::Nothing,
+                };
+                self.open_sign_in(state, provider, server, then)
+            }
+            Action::StartSignIn => self.start_sign_in(state),
+            Action::SignInAgain { token } => self.sign_in_again(state, token),
+            Action::SignInDone => self.sign_in_done(state),
+            Action::AskSignOut(key) => self.ask_account(state, key, false),
+            Action::AskRemoveAccount(key) => self.ask_account(state, key, true),
+            Action::ConfirmAccount => self.confirm_account(state),
             Action::GitFetch => self.git_start_op(state, crate::state::GitOp::Fetch { quiet: false }),
-            Action::GitDiscard(key) => self.git_discard(state, key),
+            Action::GitDiscard(key) => {
+                if matches!(state.dialog, Some(crate::state::Dialog::GitDiscard(_))) {
+                    state.dialog = None;
+                }
+                self.git_discard(state, key)
+            }
             Action::GitOpenItem(key) => self.git_open_item(state, key),
             Action::GitLoadBranches => self.git_load_branches(state),
-            Action::GitSwitch { branch, remote } => {
-                self.git_start_op(state, crate::state::GitOp::Switch { branch, remote })
-            }
+            Action::GitSwitch { branch, remote } => self.git_switch(state, branch, remote),
             Action::GitCreateBranch(branch) => {
                 state.git.new_branch = None;
                 match self.services.git.check_branch_name(&branch) {
-                    Ok(branch) => self.git_start_op(state, crate::state::GitOp::NewBranch { branch }),
+                    Ok(branch) => self.git_start_op(
+                        state,
+                        crate::state::GitOp::NewBranch {
+                            branch,
+                            start: None,
+                            leave: false,
+                            publish: false,
+                        },
+                    ),
                     Err(e) => state.toast_error(e.0),
                 }
             }
@@ -210,7 +287,11 @@ impl Controller {
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
-            Action::CloseDialog => state.dialog = None,
+            Action::CloseDialog => {
+                // A browser sign-in stops listening for the approval.
+                self.cancel_sign_in(state);
+                state.dialog = None
+            }
             Action::Copy(text) => {
                 ctx.copy_text(text);
                 state.toast("Copied to clipboard");
@@ -340,6 +421,10 @@ impl Controller {
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
             AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),
+            AppEvent::DeviceCode { job, result } => self.on_device_code(state, job, result),
+            AppEvent::SignedIn { job, result } => self.on_signed_in(state, job, result),
+            AppEvent::Repos { key, result } => self.on_repos(state, key, result),
+            AppEvent::AccountsChecked(expired) => self.on_accounts_checked(state, expired),
         }
     }
 

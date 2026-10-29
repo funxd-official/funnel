@@ -30,6 +30,7 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     General,
+    Accounts,
     Appearance,
     Requests,
     DataPrivacy,
@@ -38,8 +39,9 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 6] = [
+    pub const ALL: [SettingsPage; 7] = [
         SettingsPage::General,
+        SettingsPage::Accounts,
         SettingsPage::Appearance,
         SettingsPage::Requests,
         SettingsPage::DataPrivacy,
@@ -50,6 +52,7 @@ impl SettingsPage {
     pub fn title(self) -> &'static str {
         match self {
             SettingsPage::General => "General",
+            SettingsPage::Accounts => "Accounts",
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Requests => "Requests",
             SettingsPage::DataPrivacy => "Data & privacy",
@@ -140,6 +143,8 @@ pub struct Toast {
     pub title: String,
     pub detail: Option<String>,
     pub undo: Option<Undo>,
+    /// A button such as "Create pull request ↗".
+    pub action: Option<(String, crate::actions::Action)>,
     pub created: Instant,
     pub ttl: Duration,
     pub error: bool,
@@ -156,6 +161,10 @@ pub enum Undo {
     LoadTest(funnel_domain::loadtest::LoadTest),
     /// A workspace file Git discarded: its path and previous bytes.
     File(std::path::PathBuf, Option<Vec<u8>>),
+    /// Files a restore rewrote (23).
+    Files(Vec<(std::path::PathBuf, Option<Vec<u8>>)>),
+    /// An account signed out or removed, with its token (21.7, 21.9).
+    Account(funnel_domain::accounts::Account, Option<String>),
 }
 
 pub struct AppState {
@@ -288,6 +297,7 @@ impl AppState {
             title: title.into(),
             detail: None,
             undo: None,
+            action: None,
             created: Instant::now(),
             ttl: Duration::from_secs(4),
             error: false,
@@ -299,6 +309,7 @@ impl AppState {
             title: title.into(),
             detail: None,
             undo: None,
+            action: None,
             created: Instant::now(),
             ttl: Duration::from_secs(7),
             error: true,

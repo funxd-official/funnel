@@ -29,6 +29,8 @@ pub struct Settings {
     pub workspace_dir: Option<PathBuf>,
     /// Extra folders to find imported .proto files in (this computer only).
     pub proto_folders: Vec<PathBuf>,
+    /// Remotes that start with `git@` use this computer's SSH keys.
+    pub git_ssh: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +50,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             workspace_dir: None,
             proto_folders: Vec::new(),
+            git_ssh: true,
         }
     }
 }

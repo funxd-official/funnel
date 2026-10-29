@@ -42,20 +42,34 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         });
 }
 
-/// Dot, title (+ detail) and, for deletes and moves, the Undo button.
+/// Dot, title (+ detail) and, for deletes and moves, the Undo button (or
+/// another action, such as "Create pull request ↗").
 fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
-    let undo = toast.undo.is_some().then(|| {
-        ui.painter()
-            .layout_no_wrap(format!("Undo {}", shortcut("Z")), font::strong(12.0), c::ACCENT)
-    });
-    let undo_w = undo.as_ref().map_or(0.0, |g| g.size().x + 20.0 + 10.0);
+    let undo = match (&toast.undo, &toast.action) {
+        (Some(_), _) => Some((
+            ui.painter()
+                .layout_no_wrap(format!("Undo {}", shortcut("Z")), font::strong(12.0), c::ACCENT),
+            Action::Undo,
+            c::ACCENT,
+        )),
+        (None, Some((label, action))) => Some((
+            ui.painter().layout_no_wrap(label.clone(), font::sans(12.0), c::TEXT),
+            action.clone(),
+            c::LINE_STRONG,
+        )),
+        _ => None,
+    };
+    let undo_w = undo.as_ref().map_or(0.0, |(g, _, _)| g.size().x + 20.0 + 10.0);
     Frame::new()
         .inner_margin(Margin::symmetric(PAD as i8, 12))
         .show(ui, |ui| {
             ui.set_width(WIDTH - PAD * 2.0);
             ui.horizontal_top(|ui| {
                 // Red for errors and deletes; a move (also undoable) isn't destructive.
-                let destructive = toast.undo.as_ref().is_some_and(|u| !matches!(u, Undo::Collections(_)));
+                let destructive = toast
+                    .undo
+                    .as_ref()
+                    .is_some_and(|u| !matches!(u, Undo::Collections(_) | Undo::Files(_)));
                 let dot = if toast.error || destructive { c::ERR } else { c::OK };
                 // Dot centred on the first line of the title.
                 let (slot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
@@ -69,14 +83,13 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
                         ui.add(egui::Label::new(RichText::new(d).font(font::sans(11.0)).color(c::DIM)).wrap());
                     }
                 });
-                if let Some(g) = undo {
+                if let Some((g, action, border)) = undo {
                     let (r, resp) = ui.allocate_exact_size(g.size() + vec2(20.0, 12.0), Sense::click());
                     let fill = if resp.hovered() { c::INPUT } else { c::PANEL };
-                    ui.painter()
-                        .rect(r, 3, fill, stroke(1.0, c::ACCENT), StrokeKind::Inside);
+                    ui.painter().rect(r, 3, fill, stroke(1.0, border), StrokeKind::Inside);
                     ui.painter().galley(r.center() - g.size() / 2.0, g, c::ACCENT);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        out.push(Action::Undo);
+                        out.push(action);
                     }
                 }
             });

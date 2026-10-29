@@ -7,12 +7,139 @@ use std::path::PathBuf;
 pub enum Dialog {
     Import(ImportDialog),
     Delete(DeleteDialog),
-    ConfirmProduction { tab: TabId, method: String, env: String },
+    ConfirmProduction {
+        tab: TabId,
+        method: String,
+        env: String,
+    },
     Palette(PaletteState),
     Rename(RenameDialog),
     Shortcuts,
     SwitchWorkspace(SwitchWorkspaceDialog),
     GitConnect(GitConnectDialog),
+    /// Sign in to GitHub, GitLab or Bitbucket (21.1–21.4).
+    SignIn(SignInDialog),
+    /// Sign out (21.6) or remove (21.8) an account, by key.
+    AccountConfirm {
+        key: String,
+        remove: bool,
+    },
+    /// Discard one change (22.4).
+    GitDiscard(funnel_domain::changes::ItemKey),
+    /// Push needs a sign-in (22.2).
+    PushSignIn,
+    GitNewBranch(NewBranchDialog),
+    /// Switching branch with uncommitted changes (25).
+    GitSwitch(SwitchDialog),
+    /// Fill in environment values after opening from Git (21.11).
+    FillEnv(FillEnvDialog),
+}
+
+/// What happens after signing in.
+#[derive(Default)]
+pub enum AfterSignIn {
+    #[default]
+    Nothing,
+    /// Back to Connect repository (or its clone tab).
+    Connect(Box<GitConnectDialog>),
+    /// Push the queued commits (22.2).
+    Push,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignInStage {
+    Choose,
+    /// Waiting for approval in the browser (21.2).
+    Waiting {
+        code: funnel_application::ports::DeviceCode,
+        until: std::time::Instant,
+    },
+    Checking,
+    Done(funnel_domain::accounts::Account),
+    /// `(label, sentence)`: `EXPIRED`, `The code … expired …`.
+    Failed(String, String),
+}
+
+pub struct SignInDialog {
+    pub provider: funnel_domain::accounts::Provider,
+    pub self_hosted: bool,
+    /// Self-hosted server URL.
+    pub server: String,
+    pub method: funnel_domain::accounts::SignInMethod,
+    pub token: String,
+    pub stage: SignInStage,
+    pub then: AfterSignIn,
+    /// Providers whose cloud server has browser sign-in set up.
+    pub browser: Vec<funnel_domain::accounts::Provider>,
+    pub job: u64,
+}
+
+impl SignInDialog {
+    /// "Sign in with browser" works for the chosen provider and server.
+    pub fn browser_ok(&self) -> bool {
+        !self.self_hosted && self.browser.contains(&self.provider)
+    }
+
+    /// `https://gitlab.com` or the self-hosted URL.
+    pub fn server_url(&self) -> String {
+        if self.self_hosted && !self.server.trim().is_empty() {
+            funnel_domain::accounts::server_url(&self.server)
+        } else {
+            format!("https://{}", self.provider.cloud_host())
+        }
+    }
+}
+
+pub struct NewBranchDialog {
+    pub name: String,
+    /// `(label, rev)` start points; the first is the current branch.
+    pub starts: Vec<(String, String)>,
+    pub start: usize,
+    /// Leave the uncommitted changes on the current branch.
+    pub leave: bool,
+    pub publish: bool,
+}
+
+pub struct SwitchDialog {
+    pub branch: String,
+    pub remote: Option<String>,
+    pub mode: funnel_application::services::git::SwitchMode,
+    /// Uncommitted files that also changed on the target.
+    pub conflicts: Vec<String>,
+}
+
+pub struct FillEnvDialog {
+    /// `acme/shop-backend-api`
+    pub repo: String,
+    pub env: Option<EnvironmentId>,
+    /// Typed values per `(environment, variable)`.
+    pub values: std::collections::HashMap<(EnvironmentId, String), String>,
+    /// Secret rows shown in plain text.
+    pub shown: std::collections::HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectMode {
+    #[default]
+    Connect,
+    Clone,
+}
+
+/// The remote card picked in Connect (21): a provider, or SSH / any URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteChoice {
+    Provider(funnel_domain::accounts::Provider),
+    Url,
+}
+
+/// Repositories of an account, loaded in the background.
+#[derive(Default)]
+pub struct RepoList {
+    /// Account key they belong to.
+    pub key: String,
+    pub loading: bool,
+    pub items: Vec<funnel_application::ports::HostRepo>,
+    pub error: Option<String>,
 }
 
 /// Confirm moving to another workspace folder.
@@ -38,6 +165,43 @@ pub struct GitConnectDialog {
     pub branch: String,
     /// The remote the repository already has.
     pub current_url: Option<String>,
+    pub mode: ConnectMode,
+    pub remote: RemoteChoice,
+    /// `acme/shop-backend-api` (or a URL) for the chosen provider.
+    pub repo: String,
+    pub repos: RepoList,
+    /// Clone tab: provider (`None`: paste a URL).
+    pub clone_from: Option<funnel_domain::accounts::Provider>,
+    pub clone_query: String,
+    /// Chosen repository: `(path, clone URL, default branch)`.
+    pub clone_pick: Option<(String, String, String)>,
+    pub clone_url: String,
+    pub clone_folder: PathBuf,
+    pub clone_branch: String,
+}
+
+impl GitConnectDialog {
+    /// The URL Connect sets as the remote: the pasted one, or the chosen
+    /// provider's `owner/repository` over HTTPS.
+    pub fn remote_url(&self, accounts: &[funnel_domain::accounts::Account]) -> String {
+        match self.remote {
+            RemoteChoice::Url => self.url.trim().to_string(),
+            RemoteChoice::Provider(p) => {
+                let repo = self.repo.trim();
+                if repo.is_empty() {
+                    String::new()
+                } else if repo.contains("://") || repo.contains('@') {
+                    repo.to_string()
+                } else {
+                    let server = accounts
+                        .iter()
+                        .find(|a| a.provider == p && a.active())
+                        .map_or_else(|| format!("https://{}", p.cloud_host()), |a| a.server.clone());
+                    funnel_domain::accounts::https_clone_url(&server, repo)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -37,8 +37,37 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     });
     let query = state.tests.search.trim().to_lowercase();
 
+    // The hint sits at the bottom and sizes to its text; the list stops above it.
+    let hint_top = super::sidebar::hint_box(ui, |ui| {
+        // One paragraph, so the lines are evenly spaced.
+        let mut job = egui::text::LayoutJob::default();
+        for (t, strong) in [
+            ("Tests run requests from ", false),
+            ("Collections", true),
+            (
+                " and keep the reports. A load test sends one request many times.",
+                false,
+            ),
+        ] {
+            job.append(
+                t,
+                0.0,
+                egui::TextFormat {
+                    font_id: font::sans(11.5),
+                    color: if strong { c::TEXT } else { c::MUTED },
+                    ..Default::default()
+                },
+            );
+        }
+        ui.add(egui::Label::new(job).wrap());
+        ui.label(
+            egui::RichText::new("Right-click a request › Add to test or Load test.")
+                .font(font::sans(11.5))
+                .color(c::DIM),
+        );
+    });
     let rect = ui.available_rect_before_wrap();
-    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - 96.0));
+    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, hint_top - 8.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
     ScrollArea::vertical()
         .id_salt("tests_list")
@@ -217,26 +246,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 }
             }
         });
-
-    let full = ui.max_rect();
-    let hint = Rect::from_min_max(
-        pos2(full.min.x + 10.0, full.max.y - 86.0),
-        pos2(full.max.x - 10.0, full.max.y - 10.0),
-    );
-    crate::ui::kit::dashed_rect(ui, hint, c::LINE_STRONG);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hint.shrink(12.0)));
-    child.spacing_mut().item_spacing.y = 4.0;
-    child.add(
-        egui::Label::new(
-            egui::RichText::new(
-                "A test runs requests from your Collections in order and checks each response; a load \
-                 test sends one request many times. Right-click a request › Add to test or Load test.",
-            )
-            .font(font::sans(11.5))
-            .color(c::MUTED),
-        )
-        .wrap(),
-    );
 }
 
 /// Load tests under the functional ones, with a LOAD chip.

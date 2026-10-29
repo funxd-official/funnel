@@ -820,7 +820,8 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
 }
 
 /// Dashed hint box pinned to the bottom of the sidebar, sized to its content.
-fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) {
+/// Returns the top of the box, so a list above can stop there.
+pub(super) fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) -> f32 {
     let rect = ui.max_rect();
     let inner_w = rect.width() - 20.0 - 24.0;
     // Measure in an invisible child first, then draw for real.
@@ -838,6 +839,7 @@ fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hint.shrink(12.0)));
     child.spacing_mut().item_spacing.y = 4.0;
     add(&mut child);
+    hint.min.y
 }
 
 // ------------------------------------------------------------ settings

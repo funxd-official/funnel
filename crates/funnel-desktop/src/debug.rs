@@ -234,6 +234,75 @@ impl Screenshot {
                 out.push(Action::ConfirmRename);
             }
             s if s.starts_with("protofolder:") => out.push(Action::AddProtoFolder(PathBuf::from(&s[12..]))),
+            // capture:STEP:VAR:PATH — save a body field of step STEP (0-based) into {{VAR}}.
+            s if s.starts_with("capture:") => {
+                let parts: Vec<&str> = s[8..].splitn(3, ':').collect();
+                if let [step, var, path] = parts[..] {
+                    let id = state.tests.selected;
+                    if let Some(st) = id
+                        .and_then(|id| state.tests.suite_mut(id))
+                        .and_then(|s| s.steps.get_mut(step.parse::<usize>().unwrap_or(0)))
+                    {
+                        st.captures.push(funnel_domain::testing::Capture {
+                            variable: var.into(),
+                            path: path.into(),
+                        });
+                    }
+                    out.extend(id.map(|_| Action::SaveNow));
+                }
+            }
+            // asserttime:MS — every step must answer faster than MS.
+            s if s.starts_with("asserttime:") => {
+                if let Some(suite) = state.tests.selected.and_then(|id| state.tests.suite_mut(id)) {
+                    for st in &mut suite.steps {
+                        st.assertions.push(funnel_domain::testing::Assertion {
+                            target: funnel_domain::testing::Target::ResponseTime,
+                            op: funnel_domain::testing::Op::LessThan,
+                            expected: s[11..].into(),
+                            enabled: true,
+                        });
+                    }
+                }
+            }
+            s if s.starts_with("iterations:") => {
+                if let Some(suite) = state.tests.selected.and_then(|id| state.tests.suite_mut(id)) {
+                    suite.iterations = s[11..].parse().unwrap_or(1);
+                }
+            }
+            s if s.starts_with("renamecol:") => {
+                let (old, new) = s[10..].split_once(':').unwrap_or(("", ""));
+                if let Some(c) = state.collections.iter_mut().find(|c| c.name == old) {
+                    c.name = new.to_string();
+                    let id = c.id;
+                    state.mark_collection_dirty(id);
+                }
+            }
+            s if s.starts_with("renamereq:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.draft.name = s[10..].to_string();
+                }
+            }
+            "deletefolder" => {
+                let target = state.collections.first().and_then(|c| {
+                    c.nodes.iter().find_map(|n| match n {
+                        funnel_domain::Node::Folder(f) => Some((c.id, f.id)),
+                        _ => None,
+                    })
+                });
+                out.extend(target.map(|(collection, id)| Action::AskDelete(DeleteTarget::Folder { collection, id })));
+            }
+            "deleteallenvs" => {
+                state.envs.environments.clear();
+                state.envs.active = None;
+                state.mark_envs_dirty();
+            }
+            s if s.starts_with("dotenvfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(id) = state.envs.active {
+                    state.envs.import_dotenv(id, &text);
+                    state.mark_envs_dirty();
+                }
+            }
             "newenv" => out.push(Action::NewEnvironment),
             "newvar" => out.push(Action::NewVariable),
             "newtest" => out.push(Action::NewTestSuite),
@@ -418,9 +487,12 @@ impl Screenshot {
             }
             s if s.starts_with("key:") => {
                 let spec = &s[4..];
-                let (mods, name) = match spec.strip_prefix("cmd+") {
-                    Some(rest) => (egui::Modifiers::COMMAND, rest),
-                    None => (egui::Modifiers::NONE, spec),
+                let (mods, name) = if let Some(rest) = spec.strip_prefix("cmd+") {
+                    (egui::Modifiers::COMMAND, rest)
+                } else if let Some(rest) = spec.strip_prefix("alt+") {
+                    (egui::Modifiers::ALT, rest)
+                } else {
+                    (egui::Modifiers::NONE, spec)
                 };
                 if let Some(key) = egui::Key::from_name(name) {
                     for pressed in [true, false] {
@@ -696,6 +768,7 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         if let crate::state::RunState::Failed(e) = &t.view.run {
             lines.push(format!("error={}", e.sentence()));
         }
+        lines.push(format!("req={}", request_summary(&t.draft)));
         let mut kind = t.draft.kind.clone();
         lines.push(format!(
             "kv_rows={:?}",
@@ -719,6 +792,27 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "history_sent={:?}",
+        state.history.entries.first().map(|e| e.sent.headers.clone())
+    ));
+    lines.push(format!(
+        "run_cases={:?}",
+        state.tests.runs.first().map(|r| r
+            .cases
+            .iter()
+            .map(|c| format!("{}#{} {:?} {}", c.step, c.iteration, c.outcome, c.status))
+            .collect::<Vec<_>>())
+    ));
+    lines.push(format!(
+        "variables_values={:?}",
+        state.envs.active.map(|id| state
+            .envs
+            .variables
+            .iter()
+            .map(|v| format!("{}={}", v.name, v.value_in(id)))
+            .collect::<Vec<_>>())
+    ));
     let git = &state.git;
     lines.push(format!("git_installed={}", git.version.is_some()));
     lines.push(format!(
@@ -834,6 +928,38 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
     ));
     if let Some(home) = std::env::var_os("FUNNEL_HOME") {
         let _ = std::fs::write(PathBuf::from(home).join("state.txt"), lines.join("\n"));
+    }
+}
+
+/// `POST https://x | H: a=b; c=d | body: Json {...} | auth: Basic`.
+fn request_summary(r: &funnel_domain::Request) -> String {
+    match &r.kind {
+        funnel_domain::RequestKind::Http(h) => format!(
+            "{} {} | H: {} | body: {:?} {} | form: {} | auth: {:?}",
+            h.method.as_str(),
+            h.url,
+            h.headers
+                .iter()
+                .map(|k| format!("{}={}", k.key, k.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+            h.body.kind,
+            h.body
+                .json
+                .replace('\n', " ")
+                .chars()
+                .chain(h.body.raw.replace('\n', " ").chars())
+                .collect::<String>(),
+            h.body
+                .multipart
+                .iter()
+                .map(|m| format!("{}={}{}", m.key, if m.is_file { "@" } else { "" }, m.value))
+                .chain(h.body.form.iter().map(|f| format!("{}={}", f.key, f.value)))
+                .collect::<Vec<_>>()
+                .join("; "),
+            h.auth
+        ),
+        other => format!("{other:?}").chars().take(200).collect(),
     }
 }
 

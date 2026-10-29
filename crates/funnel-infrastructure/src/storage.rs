@@ -358,6 +358,9 @@ fn slug(name: &str) -> String {
         })
         .collect();
     let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    // Short enough for Windows paths (260 characters in all) even when the
+    // workspace sits deep in a folder tree.
+    let s = s[..s.len().min(40)].trim_end_matches('-').to_string();
     if s.is_empty() {
         "collection".into()
     } else {
@@ -663,6 +666,14 @@ impl SettingsRepository for JsonSettingsRepository {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[test]
+    fn file_names_stay_short_and_plain() {
+        assert_eq!(slug("Shop: Backend/API?"), "shop-backend-api");
+        assert_eq!(slug("支付 💳"), "collection");
+        let long = slug(&"Very long collection name ".repeat(10));
+        assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
+    }
 
     #[test]
     fn collection_round_trips_and_renames() {

@@ -281,7 +281,16 @@ impl EnvironmentSet {
                 continue;
             };
             let key = key.trim();
-            let value = value.trim().trim_matches('"').trim_matches('\'');
+            // `=x`, `MY KEY=x`: not a variable name.
+            let valid = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+            if !valid {
+                continue;
+            }
+            let value = dotenv_value(value.trim());
+            let value = value.as_str();
             let var = match self.variables.iter_mut().find(|v| v.name == key) {
                 Some(v) => v,
                 None => {
@@ -296,6 +305,22 @@ impl EnvironmentSet {
             count += 1;
         }
         count
+    }
+}
+
+/// A `.env` value: quoted as written (`"a # b"`), or unquoted up to an
+/// inline ` # comment`.
+fn dotenv_value(raw: &str) -> String {
+    if let Some(q) = raw.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let body = &raw[1..];
+        return match body.find(q) {
+            Some(end) => body[..end].to_string(),
+            None => body.to_string(),
+        };
+    }
+    match raw.find(" #") {
+        Some(i) => raw[..i].trim_end().to_string(),
+        None => raw.to_string(),
     }
 }
 
@@ -398,5 +423,31 @@ mod tests {
             .any(|m| m.variable == "host" && m.environment == qa));
         assert_eq!(theirs.unfilled(), ["token"]);
         assert_eq!(theirs.variables[0].value_in(env), "localhost:50051");
+    }
+
+    #[test]
+    fn dotenv_files_as_people_write_them() {
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("Local");
+        let text = "# comment\r\n\r\nexport API_URL=https://x\r\nQUOTED=\"a b\"\r\nSINGLE='c # d'\r\n\
+                    INLINE=val # note\r\nEMPTY=\r\n=orphan\r\nMY KEY=x\r\nHASH=\"http://x/#f\"\r\nDB_PASSWORD=p\r\n";
+        assert_eq!(set.import_dotenv(env, text), 7);
+        let value = |n: &str| {
+            set.variables
+                .iter()
+                .find(|v| v.name == n)
+                .map(|v| v.value_in(env).to_string())
+        };
+        assert_eq!(value("API_URL").as_deref(), Some("https://x"));
+        assert_eq!(value("QUOTED").as_deref(), Some("a b"));
+        assert_eq!(value("SINGLE").as_deref(), Some("c # d"));
+        assert_eq!(value("INLINE").as_deref(), Some("val"));
+        assert_eq!(value("EMPTY").as_deref(), Some(""));
+        assert_eq!(value("HASH").as_deref(), Some("http://x/#f"));
+        assert!(set
+            .variables
+            .iter()
+            .all(|v| !v.name.is_empty() && !v.name.contains(' ')));
+        assert!(set.variables.iter().find(|v| v.name == "DB_PASSWORD").unwrap().secret);
     }
 }

@@ -385,6 +385,13 @@ def git_edge_cases(tmp):
     s = run_app(home, "git,gitwait,x,gitbranch:has space,gitwait,x,dump")
     results.append(("G5 Invalid branch name is refused",
                     "can't be a branch name" in field(s, "toasts") and 'branch=Some("main")' in s, s, home))
+    s = run_app(home, "git,gitwait,x,renamecol:Shop Backend:Shop API,x,x,x,gitrefresh,gitwait,x,dump")
+    results.append(("G8 Renaming a collection is one change, not a delete and an add",
+                    field(s, "git_changes").count("COL") == 1 and "Renamed from" in field(s, "git_changes")
+                    and "D COL" not in field(s, "git_changes"), s, home))
+    s = run_app(home, "tab:3,delete,confirm,x,x,x,gitrefresh,gitwait,x,dump")
+    results.append(("G9 A deleted request shows as D with its method",
+                    "D DEL Logout | Deleted" in field(s, "git_changes"), s, home))
     other = os.path.join(tmp, "G-clone")
     s = run_app(other, "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,x,dump" % os.path.join(tmp, "no-such-repo.git"))
     results.append(("G6 Connecting to a repository that doesn't exist fails clearly",
@@ -449,6 +456,103 @@ def proto_import_cases(tmp):
     return results
 
 
+def deep_cases(tmp, platform=None):
+    """Second round: flows across features, messy input, names and paths."""
+    base = edge_server()
+    tag = "D" if not platform else "V"
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    fixtures = os.path.join(tmp, "deep-fixtures-" + tag)
+    os.makedirs(fixtures, exist_ok=True)
+
+    def fixture(name, text, newline="\n"):
+        p = os.path.join(fixtures, name)
+        with open(p, "w", newline=newline) as f:
+            f.write(text)
+        return p
+
+    curl_rich = fixture("curl-rich.txt",
+                        "curl -X PUT '%s/put' -u alice:s3cret -H 'X-A: 1' -H 'X-B: 2' --data-raw '{\"a\":1}' --compressed -k\n" % base)
+    curl_form = fixture("curl-form.txt", "curl -F 'name=bo' -F 'avatar=@/tmp/me.png' %s/upload\n" % base)
+    dotenv = fixture("messy.env", "# team values\r\nexport API_URL=%s\r\nQUOTED=\"a b\"\r\nINLINE=val # note\r\n=orphan\r\nDB_PASSWORD=p\r\n" % base,
+                     newline="")
+    users = fixture("users.csv", "user\nana\nbo\n")
+    ws = os.path.join(tmp, "Mi Workspace Ü " + tag, "api")
+    long_name = "Very long collection name " * 8
+    cases = [
+        ("01 Test: a value captured in step 1 is used by step 2",
+         "sample,tab:1,seturl:%s/token,tab:2,seturl:%s/me,x,newtest,close,addtest:1,addtest:2,capture:0:token:data.token,x,runtest,x,x,x,dump" % (base, base),
+         lambda h, s: "all passed" in field(s, "runs") and "1#1 Passed 200" in field(s, "run_cases")),
+        ("02 Test: without the capture step 2 fails with what came back",
+         "sample,tab:1,seturl:%s/token,tab:2,seturl:%s/me,x,newtest,close,addtest:1,addtest:2,x,runtest,x,x,x,dump" % (base, base),
+         lambda h, s: "1#1 Failed 401" in field(s, "run_cases")),
+        ("03 Test: 3 iterations run every step 3 times",
+         "sample,tab:1,seturl:%s/ok,x,newtest,close,addtest:1,iterations:3,x,runtest,x,x,x,dump" % base,
+         lambda h, s: field(s, "run_cases").count("Passed") == 3),
+        ("04 Test: an impossible response-time check fails",
+         "sample,tab:1,seturl:%s/slow,timeout:10,x,newtest,close,addtest:1,asserttime:1,x,runtest,x,x,x,x,x,x,x,dump" % base,
+         lambda h, s: "Failed" in field(s, "run_cases")),
+        ("05 cURL: -X, -u, several -H, --data-raw; unknown flags ignored",
+         "pastefile:%s,x,dump" % curl_rich,
+         lambda h, s: field(s, "req").startswith("PUT %s/put" % base) and "X-A=1; X-B=2" in field(s, "req")
+         and '"a": 1' in field(s, "req") and 'username: "alice"' in field(s, "req")),
+        ("06 cURL: -F fields and files become multipart",
+         "pastefile:%s,x,dump" % curl_form,
+         lambda h, s: "Multipart" in field(s, "req") and "name=bo" in field(s, "req") and "avatar=@" in field(s, "req")),
+        ("07 .env from Windows (CRLF), quotes, inline comments, bad lines",
+         "sample,dotenvfile:%s,x,dump" % dotenv,
+         lambda h, s: "QUOTED=a b" in field(s, "variables_values") and "INLINE=val'" not in field(s, "variables_values")
+         and "INLINE=val\"" in field(s, "variables_values") + '"' and '"="' not in field(s, "variables_values")
+         and "API_URL=%s" % base in field(s, "variables_values")),
+        ("08 History never shows a secret",
+         "sample,tab:2,seturl:%s/ok,x,send,x,x,dump" % base,
+         lambda h, s: "staging-token-3f1a" not in field(s, "history_sent") and "Bearer" in field(s, "history_sent")),
+        ("09 Load test keeps to the rate limit",
+         "sample,tab:1,seturl:%s/ok,x,newload:1,close,loadcmd:oha -z 3s -c 8 -q 40,x,runload,loadwait,x,dump" % base,
+         lambda h, s: 100 <= int((re.search(r"count=(\d+)", field(s, "load_runs")) or [0, 0])[1]) <= 140),
+        ("10 Load test with ramp-up finishes",
+         "sample,tab:1,seturl:%s/ok,x,newload:1,close,loadcmd:oha -z 3s -c 6 --concurrency-start 1 --concurrency-step-duration 2s,x,runload,loadwait,x,dump" % base,
+         lambda h, s: "Passed" in field(s, "load_runs")),
+        ("11 Load test sends one data-file row per call",
+         "sample,tab:1,seturl:%s/user/{{user}},x,newload:1,close,loadcmd:oha -n 40 -c 4 --data-file %s,x,runload,loadwait,x,dump" % (base, users),
+         lambda h, s: "count=40 failed=0" in field(s, "load_runs")),
+        ("12 Unicode and emoji names survive a restart",
+         "sample,tab:1,renamereq:Bayar 💳 tagihan,renamecol:Shop Backend:日本 API,x,x,x,dump",
+         lambda h, s: "Bayar 💳 tagihan" in s and "日本 API" in s and yaml_in(h).count("Bayar") == 1),
+        ("13 A very long collection name makes a short file name",
+         "sample,renamecol:Shop Backend:%s,x,x,x,dump" % long_name.strip(),
+         lambda h, s: all(len(os.path.basename(p)) <= 60 for p in glob.glob(os.path.join(h, "workspace", "collections", "*.yaml")))
+         and bool(glob.glob(os.path.join(h, "workspace", "collections", "*.yaml")))),
+        ("14 Workspace path with spaces and Ü", "sample,workspace:%s,confirmws,x,dump" % ws,
+         lambda h, s: ws in field(s, "workspace") and bool(glob.glob(os.path.join(ws, "collections", "*.yaml")))),
+        ("15 Delete a folder with requests, then Undo brings them all back",
+         "sample,deletefolder,confirm,x,undo,x,dump",
+         lambda h, s: collection_line(s).count('"') == 10),
+        ("16 Switching environment with none left", "sample,deleteallenvs,x,key:cmd+E,x,dump",
+         lambda h, s: "No environments yet" in field(s, "toasts")),
+    ]
+    results = []
+
+    def run(case):
+        name, script, check = case
+        home = os.path.join(tmp, "%s%s" % (tag, name.split()[0]))
+        state = run_app(home, script, env=env)
+        try:
+            ok = bool(state) and bool(check(home, state))
+        except (OSError, ValueError, TypeError, IndexError):
+            ok = False
+        return ("%s%s" % (tag, name), ok, state, home)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results += list(pool.map(run, cases))
+    if platform == "windows":
+        # Alt+F4 quits (Funnel draws its own title bar there): no screenshot is taken.
+        home = os.path.join(tmp, "V17")
+        s = run_app(home, "sample,x,dump,key:alt+F4,x,x", env=env)
+        results.append(("V17 Alt+F4 quits on Windows",
+                        bool(s) and not os.path.exists(os.path.join(home, "shot.png")), s, home))
+    return results
+
+
 def edge_server():
     """Local HTTP server for negative and edge cases (no network needed)."""
     import http.server
@@ -482,6 +586,14 @@ def edge_server():
                 self.reply(200, b'{"data":"' + b"x" * (3 * 1024 * 1024) + b'"}')
             elif path == "/empty":
                 self.reply(204, b"")
+            elif path == "/token":
+                self.reply(200, b'{"data":{"token":"t-1"}}')
+            elif path == "/me":
+                ok = self.headers.get("Authorization") == "Bearer t-1"
+                self.reply(200 if ok else 401, b'{"me":true}' if ok else b'{"error":"no token"}')
+            elif path.startswith("/user/"):
+                name = path[6:]
+                self.reply(200 if name in ("ana", "bo") else 404, b'{"user":"%s"}' % name.encode())
             else:
                 self.reply(200, b'{"ok":true}')
 
@@ -713,6 +825,9 @@ def main():
         results += git_edge_cases(tmp)
     if not args.k or args.k.lower() in ("windows", "edge", "negative"):
         results += edge_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("deep", "edge", "negative"):
+        results += deep_cases(tmp)
+        results += deep_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("proto", "imports"):
         results += proto_import_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):

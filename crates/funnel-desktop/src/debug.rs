@@ -837,9 +837,10 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
                 crate::state::SignInStage::Failed(l, s) => format!("failed {l}: {s}"),
             };
             format!(
-                "sign-in {} server={} method={:?} browser={} stage={stage}",
+                "sign-in {} server={} check={:?} method={:?} browser={} stage={stage}",
                 d.provider.name(),
                 d.server_url(),
+                d.server_status,
                 d.method,
                 d.browser_ok()
             )

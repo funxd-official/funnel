@@ -145,8 +145,39 @@ pub struct Account {
 
 impl Account {
     /// `gitlab:git.company.id:imam` — the keychain entry of its token.
+    /// `bitbucket-dc:bitbucket.company.id:imam` for Bitbucket Data Center.
     pub fn key(&self) -> String {
-        format!("{}:{}:{}", self.provider.id(), self.host(), self.user)
+        let id = if self.data_center() {
+            "bitbucket-dc"
+        } else {
+            self.provider.id()
+        };
+        format!("{id}:{}:{}", self.host(), self.user)
+    }
+
+    /// Bitbucket Server / Data Center: Bitbucket anywhere but bitbucket.org.
+    pub fn data_center(&self) -> bool {
+        self.provider == Provider::Bitbucket && self.self_hosted()
+    }
+
+    /// `Data Center`, `self-hosted`, or nothing for the cloud.
+    pub fn server_kind(&self) -> Option<&'static str> {
+        match () {
+            _ if self.data_center() => Some("Data Center"),
+            _ if self.self_hosted() => Some("self-hosted"),
+            _ => None,
+        }
+    }
+
+    /// `https://bitbucket.company.id/scm/PROJ/repo.git` on Data Center,
+    /// `https://github.com/acme/api.git` elsewhere.
+    pub fn clone_url(&self, path: &str) -> String {
+        let path = path.trim_matches('/');
+        if self.data_center() && !path.starts_with("scm/") {
+            format!("{}/scm/{path}.git", server_url(&self.server))
+        } else {
+            https_clone_url(&self.server, path)
+        }
     }
 
     /// `github.com`, `git.company.id`, `127.0.0.1:8080`.
@@ -262,8 +293,35 @@ impl RemoteRepo {
         format!("{scheme}://{}/{}", self.host, self.path)
     }
 
+    /// Bitbucket Server / Data Center: `PROJ/repo` → `projects/PROJ/repos/repo`.
+    fn data_center(&self, provider: Provider) -> Option<(String, String)> {
+        if provider != Provider::Bitbucket || self.host == Provider::Bitbucket.cloud_host() {
+            return None;
+        }
+        let path = self.path.strip_prefix("scm/").unwrap_or(&self.path);
+        let (project, repo) = path.split_once('/')?;
+        Some((project.to_string(), repo.to_string()))
+    }
+
+    /// The repository's page for this provider (Data Center has its own layout).
+    pub fn page_url(&self, provider: Provider) -> String {
+        match self.data_center(provider) {
+            Some((project, repo)) => {
+                let scheme = self.scheme.as_deref().unwrap_or("https");
+                format!("{scheme}://{}/projects/{project}/repos/{repo}", self.host)
+            }
+            None => self.web_url(),
+        }
+    }
+
     /// The page that opens a pull (merge) request from `branch`.
     pub fn pr_url(&self, provider: Provider, branch: &str) -> String {
+        if self.data_center(provider).is_some() {
+            return format!(
+                "{}/pull-requests?create&sourceBranch=refs/heads/{branch}",
+                self.page_url(provider)
+            );
+        }
         let web = self.web_url();
         match provider {
             Provider::GitHub => format!("{web}/compare/{branch}?expand=1"),
@@ -317,6 +375,39 @@ mod tests {
         );
         assert!(r.pr_url(Provider::GitLab, "x").contains("/-/merge_requests/new"));
         assert_eq!(Provider::GitLab.pr_label(), "Merge request");
+    }
+
+    #[test]
+    fn bitbucket_data_center() {
+        let r = RemoteRepo::parse("https://bitbucket.company.id/scm/shop/api.git").unwrap();
+        assert_eq!(
+            r.page_url(Provider::Bitbucket),
+            "https://bitbucket.company.id/projects/shop/repos/api"
+        );
+        assert_eq!(
+            r.pr_url(Provider::Bitbucket, "feature/x"),
+            "https://bitbucket.company.id/projects/shop/repos/api/pull-requests?create&sourceBranch=refs/heads/feature/x"
+        );
+        let r = RemoteRepo::parse("ssh://git@bitbucket.company.id:7999/shop/api.git").unwrap();
+        assert_eq!(
+            r.page_url(Provider::Bitbucket),
+            "https://bitbucket.company.id/projects/shop/repos/api"
+        );
+        let cloud = RemoteRepo::parse("git@bitbucket.org:acme/api.git").unwrap();
+        assert_eq!(cloud.page_url(Provider::Bitbucket), "https://bitbucket.org/acme/api");
+        let a = Account {
+            provider: Provider::Bitbucket,
+            server: "https://bitbucket.company.id".into(),
+            user: "imam.hidayat".into(),
+            name: String::new(),
+            method: SignInMethod::Token,
+            status: AccountStatus::Connected,
+            expired_on: None,
+            workspaces: Vec::new(),
+        };
+        assert_eq!(a.key(), "bitbucket-dc:bitbucket.company.id:imam.hidayat");
+        assert_eq!(a.server_kind(), Some("Data Center"));
+        assert_eq!(a.clone_url("SHOP/api"), "https://bitbucket.company.id/scm/SHOP/api.git");
     }
 
     #[test]

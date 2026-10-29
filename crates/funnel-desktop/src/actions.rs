@@ -214,6 +214,8 @@ pub enum Action {
     },
     /// Continue in browser / Sign in with the token.
     StartSignIn,
+    /// Check what runs at the typed self-hosted URL (21.1b).
+    CheckSignInServer,
     /// Back to the method choice (Try again / Use a token instead).
     SignInAgain {
         token: bool,

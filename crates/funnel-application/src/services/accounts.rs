@@ -82,6 +82,11 @@ impl AccountService {
         Ok(account)
     }
 
+    /// What runs at a self-hosted URL (21.1b), e.g. `Bitbucket Data Center 8.19`.
+    pub async fn check_server(&self, provider: Provider, server: &str) -> Result<String, HostError> {
+        self.api.server_info(provider, &server_url(server)).await
+    }
+
     pub async fn start_device(&self, provider: Provider, server: &str) -> Result<DeviceCode, HostError> {
         self.api.start_device(provider, &server_url(server)).await
     }
@@ -213,7 +218,13 @@ impl GitCredentials for AccountService {
     fn for_host(&self, host: &str) -> Option<(String, String)> {
         let account = self.for_server(host).filter(Account::active)?;
         let token = self.tokens.get(&account.key())?;
-        Some((account.provider.token_user().to_string(), token))
+        // Data Center takes the HTTP access token as a bearer token.
+        let user = if account.data_center() {
+            ""
+        } else {
+            account.provider.token_user()
+        };
+        Some((user.to_string(), token))
     }
 }
 
@@ -275,6 +286,9 @@ mod tests {
         }
         fn browser_sign_in(&self, _: Provider, _: &str) -> bool {
             false
+        }
+        async fn server_info(&self, _: Provider, _: &str) -> Result<String, HostError> {
+            Ok("Bitbucket Data Center 8.19".into())
         }
         async fn start_device(&self, _: Provider, _: &str) -> Result<DeviceCode, HostError> {
             Err(HostError::Other("no".into()))

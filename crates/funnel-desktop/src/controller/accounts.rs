@@ -104,6 +104,8 @@ impl Controller {
             method: SignInMethod::Browser,
             token: String::new(),
             stage: SignInStage::Choose,
+            server_status: Default::default(),
+            server_edited: None,
             then,
             browser: Provider::ALL
                 .into_iter()
@@ -119,7 +121,44 @@ impl Controller {
             d.method = SignInMethod::Token;
         }
         self.cancel_sign_in(state);
+        // A preset server (Reconnect) is checked right away.
+        if self_hosted {
+            d.server_edited = Some(Instant::now() - Duration::from_secs(1));
+        }
         state.dialog = Some(Dialog::SignIn(d));
+    }
+
+    /// 21.1b: what runs at the typed URL, checked as it's typed.
+    pub(super) fn check_sign_in_server(&mut self, state: &mut AppState) {
+        let Some(Dialog::SignIn(d)) = &mut state.dialog else {
+            return;
+        };
+        if !d.self_hosted || d.server.trim().is_empty() {
+            return;
+        }
+        d.server_status = crate::state::ServerStatus::Checking;
+        let (provider, url) = (d.provider, d.server_url());
+        let accounts = self.services.accounts.clone();
+        let emit = self.runtime.emitter();
+        self.runtime.spawn(async move {
+            let result = accounts.check_server(provider, &url).await;
+            emit.emit(AppEvent::ServerChecked { url, result });
+        });
+    }
+
+    pub(super) fn on_server_checked(&mut self, state: &mut AppState, url: String, result: Result<String, HostError>) {
+        let Some(Dialog::SignIn(d)) = &mut state.dialog else {
+            return;
+        };
+        // An older answer for a URL that was typed over.
+        if d.server_url() != url || d.server_edited.is_some() {
+            return;
+        }
+        d.server_status = match result {
+            Ok(what) => crate::state::ServerStatus::Ok(what),
+            Err(HostError::Unreachable(h)) => crate::state::ServerStatus::Failed(format!("Can't reach {h} (VPN?)")),
+            Err(e) => crate::state::ServerStatus::Failed(e.to_string()),
+        };
     }
 
     /// Stop a browser sign-in that is still polling.

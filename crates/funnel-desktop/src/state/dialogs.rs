@@ -60,6 +60,17 @@ pub enum SignInStage {
     Failed(String, String),
 }
 
+/// The live check of a self-hosted server URL (21.1b).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ServerStatus {
+    #[default]
+    Unknown,
+    Checking,
+    /// `Bitbucket Data Center 8.19`
+    Ok(String),
+    Failed(String),
+}
+
 pub struct SignInDialog {
     pub provider: funnel_domain::accounts::Provider,
     pub self_hosted: bool,
@@ -69,6 +80,9 @@ pub struct SignInDialog {
     pub token: String,
     pub stage: SignInStage,
     pub then: AfterSignIn,
+    pub server_status: ServerStatus,
+    /// The server URL was edited at; checked once typing pauses.
+    pub server_edited: Option<std::time::Instant>,
     /// Providers whose cloud server has browser sign-in set up.
     pub browser: Vec<funnel_domain::accounts::Provider>,
     pub job: u64,
@@ -193,11 +207,11 @@ impl GitConnectDialog {
                 } else if repo.contains("://") || repo.contains('@') {
                     repo.to_string()
                 } else {
-                    let server = accounts
-                        .iter()
-                        .find(|a| a.provider == p && a.active())
-                        .map_or_else(|| format!("https://{}", p.cloud_host()), |a| a.server.clone());
-                    funnel_domain::accounts::https_clone_url(&server, repo)
+                    match accounts.iter().find(|a| a.provider == p && a.active()) {
+                        // Data Center: https://host/scm/PROJ/repo.git
+                        Some(a) => a.clone_url(repo),
+                        None => funnel_domain::accounts::https_clone_url(&format!("https://{}", p.cloud_host()), repo),
+                    }
                 }
             }
         }

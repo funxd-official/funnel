@@ -22,6 +22,8 @@ impl Default for HttpGitHosts {
             client: Client::builder()
                 .timeout(Duration::from_secs(15))
                 .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+                // Company servers often use the company's own certificate authority.
+                .tls_built_in_native_certs(true)
                 .build()
                 .unwrap_or_default(),
         }
@@ -35,8 +37,14 @@ fn api_base(provider: Provider, server: &str) -> String {
         Provider::GitHub => format!("{server}/api/v3"),
         Provider::GitLab => format!("{server}/api/v4"),
         Provider::Bitbucket if host_of(server) == "bitbucket.org" => "https://api.bitbucket.org/2.0".into(),
-        Provider::Bitbucket => format!("{server}/2.0"),
+        // Bitbucket Server / Data Center.
+        Provider::Bitbucket => format!("{server}/rest/api/1.0"),
     }
+}
+
+/// Bitbucket anywhere but bitbucket.org is Server / Data Center.
+fn data_center(provider: Provider, server: &str) -> bool {
+    provider == Provider::Bitbucket && host_of(server) != "bitbucket.org"
 }
 
 /// Bitbucket API tokens go with the account's email (`email:token`);
@@ -57,6 +65,93 @@ fn unreachable(server: &str, e: &reqwest::Error) -> HostError {
 }
 
 impl HttpGitHosts {
+    /// Bitbucket Data Center: who the token belongs to. Any authenticated
+    /// call answers with `X-AUSERNAME`; the user's page has the display name.
+    async fn dc_user(&self, server: &str, token: &str) -> Result<HostUser, HostError> {
+        let base = api_base(Provider::Bitbucket, server);
+        let resp = self
+            .client
+            .get(format!("{base}/application-properties"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| unreachable(server, &e))?;
+        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(HostError::Unauthorized);
+        }
+        let mut login = resp
+            .headers()
+            .get("X-AUSERNAME")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if login.is_empty() {
+            let who = self
+                .client
+                .get(format!(
+                    "{}/plugins/servlet/applinks/whoami",
+                    server.trim_end_matches('/')
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| unreachable(server, &e))?;
+            if who.status().is_success() {
+                login = who.text().await.unwrap_or_default().trim().to_string();
+            }
+        }
+        if login.is_empty() {
+            return Err(HostError::Unauthorized);
+        }
+        let name = self
+            .get_json(Provider::Bitbucket, server, &format!("{base}/users/{login}"), token)
+            .await
+            .map(|v| s(&v, "displayName"))
+            .unwrap_or_default();
+        Ok(HostUser { login, name })
+    }
+
+    /// Bitbucket Data Center: repositories the token can read.
+    async fn dc_repos(&self, server: &str, token: &str, query: &str) -> Result<Vec<HostRepo>, HostError> {
+        let base = api_base(Provider::Bitbucket, server);
+        let v = self
+            .get_json(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
+            .await?;
+        let mut repos: Vec<HostRepo> = v
+            .get("values")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| {
+                let project = r.pointer("/project/key").and_then(Value::as_str).unwrap_or("");
+                HostRepo {
+                    path: format!("{project}/{}", s(r, "slug")),
+                    clone_url: r
+                        .pointer("/links/clone")
+                        .and_then(Value::as_array)
+                        .and_then(|l| l.iter().find(|c| s(c, "name") == "http"))
+                        .map(|c| s(c, "href"))
+                        .unwrap_or_default(),
+                    default_branch: String::new(),
+                    updated: None,
+                    funnel: None,
+                }
+            })
+            .filter(|r| query.is_empty() || r.path.to_lowercase().contains(query))
+            .collect();
+        let checks = repos.iter().take(CHECKED).map(|r| {
+            let (project, slug) = r.path.split_once('/').unwrap_or_default();
+            let url = format!("{base}/projects/{project}/repos/{slug}/browse/environments.yaml");
+            async move { self.exists(Provider::Bitbucket, &url, token).await }
+        });
+        let found = futures_util::future::join_all(checks).await;
+        for (repo, funnel) in repos.iter_mut().zip(found) {
+            repo.funnel = Some(funnel);
+        }
+        Ok(repos)
+    }
+
     async fn get_json(&self, provider: Provider, server: &str, url: &str, token: &str) -> Result<Value, HostError> {
         let req = auth(self.client.get(url), provider, token).header("Accept", "application/json");
         let resp = req.send().await.map_err(|e| unreachable(server, &e))?;
@@ -129,6 +224,9 @@ fn when(v: &Value, key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 #[async_trait]
 impl GitHostApi for HttpGitHosts {
     async fn user(&self, provider: Provider, server: &str, token: &str) -> Result<HostUser, HostError> {
+        if data_center(provider, server) {
+            return self.dc_user(server, token).await;
+        }
         let base = api_base(provider, server);
         let v = self.get_json(provider, server, &format!("{base}/user"), token).await?;
         let (login, name) = match provider {
@@ -154,6 +252,9 @@ impl GitHostApi for HttpGitHosts {
     ) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(provider, server);
         let query = query.trim().to_lowercase();
+        if data_center(provider, server) {
+            return self.dc_repos(server, token, &query).await;
+        }
         let url = match provider {
             Provider::GitHub => format!("{base}/user/repos?per_page=100&sort=updated"),
             Provider::GitLab => format!(
@@ -243,6 +344,45 @@ impl GitHostApi for HttpGitHosts {
             repo.funnel = Some(funnel);
         }
         Ok(repos)
+    }
+
+    async fn server_info(&self, provider: Provider, server: &str) -> Result<String, HostError> {
+        let host = host_of(server);
+        let (url, product) = match provider {
+            Provider::Bitbucket => (
+                format!("{}/application-properties", api_base(provider, server)),
+                "Bitbucket",
+            ),
+            Provider::GitLab => (format!("{}/version", api_base(provider, server)), "GitLab"),
+            Provider::GitHub => (format!("{}/meta", api_base(provider, server)), "GitHub Enterprise"),
+        };
+        let resp = self
+            .client
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| unreachable(server, &e))?;
+        let status = resp.status();
+        let v = read_json(resp).await.unwrap_or(Value::Null);
+        match provider {
+            Provider::Bitbucket => {
+                let version = s(&v, "version");
+                if !status.is_success() || version.is_empty() {
+                    return Err(HostError::Other(format!(
+                        "{host} doesn't look like a Bitbucket server."
+                    )));
+                }
+                // 8.19.0 → 8.19
+                let short: Vec<&str> = version.split('.').take(2).collect();
+                Ok(format!("Bitbucket Data Center {}", short.join(".")))
+            }
+            // GitLab answers /version only with a token; any API answer will do.
+            _ if status.is_success() || status == StatusCode::UNAUTHORIZED => Ok(product.to_string()),
+            _ => Err(HostError::Other(format!(
+                "{host} doesn't look like a {product} server."
+            ))),
+        }
     }
 
     fn browser_sign_in(&self, provider: Provider, server: &str) -> bool {
@@ -341,6 +481,12 @@ mod tests {
             api_base(Provider::Bitbucket, "https://bitbucket.org"),
             "https://api.bitbucket.org/2.0"
         );
+        assert_eq!(
+            api_base(Provider::Bitbucket, "https://bitbucket.company.id"),
+            "https://bitbucket.company.id/rest/api/1.0"
+        );
+        assert!(data_center(Provider::Bitbucket, "https://bitbucket.company.id"));
+        assert!(!data_center(Provider::Bitbucket, "https://bitbucket.org"));
         assert_eq!(urlencode("imam.h/sandbox"), "imam.h%2Fsandbox");
     }
 }

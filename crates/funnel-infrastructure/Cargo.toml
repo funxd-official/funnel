@@ -16,7 +16,7 @@ async-trait.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "gzip", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "multipart", "gzip", "cookies"] }
 tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }
 prost = "0.13"
 prost-types = "0.13"

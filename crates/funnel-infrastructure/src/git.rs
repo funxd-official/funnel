@@ -62,7 +62,11 @@ impl GitCli {
                     )
                     .env(
                         "GIT_CONFIG_VALUE_0",
-                        format!("Authorization: Basic {}", base64(format!("{user}:{token}").as_bytes())),
+                        if user.is_empty() {
+                            format!("Authorization: Bearer {token}")
+                        } else {
+                            format!("Authorization: Basic {}", base64(format!("{user}:{token}").as_bytes()))
+                        },
                     );
             }
         }

@@ -389,6 +389,28 @@ def git_flow_cases(tmp, platform=None):
                     "repos=[\"team/shop Some(true)\", \"team/plain Some(false)\"]" in s
                     and 'clone_pick=Some("team/shop")' in s, s, d))
 
+    # 21.1b: Bitbucket Server / Data Center.
+    s = app("dc", "signin:bitbucket:%s,x,x,x,dump" % base)
+    results.append((name(25, "Bitbucket Server URL is checked as you type"),
+                    'check=Ok("Bitbucket Data Center 8.19")' in field(s, "dialog")
+                    and "method=Token" in field(s, "dialog"), s, d))
+    s = app("dc-other", "signin:bitbucket:%s/other,x,x,x,dump" % base)
+    results.append((name(26, "An address that isn't Bitbucket says so"),
+                    "doesn't look like a Bitbucket server" in field(s, "dialog"), s, d))
+    s = app("dc", "signin:bitbucket:%s,x,x,signintoken:bb-good,signinstart,x,x,x,x,dump" % base)
+    results.append((name(27, "Sign in to Bitbucket Data Center with an HTTP access token"),
+                    "stage=done @imam.hidayat" in field(s, "dialog")
+                    and "bitbucket-dc:127.0.0.1:" in field(s, "accounts") and "Imam Hidayat" in field(s, "accounts"),
+                    s, d))
+    s = app("dc2", "signin:bitbucket:%s,x,x,signintoken:bb-good,signinstart,x,x,x,x,signindone,"
+                   "git,x,gitconnect,x,gitclonefrom:bitbucket,x,x,x,x,dump" % base)
+    results.append((name(28, "Open from Git lists Data Center repositories, Funnel ones first"),
+                    "repos=[\"SHOP/api Some(true)\", \"OPS/notes Some(false)\"]" in s
+                    and 'clone_pick=Some("SHOP/api")' in s, s, d))
+    s = app("dc-bad", "signin:bitbucket:%s,x,x,signintoken:bb-bad,signinstart,x,x,x,x,dump" % base)
+    results.append((name(29, "A refused Data Center token says why"),
+                    "failed REFUSED" in field(s, "dialog") and field(s, "accounts") == "[]", s, d))
+
     # Two teammates, one remote on disk.
     remote = os.path.join(d, "remote.git")
     os.makedirs(d, exist_ok=True)
@@ -737,6 +759,28 @@ def edge_server():
                 self.reply(200, b'{"file_name":"environments.yaml"}')
             elif path.startswith("/api/v4/projects/"):
                 self.reply(404, b'{"message":"404 Not Found"}')
+            # A Bitbucket Server / Data Center (21.1b).
+            elif path == "/rest/api/1.0/application-properties":
+                auth = self.headers.get("Authorization")
+                if auth and auth != "Bearer bb-good":
+                    self.reply(401, b'{"errors":[{"message":"Authentication failed"}]}')
+                else:
+                    extra = (("X-AUSERNAME", "imam.hidayat"),) if auth else ()
+                    self.reply(200, b'{"version":"8.19.0","buildNumber":"8019000","displayName":"Bitbucket"}',
+                               extra=extra)
+            elif path == "/rest/api/1.0/users/imam.hidayat":
+                self.reply(200, b'{"slug":"imam.hidayat","displayName":"Imam Hidayat"}')
+            elif path == "/rest/api/1.0/repos":
+                host = self.headers.get("Host")
+                body = ('{"values":[{"slug":"notes","project":{"key":"OPS"},"links":{"clone":'
+                        '[{"href":"http://%s/scm/ops/notes.git","name":"http"}]}},'
+                        '{"slug":"api","project":{"key":"SHOP"},"links":{"clone":'
+                        '[{"href":"http://%s/scm/shop/api.git","name":"http"}]}}]}' % (host, host))
+                self.reply(200, body.encode())
+            elif path == "/rest/api/1.0/projects/SHOP/repos/api/browse/environments.yaml":
+                self.reply(200, b'{"lines":[]}')
+            elif path.startswith("/rest/api/1.0/projects/"):
+                self.reply(404, b'{"errors":[]}')
             # A Git remote over HTTP that wants a sign-in (22.2).
             elif path.startswith("/team/locked.git/"):
                 self.reply(401, b"", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))

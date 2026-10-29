@@ -243,6 +243,7 @@ impl Controller {
                 self.open_sign_in(state, provider, server, then)
             }
             Action::StartSignIn => self.start_sign_in(state),
+            Action::CheckSignInServer => self.check_sign_in_server(state),
             Action::SignInAgain { token } => self.sign_in_again(state, token),
             Action::SignInDone => self.sign_in_done(state),
             Action::AskSignOut(key) => self.ask_account(state, key, false),
@@ -424,6 +425,7 @@ impl Controller {
             AppEvent::DeviceCode { job, result } => self.on_device_code(state, job, result),
             AppEvent::SignedIn { job, result } => self.on_signed_in(state, job, result),
             AppEvent::Repos { key, result } => self.on_repos(state, key, result),
+            AppEvent::ServerChecked { url, result } => self.on_server_checked(state, url, result),
             AppEvent::AccountsChecked(expired) => self.on_accounts_checked(state, expired),
         }
     }

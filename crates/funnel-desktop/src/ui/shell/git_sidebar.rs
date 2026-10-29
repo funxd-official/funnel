@@ -178,12 +178,16 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     font::sans(12.5),
                     if resp.hovered() { c::ACCENT } else { c::MUTED },
                 );
+                let page = state
+                    .git
+                    .provider()
+                    .map_or_else(|| remote.web_url(), |p| remote.page_url(p));
                 if resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(remote.web_url())
+                    .on_hover_text(&page)
                     .clicked()
                 {
-                    out.push(Action::OpenUrl(remote.web_url()));
+                    out.push(Action::OpenUrl(page));
                 }
                 ui.add_space(-2.0);
                 crate::ui::kit::hline(ui);

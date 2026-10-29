@@ -263,7 +263,8 @@ impl GitError {
 
 /// HTTPS sign-in for Git, from the accounts in Settings › Accounts.
 pub trait GitCredentials: Send + Sync {
-    /// `(user, token)` for a host such as `github.com`, when signed in.
+    /// `(user, token)` for a host such as `github.com`, when signed in. An
+    /// empty user means a bearer token (Bitbucket Data Center).
     fn for_host(&self, host: &str) -> Option<(String, String)>;
 }
 
@@ -515,6 +516,10 @@ pub trait GitHostApi: Send + Sync {
         token: &str,
         query: &str,
     ) -> Result<Vec<HostRepo>, HostError>;
+    /// What runs at a self-hosted address, e.g. `Bitbucket Data Center 8.19`
+    /// (checked as the URL is typed, 21.1b).
+    async fn server_info(&self, provider: funnel_domain::accounts::Provider, server: &str)
+        -> Result<String, HostError>;
     /// Browser sign-in is set up for this provider and server (it needs an
     /// OAuth app's client id).
     fn browser_sign_in(&self, provider: funnel_domain::accounts::Provider, server: &str) -> bool;

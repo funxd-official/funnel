@@ -204,14 +204,9 @@ fn table(ui: &mut Ui, accounts: &[Account], out: &mut Vec<Action>) {
             g,
             c::SOFT,
         );
-        if a.self_hosted() {
-            ui.painter().text(
-                pos2(x(2), cy + 1.0),
-                Align2::LEFT_TOP,
-                "self-hosted",
-                font::sans(11.0),
-                c::DIM,
-            );
+        if let Some(kind) = a.server_kind() {
+            ui.painter()
+                .text(pos2(x(2), cy + 1.0), Align2::LEFT_TOP, kind, font::sans(11.0), c::DIM);
         }
         ui.painter().text(
             pos2(x(3), cy),

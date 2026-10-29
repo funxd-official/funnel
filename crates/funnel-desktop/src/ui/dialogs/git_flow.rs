@@ -4,7 +4,9 @@
 
 use super::{footer, modal};
 use crate::actions::Action;
-use crate::state::{AfterSignIn, FillEnvDialog, GitState, NewBranchDialog, SignInDialog, SignInStage, SwitchDialog};
+use crate::state::{
+    AfterSignIn, FillEnvDialog, GitState, NewBranchDialog, ServerStatus, SignInDialog, SignInStage, SwitchDialog,
+};
 use crate::ui::kit::{
     banner, checkbox, danger_button, elided, field_label, hline, input, link, muted, plural, primary_button_enabled,
     secondary_button, segmented, small_link, BannerKind,
@@ -285,6 +287,46 @@ pub fn sign_in(ctx: &egui::Context, d: &mut SignInDialog, out: &mut Vec<Action>)
     }
 }
 
+/// Server URL with its live check: `✓ Bitbucket Data Center 8.19`.
+fn server_url_row(ui: &mut Ui, d: &mut SignInDialog, dc: bool, out: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        let status_w = 210.0;
+        let w = ui.available_width() - status_w - ui.spacing().item_spacing.x;
+        let hint = if dc {
+            "https://bitbucket.company.id"
+        } else {
+            "https://git.company.id"
+        };
+        if input(ui, &mut d.server, w, true, hint).changed() {
+            d.server_edited = Some(std::time::Instant::now());
+            d.server_status = ServerStatus::Unknown;
+        }
+        let (text, color) = match &d.server_status {
+            ServerStatus::Unknown => (String::new(), c::DIM),
+            ServerStatus::Checking => ("Checking…".to_string(), c::MUTED),
+            ServerStatus::Ok(what) => (format!("✓ {what}"), c::OK),
+            ServerStatus::Failed(why) => (why.clone(), c::ERR),
+        };
+        let g = elided(ui, &text, font::sans(11.5), color, status_w);
+        let cut = g.elided;
+        let resp = ui.label(g);
+        if cut {
+            resp.on_hover_text(text);
+        }
+    });
+    // Check once typing pauses.
+    if let Some(at) = d.server_edited {
+        let quiet = at.elapsed() > std::time::Duration::from_millis(600);
+        if quiet && !d.server.trim().is_empty() {
+            d.server_edited = None;
+            d.server_status = ServerStatus::Checking;
+            out.push(Action::CheckSignInServer);
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
 /// Numbered step of 21.2 (`None`: done, a check mark).
 fn step(ui: &mut Ui, n: Option<u8>, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
@@ -344,52 +386,48 @@ fn choose(ctx: &egui::Context, d: &mut SignInDialog, host: &str, out: &mut Vec<A
                         ],
                     ) {
                         d.provider = provider;
-                        if provider == Provider::Bitbucket {
-                            d.self_hosted = false;
-                        }
                         d.method = if d.browser_ok() { SignInMethod::Browser } else { SignInMethod::Token };
                     }
                 });
                 ui.add_space(6.0);
                 field_label(ui, "Server");
-                ui.horizontal(|ui| {
-                    let mut hosted = d.self_hosted;
-                    let cloud = d.provider.cloud_host();
-                    let options: Vec<(bool, &str)> = if d.provider == Provider::Bitbucket {
-                        vec![(false, cloud)]
+                let dc = d.provider == Provider::Bitbucket;
+                let mut hosted = d.self_hosted;
+                let cloud = d.provider.cloud_host();
+                let cloud_label = if dc { "bitbucket.org (Cloud)".to_string() } else { cloud.to_string() };
+                let hosted_label = if dc { "Bitbucket Server / Data Center" } else { "Self-hosted" };
+                if segmented(ui, &mut hosted, &[(false, cloud_label.as_str()), (true, hosted_label)]) {
+                    d.self_hosted = hosted;
+                    d.method = if d.browser_ok() { SignInMethod::Browser } else { SignInMethod::Token };
+                }
+                if d.self_hosted {
+                    ui.add_space(4.0);
+                    field_label(ui, "Server URL");
+                    server_url_row(ui, d, dc, out);
+                    let hint = if dc {
+                        "The address you open in the browser, without /projects/… Funnel checks it as you type."
                     } else {
-                        vec![(false, cloud), (true, "Self-hosted")]
+                        "The address you open in the browser. Funnel checks it as you type."
                     };
-                    if segmented(ui, &mut hosted, &options) {
-                        d.self_hosted = hosted;
-                        if !d.browser_ok() {
-                            d.method = SignInMethod::Token;
-                        }
-                    }
-                    let w = ui.available_width();
-                    if d.self_hosted {
-                        input(ui, &mut d.server, w, true, "https://git.company.id");
-                    } else {
-                        let mut shown = format!("https://{cloud}");
-                        ui.add_enabled(
-                            false,
-                            egui::TextEdit::singleline(&mut shown)
-                                .font(font::mono(font::BODY))
-                                .desired_width(w)
-                                .margin(Margin::symmetric(10, 6)),
-                        );
-                    }
-                });
-                ui.label(
-                    RichText::new("Using GitLab or GitHub on your company server? Choose Self-hosted and enter its URL.")
+                    ui.label(RichText::new(hint).font(font::sans(11.0)).color(c::DIM));
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Using {} on your company server? Choose {hosted_label} and enter its URL.",
+                            d.provider.name()
+                        ))
                         .font(font::sans(11.0))
                         .color(c::DIM),
-                );
+                    );
+                }
                 ui.add_space(6.0);
                 field_label(ui, "How to sign in");
+                let data_center = dc && d.self_hosted;
                 let browser_ok = d.browser_ok();
                 let browser_desc = if browser_ok {
                     format!("Opens {host}. You approve Funnel there, so your password is never typed into Funnel.")
+                } else if data_center {
+                    "Works when your admin has set up Funnel as an OAuth app on this server. Ask your admin.".to_string()
                 } else if d.self_hosted {
                     "Self-hosted servers need their own OAuth app, so use a token for now.".to_string()
                 } else {
@@ -398,66 +436,111 @@ fn choose(ctx: &egui::Context, d: &mut SignInDialog, host: &str, out: &mut Vec<A
                          same for push and pull."
                     )
                 };
-                if option_card(
-                    ui,
-                    d.method == SignInMethod::Browser,
-                    browser_ok && !checking,
-                    "Sign in with browser",
-                    c::TEXT,
-                    Some("RECOMMENDED"),
-                    &browser_desc,
-                ) {
-                    d.method = SignInMethod::Browser;
-                }
-                let token_desc = format!(
-                    "Paste a token you created on {} (on Bitbucket this is called an API token). Use this when \
-                     the browser is blocked. Required scopes: {}.",
-                    d.provider.name(),
-                    d.provider.token_scopes()
-                );
-                if option_card(
-                    ui,
-                    d.method == SignInMethod::Token,
-                    !checking,
-                    "Personal access token",
-                    c::TEXT,
-                    None,
-                    &token_desc,
-                ) {
-                    d.method = SignInMethod::Token;
-                }
-                if d.method == SignInMethod::Token {
-                    ui.horizontal(|ui| {
-                        let w = ui.available_width() - 130.0;
-                        let hint = match d.provider {
-                            Provider::GitHub => "ghp_…",
-                            Provider::GitLab => "glpat-…",
-                            Provider::Bitbucket => "email:token or access token",
-                        };
-                        let resp = text_field(ui, &mut d.token, w, hint, true);
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            out.push(Action::StartSignIn);
-                        }
-                        let page = d.provider.token_page(&d.server_url());
-                        if small_link(ui, "Create one ↗", c::ACCENT).clicked() {
-                            out.push(Action::OpenUrl(page));
-                        }
-                    });
+                let (token_title, token_desc) = if data_center {
+                    (
+                        "HTTP access token",
+                        "Create one in Bitbucket › Manage account › HTTP access tokens. Permissions: Repository write."
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "Personal access token",
+                        format!(
+                            "Paste a token you created on {} (on Bitbucket this is called an API token). Use this \
+                             when the browser is blocked. Required scopes: {}.",
+                            d.provider.name(),
+                            d.provider.token_scopes()
+                        ),
+                    )
+                };
+                let token_card = |ui: &mut Ui, d: &mut SignInDialog, out: &mut Vec<Action>| {
+                    let tag = (data_center || !browser_ok).then_some("RECOMMENDED");
+                    if option_card(ui, d.method == SignInMethod::Token, !checking, token_title, c::TEXT, tag, &token_desc) {
+                        d.method = SignInMethod::Token;
+                    }
+                    if d.method == SignInMethod::Token {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            let w = ui.available_width() - 150.0;
+                            let hint = match (d.provider, data_center) {
+                                (Provider::GitHub, _) => "ghp_…",
+                                (Provider::GitLab, _) => "glpat-…",
+                                (Provider::Bitbucket, true) => "Paste token…",
+                                (Provider::Bitbucket, false) => "email:token or access token",
+                            };
+                            let resp = text_field(ui, &mut d.token, w, hint, true);
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                out.push(Action::StartSignIn);
+                            }
+                            let page = if data_center {
+                                format!("{}/plugins/servlet/access-tokens/manage", d.server_url())
+                            } else {
+                                d.provider.token_page(&d.server_url())
+                            };
+                            let label = if data_center { "Create token ↗" } else { "Create one ↗" };
+                            if secondary_button(ui, label).clicked() {
+                                out.push(Action::OpenUrl(page));
+                            }
+                        });
+                    }
+                };
+                let browser_card = |ui: &mut Ui, d: &mut SignInDialog| {
+                    let tag = browser_ok.then_some("RECOMMENDED");
+                    let enabled = browser_ok && !checking;
+                    if option_card(ui, d.method == SignInMethod::Browser, enabled, "Sign in with browser", c::TEXT, tag, &browser_desc) {
+                        d.method = SignInMethod::Browser;
+                    }
+                };
+                // The recommended way goes first.
+                if browser_ok {
+                    browser_card(ui, d);
+                    token_card(ui, d, out);
+                } else {
+                    token_card(ui, d, out);
+                    browser_card(ui, d);
                 }
                 ui.add_space(4.0);
-                Frame::new()
-                    .fill(c::MAIN)
-                    .stroke(stroke(1.0, c::LINE))
-                    .corner_radius(4)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(RichText::new("Funnel will ask for").font(font::sans(11.5)).color(c::MUTED));
-                        for line in ["✓ Read and write your repositories", "✓ Read your username and avatar"] {
-                            ui.label(RichText::new(line).font(font::sans(12.0)).color(c::TEXT));
-                        }
-                    });
+                if data_center {
+                    Frame::new()
+                        .fill(c::MAIN)
+                        .stroke(stroke(1.0, c::LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                ui.label(
+                                    RichText::new("Company certificate or VPN?").font(font::sans(11.5)).color(c::MUTED),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Funnel trusts the certificates installed on this computer ({}). \
+                                             Connect to your VPN first if the server is internal.",
+                                            crate::platform::keychain_name()
+                                        ))
+                                        .font(font::sans(11.5))
+                                        .color(c::SOFT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                } else {
+                    Frame::new()
+                        .fill(c::MAIN)
+                        .stroke(stroke(1.0, c::LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new("Funnel will ask for").font(font::sans(11.5)).color(c::MUTED));
+                            for line in ["✓ Read and write your repositories", "✓ Read your username and avatar"] {
+                                ui.label(RichText::new(line).font(font::sans(12.0)).color(c::TEXT));
+                            }
+                        });
+                }
             });
             foot(
                 ui,
@@ -472,7 +555,10 @@ fn choose(ctx: &egui::Context, d: &mut SignInDialog, host: &str, out: &mut Vec<A
                         (false, SignInMethod::Browser) => "Continue in browser ↗",
                         (false, SignInMethod::Token) => "Sign in",
                     };
+                    let server_bad = d.self_hosted
+                        && (d.server.trim().is_empty() || matches!(d.server_status, ServerStatus::Failed(_)));
                     let ready = !checking
+                        && !server_bad
                         && match d.method {
                             SignInMethod::Browser => d.browser_ok(),
                             SignInMethod::Token => !d.token.trim().is_empty(),

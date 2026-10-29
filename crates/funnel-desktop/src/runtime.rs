@@ -57,6 +57,11 @@ pub enum AppEvent {
         key: String,
         result: Result<Vec<funnel_application::ports::HostRepo>, funnel_application::ports::HostError>,
     },
+    /// What runs at a self-hosted URL (21.1b).
+    ServerChecked {
+        url: String,
+        result: Result<String, funnel_application::ports::HostError>,
+    },
     /// Saved tokens were checked on start-up; these expired.
     AccountsChecked(Vec<String>),
     /// A load test's numbers so far, and once more when it ends.

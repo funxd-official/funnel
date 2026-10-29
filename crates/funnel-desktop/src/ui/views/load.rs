@@ -256,7 +256,9 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
                     bottom: 16,
                 })
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    let w = ui.available_width();
+                    ui.set_width(w);
+                    ui.set_max_width(w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     form_body(ui, &mut test, &preview, &requests, env.as_deref(), out);
                 });
@@ -316,7 +318,17 @@ fn row(ui: &mut Ui, label: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
             control(ui);
             if !hint.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(hint).font(font::sans(11.5)).color(c::DIM));
+                // Never wider than the form: a wider row would push the
+                // form's scrollbar into the panel next to it.
+                let room = ui.available_width() - 4.0;
+                if room > 24.0 {
+                    let g = elided(ui, hint, font::sans(11.5), c::DIM, room);
+                    let cut = g.elided;
+                    let resp = ui.add(egui::Label::new(g).selectable(false));
+                    if cut {
+                        resp.on_hover_text(hint);
+                    }
+                }
             }
         })
     });
@@ -583,15 +595,43 @@ fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadP
     ui.spacing_mut().item_spacing.y = 6.0;
     caption(ui, "Paste a command");
     let w = ui.available_width();
-    ui.add(
+    let mut hint = egui::text::LayoutJob::default();
+    for (part, strong) in [
+        ("Paste a ", false),
+        ("ghz", true),
+        (", ", false),
+        ("oha", true),
+        (" or ", false),
+        ("hey", true),
+        (" command to fill this form.", false),
+    ] {
+        hint.append(
+            part,
+            0.0,
+            egui::TextFormat {
+                font_id: if strong { font::strong(11.0) } else { font::sans(11.0) },
+                color: if strong { c::SOFT } else { c::DIM },
+                ..Default::default()
+            },
+        );
+    }
+    // A dashed box like the mock; it grows with what's pasted.
+    let lines = state.tests.load.paste.lines().count().clamp(1, 6) as f32;
+    let (box_rect, _) = ui.allocate_exact_size(vec2(w, 18.0 * lines + 18.0), Sense::hover());
+    ui.painter().rect_filled(box_rect, 4, c::PANEL);
+    let resp = ui.put(
+        box_rect.shrink2(vec2(10.0, 9.0)),
         egui::TextEdit::multiline(&mut state.tests.load.paste)
             .id_salt("load_paste")
+            .frame(false)
             .font(font::mono(11.5))
-            .desired_width(w)
-            .desired_rows(2)
-            .margin(Margin::symmetric(8, 6))
-            .hint_text(RichText::new("Paste a ghz, oha or hey command to fill this form.").color(c::DIM)),
+            .desired_width(w - 20.0)
+            .desired_rows(1)
+            .margin(Margin::ZERO)
+            .hint_text(hint),
     );
+    let border = if resp.has_focus() { c::ACCENT } else { c::LINE_STRONG };
+    crate::ui::kit::dashed_rect(ui, box_rect, border);
     if !state.tests.load.paste.trim().is_empty() && secondary_button(ui, "Fill the form").clicked() {
         out.push(Action::ApplyLoadCommand(id));
     }
@@ -616,13 +656,23 @@ fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadP
             } else {
                 preview.command.as_str()
             };
-            ui.add(
-                egui::Label::new(RichText::new(text).font(font::mono(11.0)).color(c::SOFT))
-                    .wrap()
-                    .selectable(true),
-            );
+            // Lines stay whole, like in a terminal; a long one scrolls sideways.
+            ScrollArea::horizontal().id_salt("load_command").show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).font(font::mono(11.0)).color(c::SOFT))
+                        .extend()
+                        .selectable(true),
+                );
+            });
         });
-    muted(ui, "Updates as you edit. Run it in CI with the same settings.");
+    ui.add(
+        egui::Label::new(
+            RichText::new("Updates as you edit. Run it in CI with the same settings.")
+                .font(font::sans(11.0))
+                .color(c::DIM),
+        )
+        .wrap(),
+    );
 
     // Protocol note at the bottom, as in the mock.
     let note = if preview.grpc {

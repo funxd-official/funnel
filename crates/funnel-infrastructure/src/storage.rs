@@ -16,6 +16,18 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// `collections/shop.3f9a1c2e.yaml`: enough to find the file, without the
+/// whole path of this computer in the message.
+fn file_label(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .rev()
+        .take(2)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
 fn err(context: &str, e: impl std::fmt::Display) -> StorageError {
     StorageError(format!("{context}: {e}"))
 }
@@ -32,7 +44,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
 
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| err(&path.display().to_string(), e)),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(err("Can't read file", e)),
     }
@@ -115,8 +127,7 @@ impl CollectionRepository for YamlCollectionRepository {
         paths.sort();
         for path in paths {
             let text = fs::read_to_string(&path).map_err(|e| err("Can't read collection", e))?;
-            let mut collection: Collection =
-                serde_yaml::from_str(&text).map_err(|e| err(&path.display().to_string(), e))?;
+            let mut collection: Collection = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
             self.restore_paths(&mut collection, &local);
             out.push(collection);
         }
@@ -166,7 +177,7 @@ impl CollectionRepository for YamlCollectionRepository {
         match fs::read_to_string(&path) {
             Ok(text) => serde_yaml::from_str(&text)
                 .map(Some)
-                .map_err(|e| err(&path.display().to_string(), e)),
+                .map_err(|e| err(&file_label(&path), e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(err("Can't read environment names", e)),
         }
@@ -401,7 +412,7 @@ impl TestRepository for FileTestRepository {
         let mut out = Vec::new();
         for path in paths {
             let text = fs::read_to_string(&path).map_err(|e| err("Can't read test suite", e))?;
-            out.push(serde_yaml::from_str(&text).map_err(|e| err(&path.display().to_string(), e))?);
+            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
         }
         Ok(out)
     }
@@ -491,7 +502,7 @@ impl LoadRepository for FileLoadRepository {
         let mut out = Vec::new();
         for path in paths {
             let text = fs::read_to_string(&path).map_err(|e| err("Can't read load test", e))?;
-            out.push(serde_yaml::from_str(&text).map_err(|e| err(&path.display().to_string(), e))?);
+            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
         }
         Ok(out)
     }
@@ -547,7 +558,15 @@ impl LoadRepository for FileLoadRepository {
         } else {
             self.workspace.join(p)
         };
-        fs::read_to_string(&full).map_err(|e| err(&full.display().to_string(), e))
+        // Short reasons: the message is shown in the app, not a log.
+        fs::read_to_string(&full).map_err(|e| {
+            StorageError(match e.kind() {
+                std::io::ErrorKind::NotFound => "not found".into(),
+                std::io::ErrorKind::PermissionDenied => "no permission to read it".into(),
+                _ if e.kind() == std::io::ErrorKind::InvalidData => "not a text file".into(),
+                _ => e.kind().to_string(),
+            })
+        })
     }
 }
 

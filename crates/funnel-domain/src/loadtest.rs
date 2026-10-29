@@ -641,6 +641,15 @@ impl LoadRun {
         self.error.is_none() && !self.cancelled && self.summary.count > 0 && self.failures().is_empty()
     }
 
+    /// Short label for chips: `Passed`, `Failed · errors 1.2% ≥ 1%`,
+    /// `Stopped`, `Didn't start`.
+    pub fn verdict(&self) -> String {
+        if self.error.is_some() {
+            return "Didn't start".into();
+        }
+        self.headline()
+    }
+
     /// `Passed`, `Failed · errors 1.2% ≥ 1%`, `Stopped`.
     pub fn headline(&self) -> String {
         if let Some(e) = &self.error {

@@ -17,20 +17,23 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                     let resp = small_link(ui, &format!("● {running} running"), c::OK);
                     resp.on_hover_text("Requests in flight and open WebSocket connections");
                 }
+                // Long statuses are cut so they never run into the right side.
+                let room = (ui.available_width() - 620.0).max(140.0);
+                let fit =
+                    |ui: &Ui, color| crate::ui::kit::elided(ui, &state.status.text, font::sans(11.0), color, room);
                 match state.status.kind {
                     StatusKind::Busy => {
                         ui.add(egui::Spinner::new().size(12.0).color(c::ACCENT));
-                        ui.label(
-                            RichText::new(&state.status.text)
-                                .font(font::sans(11.0))
-                                .color(c::ACCENT),
-                        );
+                        let g = fit(ui, c::ACCENT);
+                        status_label(ui, g, &state.status.text);
                     }
                     StatusKind::Error => {
-                        ui.label(RichText::new(&state.status.text).font(font::sans(11.0)).color(c::ERR));
+                        let g = fit(ui, c::ERR);
+                        status_label(ui, g, &state.status.text);
                     }
                     StatusKind::Normal => {
-                        ui.label(RichText::new(&state.status.text).font(font::sans(11.0)).color(c::DIM));
+                        let g = fit(ui, c::DIM);
+                        status_label(ui, g, &state.status.text);
                     }
                 }
                 if state.section == Section::Env {
@@ -116,6 +119,15 @@ fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         .clicked()
     {
         out.push(Action::Section(Section::Git));
+    }
+}
+
+/// A cut status line, with the whole text on hover.
+fn status_label(ui: &mut Ui, galley: std::sync::Arc<egui::Galley>, full: &str) {
+    let cut = galley.elided;
+    let resp = ui.add(egui::Label::new(galley).selectable(false));
+    if cut {
+        resp.on_hover_text(full);
     }
 }
 

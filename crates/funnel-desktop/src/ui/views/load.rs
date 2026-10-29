@@ -1051,7 +1051,7 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                 } else {
                     c::ERR
                 };
-                status_pill(ui, &run.headline(), color);
+                status_pill(ui, &run.verdict(), color);
             });
             let mut rest = vec![
                 format!("{} requests", count(s.count)),

@@ -543,7 +543,7 @@ def edge_cases(tmp, platform=None):
          "sample,tab:1,seturl:http://%s/x,x,newload:1,close,loadcmd:oha -n 20 -c 2,x,runload,loadwait,x,dump" % closed,
          lambda h, s: "count=20 failed=20" in field(s, "load_runs") and "Failed" in field(s, "load_runs")),
         ("33 Load test data file missing", "sample,tab:1,seturl:%s/ok,x,newload:1,close,loaddata:nope.csv,x,runload,loadwait,x,dump" % base,
-         lambda h, s: "Didn't start" in field(s, "load_runs") and "nope.csv" in field(s, "load_runs")),
+         lambda h, s: "Data file nope.csv isn't in the workspace" in field(s, "load_runs") and "/" not in field(s, "load_runs")),
         ("34 Load test isn't offered for WebSocket", "sample,newload:4,x,dump",
          lambda h, s: field(s, "load_tests") == "[]"),
         ("35 Delete a load test while it runs is refused",

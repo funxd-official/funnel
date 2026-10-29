@@ -284,10 +284,10 @@ impl LoadService {
         let Some(file) = test.data_file.as_deref().filter(|f| !f.trim().is_empty()) else {
             return Ok(vec![base.clone()]);
         };
-        let text = self
-            .repo
-            .read_data_file(file)
-            .map_err(|e| format!("Can't read the data file {file}: {e}"))?;
+        let text = self.repo.read_data_file(file).map_err(|e| match e.0.as_str() {
+            "not found" => format!("Data file {file} isn't in the workspace. Choose it again under Data."),
+            reason => format!("Can't read the data file {file}: {reason}."),
+        })?;
         let rows = parse_csv(&text).map_err(|e| format!("{file}: {e}"))?;
         Ok(rows
             .into_iter()

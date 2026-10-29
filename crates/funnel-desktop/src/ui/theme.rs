@@ -150,7 +150,12 @@ pub fn install(ctx: &egui::Context) {
     ]
     .into();
     style.interaction.selectable_labels = false;
-    ctx.set_style(style);
+    // Funnel has one dark theme. Use it whatever the OS is set to: in Light
+    // Mode egui would otherwise switch built-in widgets (text fields) to its
+    // light style — white boxes inside the dark app.
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.set_theme(egui::ThemePreference::Dark);
 }
 
 fn install_fonts(ctx: &egui::Context) {

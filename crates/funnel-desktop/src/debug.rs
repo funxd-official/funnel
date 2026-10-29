@@ -187,6 +187,8 @@ impl Screenshot {
                     }
                 }
             }
+            // systemlight — what the OS switching to Light Mode does to egui.
+            "systemlight" => ctx.set_theme(egui::Theme::Light),
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {
@@ -289,7 +291,19 @@ impl Screenshot {
             }
             "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
-            "dump" => dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts")))),
+            "dump" => {
+                dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts"))));
+                // The colour text fields get now (white would mean the OS theme leaked in).
+                if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+                    let path = PathBuf::from(home).join("state.txt");
+                    let field = ctx.style().visuals.extreme_bg_color;
+                    let line = format!("\ntext_field_bg={:?}", field.to_array());
+                    let _ = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                }
+            }
             s if s.starts_with("importfile:") => out.push(Action::OpenImport(vec![PathBuf::from(&s[11..])])),
             s if s.starts_with("pastefile:") => {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));

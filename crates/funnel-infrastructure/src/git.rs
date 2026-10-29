@@ -11,8 +11,10 @@ use funnel_domain::accounts::RemoteRepo;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// HTTPS remotes on a host with a signed-in account (Settings › Accounts)
 /// get its token; everything else uses the computer's own Git sign-in.
@@ -21,14 +23,37 @@ pub struct GitCli {
     credentials: Option<Arc<dyn GitCredentials>>,
     /// "Use SSH keys from your system" is off.
     no_ssh: std::sync::atomic::AtomicBool,
+    /// Replaces `STALL_LIMIT` (tests).
+    stall_limit: Option<Duration>,
 }
+
+/// A network command with no output (progress included) for this long is
+/// stuck — on Windows usually behind a sign-in window nobody will see — and
+/// is stopped. Elsewhere Git is left to finish as before.
+const STALL_LIMIT: Option<Duration> = if cfg!(windows) {
+    Some(Duration::from_secs(60))
+} else {
+    None
+};
 
 impl GitCli {
     pub fn new(credentials: Arc<dyn GitCredentials>) -> Self {
         Self {
             credentials: Some(credentials),
             no_ssh: Default::default(),
+            stall_limit: None,
         }
+    }
+
+    /// Stop push, pull and fetch after `limit` without output instead of
+    /// `STALL_LIMIT`.
+    pub fn with_stall_limit(mut self, limit: Duration) -> Self {
+        self.stall_limit = Some(limit);
+        self
+    }
+
+    fn stall_limit(&self) -> Option<Duration> {
+        self.stall_limit.or(STALL_LIMIT)
     }
 
     /// Like `run`, for commands that reach `url`: SSH is told not to prompt,
@@ -70,10 +95,13 @@ impl GitCli {
                     );
             }
         }
-        let out = c
-            .args(args)
-            .output()
-            .map_err(|e| GitError(format!("Can't run git: {e}")))?;
+        let out = match self.stall_limit() {
+            Some(limit) => output_unless_stalled(c, args, limit)?,
+            None => c
+                .args(args)
+                .output()
+                .map_err(|e| GitError(format!("Can't run git: {e}")))?,
+        };
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
         } else {
@@ -87,6 +115,163 @@ impl GitCli {
     fn remote_url(root: &Path, remote: &str) -> Option<String> {
         run(root, &["remote", "get-url", remote]).ok()
     }
+}
+
+/// Run a push or fetch, stopping it (with its credential helper or ssh) when
+/// it shows no sign of life for `limit`. `--progress` keeps a big clone
+/// talking, so only a stuck one is stopped; the progress lines are dropped
+/// from stderr afterwards.
+fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitResult<Output> {
+    let mut args = args.to_vec();
+    args.insert(1, "--progress");
+    let mut child = c
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError(format!("Can't run git: {e}")))?;
+    let tree = ProcessTree::adopt(&child);
+    let start = Instant::now();
+    // Milliseconds after `start` of the last output.
+    let last = Arc::new(AtomicU64::new(0));
+    let pump = |mut from: Box<dyn Read + Send>| {
+        let (last, got) = (last.clone(), Arc::new(Mutex::new(Vec::new())));
+        let sink = got.clone();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                sink.lock().expect("git output").extend_from_slice(&buf[..n]);
+                last.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+        });
+        (reader, got)
+    };
+    let (out_reader, stdout) = pump(Box::new(child.stdout.take().expect("piped stdout")));
+    let (err_reader, stderr) = pump(Box::new(child.stderr.take().expect("piped stderr")));
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| GitError(format!("Can't run git: {e}")))? {
+            break status;
+        }
+        let quiet = start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
+        if quiet >= limit {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            return Err(GitError(format!(
+                "Git stopped responding for {} seconds, so Funnel stopped it. Check the internet \
+                 connection and this computer's Git sign-in, then try again.",
+                limit.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // Something git started (an ssh connection kept open) can hold the pipes
+    // after git is gone: don't wait on it for long.
+    let until = Instant::now() + Duration::from_secs(1);
+    while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let take = |v: &Mutex<Vec<u8>>| std::mem::take(&mut *v.lock().expect("git output"));
+    Ok(Output {
+        status,
+        stdout: take(&stdout),
+        stderr: without_progress(&take(&stderr)),
+    })
+}
+
+/// Git and everything it starts, to stop together. On Windows `Child::kill`
+/// would leave the credential helper (and its window) or ssh running, and
+/// `taskkill /T` misses what Git's own shell starts (MSYS processes don't
+/// keep their Windows parent): a job object holds them all.
+#[cfg(windows)]
+struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ProcessTree {
+    /// Right after spawning, before git has started anything.
+    fn adopt(child: &Child) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain Win32 calls on a handle we own and the child's live handle.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return Self(std::ptr::null_mut());
+            }
+            Self(job)
+        }
+    }
+
+    fn kill(&self, child: &mut Child) {
+        use std::os::windows::process::CommandExt;
+        // What git started before it joined the job, while the parent links still hold.
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+        if !self.0.is_null() {
+            // SAFETY: our job handle, still open until drop.
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+        }
+        let _ = child.kill();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: closed once; the processes keep running unless killed.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ProcessTree;
+
+#[cfg(not(windows))]
+impl ProcessTree {
+    fn adopt(_: &Child) -> Self {
+        Self
+    }
+
+    fn kill(&self, child: &mut Child) {
+        let _ = child.kill();
+    }
+}
+
+/// stderr of a `--progress` run without the progress, so errors read as
+/// they do with `--quiet`.
+fn without_progress(stderr: &[u8]) -> Vec<u8> {
+    const PROGRESS: [&str; 11] = [
+        "Enumerating objects",
+        "Counting objects",
+        "Compressing objects",
+        "Writing objects",
+        "Receiving objects",
+        "Resolving deltas",
+        "Unpacking objects",
+        "Delta compression",
+        "Checking connectivity",
+        "Checking objects",
+        "Total ",
+    ];
+    String::from_utf8_lossy(stderr)
+        .split(['\r', '\n'])
+        .filter(|l| {
+            let l = l.trim_start_matches("remote: ").trim_start();
+            !l.is_empty() && !PROGRESS.iter().any(|p| l.starts_with(p))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes()
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -1027,6 +1212,16 @@ mod tests {
             "",
         );
         assert_eq!(e.0, "something odd");
+    }
+
+    #[test]
+    fn progress_is_left_out_of_errors() {
+        let stderr =
+            "Enumerating objects: 3, done.\nCounting objects:  33% (1/3)\rCounting objects: 100% (3/3), done.\n\
+                      remote: Resolving deltas:  50% (1/2)        \rWriting objects: 100% (3/3)\n\
+                      Total 3 (delta 0), reused 0 (delta 0)\nfatal: the remote end hung up unexpectedly\n";
+        let left = String::from_utf8(without_progress(stderr.as_bytes())).unwrap();
+        assert_eq!(left, "fatal: the remote end hung up unexpectedly");
     }
 
     #[test]

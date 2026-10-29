@@ -28,5 +28,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 directories = "5"
 
+[target.'cfg(windows)'.dependencies]
+# Job objects: stop a stuck git together with what it started (git.rs).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

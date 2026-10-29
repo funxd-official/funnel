@@ -88,3 +88,83 @@ fn autosave_waits_for_a_file_another_program_holds() {
     assert_eq!(leftovers, 0, "no temporary files left behind");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// A repository whose `ssh` is `script`, with one commit to push.
+fn repo_with_ssh(name: &str, script: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("funnel-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["config", "core.sshCommand", script]);
+    // Otherwise git first runs `script -G` (silently) to learn what ssh it is.
+    git(&["config", "ssh.variant", "ssh"]);
+    git(&["remote", "add", "origin", "ssh://git@example.invalid/team/api.git"]);
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    git(&["add", "a.txt"]);
+    git(&[
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "--quiet",
+        "-m",
+        "a",
+    ]);
+    dir
+}
+
+/// How many `sleep` processes with these exact arguments are running.
+fn sleeping(seconds: &str) -> usize {
+    let query = format!(
+        "@(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object {{ $_.CommandLine -match ' {seconds}\\s*$' }}).Count"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &query])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// A push stuck behind something that never answers (a sign-in window
+/// nobody sees, a dead connection) is stopped, and so is what it started.
+#[test]
+fn a_stuck_push_is_stopped_with_everything_it_started() {
+    use funnel_application::ports::GitPort;
+    use std::time::{Duration, Instant};
+
+    let dir = repo_with_ssh("stall", "sleep 317; :");
+    let git = funnel_infrastructure::GitCli::default().with_stall_limit(Duration::from_secs(3));
+    let start = Instant::now();
+    let err = git.push(&dir).unwrap_err();
+    assert!(err.0.contains("stopped responding"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(15), "took {:?}", start.elapsed());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(sleeping("317"), 0, "the ssh stand-in was left running");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Slow is not stuck: as long as Git keeps saying something it may take
+/// longer than the limit (here ~18 s of output against 10 s).
+#[test]
+fn a_slow_push_that_keeps_talking_is_not_stopped() {
+    use funnel_application::ports::GitPort;
+    use std::time::Duration;
+
+    let dir = repo_with_ssh(
+        "slow",
+        "for i in 1 2 3 4 5 6 7 8 9; do echo still working >&2; sleep 2; done; false",
+    );
+    let git = funnel_infrastructure::GitCli::default().with_stall_limit(Duration::from_secs(10));
+    let err = git.push(&dir).unwrap_err();
+    assert!(!err.0.contains("stopped responding"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}

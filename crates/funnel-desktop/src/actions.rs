@@ -3,6 +3,7 @@
 
 use crate::state::{DeleteTarget, GitTab, RenameTarget, Section, SettingsPage, TabId};
 use funnel_domain::changes::ItemKey;
+use funnel_domain::loadtest::{LoadRunId, LoadTestId};
 use funnel_domain::testing::{RunId, SuiteId};
 use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, NodeKey, RequestId};
 use std::path::PathBuf;
@@ -105,6 +106,17 @@ pub enum Action {
     OpenRun(RunId),
     RunSuite(SuiteId),
     StopTestRun,
+
+    // Load tests (screens 19–20)
+    /// For this request, or (`None`) the open / first REST or gRPC request.
+    NewLoadTest(Option<(CollectionId, RequestId)>),
+    SelectLoadTest(LoadTestId),
+    OpenLoadRun(LoadRunId),
+    RunLoadTest(LoadTestId),
+    StopLoadTest,
+    /// Fill the form from the pasted ghz / oha / hey command.
+    ApplyLoadCommand(LoadTestId),
+    ChooseLoadDataFile(LoadTestId),
 
     // Workspace (where collections and tests are stored)
     ChooseWorkspace,

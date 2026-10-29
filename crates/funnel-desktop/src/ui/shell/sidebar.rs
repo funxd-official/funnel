@@ -333,6 +333,13 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
     tree_menu::MenuCx {
         suites: state.tests.suites.iter().map(|s| (s.id, s.name.clone())).collect(),
         places,
+        websockets: state
+            .collections
+            .iter()
+            .flat_map(|c| c.requests())
+            .filter(|r| r.protocol() == Protocol::WebSocket)
+            .map(|r| r.id)
+            .collect(),
     }
 }
 

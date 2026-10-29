@@ -558,6 +558,26 @@ impl Controller {
                     confirm: "Delete environment".into(),
                 }
             }
+            DeleteTarget::LoadTest(id) => {
+                let Some(t) = state.tests.load.test(*id) else { return };
+                let runs = state.tests.load.runs.iter().filter(|r| r.test == *id).count();
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete \"{}\"?", t.name),
+                    body: "This removes the load test and its settings. You can undo for 10 seconds.".into(),
+                    impact: (runs > 0)
+                        .then(|| {
+                            format!(
+                                "{} stay readable under Recent runs",
+                                crate::ui::kit::plural(runs, "report")
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    not_affected: "Not affected: the request it sends, environments and history.".into(),
+                    confirm: "Delete load test".into(),
+                }
+            }
             DeleteTarget::TestSuite(id) => {
                 let Some(s) = state.tests.suite(*id) else { return };
                 let runs = state.tests.runs.iter().filter(|r| r.suite == *id).count();
@@ -649,6 +669,24 @@ impl Controller {
                 state.mark_envs_dirty();
                 (format!("Deleted \"{name}\""), None, Undo::Environments(snapshot))
             }
+            DeleteTarget::LoadTest(id) => {
+                if state.tests.load.is_running(id) {
+                    state.toast_error("Stop the load test before deleting it.");
+                    return;
+                }
+                let Some(pos) = state.tests.load.tests.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                let removed = state.tests.load.tests.remove(pos);
+                if state.tests.load.selected == Some(id) {
+                    state.tests.load.selected = None;
+                    state.tests.load.report = None;
+                }
+                if let Err(e) = self.services.load.delete_test(id) {
+                    state.toast_error(e.to_string());
+                }
+                (format!("Deleted \"{}\"", removed.name), None, Undo::LoadTest(removed))
+            }
             DeleteTarget::TestSuite(id) => {
                 if state.tests.is_running(id) {
                     state.toast_error("Stop the run before deleting this test.");
@@ -723,6 +761,11 @@ impl Controller {
                 }
                 state.mark_suite_dirty(id);
             }
+            Some(Undo::LoadTest(test)) => {
+                let id = test.id;
+                state.tests.load.tests.push(test);
+                state.mark_load_dirty(id);
+            }
             Some(Undo::File(path, bytes)) => {
                 let restored = match bytes {
                     Some(b) => std::fs::write(&path, b),
@@ -764,6 +807,7 @@ impl Controller {
             RenameTarget::Collection(id) => state.collection(*id).map(|c| c.name.clone()),
             RenameTarget::Environment(id) => state.envs.get(*id).map(|e| e.name.clone()),
             RenameTarget::TestSuite(id) => state.tests.suite(*id).map(|s| s.name.clone()),
+            RenameTarget::LoadTest(id) => state.tests.load.test(*id).map(|t| t.name.clone()),
         };
         if let Some(name) = name {
             state.dialog = Some(Dialog::Rename(RenameDialog { target, name }));
@@ -814,6 +858,12 @@ impl Controller {
                     s.name = name;
                 }
                 state.mark_suite_dirty(id);
+            }
+            RenameTarget::LoadTest(id) => {
+                if let Some(t) = state.tests.load.test_mut(id) {
+                    t.name = name;
+                }
+                state.mark_load_dirty(id);
             }
         }
         self.flush(state);

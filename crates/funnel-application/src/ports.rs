@@ -353,3 +353,34 @@ pub trait WorkspaceFormat: Send + Sync {
     fn parse_suite(&self, text: &str) -> StorageResult<TestSuite>;
     fn parse_env_template(&self, text: &str) -> StorageResult<EnvironmentTemplate>;
 }
+
+// ---------------------------------------------------------------- load tests
+
+/// A request prepared once and sent many times over shared connections
+/// (HTTP keep-alive, a pool of gRPC channels).
+#[async_trait]
+pub trait LoadTarget: Send + Sync {
+    /// Send variant `variant` (one per data-file row, round-robin).
+    async fn hit(&self, variant: usize) -> funnel_domain::loadtest::CallResult;
+}
+
+/// Builds [`LoadTarget`]s. Connecting happens here, so a wrong address fails
+/// before the run starts.
+#[async_trait]
+pub trait LoadTransport: Send + Sync {
+    async fn http(&self, variants: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError>;
+    async fn grpc(&self, variants: Vec<PreparedGrpc>, connections: usize) -> Result<Arc<dyn LoadTarget>, RequestError>;
+}
+
+/// Load tests (YAML in the workspace) and their reports (local).
+pub trait LoadRepository: Send + Sync {
+    fn load_tests(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadTest>>;
+    fn save_test(&self, test: &funnel_domain::loadtest::LoadTest) -> StorageResult<()>;
+    fn delete_test(&self, id: funnel_domain::loadtest::LoadTestId) -> StorageResult<()>;
+    /// Oldest first.
+    fn load_runs(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadRun>>;
+    /// Keeps at most `keep` runs.
+    fn append_run(&self, run: &funnel_domain::loadtest::LoadRun, keep: usize) -> StorageResult<()>;
+    /// A data file, by a path relative to the workspace (or absolute).
+    fn read_data_file(&self, path: &str) -> StorageResult<String>;
+}

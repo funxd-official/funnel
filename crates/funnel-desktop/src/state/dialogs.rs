@@ -74,6 +74,7 @@ pub enum DeleteTarget {
     Environment(EnvironmentId),
     Variable(String),
     TestSuite(SuiteId),
+    LoadTest(funnel_domain::loadtest::LoadTestId),
 }
 
 pub struct DeleteDialog {
@@ -98,6 +99,7 @@ pub enum RenameTarget {
     Collection(CollectionId),
     Environment(EnvironmentId),
     TestSuite(SuiteId),
+    LoadTest(funnel_domain::loadtest::LoadTestId),
 }
 
 pub struct RenameDialog {

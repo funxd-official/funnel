@@ -42,6 +42,12 @@ pub enum AppEvent {
         op: crate::state::GitOp,
         result: Result<String, String>,
     },
+    /// A load test's numbers so far, and once more when it ends.
+    LoadProgress {
+        job: u64,
+        run: Box<funnel_domain::loadtest::LoadRun>,
+        done: bool,
+    },
     /// Descriptors read from a server through reflection.
     Reflected {
         address: String,

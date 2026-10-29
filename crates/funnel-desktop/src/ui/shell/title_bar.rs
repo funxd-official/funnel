@@ -6,11 +6,23 @@ use crate::ui::theme::{c, font, stroke, tint, BORDER_45, FILL_8};
 use egui::{vec2, Align2, Frame, Margin, RichText, Sense, StrokeKind, Ui};
 
 pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
+    // Windows: Funnel draws the whole bar, caption buttons flush right (WINDOWS.md §2).
+    let own_controls = crate::platform::draws_window_controls();
+    let margin = if own_controls {
+        Margin {
+            left: 12,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        }
+    } else {
+        Margin::symmetric(14, 0)
+    };
     egui::TopBottomPanel::top("title_bar")
         .exact_height(40.0)
-        .frame(Frame::new().fill(c::CHROME).inner_margin(Margin::symmetric(14, 0)))
+        .frame(Frame::new().fill(c::CHROME).inner_margin(margin))
         .show(ctx, |ui| {
-            // Empty space drags the window (the native title bar is hidden on macOS).
+            // Empty space drags the window (there's no native title bar to grab).
             let bg = ui.interact(ui.max_rect(), ui.id().with("drag"), Sense::click_and_drag());
             if bg.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -21,11 +33,20 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             }
 
             ui.horizontal_centered(|ui| {
-                if cfg!(target_os = "macos") {
+                if own_controls {
+                    // The F-funnel mark where macOS has its traffic lights.
+                    let (r, _) = ui.allocate_exact_size(vec2(crate::ui::brand::mark_width(16.0), 16.0), Sense::hover());
+                    crate::ui::brand::paint_mark(ui.painter(), r.min, 16.0, crate::ui::brand::ON_DARK);
+                    ui.add_space(8.0 - ui.spacing().item_spacing.x);
+                } else if cfg!(target_os = "macos") {
                     ui.add_space(62.0); // traffic lights
                 }
                 ui.label(RichText::new("Funnel").font(font::strong(13.0)).color(c::TEXT));
-                ui.add_space(6.0);
+                ui.add_space(if own_controls {
+                    12.0 - ui.spacing().item_spacing.x
+                } else {
+                    6.0
+                });
                 // `menu::bar` claims the full row; give it only what the menus need.
                 ui.allocate_ui_with_layout(
                     egui::vec2(236.0, 40.0),
@@ -41,6 +62,11 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 breadcrumb(ui, state);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if own_controls {
+                        super::window_frame::caption_buttons(ui);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space(8.0);
+                    }
                     env_chip(ui, state, out);
                     ui.label(RichText::new("Environment").font(font::sans(font::BODY)).color(c::DIM));
                 });

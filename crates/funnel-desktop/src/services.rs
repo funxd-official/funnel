@@ -1,6 +1,7 @@
 use funnel_application::import::ImportService;
 use funnel_application::{
-    EnvironmentService, GitService, HistoryService, RequestService, SettingsService, TestService, WorkspaceService,
+    EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService, TestService,
+    WorkspaceService,
 };
 use funnel_infrastructure::AppPaths;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 pub struct WorkspaceParts {
     pub workspace: WorkspaceService,
     pub tests: Arc<TestService>,
+    pub load: Arc<LoadService>,
 }
 
 /// Builds [`WorkspaceParts`] for a folder; set up by the composition root so
@@ -25,6 +27,7 @@ pub struct Services {
     pub settings: SettingsService,
     pub import: ImportService,
     pub tests: Arc<TestService>,
+    pub load: Arc<LoadService>,
     pub git: Arc<GitService>,
     pub paths: AppPaths,
     pub open_workspace: WorkspaceFactory,

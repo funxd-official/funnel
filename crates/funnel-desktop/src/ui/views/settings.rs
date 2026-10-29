@@ -201,7 +201,12 @@ fn workspace(ui: &mut Ui, ws: &crate::state::WorkspaceInfo, out: &mut Vec<Action
         let (rect, resp) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
         ui.painter().galley(rect.min, g, c::SOFT);
         resp.on_hover_text(&path);
-        if small_link(ui, "Open", c::ACCENT).clicked() {
+        let open = if crate::platform::is_windows() {
+            crate::platform::open_folder_label()
+        } else {
+            "Open"
+        };
+        if small_link(ui, open, c::ACCENT).clicked() {
             out.push(Action::OpenWorkspaceFolder);
         }
         if small_link(ui, "Reload", c::ACCENT)
@@ -226,7 +231,9 @@ fn general(ui: &mut Ui, s: &mut Settings) {
         &mut s.mask_secrets,
     );
     ui.add_space(6.0);
-    muted(ui, "On macOS the menu bar lives inside the window in this version.");
+    if crate::platform::is_mac() {
+        muted(ui, "On macOS the menu bar lives inside the window in this version.");
+    }
 }
 
 fn appearance(ui: &mut Ui, s: &mut Settings) {
@@ -272,7 +279,7 @@ fn data(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         "Data folder",
         "Collections (YAML), environments and history",
         |ui| {
-            if small_link(ui, "Open folder", c::ACCENT).clicked() {
+            if small_link(ui, crate::platform::open_folder_label(), c::ACCENT).clicked() {
                 out.push(Action::OpenDataFolder);
             }
         },
@@ -280,7 +287,10 @@ fn data(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     ui.add_space(8.0);
     muted(
         ui,
-        "Secret variable values live in the OS keychain and are never written to collection files.",
+        format!(
+            "Secret variable values live in {} and are never written to collection files.",
+            crate::platform::secret_store()
+        ),
     );
 }
 

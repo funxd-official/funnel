@@ -324,6 +324,64 @@ def git_cases(tmp):
     return results
 
 
+def load_server():
+    """A local HTTP server for load tests: every 25th call is a 503."""
+    import http.server
+    import threading
+    count = [0]
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            with lock:
+                count[0] += 1
+                i = count[0]
+            code, body = (503, b"busy") if i % 25 == 0 else (200, b'{"ok":true}')
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def load_cases(tmp, online):
+    """Load tests (screens 19–20) against a server on this machine."""
+    results = []
+    base = load_server()
+    home = os.path.join(tmp, "load")
+    s = run_app(home, "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump" % base)
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", "tests", "load", "*.yaml")))
+    results.append(("60 Load test from a request, filled from an oha command",
+                    "Get user · load stop=Requests(300) c=10" in field(s, "load_tests")
+                    and "127.0.0.1" in field(s, "load_preview") and "stop: !requests 300" in yaml, s, home))
+
+    s = run_app(home, "tests,x,runload,loadwait,x,dump")
+    runs = field(s, "load_runs")
+    results.append(("61 Load test runs every call and reports statuses and pass/fail",
+                    "count=300 failed=12" in runs and "503 Service Unavailable" in runs
+                    and "Failed · errors 4% ≥ 1%" in runs and "report=true" in s, s, home))
+
+    s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
+    results.append(("62 Load test Stop ends the run and keeps a report",
+                    "#2 Stopped" in field(s, "load_runs") and "running=false" in s, s, home))
+
+    if online:
+        h = os.path.join(tmp, "load-grpc")
+        s = run_app(h, "sample,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
+        results.append(("63 gRPC load test over shared connections",
+                        "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--offline", action="store_true", help="skip cases that need the internet")
@@ -350,6 +408,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in ("load", "loadtest"):
+        results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):
         results += git_cases(tmp)
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):

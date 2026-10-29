@@ -2,9 +2,10 @@
 //! local state is JSON.
 
 use funnel_application::ports::{
-    CollectionRepository, EnvironmentRepository, HistoryRepository, SettingsRepository, StorageError, StorageResult,
-    TestRepository, WorkspaceFormat,
+    CollectionRepository, EnvironmentRepository, HistoryRepository, LoadRepository, SettingsRepository, StorageError,
+    StorageResult, TestRepository, WorkspaceFormat,
 };
+use funnel_domain::loadtest::{LoadRun, LoadTest, LoadTestId};
 use funnel_domain::testing::SuiteId;
 use funnel_domain::{
     Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, Settings, TestRun, TestSuite,
@@ -443,6 +444,110 @@ impl TestRepository for FileTestRepository {
             text.push('\n');
         }
         write_atomic(&self.runs_file, text.as_bytes())
+    }
+}
+
+// ------------------------------------------------------------ load tests
+
+/// Load tests as `workspace/tests/load/<name>.<id>.yaml` (shared like the
+/// functional tests); reports as JSON lines in the local data folder.
+pub struct FileLoadRepository {
+    workspace: PathBuf,
+    runs_file: PathBuf,
+}
+
+impl FileLoadRepository {
+    pub fn new(workspace: PathBuf, runs_file: PathBuf) -> Self {
+        Self { workspace, runs_file }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.workspace.join("tests").join("load")
+    }
+
+    fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
+        let suffix = format!(".{}.yaml", short_id(id));
+        fs::read_dir(self.dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(&suffix))
+            .collect()
+    }
+}
+
+impl LoadRepository for FileLoadRepository {
+    fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return Ok(Vec::new());
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            let text = fs::read_to_string(&path).map_err(|e| err("Can't read load test", e))?;
+            out.push(serde_yaml::from_str(&text).map_err(|e| err(&path.display().to_string(), e))?);
+        }
+        Ok(out)
+    }
+
+    fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
+        let target = self
+            .dir()
+            .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
+        for old in self.files_with_id(test.id) {
+            if old != target {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
+        let text = format!("# Funnel load test.\n{yaml}");
+        if fs::read_to_string(&target).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        write_atomic(&target, text.as_bytes())
+    }
+
+    fn delete_test(&self, id: LoadTestId) -> StorageResult<()> {
+        for path in self.files_with_id(id) {
+            fs::remove_file(path).map_err(|e| err("Can't delete load test", e))?;
+        }
+        Ok(())
+    }
+
+    fn load_runs(&self) -> StorageResult<Vec<LoadRun>> {
+        match fs::read_to_string(&self.runs_file) {
+            Ok(text) => Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err("Can't read load test reports", e)),
+        }
+    }
+
+    fn append_run(&self, run: &LoadRun, keep: usize) -> StorageResult<()> {
+        let mut runs = self.load_runs()?;
+        runs.push(run.clone());
+        let drop = runs.len().saturating_sub(keep);
+        let mut text = String::new();
+        for r in &runs[drop..] {
+            text.push_str(&serde_json::to_string(r).map_err(|e| err("Can't encode load test report", e))?);
+            text.push('\n');
+        }
+        write_atomic(&self.runs_file, text.as_bytes())
+    }
+
+    fn read_data_file(&self, path: &str) -> StorageResult<String> {
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.workspace.join(p)
+        };
+        fs::read_to_string(&full).map_err(|e| err(&full.display().to_string(), e))
     }
 }
 

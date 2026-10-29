@@ -135,7 +135,7 @@ fn not_connected(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         if !ws.from_env && small_link(ui, "Use another workspace folder…", c::ACCENT).clicked() {
             out.push(Action::ChooseWorkspace);
         }
-        if small_link(ui, "Open folder", c::ACCENT).clicked() {
+        if small_link(ui, crate::platform::open_folder_label(), c::ACCENT).clicked() {
             out.push(Action::OpenWorkspaceFolder);
         }
     });

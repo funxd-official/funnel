@@ -11,3 +11,4 @@ pub mod tests_sidebar;
 pub mod title_bar;
 pub mod tree_dnd;
 pub mod tree_menu;
+pub mod window_frame;

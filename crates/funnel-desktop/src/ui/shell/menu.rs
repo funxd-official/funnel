@@ -121,10 +121,11 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 out.push(Action::SaveNow);
             }
             sep(ui);
-            if item(ui, "Settings", &shortcut(","), true) {
+            if item(ui, crate::platform::settings_item(), &shortcut(","), true) {
                 out.push(Action::OpenSettings(SettingsPage::Requests));
             }
-            if item(ui, "Quit Funnel", &shortcut("Q"), true) {
+            let (quit, quit_keys) = crate::platform::quit_item();
+            if item(ui, quit, &quit_keys, true) {
                 out.push(Action::Quit);
             }
         });

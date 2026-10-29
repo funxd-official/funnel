@@ -13,6 +13,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+# The load test engine: workers, pacing and timers.
+tokio = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

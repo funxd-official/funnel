@@ -9,6 +9,7 @@ pub mod collection;
 pub mod environment;
 pub mod history;
 pub mod ids;
+pub mod loadtest;
 pub mod request;
 pub mod response;
 pub mod settings;

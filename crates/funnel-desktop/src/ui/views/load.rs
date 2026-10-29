@@ -1,0 +1,1195 @@
+//! Load tests: the config (screen 19, ghz-style with the equivalent
+//! command), the run in progress with live numbers, and the report
+//! (screen 20, oha-style: summary, histogram, percentiles, status codes,
+//! top errors).
+
+use crate::actions::Action;
+use crate::state::{AppState, LoadPreview, RenameTarget};
+use crate::ui::kit::{
+    caption, elided, hline, muted, plural, primary_button_enabled, secondary_button, segmented, small_link, unit_input,
+};
+use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
+use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
+use funnel_domain::loadtest::{pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::response::format_ms;
+use funnel_domain::RequestKind;
+
+const PAD: i8 = 24;
+const RIGHT_W: f32 = 300.0;
+const LABEL_W: f32 = 150.0;
+
+pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
+    let Some(id) = state
+        .tests
+        .load
+        .selected
+        .filter(|id| state.tests.load.test(*id).is_some())
+    else {
+        state.tests.load.selected = None;
+        return;
+    };
+    let live = state
+        .tests
+        .load
+        .running
+        .as_ref()
+        .filter(|r| r.test == id && state.tests.load.report.is_none())
+        .map(|r| r.live.clone());
+    if let Some(live) = live {
+        let test = state.tests.load.test(id).cloned().expect("checked above");
+        live_view(ui, state, &test, live.as_ref(), out);
+        return;
+    }
+    if let Some(run) = state.tests.load.report.and_then(|r| state.tests.load.run(r)).cloned() {
+        report(ui, state, &run, out);
+        return;
+    }
+    config(ui, state, id, out);
+}
+
+// ---------------------------------------------------------------- shared bits
+
+/// `● Staging` chip: accent, or danger when the environment is protected.
+fn env_chip(ui: &mut Ui, name: Option<&str>, protected: bool) {
+    let color = match (name, protected) {
+        (None, _) => c::MUTED,
+        (_, true) => c::ERR,
+        _ => c::ACCENT,
+    };
+    let label = name.unwrap_or("No environment");
+    let g = ui.painter().layout_no_wrap(label.into(), font::strong(12.0), c::TEXT);
+    let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        4,
+        tint(color, FILL_8),
+        stroke(1.0, tint(color, BORDER_45)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(11.0, 0.0), 3.0, color);
+    ui.painter()
+        .galley(rect.left_center() + vec2(20.0, -g.size().y / 2.0), g, c::TEXT);
+}
+
+/// Status chip next to a title: `Running · 0:20 / 1:00`, `Passed`, `Failed · …`.
+fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
+    let g = ui.painter().layout_no_wrap(text.into(), font::sans(11.5), color);
+    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(16.0, 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, 3, tint(color, 30));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
+}
+
+fn card(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(c::PANEL)
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(width - 28.0);
+            // Cards sit in rows; their content always stacks.
+            ui.vertical(|ui| {
+                ui.set_width(width - 28.0);
+                add(ui);
+            });
+        });
+}
+
+/// A number with its label (and an optional line under it).
+fn metric(ui: &mut Ui, width: f32, label: &str, value: &str, sub: Option<(&str, Color32)>, color: Color32) {
+    card(ui, width, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(label).font(font::sans(11.5)).color(c::MUTED));
+        ui.label(RichText::new(value).font(font::mono_strong(19.0)).color(color));
+        if let Some((s, col)) = sub {
+            ui.label(RichText::new(s).font(font::sans(11.0)).color(col));
+        }
+    });
+}
+
+/// `(label, value, line under it, value colour)`.
+type Metric = (String, String, Option<(String, Color32)>, Color32);
+
+/// Cards side by side, filling the row.
+fn metric_row(ui: &mut Ui, items: Vec<Metric>) {
+    let n = items.len() as f32;
+    let gap = 10.0;
+    // Frames add their 1 px stroke outside the width; keep it inside the row.
+    let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor() - 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, value, sub, color) in items {
+            metric(
+                ui,
+                w,
+                &label,
+                &value,
+                sub.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                color,
+            );
+        }
+    });
+}
+
+fn count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn clock(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn header(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAD,
+            right: PAD,
+            top: 16,
+            bottom: 14,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(add);
+        });
+    hline(ui);
+}
+
+/// Badge + target, e.g. `POST /v1/sessions`.
+fn target_line(ui: &mut Ui, target: &str, rest: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (badge, path) = target.split_once(' ').unwrap_or(("", target));
+        let shown = if badge == "DELETE" { "DEL" } else { badge };
+        ui.label(
+            RichText::new(shown)
+                .font(font::mono_strong(font::CAPTION))
+                .color(badge_color(shown)),
+        );
+        ui.label(RichText::new(path).font(font::mono(12.0)).color(c::SOFT));
+        if !rest.is_empty() {
+            ui.label(RichText::new(rest).font(font::sans(12.0)).color(c::DIM));
+        }
+    });
+}
+
+fn env_of(state: &AppState) -> (Option<String>, bool) {
+    state
+        .envs
+        .active_env()
+        .map_or((None, false), |e| (Some(e.name.clone()), e.protected))
+}
+
+// ---------------------------------------------------------------- config (19)
+
+fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Action>) {
+    let Some(mut test) = state.tests.load.test(id).cloned() else {
+        return;
+    };
+    let before = test.clone();
+    let preview = state
+        .tests
+        .load
+        .preview
+        .clone()
+        .filter(|p| p.test == Some(id))
+        .unwrap_or_default();
+    let (env, protected) = env_of(state);
+    let last = state.tests.load.last_run(id).map(|r| (r.id, r.number));
+    let busy = state.tests.load.running.is_some();
+    let requests = load_requests(state);
+
+    header(ui, |ui| {
+        env_chip(ui, env.as_deref(), protected);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&test.name).font(font::strong(17.0)).color(c::TEXT));
+                if small_link(ui, "Rename", c::MUTED).clicked() {
+                    out.push(Action::AskRename(RenameTarget::LoadTest(id)));
+                }
+            });
+            let kind = if preview.grpc {
+                "options shown for gRPC"
+            } else {
+                "options shown for REST"
+            };
+            target_line(ui, &preview.target, &format!("· {kind}"));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some((run, number)) = last {
+                if secondary_button(ui, &format!("Last report #{number}")).clicked() {
+                    out.push(Action::OpenLoadRun(run));
+                }
+            }
+        });
+    });
+
+    let body = ui.available_rect_before_wrap();
+    let left = Rect::from_min_max(body.min, pos2(body.max.x - RIGHT_W, body.max.y));
+    let right = Rect::from_min_max(pos2(body.max.x - RIGHT_W, body.min.y), body.max);
+    ui.painter().vline(right.min.x, right.y_range(), stroke(1.0, c::LINE));
+
+    // Left: the form, with the start row pinned under it.
+    let footer_h = 64.0;
+    let form = Rect::from_min_max(left.min, pos2(left.max.x, left.max.y - footer_h));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(form));
+    ScrollArea::vertical()
+        .id_salt("load_form")
+        .max_width(form.width())
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: PAD,
+                    right: PAD,
+                    top: 8,
+                    bottom: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    form_body(ui, &mut test, &preview, &requests, env.as_deref(), out);
+                });
+        });
+    let foot = Rect::from_min_max(pos2(left.min.x, left.max.y - footer_h), left.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(foot));
+    child.painter().hline(foot.x_range(), foot.min.y, stroke(1.0, c::LINE));
+    start_row(&mut child, &test, &preview, env.as_deref(), protected, busy, foot, out);
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(16.0, 16.0))));
+    side_panel(&mut child, state, id, &preview, out);
+    ui.allocate_rect(body, Sense::hover());
+
+    if test != before {
+        if let Some(t) = state.tests.load.test_mut(id) {
+            *t = test;
+        }
+        state.mark_load_dirty(id);
+    }
+}
+
+/// `(collection, request, label)` of every request a load test can send.
+fn load_requests(state: &AppState) -> Vec<(funnel_domain::CollectionId, funnel_domain::RequestId, String)> {
+    let mut out = Vec::new();
+    for c in &state.collections {
+        for r in c.requests() {
+            if !matches!(r.kind, RequestKind::WebSocket(_)) {
+                out.push((c.id, r.id, format!("{} {}  ·  {}", r.badge(), r.name, c.name)));
+            }
+        }
+    }
+    out
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(14.0);
+    caption(ui, title);
+    ui.add_space(4.0);
+}
+
+fn rule(ui: &mut Ui) {
+    ui.add_space(8.0);
+    hline(ui);
+    ui.add_space(2.0);
+}
+
+/// Label on the left, control and a short hint on the right.
+fn row(ui: &mut Ui, label: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
+    ui.add_space(6.0);
+    // Each row gets its own id space: two segmented controls never clash.
+    ui.push_id(label, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, 28.0), Sense::hover());
+            ui.painter()
+                .text(r.left_center(), Align2::LEFT_CENTER, label, font::sans(12.5), c::TEXT);
+            control(ui);
+            if !hint.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(hint).font(font::sans(11.5)).color(c::DIM));
+            }
+        })
+    });
+}
+
+fn num(ui: &mut Ui, value: &mut u32, unit: &str, min: u32) {
+    let mut text = value.to_string();
+    if unit_input(ui, &mut text, unit, "").changed() {
+        if let Ok(v) = text.trim().replace(',', "").parse::<u32>() {
+            *value = v.max(min);
+        }
+    }
+}
+
+fn num64(ui: &mut Ui, value: &mut u64, unit: &str) {
+    let mut text = value.to_string();
+    if unit_input(ui, &mut text, unit, "").changed() {
+        if let Ok(v) = text.trim().replace(',', "").parse::<u64>() {
+            *value = v.max(1);
+        }
+    }
+}
+
+/// Empty means "none".
+fn opt_num(ui: &mut Ui, value: &mut Option<u32>, unit: &str, hint: &str) {
+    let mut text = value.map(|v| v.to_string()).unwrap_or_default();
+    if unit_input(ui, &mut text, unit, hint).changed() {
+        let t = text.trim();
+        if t.is_empty() {
+            *value = None;
+        } else if let Ok(v) = t.parse::<u32>() {
+            *value = Some(v);
+        }
+    }
+}
+
+fn opt_pct(ui: &mut Ui, value: &mut Option<f64>, hint: &str) {
+    let mut text = value.map(|v| format!("{v}")).unwrap_or_default();
+    if unit_input(ui, &mut text, "%", hint).changed() {
+        let t = text.trim().replace(',', ".");
+        if t.is_empty() {
+            *value = None;
+        } else if let Ok(v) = t.parse::<f64>() {
+            *value = Some(v.clamp(0.0, 100.0));
+        }
+    }
+}
+
+fn form_body(
+    ui: &mut Ui,
+    test: &mut LoadTest,
+    preview: &LoadPreview,
+    requests: &[(funnel_domain::CollectionId, funnel_domain::RequestId, String)],
+    env: Option<&str>,
+    out: &mut Vec<Action>,
+) {
+    section(ui, "Request");
+    row(ui, "Sends", "", |ui| {
+        let current = requests
+            .iter()
+            .find(|(_, r, _)| *r == test.request)
+            .map(|(_, _, l)| l.clone())
+            .unwrap_or_else(|| "Pick a request".into());
+        egui::ComboBox::from_id_salt("load_request")
+            .width(340.0)
+            .selected_text(RichText::new(current).font(font::sans(12.5)))
+            .show_ui(ui, |ui| {
+                for (col, req, label) in requests {
+                    if ui.selectable_label(*req == test.request, label).clicked() {
+                        test.collection = *col;
+                        test.request = *req;
+                    }
+                }
+            });
+    });
+
+    rule(ui);
+    section(ui, "Stop when");
+    let mut by_count = matches!(test.stop, StopWhen::Requests(_));
+    row(ui, "Run until", "", |ui| {
+        if segmented(ui, &mut by_count, &[(true, "Total requests"), (false, "Duration")]) {
+            test.stop = if by_count {
+                StopWhen::Requests(1000)
+            } else {
+                StopWhen::Seconds(60)
+            };
+        }
+    });
+    match &mut test.stop {
+        StopWhen::Requests(n) => row(ui, "Total requests", "Stops after this many calls.", |ui| {
+            num64(ui, n, "")
+        }),
+        StopWhen::Seconds(s) => row(ui, "Duration", "Stops after this long.", |ui| num64(ui, s, "s")),
+    }
+
+    rule(ui);
+    section(ui, "Load");
+    row(ui, "Concurrency", "Calls sent in parallel.", |ui| {
+        num(ui, &mut test.concurrency, "workers", 1)
+    });
+    row(ui, "Rate limit", "Leave empty for no limit.", |ui| {
+        opt_num(ui, &mut test.rate, "rps", "")
+    });
+    row(ui, "Ramp-up", "Optional.", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        opt_num(ui, &mut test.ramp_from, "", "from");
+        ui.label(RichText::new("→").font(font::sans(12.5)).color(c::MUTED));
+        ui.label(
+            RichText::new(test.concurrency.to_string())
+                .font(font::mono(12.5))
+                .color(c::SOFT),
+        );
+        ui.label(RichText::new("over").font(font::sans(12.0)).color(c::MUTED));
+        num(ui, &mut test.ramp_secs, "s", 0);
+    });
+
+    rule(ui);
+    section(
+        ui,
+        if preview.grpc {
+            "Connection · gRPC"
+        } else {
+            "Connection · REST"
+        },
+    );
+    if preview.grpc {
+        row(ui, "Connections", "Shared HTTP/2 connections.", |ui| {
+            num(ui, &mut test.connections, "", 1)
+        });
+    }
+    row(ui, "Timeout per call", "Calls slower than this fail.", |ui| {
+        num(ui, &mut test.timeout_secs, "s", 1)
+    });
+
+    rule(ui);
+    section(ui, "Data");
+    let mut from_file = test.data_file.is_some();
+    row(ui, if preview.grpc { "Message" } else { "Body" }, "", |ui| {
+        if segmented(ui, &mut from_file, &[(false, "From request"), (true, "Data file")]) {
+            test.data_file = from_file.then(String::new);
+        }
+    });
+    if let Some(file) = test.data_file.clone() {
+        row(
+            ui,
+            "Data file",
+            "Columns become {{variables}}, one row per call.",
+            |ui| {
+                let label = if file.is_empty() { "No file yet" } else { file.as_str() };
+                let g = elided(ui, label, font::mono(12.0), c::TEXT, 200.0);
+                let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 20.0, 28.0), Sense::hover());
+                ui.painter().rect_filled(r, 3, c::INPUT);
+                ui.painter()
+                    .galley(r.left_center() + vec2(10.0, -g.size().y / 2.0), g, c::TEXT);
+                if secondary_button(ui, "Choose…").clicked() {
+                    out.push(Action::ChooseLoadDataFile(test.id));
+                }
+            },
+        );
+    }
+    let what = if preview.grpc { "Metadata" } else { "Headers" };
+    row(ui, what, "", |ui| {
+        ui.label(
+            RichText::new(format!("{} from the request", preview.headers))
+                .font(font::sans(12.5))
+                .color(c::TEXT),
+        );
+        if let Some(env) = env {
+            ui.label(
+                RichText::new(format!("· variables from {env}"))
+                    .font(font::sans(11.5))
+                    .color(c::DIM),
+            );
+        }
+    });
+
+    rule(ui);
+    section(ui, "Pass if");
+    row(ui, "Limits", "The report says Passed or Failed.", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("p95 <").font(font::sans(12.5)).color(c::MUTED));
+        opt_num(ui, &mut test.limits.p95_ms, "ms", "");
+        ui.label(RichText::new("errors <").font(font::sans(12.5)).color(c::MUTED));
+        opt_pct(ui, &mut test.limits.error_pct, "");
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_row(
+    ui: &mut Ui,
+    test: &LoadTest,
+    preview: &LoadPreview,
+    env: Option<&str>,
+    protected: bool,
+    busy: bool,
+    rect: Rect,
+    out: &mut Vec<Action>,
+) {
+    let inner = rect.shrink2(vec2(PAD as f32, 0.0));
+    let mut ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    ui.spacing_mut().item_spacing.x = 10.0;
+    let ready = preview.problem.is_none() && !busy;
+    let resp = if protected {
+        let label = format!("Start on {} anyway", env.unwrap_or("Production"));
+        let r = crate::ui::kit::danger_button(&mut ui, &label);
+        if ready {
+            r
+        } else {
+            r.on_hover_text("Fix the problem on the left first")
+        }
+    } else {
+        primary_button_enabled(&mut ui, &format!("Start load test {}", shortcut("↵")), ready)
+    };
+    if resp.clicked() && ready {
+        out.push(Action::RunLoadTest(test.id));
+    }
+    let (text, color) = match (&preview.problem, protected, busy) {
+        (Some(p), _, _) => (p.clone(), c::ERR),
+        (None, _, true) => ("Another load test is running.".to_string(), c::MUTED),
+        (None, true, _) => (
+            format!(
+                "{} is protected: this sends real load to {}.",
+                env.unwrap_or("This environment"),
+                preview.host
+            ),
+            c::ERR,
+        ),
+        (None, false, false) => {
+            let (calls, secs) = test.estimate();
+            let mut s = String::new();
+            match calls {
+                Some(n) => s.push_str(&format!("About {} calls", count(n))),
+                None => s.push_str("As many calls as the server answers"),
+            }
+            s.push_str(&format!(" to {}", preview.host));
+            if let Some(t) = secs {
+                s.push_str(&format!(
+                    " in ~{}",
+                    if t >= 120 {
+                        format!("{} min", t / 60)
+                    } else {
+                        format!("{t} s")
+                    }
+                ));
+            }
+            (s, c::ACCENT)
+        }
+    };
+    // Dot + sentence in the space left of the button.
+    let space = Rect::from_min_max(inner.min, pos2(ui.cursor().max.x - 16.0, inner.max.y));
+    let g = ui.painter().layout(text, font::sans(12.0), color, space.width() - 16.0);
+    let y = space.center().y;
+    ui.painter().circle_filled(pos2(space.left() + 4.0, y), 3.5, color);
+    ui.painter()
+        .galley(pos2(space.left() + 16.0, y - g.size().y / 2.0), g, color);
+}
+
+/// Paste a command to fill the form; the same settings as a ghz / oha command.
+fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadPreview, out: &mut Vec<Action>) {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    caption(ui, "Paste a command");
+    let w = ui.available_width();
+    ui.add(
+        egui::TextEdit::multiline(&mut state.tests.load.paste)
+            .id_salt("load_paste")
+            .font(font::mono(11.5))
+            .desired_width(w)
+            .desired_rows(2)
+            .margin(Margin::symmetric(8, 6))
+            .hint_text(RichText::new("Paste a ghz, oha or hey command to fill this form.").color(c::DIM)),
+    );
+    if !state.tests.load.paste.trim().is_empty() && secondary_button(ui, "Fill the form").clicked() {
+        out.push(Action::ApplyLoadCommand(id));
+    }
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        caption(ui, "Same as");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !preview.command.is_empty() && small_link(ui, "Copy", c::ACCENT).clicked() {
+                out.push(Action::Copy(preview.command.clone()));
+            }
+        });
+    });
+    Frame::new()
+        .fill(c::CHROME)
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let text = if preview.command.is_empty() {
+                "Shown once the request can be resolved."
+            } else {
+                preview.command.as_str()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(text).font(font::mono(11.0)).color(c::SOFT))
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+    muted(ui, "Updates as you edit. Run it in CI with the same settings.");
+
+    // Protocol note at the bottom, as in the mock.
+    let note = if preview.grpc {
+        (
+            "For gRPC requests",
+            "Connections are shared HTTP/2 channels; workers take turns on them. Copies as ghz.",
+        )
+    } else {
+        (
+            "For REST requests",
+            "Workers reuse keep-alive connections and follow the request's redirect and TLS options. Copies as oha.",
+        )
+    };
+    let bottom = ui.max_rect().bottom();
+    let rect = Rect::from_min_max(
+        pos2(ui.max_rect().left(), bottom - 84.0),
+        pos2(ui.max_rect().right(), bottom),
+    );
+    if ui.cursor().min.y < rect.min.y {
+        ui.painter()
+            .rect(rect, 4, c::PANEL, stroke(1.0, c::LINE), StrokeKind::Inside);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(12.0)));
+        child.spacing_mut().item_spacing.y = 4.0;
+        child.label(RichText::new(note.0).font(font::strong(12.0)).color(c::TEXT));
+        child.add(egui::Label::new(RichText::new(note.1).font(font::sans(11.5)).color(c::SOFT)).wrap());
+    }
+}
+
+// ---------------------------------------------------------------- live
+
+fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadRun>, out: &mut Vec<Action>) {
+    let (env, protected) = env_of(state);
+    let summary = live.map(|r| r.summary.clone()).unwrap_or_default();
+    let elapsed = (summary.duration_ms / 1000.0) as u64;
+    let progress = match test.stop {
+        StopWhen::Seconds(s) => format!("Running · {} / {}", clock(elapsed), clock(s)),
+        StopWhen::Requests(n) => format!("Running · {} / {} calls", count(summary.count), count(n)),
+    };
+    let target = live.map(|r| r.target.clone()).unwrap_or_default();
+    header(ui, |ui| {
+        env_chip(ui, env.as_deref(), protected);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&test.name).font(font::strong(17.0)).color(c::TEXT));
+                status_pill(ui, &progress, c::INFO);
+            });
+            target_line(ui, &target, &format!("· {} requests sent", count(summary.count)));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::ui::kit::danger_outline_button(ui, "Stop").clicked() {
+                out.push(Action::StopLoadTest);
+            }
+        });
+    });
+    ScrollArea::vertical()
+        .id_salt("load_live")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 12.0;
+                config_strip(ui, test);
+                let limit_p95 = test.limits.p95_ms;
+                let p95 = summary.percentile(95);
+                let p95_ok = limit_p95.is_none_or(|l| p95 < l as f64);
+                let err = summary.error_pct();
+                let err_ok = test.limits.error_pct.is_none_or(|l| err < l);
+                metric_row(
+                    ui,
+                    vec![
+                        (
+                            "Requests / s".into(),
+                            format!("{:.0}", summary.rps),
+                            Some((
+                                test.rate.map_or("no rate limit".into(), |r| format!("target {r}")),
+                                c::DIM,
+                            )),
+                            c::TEXT,
+                        ),
+                        (
+                            "p50".into(),
+                            format_ms(summary.percentile(50)),
+                            Some(("median".into(), c::DIM)),
+                            c::TEXT,
+                        ),
+                        (
+                            "p95".into(),
+                            format_ms(p95),
+                            limit_p95.map(|l| (format!("limit {l} ms {}", if p95_ok { "✓" } else { "✗" }), c::DIM)),
+                            if p95_ok { c::OK } else { c::ERR },
+                        ),
+                        (
+                            "p99".into(),
+                            format_ms(summary.percentile(99)),
+                            Some(("slowest 1%".into(), c::DIM)),
+                            c::TEXT,
+                        ),
+                        (
+                            "Errors".into(),
+                            pct_label(err),
+                            Some((
+                                format!(
+                                    "{}{} failed",
+                                    test.limits
+                                        .error_pct
+                                        .map(|l| format!(
+                                            "limit {} {} · ",
+                                            pct_label(l),
+                                            if err_ok { "✓" } else { "✗" }
+                                        ))
+                                        .unwrap_or_default(),
+                                    count(summary.failed)
+                                ),
+                                c::DIM,
+                            )),
+                            if err_ok { c::OK } else { c::ERR },
+                        ),
+                    ],
+                );
+                charts_and_statuses(ui, &summary, test);
+            });
+        });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+}
+
+fn config_strip(ui: &mut Ui, test: &LoadTest) {
+    let mut items: Vec<(&str, String)> = vec![("Workers", test.concurrency.to_string())];
+    if let Some(from) = test.ramp_from.filter(|_| test.ramp_secs > 0) {
+        items.push((
+            "Ramp-up",
+            format!("{from} → {} over {} s", test.concurrency, test.ramp_secs),
+        ));
+    }
+    items.push(match test.stop {
+        StopWhen::Requests(n) => ("Stops after", format!("{} calls", count(n))),
+        StopWhen::Seconds(s) => (
+            "Duration",
+            if s >= 120 {
+                format!("{} min", s / 60)
+            } else {
+                format!("{s} s")
+            },
+        ),
+    });
+    items.push(("Rate", test.rate.map_or("no limit".into(), |r| format!("{r} rps"))));
+    let mut limits = Vec::new();
+    if let Some(p) = test.limits.p95_ms {
+        limits.push(format!("p95 < {p} ms"));
+    }
+    if let Some(e) = test.limits.error_pct {
+        limits.push(format!("errors < {}", pct_label(e)));
+    }
+    Frame::new()
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 28.0;
+                for (label, value) in &items {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(*label).font(font::sans(11.0)).color(c::DIM));
+                        ui.label(RichText::new(value).font(font::mono(12.5)).color(c::TEXT));
+                    });
+                }
+                if !limits.is_empty() {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Pass if").font(font::sans(11.0)).color(c::DIM));
+                        ui.label(RichText::new(limits.join(" · ")).font(font::mono(12.5)).color(c::TEXT));
+                    });
+                }
+            });
+        });
+}
+
+/// Throughput and p95 per second on the left; status codes and top errors on the right.
+fn charts_and_statuses(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest) {
+    let gap = 12.0;
+    let right_w = 320.0;
+    let left_w = ui.available_width() - right_w - gap;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        card(ui, left_w, |ui| timeline(ui, summary, test.limits.p95_ms));
+        ui.vertical(|ui| {
+            ui.set_width(right_w);
+            ui.spacing_mut().item_spacing.y = gap;
+            status_codes(ui, summary, test, right_w);
+            top_errors(ui, summary, right_w);
+        });
+    });
+}
+
+fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Throughput").font(font::strong(12.5)).color(c::TEXT));
+        let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        ui.painter().rect_filled(r, 2, c::INFO.gamma_multiply(0.75));
+        ui.label(RichText::new("req/s").font(font::sans(11.5)).color(c::MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new("per second").font(font::sans(11.0)).color(c::DIM));
+        });
+    });
+    let ticks = &summary.timeline;
+    let calls: Vec<f64> = ticks.iter().map(|t| t.calls as f64).collect();
+    bars(ui, &calls, 120.0, c::INFO.gamma_multiply(0.75), None);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("p95 latency").font(font::strong(12.5)).color(c::TEXT));
+        if let Some(l) = p95_limit {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("limit {l} ms"))
+                        .font(font::sans(11.0))
+                        .color(c::ERR),
+                );
+            });
+        }
+    });
+    let p95: Vec<f64> = ticks.iter().map(|t| t.p95_ms).collect();
+    bars(
+        ui,
+        &p95,
+        70.0,
+        c::ACCENT.gamma_multiply(0.55),
+        p95_limit.map(|l| l as f64),
+    );
+    let secs = ticks.len() as u64;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("0:00").font(font::mono(10.5)).color(c::DIM));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(clock(secs)).font(font::mono(10.5)).color(c::DIM));
+        });
+    });
+}
+
+/// Bars for each value; a dashed line at `limit` (bars over it in red).
+fn bars(ui: &mut Ui, values: &[f64], height: f32, color: Color32, limit: Option<f64>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let p = ui.painter();
+    if values.is_empty() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Waiting for the first calls…",
+            font::sans(11.5),
+            c::DIM,
+        );
+        return;
+    }
+    let max = values
+        .iter()
+        .copied()
+        .fold(0.0, f64::max)
+        .max(limit.unwrap_or(0.0) * 1.15)
+        .max(1.0);
+    let n = values.len().max(30) as f32;
+    let slot = rect.width() / n;
+    let w = (slot * 0.7).max(1.0);
+    for (i, v) in values.iter().enumerate() {
+        let h = (*v / max) as f32 * rect.height();
+        let x = rect.left() + slot * i as f32;
+        let over = limit.is_some_and(|l| *v >= l);
+        p.rect_filled(
+            Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + w, rect.bottom())),
+            1,
+            if over { c::ERR.gamma_multiply(0.8) } else { color },
+        );
+    }
+    if let Some(l) = limit {
+        let y = rect.bottom() - (l / max) as f32 * rect.height();
+        p.extend(egui::Shape::dashed_line(
+            &[pos2(rect.left(), y), pos2(rect.right(), y)],
+            stroke(1.0, c::ERR.gamma_multiply(0.7)),
+            4.0,
+            3.0,
+        ));
+    }
+}
+
+fn status_codes(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest, width: f32) {
+    card(ui, width, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Status codes").font(font::strong(12.5)).color(c::TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let e = summary.error_pct();
+                let (text, color) = match test.limits.error_pct {
+                    Some(l) => (
+                        format!("errors {} · limit {}", pct_label(e), pct_label(l)),
+                        if e < l { c::OK } else { c::ERR },
+                    ),
+                    None => (format!("errors {}", pct_label(e)), c::MUTED),
+                };
+                ui.label(RichText::new(text).font(font::sans(11.0)).color(color));
+            });
+        });
+        if summary.statuses.is_empty() {
+            muted(ui, "No answers yet.");
+        }
+        for s in &summary.statuses {
+            ui.horizontal(|ui| {
+                let color = if s.ok {
+                    c::OK
+                } else if s.label.starts_with('4') {
+                    c::ACCENT
+                } else {
+                    c::ERR
+                };
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.0, color);
+                ui.label(RichText::new(&s.label).font(font::mono(12.0)).color(c::TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(count(s.count)).font(font::mono(12.0)).color(c::SOFT));
+                });
+            });
+        }
+    });
+}
+
+fn top_errors(ui: &mut Ui, summary: &LoadSummary, width: f32) {
+    card(ui, width, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("Top errors").font(font::strong(12.5)).color(c::TEXT));
+        if summary.errors.is_empty() {
+            muted(ui, "No errors.");
+        }
+        for (msg, n) in &summary.errors {
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 60.0;
+                let g = elided(ui, msg, font::mono(11.5), c::TEXT, w);
+                let cut = g.elided;
+                let resp = ui.add(egui::Label::new(g).selectable(false));
+                if cut {
+                    resp.on_hover_text(msg);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(count(*n)).font(font::mono(12.0)).color(c::SOFT));
+                });
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------- report (20)
+
+fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
+    let s = &run.summary;
+    let protected = run
+        .environment
+        .as_deref()
+        .and_then(|n| state.envs.environments.iter().find(|e| e.name == n))
+        .is_some_and(|e| e.protected);
+    let exists = state.tests.load.test(run.test).is_some();
+    let busy = state.tests.load.running.is_some();
+    header(ui, |ui| {
+        env_chip(ui, run.environment.as_deref(), protected);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} #{}", run.name, run.number))
+                        .font(font::strong(17.0))
+                        .color(c::TEXT),
+                );
+                let color = if run.passed() {
+                    c::OK
+                } else if run.cancelled {
+                    c::MUTED
+                } else {
+                    c::ERR
+                };
+                status_pill(ui, &run.headline(), color);
+            });
+            let mut rest = vec![
+                format!("{} requests", count(s.count)),
+                plural(run.config.concurrency as usize, "worker"),
+            ];
+            if run.target.starts_with("RPC") {
+                rest.push(plural(run.config.connections as usize, "connection"));
+            } else {
+                rest.push("keep-alive".into());
+            }
+            rest.push(
+                run.started_at
+                    .with_timezone(&chrono::Local)
+                    .format("%-d %b %H:%M")
+                    .to_string(),
+            );
+            target_line(ui, &run.target, &format!("· {}", rest.join(" · ")));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if exists {
+                if primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
+                    out.push(Action::RunLoadTest(run.test));
+                }
+                if secondary_button(ui, "Edit config").clicked() {
+                    out.push(Action::SelectLoadTest(run.test));
+                }
+            }
+        });
+    });
+    ScrollArea::vertical()
+        .id_salt("load_report")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 12.0;
+                if let Some(e) = &run.error {
+                    crate::ui::kit::banner(
+                        ui,
+                        crate::ui::kit::BannerKind::Error,
+                        "NOT STARTED",
+                        e,
+                        None,
+                        None,
+                        false,
+                    );
+                    return;
+                }
+                if run.cancelled {
+                    muted(
+                        ui,
+                        "Stopped before the end: the numbers cover the calls that were sent.",
+                    );
+                }
+                metric_row(
+                    ui,
+                    vec![
+                        ("Count".into(), count(s.count), None, c::TEXT),
+                        ("Total time".into(), format_ms(s.duration_ms), None, c::TEXT),
+                        ("Requests / s".into(), format!("{:.0}", s.rps), None, c::TEXT),
+                        ("Average".into(), format_ms(s.avg_ms), None, c::TEXT),
+                        ("Fastest".into(), format_ms(s.fastest_ms), None, c::TEXT),
+                        ("Slowest".into(), format_ms(s.slowest_ms), None, c::TEXT),
+                    ],
+                );
+                let gap = 12.0;
+                let right_w = (ui.available_width() * 0.44).max(320.0);
+                let left_w = ui.available_width() - right_w - gap;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    card(ui, left_w, |ui| histogram(ui, s));
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        ui.spacing_mut().item_spacing.y = gap;
+                        percentiles(ui, s, run.config.limits.p95_ms, right_w);
+                        status_codes(ui, s, &run.config, right_w);
+                        top_errors(ui, s, right_w);
+                    });
+                });
+                card(ui, ui.available_width(), |ui| timeline(ui, s, run.config.limits.p95_ms));
+            });
+        });
+}
+
+fn histogram(ui: &mut Ui, s: &LoadSummary) {
+    ui.spacing_mut().item_spacing.y = 8.0;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Response time histogram")
+                .font(font::strong(12.5))
+                .color(c::TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("requests per bucket")
+                    .font(font::sans(11.0))
+                    .color(c::DIM),
+            );
+        });
+    });
+    let max = s.histogram.iter().map(|b| b.1).max().unwrap_or(1).max(1);
+    for (upper, n) in &s.histogram {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        let p = ui.painter();
+        p.text(
+            pos2(rect.left() + 70.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format_ms(*upper),
+            font::mono(11.5),
+            c::MUTED,
+        );
+        let bar_left = rect.left() + 80.0;
+        let bar_max = rect.width() - 80.0 - 70.0;
+        let w = (*n as f32 / max as f32) * bar_max;
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(bar_left, rect.top() + 4.0),
+                vec2(w.max(if *n > 0 { 2.0 } else { 0.0 }), 10.0),
+            ),
+            1,
+            c::INFO.gamma_multiply(0.7),
+        );
+        p.text(
+            pos2(bar_left + w + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            count(*n),
+            font::mono(11.5),
+            c::SOFT,
+        );
+    }
+}
+
+fn percentiles(ui: &mut Ui, s: &LoadSummary, p95_limit: Option<u32>, width: f32) {
+    card(ui, width, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let p95 = s.percentile(95);
+        let ok = p95_limit.is_none_or(|l| p95 < l as f64);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Latency distribution")
+                    .font(font::strong(12.5))
+                    .color(c::TEXT),
+            );
+            if let Some(l) = p95_limit {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("p95 limit {l} ms {}", if ok { "✓" } else { "✗" }))
+                            .font(font::sans(11.0))
+                            .color(if ok { c::OK } else { c::ERR }),
+                    );
+                });
+            }
+        });
+        let n = s.percentiles.len().max(1) as f32;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let slot = rect.width() / n;
+        for (i, (p, v)) in s.percentiles.iter().enumerate() {
+            let r = Rect::from_min_size(
+                pos2(rect.left() + slot * i as f32, rect.top()),
+                vec2(slot, rect.height()),
+            );
+            let is95 = *p == 95 && p95_limit.is_some();
+            let color = if is95 {
+                if ok {
+                    c::OK
+                } else {
+                    c::ERR
+                }
+            } else {
+                c::TEXT
+            };
+            if is95 {
+                ui.painter().rect_filled(r.shrink(1.0), 3, tint(color, 26));
+            }
+            ui.painter().text(
+                pos2(r.center().x, r.top() + 10.0),
+                Align2::CENTER_CENTER,
+                format!("p{p}"),
+                font::sans(10.5),
+                c::DIM,
+            );
+            ui.painter().text(
+                pos2(r.center().x, r.top() + 27.0),
+                Align2::CENTER_CENTER,
+                format_ms(*v),
+                font::mono_strong(12.0),
+                color,
+            );
+        }
+    });
+}

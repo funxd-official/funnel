@@ -59,6 +59,9 @@ impl eframe::App for FunnelApp {
         views::central(ctx, &mut self.state, &mut out);
         dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
         dialogs::toasts::show(ctx, &self.state, &mut out);
+        if crate::platform::draws_window_controls() {
+            shell::window_frame::frame(ctx);
+        }
 
         for action in out {
             self.controller.dispatch(&mut self.state, action, ctx);
@@ -88,7 +91,11 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::GitCommit { push: false });
         }
         if state.section == Section::Tests && i.consume_shortcut(&cmd(Key::Enter)) {
-            if let Some(id) = state.tests.selected.filter(|_| state.tests.running.is_none()) {
+            if let Some(id) = state.tests.load.selected {
+                if state.tests.load.running.is_none() {
+                    out.push(Action::RunLoadTest(id));
+                }
+            } else if let Some(id) = state.tests.selected.filter(|_| state.tests.running.is_none()) {
                 out.push(Action::RunSuite(id));
             }
         }
@@ -117,6 +124,10 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenSettings(SettingsPage::Requests));
         }
         if i.consume_shortcut(&cmd(Key::Q)) {
+            out.push(Action::Quit);
+        }
+        // Funnel draws its own title bar on Windows, so Alt+F4 is ours to handle.
+        if crate::platform::is_windows() && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::F4)) {
             out.push(Action::Quit);
         }
         if i.consume_shortcut(&cmd(Key::W)) {

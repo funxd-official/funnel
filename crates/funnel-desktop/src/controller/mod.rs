@@ -4,6 +4,7 @@
 
 mod data;
 mod git;
+mod load;
 mod requests;
 mod tests;
 mod workspace;
@@ -94,6 +95,13 @@ impl Controller {
             Action::OpenRun(id) => self.open_run(state, id),
             Action::RunSuite(id) => self.run_suite(state, id),
             Action::StopTestRun => self.stop_test_run(state),
+            Action::NewLoadTest(target) => self.new_load_test(state, target),
+            Action::SelectLoadTest(id) => self.select_load_test(state, id),
+            Action::OpenLoadRun(id) => self.open_load_run(state, id),
+            Action::RunLoadTest(id) => self.run_load_test(state, id),
+            Action::StopLoadTest => self.stop_load_test(state),
+            Action::ApplyLoadCommand(id) => self.apply_load_command(state, id),
+            Action::ChooseLoadDataFile(id) => self.choose_load_data_file(state, id),
             Action::NewIn {
                 collection,
                 folder,
@@ -191,8 +199,8 @@ impl Controller {
                 ctx.copy_text(text);
                 state.toast("Copied to clipboard");
             }
-            Action::OpenDataFolder => open_in_file_manager(&self.services.paths.data_dir),
-            Action::OpenWorkspaceFolder => open_in_file_manager(&state.workspace.path),
+            Action::OpenDataFolder => crate::platform::reveal(&self.services.paths.data_dir),
+            Action::OpenWorkspaceFolder => crate::platform::reveal(&state.workspace.path),
             Action::ChooseWorkspace => self.choose_workspace(state),
             Action::SwitchWorkspaceTo(path) => self.prepare_workspace_switch(state, path),
             Action::ConfirmSwitchWorkspace => self.confirm_workspace_switch(state),
@@ -212,6 +220,7 @@ impl Controller {
         }
         self.refresh_schema(state);
         self.git_tick(state);
+        self.refresh_load_preview(state);
 
         let revision = self.services.history.revision();
         if revision != state.history.revision || state.history.entries.is_empty() && revision == 0 {
@@ -253,7 +262,10 @@ impl Controller {
         }
 
         let mut errors = Vec::new();
-        let wrote = !state.dirty.collections.is_empty() || !state.dirty.suites.is_empty() || state.dirty.envs;
+        let wrote = !state.dirty.collections.is_empty()
+            || !state.dirty.suites.is_empty()
+            || !state.dirty.loads.is_empty()
+            || state.dirty.envs;
         for cid in std::mem::take(&mut state.dirty.collections) {
             if let Some(c) = state.collection(cid) {
                 if let Err(e) = self.services.workspace.save(c) {
@@ -264,6 +276,13 @@ impl Controller {
         for id in std::mem::take(&mut state.dirty.suites) {
             if let Some(suite) = state.tests.suite(id) {
                 if let Err(e) = self.services.tests.save_suite(suite) {
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        for id in std::mem::take(&mut state.dirty.loads) {
+            if let Some(test) = state.tests.load.test(id) {
+                if let Err(e) = self.services.load.save_test(test) {
                     errors.push(e.to_string());
                 }
             }
@@ -302,6 +321,7 @@ impl Controller {
             AppEvent::Ws { tab, event } => requests::on_ws_event(state, tab, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+            AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
             AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),
         }
@@ -388,18 +408,6 @@ impl Controller {
         }
         state.mark_envs_dirty();
     }
-}
-
-fn open_in_file_manager(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
 /// Seconds elapsed, for the live "1.2 s" counters.

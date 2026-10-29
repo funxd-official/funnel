@@ -8,6 +8,7 @@ mod app;
 mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
+mod platform;
 mod runtime;
 mod services;
 mod state;
@@ -15,12 +16,13 @@ mod ui;
 
 use funnel_application::import::ImportService;
 use funnel_application::{
-    EnvironmentService, GitService, HistoryService, RequestService, SettingsService, TestService, WorkspaceService,
+    EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService, TestService,
+    WorkspaceService,
 };
 use funnel_infrastructure::{
-    AppPaths, FileTestRepository, GitCli, JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository,
-    KeyringSecretStore, MemorySecretStore, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport,
-    TungsteniteWsTransport, YamlCollectionRepository, YamlFormat,
+    AppPaths, FileLoadRepository, FileTestRepository, GitCli, JsonEnvironmentRepository, JsonSettingsRepository,
+    JsonlHistoryRepository, KeyringSecretStore, MemorySecretStore, NativeLoadTransport, ProtoxRegistry,
+    ReqwestHttpTransport, TonicGrpcTransport, TungsteniteWsTransport, YamlCollectionRepository, YamlFormat,
 };
 use std::sync::Arc;
 
@@ -54,11 +56,14 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         Arc::new(JsonEnvironmentRepository::new(paths.data_dir.join("environments.json"))),
         secrets,
     );
-    let import = ImportService::new(protos);
+    let import = ImportService::new(protos.clone());
+    let load_transport = Arc::new(NativeLoadTransport::new(protos.clone()));
     // Collections and test suites live in the workspace folder (often a Git
     // repo); test reports stay in the local data folder.
     let open_workspace: services::WorkspaceFactory = {
         let (requests, runs) = (requests.clone(), paths.data_dir.join("test_runs.jsonl"));
+        let load_runs = paths.data_dir.join("load_runs.jsonl");
+        let registry: Arc<dyn funnel_application::ports::ProtoRegistry> = protos.clone();
         // Paths outside the workspace stay on this computer, never in the YAML.
         let local_paths = paths.data_dir.join("local-paths.json");
         Box::new(move |dir: &std::path::Path| services::WorkspaceParts {
@@ -70,9 +75,14 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
                 Arc::new(FileTestRepository::new(dir.to_path_buf(), runs.clone())),
                 requests.clone(),
             )),
+            load: Arc::new(LoadService::new(
+                load_transport.clone(),
+                registry.clone(),
+                Arc::new(FileLoadRepository::new(dir.to_path_buf(), load_runs.clone())),
+            )),
         })
     };
-    let services::WorkspaceParts { workspace, tests } = open_workspace(&paths.workspace_dir);
+    let services::WorkspaceParts { workspace, tests, load } = open_workspace(&paths.workspace_dir);
 
     let services = services::Services {
         requests,
@@ -82,18 +92,12 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         settings,
         import,
         tests,
+        load,
         git: Arc::new(GitService::new(Arc::new(GitCli), Arc::new(YamlFormat))),
         paths,
         open_workspace,
     };
     (services, loaded_settings)
-}
-
-/// `imam@imam-macbook`: signed-in user @ device hostname.
-fn user_at_host() -> String {
-    let host = whoami::fallible::hostname().unwrap_or_else(|_| "localhost".into());
-    let host = host.trim_end_matches(".local").to_lowercase();
-    format!("{}@{}", whoami::username(), host)
 }
 
 fn main() -> eframe::Result {
@@ -102,8 +106,12 @@ fn main() -> eframe::Result {
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([1024.0, 640.0])
-        .with_icon(std::sync::Arc::new(ui::brand::window_icon()));
-    if cfg!(target_os = "macos") {
+        .with_icon(std::sync::Arc::new(platform::app_icon()));
+    if platform::draws_window_controls() {
+        // Funnel draws the title bar (WINDOWS.md §1); Windows 11 adds the
+        // rounded corners and the shadow.
+        viewport = viewport.with_decorations(false).with_transparent(false);
+    } else if cfg!(target_os = "macos") {
         // Content runs under the traffic lights, like the mockups.
         viewport = viewport
             .with_fullsize_content_view(true)
@@ -126,10 +134,12 @@ fn main() -> eframe::Result {
                 Err(e) => (Vec::new(), Some(e.to_string())),
             };
             let envs = services.environments.load();
-            let mut state = state::AppState::new(collections, envs, settings, user_at_host());
+            let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
             state.tests.suites = services.tests.load_suites();
             state.workspace = state::WorkspaceInfo::read(&services.paths);
             state.tests.runs = services.tests.load_runs();
+            state.tests.load.tests = services.load.load_tests();
+            state.tests.load.runs = services.load.load_runs();
             if let Some(e) = load_error {
                 state.toast_error(format!("Some collections couldn't be read: {e}"));
             }

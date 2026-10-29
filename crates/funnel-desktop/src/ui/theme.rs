@@ -229,20 +229,5 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The delete key as printed on the keyboard: `⌫` on macOS, `Del` elsewhere.
-pub fn delete_key() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌫"
-    } else {
-        "Del"
-    }
-}
-
-/// Shortcut label in the platform's style: `⌘K` on macOS, `Ctrl+K` elsewhere.
-pub fn shortcut(keys: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{keys}")
-    } else {
-        format!("Ctrl+{keys}")
-    }
-}
+// Shortcut and key labels follow the platform (see `crate::platform`).
+pub use crate::platform::{delete_key, shortcut};

@@ -375,7 +375,14 @@ fn file_item(f: &ChangedFile, old: Option<&[u8]>, new: Option<&[u8]>) -> Change 
         item: ItemChange {
             kind,
             key: ItemKey::File(f.path.clone()),
-            badge: if proto { "PROTO" } else { "FILE" }.into(),
+            badge: if proto {
+                "PROTO"
+            } else if f.local.starts_with("tests/load/") {
+                "LOAD"
+            } else {
+                "FILE"
+            }
+            .into(),
             name,
             place: dir,
             summary,

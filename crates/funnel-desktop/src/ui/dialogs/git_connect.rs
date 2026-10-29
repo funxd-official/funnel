@@ -103,10 +103,11 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, busy: bool, out: &mut
                                         .color(c::OK),
                                 );
                                 ui.label(
-                                    RichText::new(
-                                        "Environment values and secrets are kept on this computer (secrets in the \
-                                         keychain). Only collections, tests and environment names go to Git.",
-                                    )
+                                    RichText::new(format!(
+                                        "Environment values and secrets are kept on this computer (secrets in \
+                                         {}). Only collections, tests and environment names go to Git.",
+                                        crate::platform::secret_store_short()
+                                    ))
                                     .font(font::sans(12.0))
                                     .color(c::SOFT),
                                 );

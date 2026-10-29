@@ -6,6 +6,7 @@ pub mod git;
 pub mod grpc;
 pub mod history;
 pub mod http;
+pub mod load;
 pub mod response;
 pub mod settings;
 pub mod tests;

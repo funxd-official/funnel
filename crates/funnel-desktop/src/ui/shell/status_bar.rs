@@ -35,7 +35,7 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 }
                 if state.section == Section::Env {
                     ui.label(
-                        RichText::new("Secrets are stored in the OS keychain")
+                        RichText::new(format!("Secrets are stored in {}", crate::platform::secret_store()))
                             .font(font::sans(11.0))
                             .color(c::DIM),
                     );

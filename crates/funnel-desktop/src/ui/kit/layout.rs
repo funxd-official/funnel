@@ -88,6 +88,8 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
             .margin(Margin::symmetric(10, 6))
             .hint_text(egui::RichText::new(hint).color(c::DIM)),
     );
+    // `put` only advanced past the text box; the unit is part of the field too.
+    ui.advance_cursor_after_rect(rect);
     let border = if resp.has_focus() {
         c::ACCENT
     } else if resp.hovered() {

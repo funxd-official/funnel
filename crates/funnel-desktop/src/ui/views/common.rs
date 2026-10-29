@@ -188,7 +188,10 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool 
             ui.set_width(ui.available_width());
             muted(
                 ui,
-                "Secrets are masked on screen and in history, and stored in the OS keychain.",
+                format!(
+                    "Secrets are masked on screen and in history, and stored in {}.",
+                    crate::platform::secret_store()
+                ),
             );
         });
     changed

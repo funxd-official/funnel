@@ -120,6 +120,7 @@ pub struct Status {
 pub struct Dirty {
     pub collections: HashSet<CollectionId>,
     pub suites: HashSet<funnel_domain::testing::SuiteId>,
+    pub loads: HashSet<funnel_domain::loadtest::LoadTestId>,
     pub envs: bool,
     pub settings: bool,
     pub since: Option<Instant>,
@@ -152,6 +153,7 @@ pub enum Undo {
     Environments(EnvironmentSet),
     /// Put back (replaces the suite with the same id, or adds it).
     Suite(funnel_domain::TestSuite),
+    LoadTest(funnel_domain::loadtest::LoadTest),
     /// A workspace file Git discarded: its path and previous bytes.
     File(std::path::PathBuf, Option<Vec<u8>>),
 }
@@ -259,6 +261,11 @@ impl AppState {
         self.dirty.touch();
     }
 
+    pub fn mark_load_dirty(&mut self, id: funnel_domain::loadtest::LoadTestId) {
+        self.dirty.loads.insert(id);
+        self.dirty.touch();
+    }
+
     pub fn mark_envs_dirty(&mut self) {
         self.dirty.envs = true;
         self.dirty.touch();
@@ -305,6 +312,7 @@ impl AppState {
             .filter(|t| matches!(t.view.run, RunState::Sending { .. }) || t.view.ws.is_live())
             .count()
             + usize::from(self.tests.running.is_some())
+            + usize::from(self.tests.load.running.is_some())
     }
 }
 

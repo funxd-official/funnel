@@ -1,9 +1,10 @@
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use std::path::{Path, PathBuf};
 
 /// Where Funnel keeps its files, per OS conventions:
-/// macOS `~/Library/Application Support/app.Funnel.Funnel`,
-/// Windows `%APPDATA%\Funnel\Funnel`, Linux `~/.local/share/funnel`.
+/// macOS `~/Library/Application Support/app.Funnel.Funnel` (workspace inside it),
+/// Windows `%APPDATA%\Funnel` with the workspace in `%USERPROFILE%\funnel-workspace`,
+/// Linux `~/.local/share/funnel`.
 #[derive(Clone, Debug)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
@@ -12,6 +13,8 @@ pub struct AppPaths {
     pub workspace_dir: PathBuf,
     /// `FUNNEL_WORKSPACE` is set: it wins over the saved setting.
     pub workspace_from_env: bool,
+    /// The built-in workspace folder (used when nothing else is chosen).
+    default_workspace: PathBuf,
 }
 
 impl AppPaths {
@@ -19,35 +22,58 @@ impl AppPaths {
     /// `FUNNEL_WORKSPACE` moves only the collections.
     pub fn resolve() -> Self {
         let home = std::env::var_os("FUNNEL_HOME").map(PathBuf::from);
-        let dirs = ProjectDirs::from("app", "Funnel", "Funnel");
-        let (data_dir, config_dir) = match (home, dirs) {
-            (Some(h), _) => (h.clone(), h),
-            (None, Some(d)) => (d.data_dir().to_path_buf(), d.config_dir().to_path_buf()),
-            (None, None) => {
-                let fallback = std::env::current_dir().unwrap_or_default().join(".funnel");
-                (fallback.clone(), fallback)
-            }
+        let (data_dir, config_dir, default_workspace) = match home {
+            Some(h) => (h.clone(), h.clone(), h.join("workspace")),
+            None => os_dirs(),
         };
         let env_workspace = std::env::var_os("FUNNEL_WORKSPACE").map(PathBuf::from);
         let workspace_from_env = env_workspace.is_some();
-        let workspace_dir = env_workspace.unwrap_or_else(|| data_dir.join("workspace"));
+        let workspace_dir = env_workspace.unwrap_or_else(|| default_workspace.clone());
         Self {
             data_dir,
             config_dir,
             workspace_dir,
             workspace_from_env,
+            default_workspace,
         }
     }
 
     /// The built-in workspace folder (used when nothing else is chosen).
     pub fn default_workspace(&self) -> PathBuf {
-        self.data_dir.join("workspace")
+        self.default_workspace.clone()
     }
 
     /// Apply the folder chosen in Settings, unless `FUNNEL_WORKSPACE` overrides it.
     pub fn use_saved_workspace(&mut self, saved: Option<&Path>) {
         if let (false, Some(dir)) = (self.workspace_from_env, saved) {
             self.workspace_dir = dir.to_path_buf();
+        }
+    }
+}
+
+/// `(data, config, default workspace)` for this OS.
+fn os_dirs() -> (PathBuf, PathBuf, PathBuf) {
+    let project = ProjectDirs::from("app", "Funnel", "Funnel");
+    if cfg!(target_os = "windows") {
+        if let Some(base) = BaseDirs::new() {
+            // Builds before 0.2 used %APPDATA%\Funnel\Funnel\data; keep using
+            // that if it's there, so nobody loses their data.
+            if let Some(old) = project.as_ref().filter(|p| p.data_dir().is_dir()) {
+                let data = old.data_dir().to_path_buf();
+                return (data.clone(), old.config_dir().to_path_buf(), data.join("workspace"));
+            }
+            let data = base.data_dir().join("Funnel");
+            return (data.clone(), data, base.home_dir().join("funnel-workspace"));
+        }
+    }
+    match project {
+        Some(d) => {
+            let data = d.data_dir().to_path_buf();
+            (data.clone(), d.config_dir().to_path_buf(), data.join("workspace"))
+        }
+        None => {
+            let fallback = std::env::current_dir().unwrap_or_default().join(".funnel");
+            (fallback.clone(), fallback.clone(), fallback.join("workspace"))
         }
     }
 }

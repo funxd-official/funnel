@@ -19,7 +19,20 @@ The design comes from [`design_handoff_funnel/`](design_handoff_funnel/README.md
 | Menu bar, ⌘K command palette, shortcuts, Settings | ✅ | 34–37 |
 | **Tests** (functional): a suite runs requests from Collections in order, N iterations. Checks on status, response time, a body field (`data.items[0].id`) or a header. Values saved from a response (`{{token}}`) flow to later steps. A failed step skips the rest of that iteration. Live progress + Stop, then a report with summary, avg/p95, filter and the failed checks with what came back. Suites are YAML in `workspace/tests/`; reports in `test_runs.jsonl`. Test runs stay out of History | ✅ | 17 |
 | **Git panel**: connect a folder (git init, or get the team's repository) with an optional remote; **Changes** per request, test and environment list in plain words ("Header X-Client changed · Timeout 30 s → 60 s"), readable diff or the raw file, Discard one item (Undo); commit (⌘↵) and Commit & Push; Pull / Push with counts, auto-check every 5 min; **Commits** history with what each commit changed; branch list (local + remote), switch, checkout, new branch. Uses the Git installed on the computer and its sign-in | ✅ | 21–24 |
-| Scenarios (flow map), Load test, Git history restore / uncommitted-switch choices / conflict editor, Jev AI | v1.1 / v2 (from the release plan) | 13–16, 18–20, 25–30 |
+| **Load test** for one REST or gRPC request (ghz/oha style, Funnel's own engine): stop after N calls or N seconds, concurrency, rate limit, ramp-up, gRPC connections, timeout, a CSV data file (columns become `{{variables}}`, one row per call), pass limits (p95, error %). Paste a `ghz` / `oha` / `hey` command to fill the form; the equivalent command updates as you edit. Live requests/s, p50/p95/p99, errors and per-second charts; report with summary, histogram, percentiles, status codes and top errors. Load tests are YAML in `workspace/tests/load/`; reports in `load_runs.jsonl` | ✅ | 19–20 |
+| Scenarios (flow map), multi-step scenario load test, Git history restore / uncommitted-switch choices / conflict editor, Jev AI | v1.1 / v2 (from the release plan) | 13–16, 18, 25–30 |
+
+### Windows
+
+The same app and the same screens as on macOS (design: `design_handoff_funnel_windows/`). What differs is kept in one module, [`platform.rs`](crates/funnel-desktop/src/platform.rs):
+
+- **Title bar**: Funnel draws it (decorations off): the F-funnel mark, menus, breadcrumb, environment chip and — ☐ ✕ on the right (Close turns red). Drag it to move, double-click to maximize or restore; Win+←/→ snaps; the edges and corners resize. Windows 11 adds the rounded corners and shadow.
+- **Shortcuts** read `Ctrl+K`, `Ctrl+↵`, `Ctrl+E`, `Del`; no ⌘ ⌥ ⇧ anywhere. **File › Exit** (`Alt+F4`) and **File › Settings…** (`Ctrl+,`).
+- **Wording**: `user@HOSTNAME` as Windows names the computer, secrets in **Windows Credential Manager**, **Show in Explorer**.
+- **Folders**: `%APPDATA%\Funnel` for data, `%USERPROFILE%\funnel-workspace` for the workspace.
+- `Funnel.exe` carries the icon and version info; it opens without a console window.
+
+To check the Windows look on a Mac: `FUNNEL_PLATFORM=windows` with a `--features screenshot` build (debug builds only).
 
 ## Architecture (clean architecture)
 
@@ -79,7 +92,7 @@ On first run, click **Try a sample collection** to get REST (httpbin.org), gRPC 
 | Environments (no secrets) · History · Test reports · Settings · upload paths outside the workspace | `<data>/environments.json` · `history.jsonl` · `test_runs.jsonl` · `settings.json` · `local-paths.json` |
 | Secret values | macOS Keychain / Windows Credential Manager |
 
-`<data>` is `~/Library/Application Support/app.Funnel.Funnel` on macOS and `%APPDATA%\Funnel\Funnel\data` on Windows.
+`<data>` is `~/Library/Application Support/app.Funnel.Funnel` on macOS and `%APPDATA%\Funnel` on Windows. On Windows the default workspace is `%USERPROFILE%\funnel-workspace` instead of `<data>/workspace` (an existing `%APPDATA%\Funnel\Funnel\data` from an older build keeps being used).
 
 ### Sharing with a team through Git
 
@@ -147,7 +160,7 @@ The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) does a
 
 ## End-to-end checks and screenshots
 
-`make e2e` runs every feature in the real app: 57 scripted cases covering requests (REST, gRPC, WebSocket, cancel, Production confirm), every import format, collection editing, drag & drop and Undo, keyboard shortcuts, History, Tests, and sharing a workspace through Git (switch, restart, `git clone` on a "second machine", shared environment names, no machine paths in the YAML, reload after a pull) and the Git panel against a local remote (connect, commit & push, a teammate joining, discard + undo, pull that stops on uncommitted edits, pull that merges, branches, commits). Each case uses its own temporary data folder; failures print the app state and keep the folder for inspection.
+`make e2e` runs every feature in the real app: 61 scripted cases covering requests (REST, gRPC, WebSocket, cancel, Production confirm), every import format, collection editing, drag & drop and Undo, keyboard shortcuts, History, Tests, and sharing a workspace through Git (switch, restart, `git clone` on a "second machine", shared environment names, no machine paths in the YAML, reload after a pull) and the Git panel against a local remote (connect, commit & push, a teammate joining, discard + undo, pull that stops on uncommitted edits, pull that merges, branches, commits) and load tests against a local server (form from an oha command, a full run with statuses and pass/fail, Stop, and gRPC online). Each case uses its own temporary data folder; failures print the app state and keep the folder for inspection.
 
 ```bash
 make e2e                              # all cases (needs internet)
@@ -163,7 +176,7 @@ The same scripted mode takes screenshots for comparing with the mockups:
 make screenshot SCRIPT=sample,tab:1,send OUT=shot.png
 ```
 
-Steps (one per second; `FUNNEL_WAIT` adds time before the shot): `sample`, `send`, `history`, `env`, `settings`, `general`, `tests`, `git`, `palette`, `import`, `importfile:PATH`, `pastefile:PATH`, `server:HOST:PORT`, `servertls`, `waitserver` (until reflection finishes), `apply`, `tab:N`, `new`, `newin:http|ws|folder`, `envname:NAME`, `delete`, `confirm`, `undo`, `resend`, `addtest:N`, `failcheck`, `runtest`, `workspace:PATH`, `confirmws`, `nocopy`, `reload`, `key:[cmd+]KEY`, `click:X:Y`, `rclick:X:Y`, `hover:X:Y`, `drag:X1:Y1:X2:Y2`, `draghold:X1:Y1:X2:Y2` (not released), `moveto:REQUEST:COLLECTION`, `multipart:PATH`, `newcol`, `close`, Git: `gitconnect`, `giturl:URL`, `gitconfirm`, `gitwho`, `gitmsg:TEXT`, `gitcommit`, `gitcommitpush`, `gitpush`, `gitpull`, `gitfetch`, `gitrefresh`, `gitsel:N`, `gitraw`, `gitdiscard`, `gitcommits`, `gitchanges`, `gitopencommit`, `gitbranches`, `gitbranch:NAME`, `gitswitch:NAME`, `gitcheckout:NAME`, `gitwait` (until Git is done), `seturl:URL`, `dump` (writes `state.txt` in `FUNNEL_HOME`).
+Steps (one per second; `FUNNEL_WAIT` adds time before the shot): `sample`, `send`, `history`, `env`, `settings`, `general`, `tests`, `git`, `palette`, `import`, `importfile:PATH`, `pastefile:PATH`, `server:HOST:PORT`, `servertls`, `waitserver` (until reflection finishes), `apply`, `tab:N`, `new`, `newin:http|ws|folder`, `envname:NAME`, `delete`, `confirm`, `undo`, `resend`, `addtest:N`, `failcheck`, `runtest`, `workspace:PATH`, `confirmws`, `nocopy`, `reload`, `key:[cmd+]KEY`, `click:X:Y`, `rclick:X:Y`, `hover:X:Y`, `drag:X1:Y1:X2:Y2`, `draghold:X1:Y1:X2:Y2` (not released), `moveto:REQUEST:COLLECTION`, `multipart:PATH`, `newcol`, `close`, Git: `gitconnect`, `giturl:URL`, `gitconfirm`, `gitwho`, `gitmsg:TEXT`, `gitcommit`, `gitcommitpush`, `gitpush`, `gitpull`, `gitfetch`, `gitrefresh`, `gitsel:N`, `gitraw`, `gitdiscard`, `gitcommits`, `gitchanges`, `gitopencommit`, `gitbranches`, `gitbranch:NAME`, `gitswitch:NAME`, `gitcheckout:NAME`, `gitwait` (until Git is done), `seturl:URL`, load tests: `newload:N`, `loadcmd:COMMAND`, `runload`, `stopload`, `loadconfig`, `loadwait` (until the run ends), `dump` (writes `state.txt` in `FUNNEL_HOME`).
 
 ## Known MVP limits
 

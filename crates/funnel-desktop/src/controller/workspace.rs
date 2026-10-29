@@ -58,7 +58,8 @@ impl Controller {
             let copied = parts
                 .workspace
                 .adopt(&self.services.workspace, &mut collections)
-                .and_then(|()| state.tests.suites.iter().try_for_each(|s| parts.tests.save_suite(s)));
+                .and_then(|()| state.tests.suites.iter().try_for_each(|s| parts.tests.save_suite(s)))
+                .and_then(|()| state.tests.load.tests.iter().try_for_each(|t| parts.load.save_test(t)));
             if let Err(e) = copied {
                 state.toast_error(format!("Couldn't copy into the new workspace: {e}"));
                 return;
@@ -66,6 +67,7 @@ impl Controller {
         }
         self.services.workspace = parts.workspace;
         self.services.tests = parts.tests;
+        self.services.load = parts.load;
         self.services.paths.workspace_dir = d.path.clone();
         state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then_some(d.path);
         state.mark_settings_dirty();
@@ -109,6 +111,15 @@ impl Controller {
             state.tests.selected = None;
         }
         state.tests.report = None;
+        state.tests.load.tests = self.services.load.load_tests();
+        if state
+            .tests
+            .load
+            .selected
+            .is_some_and(|id| state.tests.load.test(id).is_none())
+        {
+            state.tests.load.selected = None;
+        }
         state.workspace = WorkspaceInfo::read(&self.services.paths);
         self.sync_env_template(state);
         self.adopt_external_protos(state);

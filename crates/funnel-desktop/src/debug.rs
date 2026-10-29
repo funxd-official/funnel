@@ -69,6 +69,13 @@ impl Screenshot {
                 return;
             }
         }
+        // `loadwait` holds it while a load test runs, up to 60 s.
+        if step == "loadwait"
+            && state.tests.load.running.is_some()
+            && started.elapsed() < Duration::from_secs(60 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
         if step == "gitwait" {
             let working = state
@@ -181,6 +188,22 @@ impl Screenshot {
                 }
             }
             "newcol" => out.push(Action::NewCollection),
+            // Load tests (screens 19–20).
+            s if s.starts_with("newload:") => {
+                let target = s[8..].parse::<usize>().ok().and_then(|i| {
+                    let c = state.collections.first()?;
+                    c.requests().get(i).map(|r| (c.id, r.id))
+                });
+                out.push(Action::NewLoadTest(target));
+            }
+            // loadcmd:COMMAND — paste a ghz / oha command and fill the form.
+            s if s.starts_with("loadcmd:") => {
+                state.tests.load.paste = s[8..].to_string();
+                out.extend(state.tests.load.selected.map(Action::ApplyLoadCommand));
+            }
+            "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
+            "stopload" => out.push(Action::StopLoadTest),
+            "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
             // Git (screens 21–24).
             "gitconnect" => out.push(Action::OpenGitConnect),
             s if s.starts_with("giturl:") => {
@@ -619,6 +642,48 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         git.raw_diff.as_ref().map_or(0, |(_, _, t)| t.lines().count())
     ));
     lines.push(format!("git_fetch_error={:?}", git.fetch_error));
+    let load = &state.tests.load;
+    lines.push(format!(
+        "load_tests={:?}",
+        load.tests
+            .iter()
+            .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "load_selected={:?} report={} running={}",
+        load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),
+        load.report.is_some(),
+        load.running.is_some()
+    ));
+    lines.push(format!(
+        "load_runs={:?}",
+        load.runs
+            .iter()
+            .map(|r| format!(
+                "{} #{} {} count={} failed={} statuses={:?}",
+                r.name,
+                r.number,
+                r.headline(),
+                r.summary.count,
+                r.summary.failed,
+                r.summary
+                    .statuses
+                    .iter()
+                    .map(|s| (s.label.clone(), s.count))
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "load_preview={:?}",
+        load.preview.as_ref().map(|p| (
+            p.target.clone(),
+            p.host.clone(),
+            p.problem.clone(),
+            p.command.lines().next().map(str::to_string)
+        ))
+    ));
     if let Some(home) = std::env::var_os("FUNNEL_HOME") {
         let _ = std::fs::write(PathBuf::from(home).join("state.txt"), lines.join("\n"));
     }

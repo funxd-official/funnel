@@ -93,7 +93,7 @@ impl HttpTransport for ReqwestHttpTransport {
     }
 }
 
-async fn multipart(parts: Vec<PreparedPart>) -> Result<reqwest::multipart::Form, RequestError> {
+pub(crate) async fn multipart(parts: Vec<PreparedPart>) -> Result<reqwest::multipart::Form, RequestError> {
     let mut form = reqwest::multipart::Form::new();
     for part in parts {
         form = match part {
@@ -113,7 +113,7 @@ async fn multipart(parts: Vec<PreparedPart>) -> Result<reqwest::multipart::Form,
     Ok(form)
 }
 
-fn map_error(e: &reqwest::Error, host: &str, timeout_secs: u32) -> RequestError {
+pub(crate) fn map_error(e: &reqwest::Error, host: &str, timeout_secs: u32) -> RequestError {
     let detail = error_chain(e);
     if e.is_timeout() {
         return RequestError::Timeout {

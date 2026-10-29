@@ -30,19 +30,35 @@ struct RequestInfo {
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
-    if state.tests.suites.is_empty() && state.tests.runs.is_empty() {
+    if state.tests.load.selected.is_some() {
+        super::load::show(ui, state, out);
+        if state.tests.load.selected.is_some() {
+            return;
+        }
+    }
+    let nothing = state.tests.suites.is_empty() && state.tests.runs.is_empty();
+    if nothing && !state.tests.load.tests.is_empty() {
+        let first = state.tests.load.tests[0].id;
+        state.tests.load.selected = Some(first);
+        super::load::show(ui, state, out);
+        return;
+    }
+    if nothing {
         ui.add_space(ui.available_height() * 0.28);
-        let (primary, _) = empty_state(
+        let (primary, load) = empty_state(
             ui,
             Icon::Tests,
             "No tests yet",
             "A test sends requests from your collections in order and checks each response: status, time, \
-             or a field in the body. Values like a login token can flow into later steps.",
+             or a field in the body. A load test sends one request many times and measures how it holds up.",
             Some("+ New test"),
-            None,
+            Some("New load test"),
         );
         if primary {
             out.push(Action::NewTestSuite);
+        }
+        if load {
+            out.push(Action::NewLoadTest(None));
         }
         return;
     }

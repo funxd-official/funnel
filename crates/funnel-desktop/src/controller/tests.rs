@@ -57,11 +57,13 @@ impl Controller {
 
     pub(super) fn select_suite(&mut self, state: &mut AppState, id: SuiteId) {
         state.section = Section::Tests;
+        state.tests.load.selected = None;
         state.tests.selected = Some(id);
         state.tests.report = None;
     }
 
     pub(super) fn open_run(&mut self, state: &mut AppState, id: RunId) {
+        state.tests.load.selected = None;
         let Some(run) = state.tests.run(id) else {
             return;
         };

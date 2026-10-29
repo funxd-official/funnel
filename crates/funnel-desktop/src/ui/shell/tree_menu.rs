@@ -28,6 +28,8 @@ pub struct MenuCx {
     pub suites: Vec<(SuiteId, String)>,
     /// Every collection and folder, for "Move to".
     pub places: Vec<Place>,
+    /// WebSocket requests, which can't be load tested.
+    pub websockets: Vec<RequestId>,
 }
 
 /// A destination for "Move to": a collection's top level or a folder.
@@ -88,6 +90,7 @@ pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
             }
         }
         Target::Request(collection, id) => {
+            let load_testable = !cx.websockets.contains(&id);
             if menu::item(ui, "Open in new tab", "", true) {
                 out.push(Action::OpenRequest {
                     collection,
@@ -128,6 +131,9 @@ pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
                     }
                 },
             );
+            if load_testable && menu::item(ui, "Load test…", "", true) {
+                out.push(Action::NewLoadTest(Some((collection, id))));
+            }
             menu::sep(ui);
             if menu::danger_item(ui, "Delete…", crate::ui::theme::delete_key()) {
                 out.push(Action::AskDelete(DeleteTarget::Request { collection, id }));

@@ -4,6 +4,13 @@ use std::sync::Mutex;
 
 const SERVICE: &str = "app.funnel.secrets";
 
+/// What the OS calls its secret store, for error messages.
+const STORE_NAME: &str = if cfg!(target_os = "windows") {
+    "Windows Credential Manager"
+} else {
+    "the OS keychain"
+};
+
 /// Secret variable values in the OS keychain (macOS Keychain, Windows
 /// Credential Manager, Secret Service on Linux). Values are also cached in
 /// memory so one session never prompts twice for the same item.
@@ -58,7 +65,7 @@ impl SecretStore for KeyringSecretStore {
         cache.insert(key.to_string(), value.to_string());
         keyring::Entry::new(SERVICE, key)
             .and_then(|e| e.set_password(value))
-            .map_err(|e| StorageError(format!("Couldn't save a secret to the OS keychain: {e}")))
+            .map_err(|e| StorageError(format!("Couldn't save a secret to {STORE_NAME}: {e}")))
     }
 
     fn delete(&self, key: &str) {

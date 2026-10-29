@@ -12,8 +12,9 @@ This is only needed once.
 
 Where your data lives
 ---------------------
-%APPDATA%\Funnel\Funnel\data          collections, environments, history
+%USERPROFILE%\funnel-workspace        collections and tests (share it with Git)
+%APPDATA%\Funnel                        environments, history, settings
 Windows Credential Manager              secret values (tokens, passwords)
 
 To share collections with a team, choose a folder inside a Git repository
-in Settings > General > Workspace folder.
+in Settings > General > Workspace folder, or use the Git page.

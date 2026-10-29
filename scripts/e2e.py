@@ -26,7 +26,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "funnel")
+BIN = os.path.join(ROOT, "target", "debug", "funnel" + (".exe" if os.name == "nt" else ""))
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
 
 
@@ -54,7 +54,7 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     except subprocess.TimeoutExpired:
         return ""
     try:
-        with open(os.path.join(home, "state.txt")) as f:
+        with open(os.path.join(home, "state.txt"), encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         return ""
@@ -66,7 +66,7 @@ def field(state, key):
 
 
 def read(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 
@@ -188,7 +188,13 @@ def git(cwd, *args):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-LEAKS = ("/Users/", "/private/", "/var/folders/", "/home/", "C:\\")
+LEAKS = ("/Users/", "/private/", "/var/folders/", "/home/")
+WIN_PATH = re.compile(r"\b[A-Za-z]:[\\/]")
+
+
+def has_path(text, path):
+    """`path` in `text`, also as JSON writes it (Windows backslashes doubled)."""
+    return path in text or path.replace("\\", "\\\\") in text
 
 
 def leaked_paths(home):
@@ -196,7 +202,7 @@ def leaked_paths(home):
     out = []
     for p in glob.glob(os.path.join(home, "workspace", "**", "*.yaml"), recursive=True):
         for line in read(p).splitlines():
-            if any(m in line for m in LEAKS) or line.strip().startswith("- /"):
+            if any(m in line for m in LEAKS) or WIN_PATH.search(line) or line.strip().startswith("- /"):
                 out.append("%s: %s" % (os.path.basename(p), line.strip()))
     return out
 
@@ -211,19 +217,19 @@ def privacy_cases(tmp, online):
     local = read(os.path.join(h, "local-paths.json")) if os.path.exists(os.path.join(h, "local-paths.json")) else ""
     results.append(("46 YAML has no machine paths (outside .proto + upload)",
                      not leaks and os.path.exists(os.path.join(h, "workspace", "protos", "orders.binpb"))
-                     and upload in local, s + "\nleaks: %s\nlocal: %s" % (leaks, local[:300]), h))
+                     and has_path(local, upload), s + "\nleaks: %s\nlocal: %s" % (leaks, local[:300]), h))
 
     s = run_app(h, "x,dump")
     results.append(("47 Upload path still there after restart (this computer only)",
                      "New request" in s and os.path.exists(os.path.join(h, "local-paths.json"))
-                     and upload in read(os.path.join(h, "local-paths.json")) and not leaked_paths(h), s, h))
+                     and has_path(read(os.path.join(h, "local-paths.json")), upload) and not leaked_paths(h), s, h))
 
     # Old data, like collections saved before this change: an absolute path in the YAML.
     old = os.path.join(tmp, "legacy")
     run_app(old, "sample,dump")
     for p in glob.glob(os.path.join(old, "workspace", "collections", "*.yaml")):
         text = read(p).replace("- protos/hello.proto", "- %s" % fx("orders.proto"))
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(text)
     before = leaked_paths(old)
     s = run_app(old, "x,x,dump")
@@ -252,7 +258,7 @@ def workspace_cases(tmp, online):
     results.append(("32 Switch copies work, paths relative, choice saved",
                     "protos/hello.proto" in yaml and tmp not in yaml
                     and bool(glob.glob(os.path.join(repo, "tests", "*.yaml")))
-                    and repo in read(os.path.join(a, "settings.json")), s, a))
+                    and has_path(read(os.path.join(a, "settings.json")), repo), s, a))
 
     if online:
         s = run_app(a, "tab:0,send,x,x,x,x,dump")
@@ -280,7 +286,7 @@ def workspace_cases(tmp, online):
 
     for p in glob.glob(os.path.join(repo, "collections", "*.yaml")):
         text = read(p).replace("name: Logout\n", "name: Logout (pulled)\n")
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(text)
     s = run_app(a, "x,reload,x,dump")
     results.append(("35 Reload picks up outside changes (git pull)", "Logout (pulled)" in s, s, a))
@@ -516,7 +522,7 @@ def race_cases(tmp, platform=None):
     app("a", "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:Add Shop,gitcommitpush,gitwait,x" % remote)
     app("b", "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x" % remote)
     hook = os.path.join(d, "a", "workspace", ".git", "hooks", "post-merge")
-    with open(hook, "w") as f:
+    with open(hook, "w", encoding="utf-8") as f:
         f.write("#!/bin/sh\nsleep 4\n")
     os.chmod(hook, 0o755)
 
@@ -622,7 +628,7 @@ def git_edge_cases(tmp):
     s = run_app(kh, "sample,workspace:%s,confirmws,x,dump" % ws)
     results.append(("K1 Workspace in a folder that doesn't exist yet is created",
                     ws in field(s, "workspace") and bool(glob.glob(os.path.join(ws, "collections", "*.yaml"))), s, kh))
-    mac = run_app(os.path.join(tmp, "P-mac"), "x,dump")
+    mac = run_app(os.path.join(tmp, "P-mac"), "x,dump", env={"FUNNEL_PLATFORM": "macos"})
     win = run_app(os.path.join(tmp, "P-win"), "x,dump", env={"FUNNEL_PLATFORM": "windows"})
     results.append(("P1 Labels follow the platform (Mac: ⌘, Windows: Ctrl, Exit, Credential Manager)",
                     field(mac, "labels").startswith("⌘K ⌫") and
@@ -639,7 +645,7 @@ def proto_import_cases(tmp):
     def write(rel, text):
         p = os.path.join(base, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(text)
         return p
 
@@ -683,7 +689,7 @@ def deep_cases(tmp, platform=None):
 
     def fixture(name, text, newline="\n"):
         p = os.path.join(fixtures, name)
-        with open(p, "w", newline=newline) as f:
+        with open(p, "w", newline=newline, encoding="utf-8") as f:
             f.write(text)
         return p
 

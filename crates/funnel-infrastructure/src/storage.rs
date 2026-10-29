@@ -244,7 +244,7 @@ impl YamlCollectionRepository {
         let cid = collection.id;
         for_each_path(&mut collection.nodes, &mut |rid, field, value| {
             let path = Path::new(value.as_str());
-            if value.is_empty() || !path.is_absolute() {
+            if value.is_empty() || !is_machine_path(path) {
                 return;
             }
             match path.strip_prefix(&self.root) {
@@ -269,12 +269,19 @@ impl YamlCollectionRepository {
     fn restore_paths(&self, collection: &mut Collection, local: &LocalPaths) {
         let cid = collection.id;
         for_each_path(&mut collection.nodes, &mut |_, _, value| {
-            if !value.is_empty() && !value.contains("{{") && Path::new(value.as_str()).is_relative() {
+            if !value.is_empty() && !value.contains("{{") && !is_machine_path(Path::new(value.as_str())) {
                 *value = self.root.join(value.as_str()).to_string_lossy().into_owned();
             }
         });
         restore_local(&mut collection.nodes, &cid.to_string(), local);
     }
+}
+
+/// A path that only means something on this computer. On Windows `/x` and
+/// `\x` have no drive letter, so they aren't `is_absolute`, yet they still
+/// point at this machine's current drive; on Unix this is just `is_absolute`.
+fn is_machine_path(path: &Path) -> bool {
+    path.is_absolute() || path.has_root()
 }
 
 /// Visit every path-like value: gRPC `.proto` files (`proto`) and multipart
@@ -289,7 +296,7 @@ fn for_each_path(nodes: &mut [funnel_domain::Node], f: &mut impl FnMut(funnel_do
                     let mut outside = 0;
                     for p in g.proto_files.iter_mut() {
                         let mut s = p.to_string_lossy().into_owned();
-                        let was_absolute = p.is_absolute();
+                        let was_absolute = is_machine_path(p);
                         f(r.id, &format!("proto:{outside}"), &mut s);
                         if was_absolute && s.is_empty() {
                             outside += 1;

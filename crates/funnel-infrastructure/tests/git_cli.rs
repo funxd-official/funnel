@@ -292,6 +292,80 @@ fn init_commits_only_the_workspace_folder() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A teammate whose Git keeps CRLF (Windows, `core.autocrlf=false`) commits
+/// the YAML with CRLF endings: the conflict is still one field, not every line.
+#[test]
+fn crlf_from_a_teammate_conflicts_per_field() {
+    let git = service();
+    if git.version().is_none() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("funnel-git-crlf-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare", "--initial-branch=main"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+
+    let ws_a = base.join("imam");
+    let root_a = git.connect(&ws_a, &url, "main", true).unwrap();
+    git.set_identity(&root_a, "Imam", "imam@example.com").unwrap();
+    let repo_a = repo(&ws_a, &base, "a");
+    let mut c = Collection::new("Shop");
+    c.nodes.push(Node::Request(Request::new(
+        "Create session",
+        RequestKind::Http(HttpRequest::default()),
+    )));
+    repo_a.save(&c).unwrap();
+    edit_header(&repo_a, "start");
+    git.commit(&root_a, &ws_a, "Add Shop").unwrap();
+    git.push(&root_a).unwrap();
+
+    let ws_b = base.join("rina");
+    let root_b = git.connect(&ws_b, &url, "main", true).unwrap();
+    git.set_identity(&root_b, "Rina", "rina@example.com").unwrap();
+    assert!(Command::new("git")
+        .args(["config", "core.autocrlf", "false"])
+        .current_dir(&root_b)
+        .status()
+        .unwrap()
+        .success());
+    let repo_b = repo(&ws_b, &base, "b");
+    edit_header(&repo_b, "rina");
+    for entry in std::fs::read_dir(ws_b.join("collections")).unwrap() {
+        let p = entry.unwrap().path();
+        let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+        std::fs::write(&p, text.replace('\n', "\r\n")).unwrap();
+    }
+    git.commit(&root_b, &ws_b, "Rina's header, CRLF").unwrap();
+    git.push(&root_b).unwrap();
+
+    edit_header(&repo_a, "imam");
+    git.commit(&root_a, &ws_a, "Imam's header").unwrap();
+    git.fetch(&root_a).unwrap();
+    let PullOutcome::Conflicts(files) = git.pull(&root_a).unwrap() else {
+        panic!("expected a conflict")
+    };
+    assert_eq!(files.len(), 1);
+    let merging = git.snapshot(&ws_a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&root_a, &merging).unwrap();
+    assert_eq!(merge[0].total(), 1, "one field, not the whole file");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&root_a, &merge).unwrap();
+    let loaded = repo_a.load_all().unwrap();
+    let Node::Request(r) = &loaded[0].nodes[0] else {
+        panic!()
+    };
+    let RequestKind::Http(h) = &r.kind else { panic!() };
+    assert_eq!(h.headers[0].value, "rina");
+    assert!(git.snapshot(&ws_a, &[]).unwrap().unwrap().changes.is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 fn uuid() -> String {
     funnel_domain::CollectionId::new().to_string()
 }

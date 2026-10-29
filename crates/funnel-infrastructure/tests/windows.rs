@@ -44,3 +44,47 @@ fn folders_follow_windows_conventions() {
     );
     assert!(paths.workspace_dir.display().to_string().contains('\\'));
 }
+
+/// Autosave while another program has the YAML open without letting others
+/// replace it (an editor, an antivirus scan): the save waits a moment and
+/// goes through once the file is let go.
+#[test]
+fn autosave_waits_for_a_file_another_program_holds() {
+    use funnel_application::ports::CollectionRepository;
+    use funnel_infrastructure::YamlCollectionRepository;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let base = std::env::temp_dir().join(format!("funnel-lock-{}", std::process::id()));
+    let repo = YamlCollectionRepository::new(base.join("ws"), base.join("local-paths.json"));
+    let mut c = funnel_domain::Collection::new("Locked");
+    repo.save(&c).expect("first save");
+    let file = std::fs::read_dir(base.join("ws").join("collections"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .expect("collection file");
+
+    // FILE_SHARE_READ only: no one may delete or replace it while it's open.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(held);
+    });
+    c.nodes.push(funnel_domain::Node::Request(funnel_domain::Request::new(
+        "Unlocked",
+        funnel_domain::RequestKind::Http(Default::default()),
+    )));
+    repo.save(&c).expect("save while the file is held");
+    release.join().unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Unlocked"));
+    let leftovers = std::fs::read_dir(base.join("ws").join("collections"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0, "no temporary files left behind");
+    let _ = std::fs::remove_dir_all(base);
+}

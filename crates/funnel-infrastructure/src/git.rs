@@ -126,6 +126,13 @@ fn command(dir: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
+        // Git Credential Manager 2.0 (Git for Windows 2.36) still opens its
+        // GitHub/GitLab sign-in window with GCM_INTERACTIVE=never, and git
+        // waits on it forever. Saved credentials keep working without it.
+        c.env("GCM_GUI_PROMPT", "false")
+            // An askpass helper (VS Code's, from its terminal) is asked even
+            // with terminal prompts off; empty means none.
+            .env("GIT_ASKPASS", "");
     }
     c
 }
@@ -135,6 +142,26 @@ fn output(dir: &Path, args: &[&str]) -> GitResult<Output> {
         std::io::ErrorKind::NotFound => GitError("Git isn't installed on this computer.".into()),
         _ => GitError(format!("Can't run git: {e}")),
     })
+}
+
+/// `main`, else `master`, else the first branch fetched from origin; `None`
+/// when the remote has no branches (an empty repository).
+fn fetched_default_branch(dir: &Path) -> Option<String> {
+    let list = run(
+        dir,
+        &["for-each-ref", "--format=%(refname:strip=3)", "refs/remotes/origin"],
+    )
+    .ok()?;
+    let branches: Vec<&str> = list
+        .lines()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        .collect();
+    ["main", "master"]
+        .into_iter()
+        .find(|b| branches.contains(b))
+        .or(branches.first().copied())
+        .map(str::to_string)
 }
 
 /// Run git; stdout on success, an explained error otherwise.
@@ -150,6 +177,13 @@ fn run(dir: &Path, args: &[&str]) -> GitResult<String> {
     }
 }
 
+/// `core.autocrlf` chatter ("LF will be replaced by CRLF in …"), printed for
+/// every touched file on Windows; it would crowd out the real error.
+fn is_line_ending_note(line: &str) -> bool {
+    line.starts_with("warning:") && line.contains("LF will be replaced by")
+        || line.starts_with("The file will have its original line endings")
+}
+
 /// Git's message in plain words where we know it; its own words otherwise.
 fn explain(stderr: &str, stdout: &str) -> GitError {
     let all = format!("{stderr}\n{stdout}");
@@ -159,6 +193,7 @@ fn explain(stderr: &str, stdout: &str) -> GitError {
         || has("could not read Username")
         || has("could not read Password")
         || has("terminal prompts disabled")
+        || has("user interactivity has been disabled")
         || has("Host key verification failed")
     {
         format!(
@@ -188,7 +223,7 @@ fn explain(stderr: &str, stdout: &str) -> GitError {
             .lines()
             .chain(stdout.lines())
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+            .filter(|l| !l.is_empty() && !l.starts_with("hint:") && !is_line_ending_note(l))
             .map(|l| {
                 l.trim_start_matches("fatal: ")
                     .trim_start_matches("error: ")
@@ -338,7 +373,11 @@ impl GitPort for GitCli {
             Some(b) => return Err(GitError(format!("The repository has no branch named {b}."))),
             None => run(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
                 .ok()
-                .and_then(|s| s.strip_prefix("origin/").map(str::to_string)),
+                .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+                // The remote's HEAD can name a branch nobody pushed (a bare
+                // repo made by an older Git points at `master`): pick from
+                // the branches it does have.
+                .or_else(|| fetched_default_branch(dir)),
         };
         match branch {
             // The team's files win over the ones Funnel created here.
@@ -969,9 +1008,24 @@ mod tests {
         );
         assert!(e.0.starts_with("Git couldn't sign in"));
         assert_eq!(e.kind(), funnel_application::ports::GitErrorKind::SignIn);
+        // Git Credential Manager on Windows, with its prompts turned off.
+        let e = explain(
+            "fatal: Cannot prompt because user interactivity has been disabled.\n   at GitCredentialManager...",
+            "",
+        );
+        assert_eq!(e.kind(), funnel_application::ports::GitErrorKind::SignIn);
         let e = explain(" ! [rejected]        main -> main (fetch first)", "");
         assert_eq!(e.0, "The remote has commits you don't have yet. Pull first, then push.");
         let e = explain("fatal: something odd\nhint: try this", "");
+        assert_eq!(e.0, "something odd");
+        // core.autocrlf=true warns about every file first (old and new wording).
+        let e = explain(
+            "warning: LF will be replaced by CRLF in collections/a.yaml.\n\
+             The file will have its original line endings in your working directory\n\
+             warning: in the working copy of 'b.yaml', LF will be replaced by CRLF the next time Git touches it\n\
+             fatal: something odd",
+            "",
+        );
         assert_eq!(e.0, "something odd");
     }
 

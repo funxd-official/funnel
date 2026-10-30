@@ -87,6 +87,24 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
         footer(
             ui,
             |ui| match d.mode {
+                // Connect or clone running: say so where the eyes are.
+                _ if busy => {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Spinner::new().size(13.0).color(c::ACCENT));
+                    let label = git.busy.as_ref().map(|op| op.busy_label()).unwrap_or_default();
+                    ui.label(RichText::new(label).font(font::sans(font::BODY)).color(c::TEXT));
+                    if let Some(since) = git.busy_since {
+                        let secs = since.elapsed().as_secs();
+                        if secs >= 2 {
+                            ui.label(
+                                RichText::new(format!("{secs} s"))
+                                    .font(font::mono(11.5))
+                                    .color(c::MUTED),
+                            );
+                        }
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                }
                 ConnectMode::Connect => {
                     muted(ui, "Sign-in is only used for push & pull.");
                 }
@@ -129,7 +147,15 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                         }
                     }
                 }
-                if secondary_button(ui, "Cancel").clicked() {
+                // While Git works, closing only hides the dialog: the status
+                // bar keeps showing it, and the result comes as a toast.
+                let close = if busy { "Hide" } else { "Cancel" };
+                let resp = secondary_button(ui, close);
+                if busy {
+                    resp.clone()
+                        .on_hover_text("Git keeps going in the background; the status bar shows it.");
+                }
+                if resp.clicked() {
                     out.push(Action::CloseDialog);
                 }
             },

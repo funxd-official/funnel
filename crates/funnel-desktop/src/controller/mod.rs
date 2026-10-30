@@ -316,6 +316,7 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
             Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
             Action::ShowAuth(id) => {
                 if let Some(t) = state.tab_mut(id) {

@@ -99,6 +99,8 @@ pub struct GitState {
     pub raw_diff: Option<(String, Option<String>, String)>,
     pub message: String,
     pub busy: Option<GitOp>,
+    /// When `busy` started, for "· 12 s" next to it.
+    pub busy_since: Option<std::time::Instant>,
     pub fetched_at: Option<Instant>,
     pub fetch_error: Option<String>,
     pub commits: Vec<CommitInfo>,

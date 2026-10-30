@@ -245,6 +245,8 @@ pub enum Action {
     ShowAuth(TabId),
     /// A cURL command was pasted into the URL field and filled the request.
     FilledFromCurl,
+    /// Open a workspace cloned while a test ran: `(folder, owner/repo)`.
+    OpenCloned(std::path::PathBuf, String),
 
     // App
     OpenPalette,

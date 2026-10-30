@@ -263,6 +263,7 @@ impl Controller {
             state.set_status(op.busy_label(), StatusKind::Busy);
         }
         state.git.busy = Some(op.clone());
+        state.git.busy_since = Some(Instant::now());
         let emit = self.runtime.emitter();
         self.runtime.spawn_blocking(move || {
             let commits = |n: usize| plural(n, "commit");
@@ -365,11 +366,17 @@ impl Controller {
                 }
             }
             (GitOp::Clone { folder, repo, .. }, Ok(_)) => {
-                state.dialog = None;
+                // Only its own dialog: another one may have opened since
+                // Hide.
+                if matches!(state.dialog, Some(Dialog::GitConnect(_))) {
+                    state.dialog = None;
+                }
                 self.open_cloned_workspace(state, folder.clone(), repo.clone());
             }
             (GitOp::Connect { folder }, Ok(_)) => {
-                state.dialog = None;
+                if matches!(state.dialog, Some(Dialog::GitConnect(_))) {
+                    state.dialog = None;
+                }
                 if *folder == self.services.paths.workspace_dir {
                     // A clone brings the team's collections in.
                     self.reload_from_disk(state);
@@ -1363,7 +1370,20 @@ impl Controller {
     }
 
     /// After a clone: the workspace moves there, then 21.11 asks for values.
-    fn open_cloned_workspace(&mut self, state: &mut AppState, folder: PathBuf, repo: String) {
+    /// A test started meanwhile keeps its workspace: a toast offers Open.
+    pub(super) fn open_cloned_workspace(&mut self, state: &mut AppState, folder: PathBuf, repo: String) {
+        if state.tests.running.is_some() || state.tests.load.running.is_some() {
+            state.toasts.push(Toast {
+                title: format!("Downloaded {repo}"),
+                detail: Some("A test is running, so this workspace stays open until you open the new one.".into()),
+                undo: None,
+                action: Some(("Open".into(), Action::OpenCloned(folder, repo))),
+                created: Instant::now(),
+                ttl: Duration::from_secs(60),
+                error: false,
+            });
+            return;
+        }
         self.flush(state);
         let parts = (self.services.open_workspace)(&folder);
         self.services.workspace = parts.workspace;
@@ -1385,7 +1405,7 @@ impl Controller {
             plural(state.tests.suites.len(), "test")
         ));
         let env = state.envs.active.or(state.envs.environments.first().map(|e| e.id));
-        if env.is_some_and(|e| state.envs.empty_in(e) > 0) {
+        if state.dialog.is_none() && env.is_some_and(|e| state.envs.empty_in(e) > 0) {
             state.dialog = Some(Dialog::FillEnv(crate::state::FillEnvDialog {
                 repo,
                 env: state.envs.active.or(state.envs.environments.first().map(|e| e.id)),

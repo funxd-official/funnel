@@ -962,10 +962,15 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             state
                 .toasts
                 .iter()
-                .map(|t| if t.undo.is_some() {
-                    format!("{} [Undo]", t.title)
-                } else {
-                    t.title.clone()
+                .map(|t| {
+                    let mut s = t.title.clone();
+                    if let Some(d) = &t.detail {
+                        s = format!("{s} — {d}");
+                    }
+                    if t.undo.is_some() {
+                        s.push_str(" [Undo]");
+                    }
+                    s
                 })
                 .collect::<Vec<_>>()
         ),

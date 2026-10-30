@@ -745,6 +745,104 @@ def design_cases(tmp, platform=None):
     return results
 
 
+def slow_git_server(root, delay):
+    """Serve `root` over Git's dumb HTTP; the first answer per path waits
+    `delay` seconds (a slow network). Paths under /stuck/ never answer."""
+    import http.server
+    import threading
+    import time
+    import urllib.parse
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=root, **kw)
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith("/stuck/"):
+                time.sleep(120)
+                return
+            if path.endswith("/info/refs"):
+                time.sleep(delay)
+            self.path = path
+            super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def hardening_cases(tmp, platform=None):
+    """Long Git work and odd input: a clone shows that it's working, can be
+    hidden, gives up on a server that never answers, and doesn't take over
+    a dialog or a running test when it ends; a URL with `%` before a
+    non-ASCII letter doesn't crash."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    env["FUNNEL_GIT_STALL_SECS"] = "6"
+    d = os.path.join(tmp, "hard" + tag)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("H%s%d " % (tag, n)) + text
+
+    # A team repository with Funnel files, served slowly.
+    app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    bare = os.path.join(served, "shop.git")
+    if not os.path.isdir(bare):
+        git(served, "clone", "-q", "--bare", os.path.join(d, "team", "workspace"), bare)
+        git(bare, "update-server-info")
+    base = slow_git_server(served, 4)
+    clone = "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,x"
+
+    s = app("c1", "sample," + clone % (base + "/shop.git", os.path.join(d, "c1", "shop")) + ",dump:loading,gitwait,x,dump")
+    loading = read(os.path.join(d, "c1", "state-loading.txt"))
+    results.append((name(1, "While a clone runs, its dialog says so"),
+                    "dialog=git-connect" in loading and "busy=Some(Clone" in loading, loading, d))
+    results.append((name(2, "The clone then opens the new workspace"),
+                    os.path.join(d, "c1", "shop") in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+
+    s = app("c2", "sample," + clone % (base + "/shop.git", os.path.join(d, "c2", "shop")) + ",close,x,palette,gitwait,x,dump")
+    results.append((name(3, "Hide, open something else: the clone ends without closing it"),
+                    "dialog=palette" in s and os.path.join(d, "c2", "shop") in field(s, "workspace"), s, d))
+
+    s = app("c3", "sample," + clone % (base + "/stuck/shop.git", os.path.join(d, "c3", "shop"))
+            + ",gitwait,x,dump")
+    results.append((name(4, "A server that never answers: Git gives up and says why"),
+                    "sent nothing for 6 seconds" in field(s, "toasts") and "busy=None" in s
+                    and os.path.join(d, "c3", "shop") not in field(s, "workspace"), s, d))
+
+    load = load_server()
+    loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 60s -c 2,x," % load
+    s = app("c4", loadtest + "runload,x," + clone % (base + "/shop.git", os.path.join(d, "c4", "shop"))
+            + ",dump,stopload,loadwait,x")
+    results.append((name(5, "Open from Git while a load test runs is refused"),
+                    "Stop the running test" in field(s, "toasts") and "busy=None" in s, s, d))
+    s = app("c5", loadtest + clone % (base + "/shop.git", os.path.join(d, "c5", "shop"))
+            + ",close,x,tests,x,runload,gitwait,x,dump,stopload,loadwait,x")
+    results.append((name(7, "A load test started during a clone keeps its workspace; Open is offered"),
+                    "A test is running" in field(s, "toasts") and "running=true" in s
+                    and os.path.join(d, "c5", "shop") not in field(s, "workspace"),
+                    s, d))
+
+    url = os.path.join(d, "pct-url.txt")
+    with open(url, "w", encoding="utf-8") as f:
+        f.write("https://example.com/search?q=%1é&r=50%")
+    s = app("pct", "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % url)
+    results.append((name(6, "A URL with % before a non-ASCII letter doesn't crash"),
+                    "search?q=%1é&r=50%" in s and "toasts=[]" in s, s, d))
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -1318,6 +1416,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
+        results += hardening_cases(tmp)
+        results += hardening_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("git", "design", "flow"):
         results += design_cases(tmp)
         results += design_cases(tmp, "windows")

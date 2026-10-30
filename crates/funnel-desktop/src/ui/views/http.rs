@@ -66,6 +66,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         });
     });
     if from_curl {
+        // The headers' JSON text was of the old request.
+        tab.view.kv_json = None;
         out.push(Action::FilledFromCurl);
     }
 }

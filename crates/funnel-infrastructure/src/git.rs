@@ -78,7 +78,8 @@ impl GitCli {
         if !configured {
             c.env(
                 "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 \
+                 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
             );
         }
         let parsed = url.and_then(RemoteRepo::parse);
@@ -114,6 +115,10 @@ impl GitCli {
                     );
             }
         }
+        // A server that stops answering (or never does) makes Git give up
+        // instead of waiting forever; a slow but moving transfer goes on.
+        c.args(["-c", "http.lowSpeedLimit=1", "-c"])
+            .arg(format!("http.lowSpeedTime={}", http_stall_secs()));
         let out = match self.stall_limit() {
             Some(limit) => output_unless_stalled(c, args, limit)?,
             None => c
@@ -402,10 +407,26 @@ fn is_line_ending_note(line: &str) -> bool {
 }
 
 /// Git's message in plain words where we know it; its own words otherwise.
+/// Seconds without a byte from an HTTPS server before Git gives up
+/// (`FUNNEL_GIT_STALL_SECS` makes it shorter in tests).
+fn http_stall_secs() -> u32 {
+    std::env::var("FUNNEL_GIT_STALL_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(60)
+}
+
 fn explain(stderr: &str, stdout: &str) -> GitError {
     let all = format!("{stderr}\n{stdout}");
     let has = |s: &str| all.contains(s);
-    let msg = if has("Permission denied (publickey")
+    let msg = if has("Operation too slow") {
+        format!(
+            "The server sent nothing for {} seconds, so Git gave up. Check the internet or your VPN, \
+             then try again.",
+            http_stall_secs()
+        )
+    } else if has("Permission denied (publickey")
         || has("Authentication failed")
         || has("could not read Username")
         || has("could not read Password")
@@ -1242,6 +1263,13 @@ mod tests {
         assert_eq!(e.0, "The remote has commits you don't have yet. Pull first, then push.");
         let e = explain("fatal: something odd\nhint: try this", "");
         assert_eq!(e.0, "something odd");
+        // http.lowSpeedTime: a server that stopped answering.
+        let e = explain(
+            "fatal: unable to access 'https://git.company.id/team/shop.git/': Operation too slow. \
+             Less than 1 bytes/sec transferred the last 60 seconds",
+            "",
+        );
+        assert!(e.0.starts_with("The server sent nothing for 60 seconds"), "{}", e.0);
         // core.autocrlf=true warns about every file first (old and new wording).
         let e = explain(
             "warning: LF will be replaced by CRLF in collections/a.yaml.\n\

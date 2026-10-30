@@ -31,6 +31,18 @@ impl Controller {
     /// Read the repository again in the background. While one read runs,
     /// another request waits for it instead of starting a second.
     pub(super) fn git_refresh(&mut self, state: &mut AppState) {
+        self.refresh_recent(state);
+        if state
+            .settings
+            .disconnected(&self.services.paths.workspace_dir)
+            .is_some()
+        {
+            state.git.snapshot = None;
+            state.git.merge = None;
+            state.git.not_a_repo = true;
+            state.workspace.git = None;
+            return;
+        }
         if state.git.version.is_none() {
             return;
         }
@@ -76,6 +88,15 @@ impl Controller {
                     };
                 }
                 state.git.not_a_repo = false;
+                let suggestion = super::git_message::suggest(&snapshot.changes);
+                let unedited = match &state.git.suggested {
+                    Some(old) => state.git.message == *old,
+                    None => state.git.message.trim().is_empty(),
+                };
+                if unedited {
+                    state.git.message = suggestion.clone();
+                    state.git.suggested = Some(suggestion).filter(|s| !s.is_empty());
+                }
                 state.git.snapshot = Some(*snapshot);
                 state.workspace.git = state
                     .git
@@ -150,9 +171,8 @@ impl Controller {
     }
 
     pub(super) fn git_tick(&mut self, state: &mut AppState) {
-        let has_remote = state.git.repo().is_some_and(|r| r.remote.is_some());
         let due = state.git.fetched_at.is_none_or(|t| t.elapsed() > FETCH_EVERY);
-        if has_remote && due && state.git.busy.is_none() {
+        if state.git.auto_fetch() && due && state.git.busy.is_none() {
             self.git_start_op(state, GitOp::Fetch { quiet: true });
         }
     }
@@ -199,6 +219,19 @@ impl Controller {
         // What's on screen goes to disk first, so Git sees it.
         if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) {
             self.flush(state);
+        }
+        // Signed out (22.7): nothing reaches the remote until signing in.
+        let remote_op = matches!(op, GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Fetch { .. });
+        if remote_op && state.git.repo().is_some_and(|r| r.remote.is_some()) && !state.git.can_sync() {
+            match op {
+                GitOp::Fetch { quiet: true } => {}
+                GitOp::Push | GitOp::PullPush => {
+                    state.git.push_queued = true;
+                    state.dialog = Some(Dialog::PushSignIn);
+                }
+                _ => state.toast("Sign in to pull. You can still commit on this computer."),
+            }
+            return;
         }
         // Only the background check may run while a merge is open.
         if state.git.merging() && !matches!(op, GitOp::Fetch { .. }) {
@@ -305,6 +338,9 @@ impl Controller {
 
     pub(super) fn on_git_done(&mut self, state: &mut AppState, op: GitOp, result: Result<String, GitError>) {
         state.git.busy = None;
+        if result.is_err() {
+            state.git.switch_after_commit = None;
+        }
         if !matches!(op, GitOp::Fetch { quiet: true }) {
             state.set_status("Ready", StatusKind::Normal);
         }
@@ -344,9 +380,19 @@ impl Controller {
                     self.prepare_workspace_switch(state, folder.clone());
                 }
             }
+            (GitOp::Commit { .. }, Ok(message)) if state.git.switch_after_commit.is_some() => {
+                state.git.message.clear();
+                state.git.suggested = None;
+                state.toast(message);
+                if let Some(path) = state.git.switch_after_commit.take() {
+                    self.switch_workspace_now(state, path);
+                }
+                return;
+            }
             (_, Ok(message)) => {
                 if matches!(op, GitOp::Commit { .. }) {
                     state.git.message.clear();
+                    state.git.suggested = None;
                 }
                 // A pull that stopped on conflicts says nothing: the merge view opens.
                 let paused = message.is_empty() && matches!(op, GitOp::Pull | GitOp::PullPush);
@@ -917,7 +963,7 @@ impl Controller {
             }
             ItemKey::Suite(id) => self.select_suite(state, id),
             ItemKey::Collection(_) => state.section = Section::Collections,
-            ItemKey::Environments => state.section = Section::Env,
+            ItemKey::Environments | ItemKey::Environment(_) => state.section = Section::Env,
             ItemKey::File(_) => {}
         }
     }
@@ -1043,7 +1089,7 @@ impl Controller {
                 }
                 Some(Undo::File(full, bytes))
             }
-            ItemKey::Environments => return,
+            ItemKey::Environments | ItemKey::Environment(_) => return,
         };
         self.flush(state);
         state.toasts.push(Toast {
@@ -1086,28 +1132,102 @@ impl Controller {
         }
         d.clone_from = state.git.accounts.iter().find(|a| a.active()).map(|a| a.provider);
         d.unpushed = state.git.repo().map_or(0, |r| r.ahead);
+        d.reconnect = state.settings.disconnected(&d.folder).map(|x| {
+            funnel_domain::accounts::RemoteRepo::parse(&x.last_remote).map_or_else(
+                || x.last_remote.clone(),
+                |r| Provider::guess(&r.host).map_or_else(|| r.path.clone(), |p| r.display_path(p)),
+            )
+        });
         state.dialog = Some(Dialog::GitConnect(d));
         self.load_repos_for_dialog(state);
     }
 
-    /// Change repository: the clone tab (another project) or this folder's
-    /// remote (another remote).
-    pub(super) fn change_repo_next(&mut self, state: &mut AppState) {
-        let Some(Dialog::ChangeRepo { other_project }) = state.dialog.take() else {
-            return;
-        };
+    /// Repository menu › Open from Git (clone)….
+    pub(super) fn open_from_git(&mut self, state: &mut AppState) {
         self.open_git_connect(state);
         if let Some(Dialog::GitConnect(d)) = &mut state.dialog {
-            if other_project {
-                d.mode = ConnectMode::Clone;
-                d.clone_from = d.clone_from.or(state.git.provider());
-                d.repos = Default::default();
-            }
+            d.mode = ConnectMode::Clone;
+            d.clone_from = d.clone_from.or(state.git.provider());
+            d.repos = Default::default();
         }
         self.load_repos_for_dialog(state);
     }
 
-    /// Remove the remote: push and pull stop, commits and files stay.
+    /// Repository menu › Change remote URL…: the same repository at a new address.
+    pub(super) fn change_remote_url(&mut self, state: &mut AppState) {
+        self.open_git_connect(state);
+        if let Some(Dialog::GitConnect(d)) = &mut state.dialog {
+            d.mode = ConnectMode::Connect;
+            d.remote = RemoteChoice::Url;
+            d.url = d.current_url.clone().unwrap_or_default();
+        }
+    }
+
+    /// Workspaces for Switch repository, with their remotes.
+    pub(super) fn refresh_recent(&mut self, state: &mut AppState) {
+        let mut paths = state.settings.recent_workspaces.clone();
+        if !paths.contains(&state.workspace.path) {
+            paths.insert(0, state.workspace.path.clone());
+        }
+        state.git.recent = paths
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .map(|path| crate::state::RecentRepo {
+                remote: funnel_infrastructure::paths::remote_url(&path),
+                path,
+            })
+            .collect();
+    }
+
+    /// Switch repository (22.8): uncommitted changes ask Commit · Stash · Cancel first.
+    pub(super) fn switch_repository(&mut self, state: &mut AppState, path: PathBuf) {
+        if path == state.workspace.path {
+            return;
+        }
+        if !path.is_dir() {
+            state.toast_error(format!("{} was moved or deleted.", path.display()));
+            return;
+        }
+        self.flush(state);
+        if !state.git.changes().is_empty() {
+            state.dialog = Some(Dialog::SwitchRepo(path));
+            return;
+        }
+        self.switch_workspace_now(state, path);
+    }
+
+    pub(super) fn switch_repo_commit(&mut self, state: &mut AppState) {
+        let Some(Dialog::SwitchRepo(path)) = state.dialog.take() else {
+            return;
+        };
+        if state.git.message.trim().is_empty() {
+            state.git.message = super::git_message::suggest(state.git.changes());
+        }
+        state.git.switch_after_commit = Some(path);
+        self.git_commit(state, false);
+        if state.git.busy.is_none() {
+            // The commit didn't start (no name and email yet, …): stay here.
+            state.git.switch_after_commit = None;
+        }
+    }
+
+    pub(super) fn switch_repo_stash(&mut self, state: &mut AppState) {
+        let Some(Dialog::SwitchRepo(path)) = state.dialog.take() else {
+            return;
+        };
+        if self.git_wait_first(state) {
+            return;
+        }
+        let Some(root) = self.git_root(state) else { return };
+        let workspace = self.services.paths.workspace_dir.clone();
+        match self.services.git.set_aside(&root, &workspace) {
+            Ok(()) => self.switch_workspace_now(state, path),
+            Err(e) => state.toast_error(e.0),
+        }
+    }
+
+    /// Disconnect (22.9): Funnel stops syncing this folder. `.git` and the
+    /// remote stay on disk; the remote is remembered for Reconnect.
     pub(super) fn git_disconnect(&mut self, state: &mut AppState) {
         if !matches!(state.dialog, Some(Dialog::Disconnect)) {
             return;
@@ -1116,29 +1236,43 @@ impl Controller {
         if self.git_wait_first(state) {
             return;
         }
-        let Some(root) = self.git_root(state) else { return };
-        let what = state
+        let workspace = self.services.paths.workspace_dir.clone();
+        let last_remote = state
             .git
-            .remote_repo()
-            .map(|r| {
-                state
-                    .git
-                    .provider()
-                    .map_or_else(|| r.path.clone(), |p| r.display_path(p))
-            })
-            .unwrap_or_else(|| "the remote".into());
-        match self.services.git.disconnect(&root) {
-            Ok(()) => {
-                state.git.push_queued = false;
-                state.git.push_rejected = false;
-                state.git.last_push = None;
-                state.toast(format!(
-                    "Disconnected from {what}. Commits and files stay; connect again with Git › Connect…."
-                ));
-            }
-            Err(e) => state.toast_error(e.0),
+            .repo()
+            .and_then(|r| r.remote.as_ref())
+            .map(|r| r.url.clone())
+            .unwrap_or_default();
+        state.settings.git_disconnected.retain(|d| d.workspace != workspace);
+        state
+            .settings
+            .git_disconnected
+            .push(funnel_domain::settings::DisconnectedWorkspace { workspace, last_remote });
+        state.mark_settings_dirty();
+        self.flush(state);
+        state.git = crate::state::GitState {
+            version: state.git.version.clone(),
+            accounts: std::mem::take(&mut state.git.accounts),
+            not_a_repo: true,
+            ..Default::default()
+        };
+        state.workspace.git = None;
+        state.toast("Disconnected from Git. Your files and history stay in this folder.");
+        self.refresh_recent(state);
+    }
+
+    /// Connect again to the remote this workspace was disconnected from.
+    pub(super) fn git_reconnect(&mut self, state: &mut AppState) {
+        let workspace = self.services.paths.workspace_dir.clone();
+        state.settings.git_disconnected.retain(|d| d.workspace != workspace);
+        state.mark_settings_dirty();
+        if matches!(state.dialog, Some(Dialog::GitConnect(_))) {
+            state.dialog = None;
         }
+        state.git.not_a_repo = false;
+        state.git.fetched_at = None;
         self.git_refresh(state);
+        state.toast("Reconnected to Git");
     }
 
     /// Load the repositories of the account behind the chosen card / tab.
@@ -1308,6 +1442,12 @@ impl Controller {
         };
         // The provider card's repository becomes the URL Git uses.
         d.url = d.remote_url(&accounts);
+        let folder = d.folder.clone();
+        if state.settings.disconnected(&folder).is_some() {
+            state.settings.git_disconnected.retain(|x| x.workspace != folder);
+            state.dirty.settings = true;
+            state.dirty.touch();
+        }
         if d.repo_branch.is_some() && d.url.trim().is_empty() && d.folder == self.services.paths.workspace_dir {
             state.dialog = None;
             self.git_refresh(state);
@@ -1346,6 +1486,7 @@ fn connect_dialog_for(folder: PathBuf, url: String) -> GitConnectDialog {
         branch: "main".into(),
         current_url: None,
         mode: ConnectMode::Connect,
+        reconnect: None,
         remote: RemoteChoice::Url,
         repo: String::new(),
         repos: RepoList::default(),

@@ -33,9 +33,23 @@ pub struct Settings {
     pub git_ssh: bool,
     /// Workspaces opened before, newest first (File › Open Recent).
     pub recent_workspaces: Vec<PathBuf>,
+    /// Workspaces disconnected from Git: `.git` is kept, Funnel doesn't
+    /// sync them, and Connect offers to reconnect to `last_remote`.
+    pub git_disconnected: Vec<DisconnectedWorkspace>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisconnectedWorkspace {
+    pub workspace: PathBuf,
+    pub last_remote: String,
 }
 
 impl Settings {
+    /// The remote a disconnected workspace used, for "Reconnect to …?".
+    pub fn disconnected(&self, workspace: &std::path::Path) -> Option<&DisconnectedWorkspace> {
+        self.git_disconnected.iter().find(|d| d.workspace == workspace)
+    }
+
     /// Put a workspace at the top of Open Recent (at most 8, no repeats).
     pub fn remember_workspace(&mut self, path: &std::path::Path) {
         self.recent_workspaces.retain(|p| p != path);
@@ -63,6 +77,7 @@ impl Default for Settings {
             proto_folders: Vec::new(),
             git_ssh: true,
             recent_workspaces: Vec::new(),
+            git_disconnected: Vec::new(),
         }
     }
 }

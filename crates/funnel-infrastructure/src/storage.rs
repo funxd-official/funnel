@@ -248,7 +248,7 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn save_env_template(&self, template: &EnvironmentTemplate) -> StorageResult<()> {
         let yaml = serde_yaml::to_string(template).map_err(|e| err("Can't encode environment names", e))?;
-        let text = format!("# Funnel environments: names only. Values and secrets stay on each computer.\n{yaml}");
+        let text = format!("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n{yaml}");
         let path = self.root.join(ENV_TEMPLATE);
         if fs::read_to_string(&path).is_ok_and(|old| old == text) {
             return Ok(());

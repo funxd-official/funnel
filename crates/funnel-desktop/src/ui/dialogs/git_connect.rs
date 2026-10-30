@@ -48,6 +48,37 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     });
                 }
                 ui.add_space(8.0);
+                if let (ConnectMode::Connect, Some(name)) = (d.mode, &d.reconnect) {
+                    Frame::new()
+                        .fill(c::PANEL)
+                        .stroke(stroke(1.0, c::LINE_STRONG))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(format!("Reconnect to {name}?"))
+                                            .font(font::strong(12.5))
+                                            .color(c::TEXT),
+                                    );
+                                    ui.label(
+                                        RichText::new("This folder still has its Git history.")
+                                            .font(font::sans(11.5))
+                                            .color(c::MUTED),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if primary_button_enabled(ui, "Reconnect", true).clicked() {
+                                        out.push(Action::GitReconnect);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
                 match d.mode {
                     ConnectMode::Connect => connect_tab(ui, d, &git.accounts, out),
                     ConnectMode::Clone => clone_tab(ui, d, &git.accounts, out),

@@ -438,8 +438,6 @@ pub trait GitPort: Send + Sync {
     /// Write the resolved files (`None`: delete) and commit the merge.
     fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
-    /// Remove `origin`: push and pull stop, commits and files stay.
-    fn remove_remote(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}
 }

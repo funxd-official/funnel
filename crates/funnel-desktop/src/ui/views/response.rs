@@ -13,6 +13,7 @@ use crate::ui::kit::{
 use crate::ui::theme::{c, font, shortcut, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
 use funnel_domain::response::{format_bytes, format_ms};
+use funnel_domain::Auth;
 use funnel_domain::{RequestError, RequestKind, Response, ResponseStatus, Settings};
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: TabId) {
@@ -74,6 +75,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             view.response_pane,
             &mut view.banner_closed,
             view.show_full_body,
+            auth_of(&tab.draft),
             cx,
             tab_id,
             out,
@@ -232,6 +234,7 @@ fn done(
     pane: ResponsePane,
     closed: &mut bool,
     full: bool,
+    auth: &Auth,
     cx: &Cx,
     tab_id: TabId,
     out: &mut Vec<Action>,
@@ -242,7 +245,7 @@ fn done(
         format_bytes(resp.size_bytes)
     );
     if !*closed {
-        let (kind, sentence, action) = status_message(resp, cx, tab_id);
+        let (kind, sentence, action) = status_message(resp, auth, cx, tab_id);
         let o = banner(
             ui,
             kind,
@@ -343,8 +346,69 @@ fn timing(ui: &mut Ui, t: &funnel_domain::Timing) {
     });
 }
 
+/// The auth a request sends (WebSocket: none of its own).
+fn auth_of(request: &funnel_domain::Request) -> &Auth {
+    static NONE: Auth = Auth::None;
+    match &request.kind {
+        funnel_domain::RequestKind::Http(h) => &h.auth,
+        funnel_domain::RequestKind::Grpc(g) => &g.auth,
+        funnel_domain::RequestKind::WebSocket(_) => &NONE,
+    }
+}
+
+/// 401 / UNAUTHENTICATED: what to check, named after the request's own
+/// auth — its `{{variables}}` in the environment, or the Auth tab.
+fn unauthorized(auth: &Auth, env: &str, tab_id: TabId) -> (String, Option<(&'static str, Action)>) {
+    let vars = |fields: &[&str]| -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for f in fields {
+            for seg in funnel_domain::variables::segments(f) {
+                if let funnel_domain::Segment::Var { name, .. } = seg {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        names
+    };
+    let (what, names) = match auth {
+        Auth::None => {
+            return (
+                "The server wants credentials, and this request sends none. Add them in the Auth tab.".into(),
+                Some(("Open Auth", Action::ShowAuth(tab_id))),
+            )
+        }
+        Auth::Bearer { token, .. } => ("the token", vars(&[token])),
+        Auth::Basic { username, password } => ("the username and password", vars(&[username, password])),
+        Auth::ApiKey { value, .. } => ("the API key", vars(&[value])),
+    };
+    match names.as_slice() {
+        [] => (
+            format!("The server rejected {what}. Check them in the Auth tab."),
+            Some(("Open Auth", Action::ShowAuth(tab_id))),
+        ),
+        names => {
+            let list = names
+                .iter()
+                .map(|n| format!("{{{{{n}}}}}"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            (
+                format!("The server rejected {what}. Check {list} in {env}."),
+                Some(("Edit environment", Action::EditVariable(names[0].clone()))),
+            )
+        }
+    }
+}
+
 /// Plain sentence + optional action for a finished response.
-fn status_message(resp: &Response, cx: &Cx, tab_id: TabId) -> (BannerKind, String, Option<(&'static str, Action)>) {
+fn status_message(
+    resp: &Response,
+    auth: &Auth,
+    cx: &Cx,
+    tab_id: TabId,
+) -> (BannerKind, String, Option<(&'static str, Action)>) {
     let env = cx
         .envs
         .active_env()
@@ -354,11 +418,8 @@ fn status_message(resp: &Response, cx: &Cx, tab_id: TabId) -> (BannerKind, Strin
         return (BannerKind::Ok, "Request succeeded.".into(), None);
     }
     if resp.status.is_unauthenticated() {
-        return (
-            BannerKind::Error,
-            format!("The server rejected the credentials. Check {{{{token}}}} in {env}."),
-            Some(("Edit environment", Action::EditVariable("token".into()))),
-        );
+        let (sentence, action) = unauthorized(auth, &env, tab_id);
+        return (BannerKind::Error, sentence, action);
     }
     // gRPC UNIMPLEMENTED "unknown service": the imported proto doesn't match
     // what this server runs. Offer to read the server's own services.
@@ -548,5 +609,40 @@ fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Act
             font::mono(11.5),
             c::MUTED,
         );
+    }
+}
+
+#[cfg(test)]
+mod unauthorized_tests {
+    use super::*;
+
+    #[test]
+    fn the_banner_names_what_the_request_actually_sends() {
+        let tab = TabId(1);
+        let basic = Auth::Basic {
+            username: "brifast".into(),
+            password: "secret".into(),
+        };
+        let (s, _) = unauthorized(&basic, "Staging", tab);
+        assert_eq!(
+            s,
+            "The server rejected the username and password. Check them in the Auth tab."
+        );
+        let basic_vars = Auth::Basic {
+            username: "{{user}}".into(),
+            password: "{{pass}}".into(),
+        };
+        let (s, a) = unauthorized(&basic_vars, "Staging", tab);
+        assert_eq!(
+            s,
+            "The server rejected the username and password. Check {{user}} and {{pass}} in Staging."
+        );
+        assert!(matches!(a, Some((_, Action::EditVariable(v))) if v == "user"));
+        let bearer = Auth::Bearer {
+            token: "{{access_token}}".into(),
+            prefix: "Bearer".into(),
+        };
+        assert!(unauthorized(&bearer, "Staging", tab).0.contains("{{access_token}}"));
+        assert!(unauthorized(&Auth::None, "Staging", tab).0.contains("sends none"));
     }
 }

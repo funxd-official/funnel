@@ -621,13 +621,23 @@ impl Screenshot {
                     let _ = std::fs::copy(home.join("state.txt"), home.join(format!("state-{}.txt", &s[5..])));
                 }
             }
-            "changerepo" => out.push(Action::OpenChangeRepo),
-            s if s.starts_with("changerepo:") => {
-                if let Some(crate::state::Dialog::ChangeRepo { other_project }) = &mut state.dialog {
-                    *other_project = &s[11..] == "other";
-                }
+            // switchrepo:N — the Nth workspace of Switch repository (not the current one).
+            s if s.starts_with("switchrepo:") => {
+                let n = s[11..].parse::<usize>().unwrap_or(0);
+                let path = state
+                    .git
+                    .recent
+                    .iter()
+                    .filter(|r| r.path != state.workspace.path)
+                    .nth(n)
+                    .map(|r| r.path.clone());
+                out.extend(path.map(Action::SwitchRepository));
             }
-            "changereponext" => out.push(Action::ChangeRepoNext),
+            "switchcommit" => out.push(Action::SwitchRepoCommit),
+            "switchstash" => out.push(Action::SwitchRepoStash),
+            "openfromgit" => out.push(Action::OpenFromGit),
+            "changeremote" => out.push(Action::ChangeRemoteUrl),
+            "reconnect" => out.push(Action::GitReconnect),
             "disconnect" => out.push(Action::AskDisconnect),
             "disconnectok" => out.push(Action::ConfirmDisconnect),
             s if s.starts_with("openrecent:") => {
@@ -845,8 +855,9 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             d.existing, d.current, d.copy, d.git_branch
         ),
         Some(Dialog::GitConnect(d)) => format!(
-            "git-connect mode={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
             d.mode,
+            d.reconnect,
             d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
             d.clone_pick.as_ref().map(|p| p.0.clone()),
             d.folder.display(),
@@ -887,7 +898,7 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             "git-switch {} mode={:?} conflicts={:?}",
             d.branch, d.mode, d.conflicts
         ),
-        Some(Dialog::ChangeRepo { other_project }) => format!("change-repo other={other_project}"),
+        Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
         Some(Dialog::Disconnect) => "disconnect".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
@@ -1156,6 +1167,19 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             .map(|r| git.provider().map_or(r.path.clone(), |p| r.display_path(p))),
         git.remote_account().map(|a| format!("@{} {:?}", a.user, a.status)),
         git.repo().and_then(|r| r.remote.as_ref()).map(|r| r.url.clone())
+    ));
+    lines.push(format!(
+        "git_message={:?} suggested={:?} auth={:?} can_sync={} disconnected={:?}",
+        git.message,
+        git.suggested,
+        git.auth(),
+        git.can_sync(),
+        state
+            .settings
+            .git_disconnected
+            .iter()
+            .map(|d| d.last_remote.clone())
+            .collect::<Vec<_>>()
     ));
     lines.push(format!(
         "recent={:?}",

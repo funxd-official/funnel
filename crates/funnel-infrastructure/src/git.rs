@@ -1215,13 +1215,6 @@ impl GitPort for GitCli {
         run(root, &["merge", "--abort"]).map(drop)
     }
 
-    fn remove_remote(&self, root: &Path) -> GitResult<()> {
-        match main_remote(root) {
-            Some(remote) => run(root, &["remote", "remove", &remote]).map(drop),
-            None => Ok(()),
-        }
-    }
-
     fn set_system_ssh(&self, on: bool) {
         self.no_ssh.store(!on, std::sync::atomic::Ordering::Relaxed);
     }

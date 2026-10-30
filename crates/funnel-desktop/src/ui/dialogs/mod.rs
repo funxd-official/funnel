@@ -108,11 +108,18 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
         Some(Dialog::GitSwitch(d)) => {
             close = git_flow::switch(ctx, d, &state.git, out);
         }
-        Some(Dialog::ChangeRepo { other_project }) => {
-            close = git_flow::change_repo(ctx, other_project, &state.git, out);
+        Some(Dialog::SwitchRepo(path)) => {
+            let path = path.clone();
+            close = git_flow::switch_repo(ctx, &path, &state.git, out);
         }
         Some(Dialog::Disconnect) => {
-            close = git_flow::disconnect(ctx, &state.git, out);
+            let name = state
+                .workspace
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "this folder".into());
+            close = git_flow::disconnect(ctx, &state.git, &name, out);
         }
         Some(Dialog::FillEnv(_)) => {
             let users: std::collections::HashMap<String, usize> = state

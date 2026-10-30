@@ -149,6 +149,8 @@ pub enum Action {
     GitPush,
     GitPull,
     GitFetch,
+    /// Copy the file a change is about, as it is on disk (Raw file view).
+    GitCopyFile(String),
     /// Pull, then push (after a rejected push, 22.1).
     GitPullPush,
     /// Close the banner above the Git view (rejected / not published / pull paused).
@@ -194,12 +196,19 @@ pub enum Action {
     GitCreateBranch(String),
     GitSaveIdentity,
     OpenGitConnect,
-    /// The repo card's ⋯ › Change repository….
-    OpenChangeRepo,
-    /// Continue from Change repository: another project, or another remote.
-    ChangeRepoNext,
+    /// Repository menu › Switch repository: another workspace on this computer.
+    SwitchRepository(PathBuf),
+    /// Switch repository with uncommitted changes: commit them first (or stash).
+    SwitchRepoCommit,
+    SwitchRepoStash,
+    /// Repository menu › Open from Git (clone)… (⇧⌘O).
+    OpenFromGit,
+    /// Repository menu › Change remote URL….
+    ChangeRemoteUrl,
     AskDisconnect,
     ConfirmDisconnect,
+    /// Connect again to the remote the workspace was disconnected from.
+    GitReconnect,
     GitChooseConnectFolder,
     ConfirmGitConnect,
     /// Load an account's repositories (connect / clone).
@@ -231,6 +240,9 @@ pub enum Action {
     AskSignOut(String),
     AskRemoveAccount(String),
     ConfirmAccount,
+
+    /// Show a request's Auth tab (from the 401 banner).
+    ShowAuth(TabId),
 
     // App
     OpenPalette,

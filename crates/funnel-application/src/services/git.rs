@@ -23,6 +23,8 @@ pub struct Change {
     pub item: ItemChange,
     /// Relative to the repository root.
     pub file: String,
+    /// The file isn't in the last commit yet ("NEW FILE · Not in Git yet").
+    pub new_file: bool,
 }
 
 /// Everything the Git panel shows about the workspace's repository.
@@ -54,6 +56,9 @@ pub enum SwitchMode {
     Stash,
     Discard,
 }
+
+/// Stash message for changes set aside by Switch repository.
+const SET_ASIDE: &str = "funnel: switched to another workspace";
 
 /// Stash message for changes left on `branch`.
 fn left_on(branch: &str) -> String {
@@ -283,9 +288,15 @@ impl GitService {
         self.git.finish_merge(root, &out)
     }
 
-    /// Disconnect: push and pull stop; history and files stay.
-    pub fn disconnect(&self, root: &Path) -> GitResult<()> {
-        self.git.remove_remote(root)
+    /// Switch repository › Stash: uncommitted changes under `workspace` are
+    /// set aside until this workspace is opened again.
+    pub fn set_aside(&self, root: &Path, workspace: &Path) -> GitResult<()> {
+        self.git.stash(root, workspace, SET_ASIDE)
+    }
+
+    /// Back in a workspace: what [`set_aside`](Self::set_aside) kept comes back.
+    pub fn bring_back(&self, root: &Path) -> GitResult<bool> {
+        self.git.unstash(root, SET_ASIDE)
     }
 
     pub fn set_system_ssh(&self, on: bool) {
@@ -548,7 +559,11 @@ impl GitService {
                 _ => continue,
             };
             let file = col_file.get(&id).cloned().unwrap_or_default();
-            out.push(Change { item, file });
+            out.push(Change {
+                item,
+                file,
+                new_file: false,
+            });
         }
         let known: Vec<&Collection> = collections.iter().chain(&new_cols).chain(&old_cols).collect();
         let name = |id: RequestId| {
@@ -561,11 +576,19 @@ impl GitService {
         for item in changes::diff_suites(&old_suites, &new_suites, &name) {
             let ItemKey::Suite(id) = item.key else { continue };
             let file = suite_file.get(&id).cloned().unwrap_or_default();
-            out.push(Change { item, file });
+            out.push(Change {
+                item,
+                file,
+                new_file: false,
+            });
         }
         if let Some((file, o, n)) = env {
-            if let Some(item) = changes::diff_env_template(o.as_ref(), n.as_ref()) {
-                out.push(Change { item, file });
+            for item in changes::diff_env_template(o.as_ref(), n.as_ref()) {
+                out.push(Change {
+                    item,
+                    file: file.clone(),
+                    new_file: false,
+                });
             }
         }
         // A file that changed only in how it's written (e.g. a newer Funnel
@@ -578,6 +601,9 @@ impl GitService {
             }
         }
         out.extend(others);
+        for c in &mut out {
+            c.new_file = files.iter().any(|f| f.path == c.file && f.state == FileState::Added);
+        }
         Ok(out)
     }
 }
@@ -656,6 +682,7 @@ fn file_item(f: &ChangedFile, old: Option<&[u8]>, new: Option<&[u8]>) -> Change 
             unchanged: Vec::new(),
         },
         file: f.path.clone(),
+        new_file: false,
     }
 }
 

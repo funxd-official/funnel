@@ -33,11 +33,8 @@ pub enum Dialog {
     GitSwitch(SwitchDialog),
     /// Fill in environment values after opening from Git (21.11).
     FillEnv(FillEnvDialog),
-    /// Change repository: open another project, or point this folder
-    /// at another remote (`other_project`).
-    ChangeRepo {
-        other_project: bool,
-    },
+    /// Switching repository with uncommitted changes: Commit · Stash · Cancel.
+    SwitchRepo(PathBuf),
     /// Disconnect the workspace from its remote.
     Disconnect,
 }
@@ -187,6 +184,8 @@ pub struct GitConnectDialog {
     /// The remote the repository already has.
     pub current_url: Option<String>,
     pub mode: ConnectMode,
+    /// The folder was disconnected from this remote: offer to reconnect.
+    pub reconnect: Option<String>,
     pub remote: RemoteChoice,
     /// `acme/shop-backend-api` (or a URL) for the chosen provider.
     pub repo: String,

@@ -5,12 +5,14 @@
 mod accounts;
 mod data;
 mod git;
+mod git_message;
 mod load;
 mod requests;
 mod tests;
 mod workspace;
 
 pub use data::variable_users;
+pub use git_message::suggest as suggest_message;
 
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
@@ -193,6 +195,16 @@ impl Controller {
                 state.git.push_after_pull = true;
                 self.git_start_op(state, crate::state::GitOp::PullPush)
             }
+            Action::GitCopyFile(file) => {
+                let root = state.git.repo().map(|r| r.root.clone()).unwrap_or_default();
+                match std::fs::read_to_string(root.join(&file)) {
+                    Ok(text) => {
+                        ctx.copy_text(text);
+                        state.toast("Copied the file");
+                    }
+                    Err(e) => state.toast_error(format!("Can't read {file}: {e}")),
+                }
+            }
             Action::GitCloseBanner => {
                 state.git.banner_closed = true;
                 if let Some(m) = &mut state.git.merge {
@@ -282,16 +294,18 @@ impl Controller {
             }
             Action::GitSaveIdentity => self.git_save_identity(state),
             Action::OpenGitConnect => self.open_git_connect(state),
-            Action::OpenChangeRepo => {
-                state.dialog = Some(crate::state::Dialog::ChangeRepo { other_project: true });
-            }
-            Action::ChangeRepoNext => self.change_repo_next(state),
+            Action::SwitchRepository(path) => self.switch_repository(state, path),
+            Action::SwitchRepoCommit => self.switch_repo_commit(state),
+            Action::SwitchRepoStash => self.switch_repo_stash(state),
+            Action::OpenFromGit => self.open_from_git(state),
+            Action::ChangeRemoteUrl => self.change_remote_url(state),
             Action::AskDisconnect => {
                 if state.git.repo().is_some_and(|r| r.remote.is_some()) {
                     state.dialog = Some(crate::state::Dialog::Disconnect);
                 }
             }
             Action::ConfirmDisconnect => self.git_disconnect(state),
+            Action::GitReconnect => self.git_reconnect(state),
             Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
@@ -302,6 +316,12 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::ShowAuth(id) => {
+                if let Some(t) = state.tab_mut(id) {
+                    t.view.http_pane = crate::state::HttpPane::Auth;
+                    t.view.grpc_pane = crate::state::GrpcPane::Auth;
+                }
+            }
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
             Action::CloseDialog => {

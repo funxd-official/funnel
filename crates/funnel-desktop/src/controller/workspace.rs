@@ -54,6 +54,33 @@ impl Controller {
         let Some(Dialog::SwitchWorkspace(d)) = state.dialog.take() else {
             return;
         };
+        self.switch_workspace(state, d.path, d.copy);
+    }
+
+    /// Switch repository: straight to another workspace (nothing copied).
+    pub(super) fn switch_workspace_now(&mut self, state: &mut AppState, path: PathBuf) {
+        if state.workspace.from_env {
+            state.toast_error("FUNNEL_WORKSPACE is set, so the workspace can't be changed here.");
+            return;
+        }
+        if state.tests.running.is_some() || state.tests.load.running.is_some() {
+            state.toast_error("Stop the running test before switching workspace.");
+            return;
+        }
+        if self.git_wait_first(state) {
+            return;
+        }
+        self.switch_workspace(state, path, false);
+    }
+
+    fn switch_workspace(&mut self, state: &mut AppState, path: PathBuf, copy: bool) {
+        let d = SwitchWorkspaceDialog {
+            path,
+            copy,
+            existing: (0, 0),
+            current: (0, 0),
+            git_branch: None,
+        };
         self.flush(state);
         let parts = (self.services.open_workspace)(&d.path);
         if d.copy {
@@ -73,8 +100,21 @@ impl Controller {
         self.services.load = parts.load;
         self.services.paths.workspace_dir = d.path.clone();
         state.settings.remember_workspace(&d.path);
-        state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then_some(d.path);
+        state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then(|| d.path.clone());
         state.mark_settings_dirty();
+        // Changes set aside when leaving this workspace come back.
+        if let Some(root) = self.services.git.discover(&d.path) {
+            match self.services.git.bring_back(&root) {
+                Ok(true) => state.toast("Your uncommitted changes in this workspace are back."),
+                Ok(false) => {}
+                Err(e) => state.toast_error(e.0),
+            }
+        }
+        state.git = crate::state::GitState {
+            version: state.git.version.clone(),
+            accounts: std::mem::take(&mut state.git.accounts),
+            ..Default::default()
+        };
         self.reload_workspace(state);
     }
 

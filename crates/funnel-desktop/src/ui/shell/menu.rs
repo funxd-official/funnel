@@ -138,9 +138,12 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "Reload workspace", "", true) {
                 out.push(Action::ReloadWorkspace);
             }
+            if item(ui, "Open from Git (clone)…", &shortcut("⇧O"), true) {
+                out.push(Action::OpenFromGit);
+            }
             if state.git.snapshot.is_some() {
-                if item(ui, "Change repository…", "", true) {
-                    out.push(Action::OpenChangeRepo);
+                if item(ui, "Change remote URL…", "", true) {
+                    out.push(Action::ChangeRemoteUrl);
                 }
             } else if item(ui, "Connect Git repository…", "", true) {
                 out.push(Action::OpenGitConnect);

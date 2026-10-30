@@ -65,15 +65,69 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                         );
                     }
                     divider(ui);
-                    ui.label(
-                        RichText::new(format!("○ {}", short(&state.user_host, 22)))
-                            .font(font::mono(11.0))
-                            .color(c::SOFT),
-                    )
-                    .on_hover_text(&state.user_host);
+                    who(ui, state, out);
                 });
             });
         });
+}
+
+/// `● imamhdyx@imam-macbook` when signed in; `○ Signed out · imam-macbook
+/// Sign in` when the repository's account is signed out (22.7).
+fn who(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    use crate::state::RepoAuth;
+    let host = state
+        .user_host
+        .rsplit('@')
+        .next()
+        .unwrap_or(&state.user_host)
+        .to_string();
+    let signed_out = state.git.repo().is_some_and(|r| r.remote.is_some())
+        && matches!(state.git.auth(), RepoAuth::SignedOut | RepoAuth::Expired);
+    // Right to left: the link first.
+    if signed_out {
+        if small_link(ui, "Sign in", c::ACCENT).clicked() {
+            out.push(Action::OpenSignIn {
+                provider: state.git.provider(),
+                server: state
+                    .git
+                    .remote_repo()
+                    .map(|r| format!("{}://{}", r.scheme.as_deref().unwrap_or("https"), r.host)),
+            });
+        }
+        let what = if state.git.auth() == RepoAuth::Expired {
+            "Token expired"
+        } else {
+            "Signed out"
+        };
+        ui.label(
+            RichText::new(format!("○ {what} · {}", short(&host, 18)))
+                .font(font::sans(11.0))
+                .color(c::MUTED),
+        )
+        .on_hover_text(format!("Push and pull wait until you sign in · {}", state.user_host));
+    } else {
+        let connected = state.git.repo().is_some_and(|r| r.remote.is_some());
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            if connected { "● " } else { "○ " },
+            0.0,
+            egui::TextFormat {
+                font_id: font::mono(11.0),
+                color: if connected { c::OK } else { c::SOFT },
+                ..Default::default()
+            },
+        );
+        job.append(
+            &short(&state.user_host, 22),
+            0.0,
+            egui::TextFormat {
+                font_id: font::mono(11.0),
+                color: c::SOFT,
+                ..Default::default()
+            },
+        );
+        ui.label(job).on_hover_text(&state.user_host);
+    }
 }
 
 /// `⎇ main · 3 changes · ↑1`, or `⎇ Connect Git…` (opens the Git section).
@@ -112,7 +166,14 @@ fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 add(" · ", c::DIM, false);
                 add(&crate::ui::kit::plural(changes, "change"), c::ACCENT, false);
             }
-            if state.git.unpublished() {
+            let signed_out = repo.remote.is_some()
+                && matches!(
+                    state.git.auth(),
+                    crate::state::RepoAuth::SignedOut | crate::state::RepoAuth::Expired
+                );
+            if signed_out {
+                add(" · signed out", c::MUTED, false);
+            } else if state.git.unpublished() {
                 add(" · not published", c::MUTED, false);
             } else {
                 if repo.ahead > 0 {

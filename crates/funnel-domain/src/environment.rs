@@ -72,12 +72,85 @@ pub struct EnvironmentSet {
 /// The shareable part of the environments: names, descriptions and flags,
 /// never values. Lives in the workspace (and so in Git) so a teammate who
 /// checks it out sees which variables to fill in.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// In the file every environment lists the variables under it (they are
+/// the same for all: each environment has its own value for each one).
+/// The older form, with one `variables:` list at the top, is still read.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EnvironmentTemplate {
-    #[serde(default)]
     pub environments: Vec<TemplateEnvironment>,
-    #[serde(default)]
     pub variables: Vec<TemplateVariable>,
+}
+
+/// How [`EnvironmentTemplate`] is written.
+#[derive(Serialize, Deserialize)]
+struct TemplateFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environments: Vec<TemplateFileEnvironment>,
+    /// Only when there's no environment to put them under (and from older files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variables: Vec<TemplateVariable>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemplateFileEnvironment {
+    name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    protected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variables: Vec<TemplateVariable>,
+}
+
+impl Serialize for EnvironmentTemplate {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let nested = !self.environments.is_empty();
+        TemplateFile {
+            environments: self
+                .environments
+                .iter()
+                .map(|e| TemplateFileEnvironment {
+                    name: e.name.clone(),
+                    protected: e.protected,
+                    variables: self.variables.clone(),
+                })
+                .collect(),
+            variables: if nested { Vec::new() } else { self.variables.clone() },
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvironmentTemplate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file = TemplateFile::deserialize(d)?;
+        let mut variables: Vec<TemplateVariable> = Vec::new();
+        let all = file
+            .variables
+            .into_iter()
+            .chain(file.environments.iter().flat_map(|e| e.variables.iter().cloned()));
+        for v in all {
+            match variables.iter_mut().find(|x| x.name == v.name) {
+                Some(x) => {
+                    x.secret |= v.secret;
+                    if x.description.is_empty() {
+                        x.description = v.description;
+                    }
+                }
+                None => variables.push(v),
+            }
+        }
+        Ok(EnvironmentTemplate {
+            environments: file
+                .environments
+                .into_iter()
+                .map(|e| TemplateEnvironment {
+                    name: e.name,
+                    protected: e.protected,
+                })
+                .collect(),
+            variables,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -457,5 +530,33 @@ mod tests {
             .iter()
             .all(|v| !v.name.is_empty() && !v.name.contains(' ')));
         assert!(set.variables.iter().find(|v| v.name == "DB_PASSWORD").unwrap().secret);
+    }
+}
+
+#[cfg(test)]
+mod template_file {
+    use super::*;
+
+    #[test]
+    fn variables_are_written_under_each_environment_and_old_files_still_read() {
+        let mut set = EnvironmentSet::default();
+        set.add_environment("Local dev");
+        let mut token = Variable::new("token");
+        token.secret = true;
+        set.variables = vec![Variable::new("base_url"), token, Variable::new("timeout")];
+        let t = set.template();
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(json["environments"][0]["variables"][1]["secret"], true);
+        assert!(json.get("variables").is_none());
+        let back: EnvironmentTemplate = serde_json::from_value(json).unwrap();
+        assert_eq!(back, t);
+
+        let old = serde_json::json!({
+            "environments": [{"name": "Staging"}],
+            "variables": [{"name": "api"}, {"name": "token", "secret": true}]
+        });
+        let read: EnvironmentTemplate = serde_json::from_value(old).unwrap();
+        assert_eq!(read.variables.len(), 2);
+        assert!(read.variables[1].secret);
     }
 }

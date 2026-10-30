@@ -615,15 +615,16 @@ def journey_cases(tmp, platform=None):
         "gitsigninpush", "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "gitwait", "x", "gitwait",
         "dump:again",
         # Change repository › another remote.
-        "close", "changerepo", "x", "changerepo:remote", "changereponext", "x", "gitremote:gitlab:team/other",
+        "close", "changeremote", "x", "giturl:%s/team/other.git" % base,
         "gitconfirm", "gitwait", "x", "gitpush", "gitwait", "x", "gitwait", "dump:moved",
         # Change repository › another project (clone, Funnel repositories first).
-        "changerepo", "x", "changerepo:other", "changereponext", "x", "gitclonefrom:gitlab", "x", "x", "x",
+        "openfromgit", "x", "gitclonefrom:gitlab", "x", "x", "x",
         "gitclonefolder:%s" % project2, "gitclone", "gitwait", "x", "gitwait", "x", "dump:opened",
         # Open Recent back to the first one.
         "close", "openrecent:0", "x", "confirmws", "x", "gitwait", "x", "dump:recent",
         # Disconnect, then sign out.
         "git", "x", "disconnect", "x", "dump:askdisconnect", "disconnectok", "gitwait", "x", "dump:disconnected",
+        "gitconnect", "x", "dump:offer", "reconnect", "gitwait", "x", "gitwait", "dump:reconnected",
         "accounts", "x", "signout:0", "x", "acctok", "x", "dump:end",
     ])
     run_app(home, script, wait=800, timeout=420, env=env)
@@ -647,6 +648,7 @@ def journey_cases(tmp, platform=None):
     s = state("signedout")
     results.append((name(3, "After sign out, push asks to sign in — the saved password isn't used"),
                     "dialog=push-sign-in" in s and '("Second", false)' in s
+                    and "auth=SignedOut can_sync=false" in s
                     and "SignedOut" in field(s, "git_card") and "queued=true" in s, s, d))
     s = state("again")
     results.append((name(4, "Sign in & push sends the waiting commit"),
@@ -666,9 +668,18 @@ def journey_cases(tmp, platform=None):
     s = state("askdisconnect")
     results.append((name(8, "Disconnect asks first"), "dialog=disconnect" in s, s, d))
     s = state("disconnected")
-    results.append((name(9, "Disconnect removes the remote; commits and files stay"),
-                    "git_remote=None" in s and "git_repo=true" in s and "tree Shop Backend" in s
-                    and "Disconnected from" in field(s, "toasts"), s, d))
+    config = read(os.path.join(home, "workspace", ".git", "config"))
+    results.append((name(9, "Disconnect stops syncing; .git and the remote stay on disk"),
+                    "git_repo=false" in s and "tree Shop Backend" in s and "team/other.git" in config
+                    and "Disconnected from Git" in field(s, "toasts") and "team/other.git" in field(s, "git_message"),
+                    s + config, d))
+    s = state("offer")
+    results.append((name(12, "Connect offers Reconnect to the last repository"),
+                    'reconnect=Some("team/other")' in field(s, "dialog"), s, d))
+    s = state("reconnected")
+    results.append((name(13, "Reconnect: synced again with the same remote"),
+                    "git_repo=true" in s and "team/other" in field(s, "git_card")
+                    and "disconnected=[]" in s, s, d))
     s = state("end")
     results.append((name(10, "Sign out at the end keeps the account in the list"),
                     "SignedOut" in field(s, "accounts"), s, d))
@@ -680,6 +691,55 @@ def journey_cases(tmp, platform=None):
     results.append((name(11, "No account in Funnel: the computer's saved sign-in is used"),
                     "git_fetch_error=None" in s and "Checked the remote" in field(s, "toasts")
                     and "account=None" in s, s, d))
+    return results
+
+
+def design_cases(tmp, platform=None):
+    """Screens 22.5–22.9: a new environment in readable form, the commit
+    message Funnel suggests, the nested environments.yaml, and switching
+    repository with uncommitted changes (Stash · Commit)."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    d = os.path.join(tmp, "design" + tag)
+    a, b = os.path.join(d, "a"), os.path.join(d, "b-ws")
+    os.makedirs(b, exist_ok=True)
+
+    def name(n, text):
+        return ("D22%s.%d " % (tag, n)) + text
+
+    s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
+    results.append((name(5, "A new environment reads as one change with its variables (names only)"),
+                    "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
+                    s, d))
+    results.append((name(51, "The commit message is suggested"),
+                    'git_message="Add New environment" suggested=Some("Add New environment")' in s, s, d))
+    y = read(os.path.join(a, "workspace", "environments.yaml"))
+    results.append((name(6, "environments.yaml lists the variables under each environment"),
+                    "- name: New environment\n  variables:\n  - name: host" in y
+                    and y.startswith("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n"),
+                    y, d))
+    s = run_app(a, "git,gitwait,x,gitmsg:,x,gitcommit,x,dump", env=env)
+    results.append((name(7, "An empty message can't be committed"),
+                    "commit message first" in field(s, "toasts") and '("First"' in field(s, "git_remote"), s, d))
+
+    # 22.8 Switch repository with uncommitted changes.
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,dump", env=env)
+    results.append((name(8, "Switching repository with changes asks Commit · Stash · Cancel"),
+                    "dialog=switch-repo " in s and b in field(s, "dialog"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchstash,x,x,dump", env=env)
+    results.append((name(81, "Stash sets the changes aside and switches"),
+                    b in field(s, "workspace"), s, d))
+    s = run_app(a, "git,x,switchrepo:0,x,gitwait,x,dump", env=env)
+    results.append((name(82, "Back in the first workspace the changes come back"),
+                    "A ENV New environment" in field(s, "git_changes") and "are back" in field(s, "toasts"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchcommit,gitwait,x,x,dump", env=env)
+    log = subprocess.run(["git", "-C", os.path.join(a, "workspace"), "log", "--format=%s", "-1"],
+                         capture_output=True, text=True).stdout
+    results.append((name(83, "Commit commits with the suggested message, then switches"),
+                    "Add New environment" in log and b in field(s, "workspace"), s + log, d))
     return results
 
 
@@ -1249,6 +1309,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "design", "flow"):
+        results += design_cases(tmp)
+        results += design_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("git", "journey", "flow"):
         results += journey_cases(tmp)
         results += journey_cases(tmp, "windows")

@@ -349,6 +349,20 @@ impl Screenshot {
                 self.pending.push(egui::Event::Paste(text));
             }
             // Headers / metadata as JSON: `kvjson:on|off`, `kvjsonfile:PATH` (types the file in).
+            // authclash — Basic in Auth and a saved Authorization header (Postman).
+            "authclash" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.auth = funnel_domain::Auth::Basic {
+                            username: "nds".into(),
+                            password: "pw".into(),
+                        };
+                        h.headers
+                            .push(funnel_domain::KeyValue::new("Authorization", "Basic b2xkOm9sZA=="));
+                    }
+                    tab.view.http_pane = crate::state::HttpPane::Auth;
+                }
+            }
             s if s.starts_with("kvjson:") => {
                 if let Some(tab) = state.active_tab_mut() {
                     tab.view.http_pane = crate::state::HttpPane::Headers;
@@ -945,7 +959,15 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ),
         format!(
             "toasts={:?}",
-            state.toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+            state
+                .toasts
+                .iter()
+                .map(|t| if t.undo.is_some() {
+                    format!("{} [Undo]", t.title)
+                } else {
+                    t.title.clone()
+                })
+                .collect::<Vec<_>>()
         ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),

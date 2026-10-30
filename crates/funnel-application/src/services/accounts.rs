@@ -109,36 +109,23 @@ impl AccountService {
 
     /// Stop push and pull with this account; it stays in the list. Returns
     /// the account and its token, so Undo can bring them back.
-    pub fn sign_out(&self, key: &str) -> Option<(Account, Option<String>)> {
+    pub fn sign_out(&self, key: &str) -> Option<Account> {
         let before = self.list().into_iter().find(|a| a.key() == key)?;
-        let token = self.tokens.get(key);
         self.tokens.delete(key);
         self.update(|list| {
             if let Some(a) = list.iter_mut().find(|a| a.key() == key) {
                 a.status = AccountStatus::SignedOut;
             }
         });
-        Some((before, token))
+        Some(before)
     }
 
     /// Take an account and its token off this computer.
-    pub fn remove(&self, key: &str) -> Option<(Account, Option<String>)> {
+    pub fn remove(&self, key: &str) -> Option<Account> {
         let before = self.list().into_iter().find(|a| a.key() == key)?;
-        let token = self.tokens.get(key);
         self.tokens.delete(key);
         self.update(|list| list.retain(|a| a.key() != key));
-        Some((before, token))
-    }
-
-    /// Undo of sign out / remove.
-    pub fn restore(&self, account: Account, token: Option<String>) {
-        if let Some(t) = &token {
-            let _ = self.tokens.set(&account.key(), t);
-        }
-        self.update(|list| match list.iter().position(|a| a.key() == account.key()) {
-            Some(i) => list[i] = account,
-            None => list.push(account),
-        });
+        Some(before)
     }
 
     /// The server refused `token`: expire the account only if it still uses
@@ -329,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_out_undo_and_remove() {
+    fn sign_in_out_and_remove() {
         let s = service();
         assert_eq!(
             block(s.sign_in_with_token(Provider::GitLab, "git.company.id", "bad", SignInMethod::Token)),
@@ -341,20 +328,19 @@ mod tests {
 
         assert!(!s.blocked("git.company.id"));
         assert!(!s.blocked("github.com"), "no account: the computer's sign-in");
-        let (before, token) = s.sign_out(&a.key()).unwrap();
+        s.sign_out(&a.key()).unwrap();
         assert_eq!(s.list()[0].status, AccountStatus::SignedOut);
         assert_eq!(s.for_host("git.company.id"), None);
         assert!(s.blocked("git.company.id"), "signed out: no saved passwords either");
-        s.restore(before, token);
-        assert_eq!(s.for_host("git.company.id").unwrap().1, "good");
+        let a = block(s.sign_in_with_token(Provider::GitLab, "git.company.id", "good", SignInMethod::Token)).unwrap();
+        assert_eq!(s.for_host("git.company.id").unwrap().1, "good", "sign in again");
 
         s.mark_expired(&a.key());
         assert_eq!(s.list()[0].status, AccountStatus::Expired);
         assert!(s.list()[0].expired_on.is_some());
-        let (before, token) = s.remove(&a.key()).unwrap();
+        s.remove(&a.key()).unwrap();
         assert!(s.list().is_empty());
-        s.restore(before, token);
-        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.for_host("git.company.id"), None, "the token is gone too");
     }
 
     #[test]

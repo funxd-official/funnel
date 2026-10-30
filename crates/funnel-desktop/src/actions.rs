@@ -243,6 +243,8 @@ pub enum Action {
 
     /// Show a request's Auth tab (from the 401 banner).
     ShowAuth(TabId),
+    /// A cURL command was pasted into the URL field and filled the request.
+    FilledFromCurl,
 
     // App
     OpenPalette,

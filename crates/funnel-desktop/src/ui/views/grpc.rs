@@ -310,7 +310,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Auth => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 padded(ui, |ui| {
-                    auth_editor(ui, &mut req.auth, &cx.envs.scope());
+                    auth_editor(ui, &mut req.auth, None, &cx.envs.scope());
                 });
             });
         }

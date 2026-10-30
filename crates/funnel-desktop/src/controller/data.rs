@@ -848,7 +848,6 @@ impl Controller {
                 self.reload_from_disk(state);
                 self.git_refresh(state);
             }
-            Some(Undo::Account(account, token)) => self.restore_account(state, account, token),
             None => {}
         }
         self.flush(state);

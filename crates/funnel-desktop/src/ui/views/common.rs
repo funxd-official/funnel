@@ -66,8 +66,15 @@ pub fn padded(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Auth tab, shared by REST and gRPC. Returns true when edited.
-pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool {
+/// Auth tab, shared by REST and gRPC. `headers`: the REST request's
+/// headers, where one of the same name replaces what Auth would send.
+/// Returns true when edited.
+pub fn auth_editor(
+    ui: &mut Ui,
+    auth: &mut Auth,
+    headers: Option<&mut Vec<funnel_domain::KeyValue>>,
+    scope: &VariableScope,
+) -> bool {
     let mut changed = false;
     let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal(|ui| {
@@ -168,7 +175,30 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool 
         }
     }
 
-    if let Some(preview) = will_send(auth, scope) {
+    let overridden = auth.header_name().and_then(|name| {
+        let headers = headers?;
+        headers
+            .iter()
+            .position(|h| h.enabled && h.key.trim().eq_ignore_ascii_case(name))
+            .map(|i| (i, headers))
+    });
+    if let Some((i, headers)) = overridden {
+        ui.add_space(8.0);
+        let name = headers[i].key.trim().to_string();
+        let o = crate::ui::kit::banner(
+            ui,
+            crate::ui::kit::BannerKind::Warning,
+            "Not sent",
+            &format!("Headers has its own {name}, and that one is sent instead."),
+            None,
+            Some("Turn off that header"),
+            false,
+        );
+        if o.action {
+            headers[i].enabled = false;
+            changed = true;
+        }
+    } else if let Some(preview) = will_send(auth, scope) {
         ui.add_space(8.0);
         Frame::new()
             .fill(c::CHROME)

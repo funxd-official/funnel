@@ -163,8 +163,6 @@ pub enum Undo {
     File(std::path::PathBuf, Option<Vec<u8>>),
     /// Files a restore rewrote (23).
     Files(Vec<(std::path::PathBuf, Option<Vec<u8>>)>),
-    /// An account signed out or removed, with its token (21.7, 21.9).
-    Account(funnel_domain::accounts::Account, Option<String>),
 }
 
 pub struct AppState {

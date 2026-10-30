@@ -10,6 +10,7 @@ use crate::ui::kit::{
 };
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Id, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
+use funnel_application::import::curl;
 use funnel_domain::response::format_bytes;
 use funnel_domain::{BodyKind, HttpMethod, HttpRequest, MultipartField, RawType, RequestKind};
 
@@ -33,6 +34,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     let RequestKind::Http(req) = &mut tab.draft.kind else {
         return;
     };
+    let mut from_curl = false;
     let mut on_send = |cancel: bool| {
         out.push(if cancel {
             Action::Cancel(tab_id)
@@ -45,10 +47,27 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         let url_w = ui.available_width() - 20.0;
         labeled(ui, "URL", None, |ui| {
             if input_with_vars(ui, &mut req.url, url_w, "https://api.example.com/v1/…", 13.0).changed() {
-                req.sync_params_from_url();
+                // A pasted cURL command (as Postman does): the whole request,
+                // read from the clipboard text with its line breaks.
+                let pasted = ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Paste(t) if curl::looks_like_curl(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+                match pasted.map(|t| curl::parse(&t)) {
+                    Some(Ok(parsed)) => {
+                        *req = parsed;
+                        from_curl = true;
+                    }
+                    _ => req.sync_params_from_url(),
+                }
             }
         });
     });
+    if from_curl {
+        out.push(Action::FilledFromCurl);
+    }
 }
 
 fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
@@ -142,7 +161,7 @@ fn left_pane(
                 },
                 HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
                 HttpPane::Auth => {
-                    auth_editor(ui, &mut req.auth, &cx.envs.scope());
+                    auth_editor(ui, &mut req.auth, Some(&mut req.headers), &cx.envs.scope());
                 }
                 HttpPane::Options => {
                     timeout_row(ui, &mut req.options.timeout_secs, cx.settings.timeout_secs);

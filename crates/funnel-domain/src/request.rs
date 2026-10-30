@@ -388,6 +388,19 @@ impl Auth {
         !matches!(self, Auth::None)
     }
 
+    /// The header this auth sets (`Authorization`, or the API key's name).
+    pub fn header_name(&self) -> Option<&str> {
+        match self {
+            Auth::None
+            | Auth::ApiKey {
+                location: ApiKeyLocation::Query,
+                ..
+            } => None,
+            Auth::Bearer { .. } | Auth::Basic { .. } => Some("Authorization"),
+            Auth::ApiKey { key, .. } => Some(key),
+        }
+    }
+
     pub fn bearer() -> Self {
         Auth::Bearer {
             token: String::new(),

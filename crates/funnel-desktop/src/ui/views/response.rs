@@ -75,7 +75,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             view.response_pane,
             &mut view.banner_closed,
             view.show_full_body,
-            auth_of(&tab.draft),
+            &tab.draft,
             cx,
             tab_id,
             out,
@@ -234,7 +234,7 @@ fn done(
     pane: ResponsePane,
     closed: &mut bool,
     full: bool,
-    auth: &Auth,
+    request: &funnel_domain::Request,
     cx: &Cx,
     tab_id: TabId,
     out: &mut Vec<Action>,
@@ -245,7 +245,7 @@ fn done(
         format_bytes(resp.size_bytes)
     );
     if !*closed {
-        let (kind, sentence, action) = status_message(resp, auth, cx, tab_id);
+        let (kind, sentence, action) = status_message(resp, request, cx, tab_id);
         let o = banner(
             ui,
             kind,
@@ -356,9 +356,40 @@ fn auth_of(request: &funnel_domain::Request) -> &Auth {
     }
 }
 
-/// 401 / UNAUTHENTICATED: what to check, named after the request's own
-/// auth — its `{{variables}}` in the environment, or the Auth tab.
-fn unauthorized(auth: &Auth, env: &str, tab_id: TabId) -> (String, Option<(&'static str, Action)>) {
+/// A header in Headers that carries the credentials: `Authorization`, or the
+/// one the Auth tab would set (and which it then replaces).
+fn credential_header(request: &funnel_domain::Request) -> Option<&str> {
+    let funnel_domain::RequestKind::Http(h) = &request.kind else {
+        return None;
+    };
+    let auth = h.auth.header_name();
+    h.headers
+        .iter()
+        .filter(|kv| kv.enabled)
+        .map(|kv| kv.key.trim())
+        .find(|k| k.eq_ignore_ascii_case("authorization") || auth.is_some_and(|a| k.eq_ignore_ascii_case(a)))
+}
+
+/// 401 / UNAUTHENTICATED: what to check, named after what the request
+/// actually sends — a header from Headers, its `{{variables}}` in the
+/// environment, or the Auth tab.
+fn unauthorized(
+    auth: &Auth,
+    header: Option<&str>,
+    env: &str,
+    tab_id: TabId,
+) -> (String, Option<(&'static str, Action)>) {
+    if let Some(name) = header {
+        let sentence = if auth.header_name().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+            format!(
+                "The server rejected the {name} header from Headers. It is sent instead of {} from the Auth tab.",
+                auth.label()
+            )
+        } else {
+            format!("The server rejected the {name} header from Headers. Check its value.")
+        };
+        return (sentence, Some(("Open Auth", Action::ShowAuth(tab_id))));
+    }
     let vars = |fields: &[&str]| -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for f in fields {
@@ -405,7 +436,7 @@ fn unauthorized(auth: &Auth, env: &str, tab_id: TabId) -> (String, Option<(&'sta
 /// Plain sentence + optional action for a finished response.
 fn status_message(
     resp: &Response,
-    auth: &Auth,
+    request: &funnel_domain::Request,
     cx: &Cx,
     tab_id: TabId,
 ) -> (BannerKind, String, Option<(&'static str, Action)>) {
@@ -418,7 +449,7 @@ fn status_message(
         return (BannerKind::Ok, "Request succeeded.".into(), None);
     }
     if resp.status.is_unauthenticated() {
-        let (sentence, action) = unauthorized(auth, &env, tab_id);
+        let (sentence, action) = unauthorized(auth_of(request), credential_header(request), &env, tab_id);
         return (BannerKind::Error, sentence, action);
     }
     // gRPC UNIMPLEMENTED "unknown service": the imported proto doesn't match
@@ -623,7 +654,7 @@ mod unauthorized_tests {
             username: "brifast".into(),
             password: "secret".into(),
         };
-        let (s, _) = unauthorized(&basic, "Staging", tab);
+        let (s, _) = unauthorized(&basic, None, "Staging", tab);
         assert_eq!(
             s,
             "The server rejected the username and password. Check them in the Auth tab."
@@ -632,7 +663,7 @@ mod unauthorized_tests {
             username: "{{user}}".into(),
             password: "{{pass}}".into(),
         };
-        let (s, a) = unauthorized(&basic_vars, "Staging", tab);
+        let (s, a) = unauthorized(&basic_vars, None, "Staging", tab);
         assert_eq!(
             s,
             "The server rejected the username and password. Check {{user}} and {{pass}} in Staging."
@@ -642,7 +673,14 @@ mod unauthorized_tests {
             token: "{{access_token}}".into(),
             prefix: "Bearer".into(),
         };
-        assert!(unauthorized(&bearer, "Staging", tab).0.contains("{{access_token}}"));
-        assert!(unauthorized(&Auth::None, "Staging", tab).0.contains("sends none"));
+        assert!(unauthorized(&bearer, None, "Staging", tab)
+            .0
+            .contains("{{access_token}}"));
+        assert!(unauthorized(&Auth::None, None, "Staging", tab).0.contains("sends none"));
+        // A saved Authorization header replaces Basic from the Auth tab.
+        assert_eq!(
+            unauthorized(&basic, Some("Authorization"), "Staging", tab).0,
+            "The server rejected the Authorization header from Headers. It is sent instead of Basic from the Auth tab."
+        );
     }
 }

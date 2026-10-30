@@ -386,9 +386,10 @@ def git_flow_cases(tmp, platform=None):
                     field(s, "accounts") == "[]" and "Removed @imam.h" in field(s, "toasts"), s, d))
     # Tokens live in memory during e2e, so these run in one session each.
     s = app("acc2", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
-                    "signout:0,x,acctok,x,undo,x,x,dump" % base)
-    results.append((name(5, "Undo after sign out signs back in"),
-                    "Connected" in field(s, "accounts") and "Restored" in field(s, "toasts"), s, d))
+                    "signout:0,x,acctok,x,dump" % base)
+    results.append((name(5, "Sign out asks first, then offers no Undo: the token is gone"),
+                    "Signed out of GitLab" in field(s, "toasts") and "[Undo]" not in field(s, "toasts")
+                    and "Connected" not in field(s, "accounts"), s, d))
     s = app("acc3", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
                     "git,x,gitconnect,x,gitclonefrom:gitlab,x,x,x,x,dump" % base)
     results.append((name(21, "Open from Git lists the account's repositories, Funnel ones first"),
@@ -758,6 +759,13 @@ def pointer_cases(tmp):
                 % fx("metadata.json"))
     results.append(("70 Paste a JSON object into the metadata table",
                     field(s, "kv_rows").count("=") == 4, s, home))
+    # A cURL command (Postman's code snippet) pasted into the URL fills the request.
+    home = os.path.join(tmp, "71")
+    s = run_app(home, "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % fx("postman-curl.txt"))
+    results.append(("71 Paste a cURL command into the URL: method, headers, body",
+                    "req=POST https://api.example.com:5556/gateway/apiBRIFAST/1.0/report/transactions | "
+                    "H: Authorization=; Cookie=session=abc; X-Teller-Id=0000001; X-Channel-Id=TEST | body: Json" in s
+                    and "Filled in from the cURL command" in field(s, "toasts"), s, home))
     return results
 
 
@@ -1289,7 +1297,7 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
-    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):
         results += edge_cases(tmp)

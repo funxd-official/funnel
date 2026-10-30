@@ -86,7 +86,7 @@ impl HttpMethod {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KeyValue {
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub enabled: bool,
     pub key: String,
     #[serde(default)]
@@ -97,6 +97,20 @@ pub struct KeyValue {
 
 fn enabled_default() -> bool {
     true
+}
+
+// Helpers that keep the YAML short: a value equal to what reading assumes
+// when it's missing isn't written.
+pub(crate) fn is_true(v: &bool) -> bool {
+    *v
+}
+
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub(crate) fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 impl KeyValue {
@@ -287,25 +301,25 @@ impl RawType {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MultipartField {
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub enabled: bool,
     pub key: String,
     /// Text value, or the file path when `is_file` is set.
     #[serde(default)]
     pub value: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_file: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Body {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub kind: BodyKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub json: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub raw_type: RawType,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub form: Vec<KeyValue>,
@@ -385,11 +399,11 @@ impl Auth {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HttpOptions {
     /// `None` means "use the Settings › Requests default".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub follow_redirects: bool,
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub verify_tls: bool,
 }
 
@@ -414,11 +428,11 @@ pub struct HttpRequest {
     pub params: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub body: Body,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub auth: Auth,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub options: HttpOptions,
 }
 
@@ -536,21 +550,21 @@ pub struct GrpcRequest {
     /// `host:port`, may contain variables like `{{host}}`.
     pub address: String,
     /// .proto files that define the service.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proto_files: Vec<PathBuf>,
     /// Fully qualified service name, e.g. `orders.v1.OrderService`.
     pub service: String,
     pub method: String,
     /// Request message as JSON.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub tls: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub auth: Auth,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
 }
 
@@ -559,7 +573,7 @@ pub struct WsRequest {
     pub url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compose: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_messages: Vec<String>,

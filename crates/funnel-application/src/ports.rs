@@ -263,6 +263,13 @@ impl GitError {
 
 /// HTTPS sign-in for Git, from the accounts in Settings › Accounts.
 pub trait GitCredentials: Send + Sync {
+    /// The host has an account in Funnel that can't be used now (signed
+    /// out, expired, or its token is gone): Git mustn't fall back to the
+    /// computer's saved passwords, so push and pull ask to sign in.
+    fn blocked(&self, _host: &str) -> bool {
+        false
+    }
+
     /// `(user, token)` for a host such as `github.com`, when signed in. An
     /// empty user means a bearer token (Bitbucket Data Center).
     fn for_host(&self, host: &str) -> Option<(String, String)>;
@@ -431,6 +438,8 @@ pub trait GitPort: Send + Sync {
     /// Write the resolved files (`None`: delete) and commit the merge.
     fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
+    /// Remove `origin`: push and pull stop, commits and files stay.
+    fn remove_remote(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}
 }

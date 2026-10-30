@@ -1434,3 +1434,132 @@ pub fn fill_env(
         );
     })
 }
+
+// ------------------------------------------------------------------ change repository
+
+/// What "the repository" is called in sentences: `Bitbucket PSW/1-0old`.
+fn repo_name(git: &GitState) -> String {
+    match (git.remote_repo(), git.provider()) {
+        (Some(r), Some(p)) => format!("{} {}", p.name(), r.display_path(p)),
+        (Some(r), None) => r.path,
+        _ => "the remote".into(),
+    }
+}
+
+pub fn change_repo(ctx: &egui::Context, other_project: &mut bool, git: &GitState, out: &mut Vec<Action>) -> bool {
+    let current = repo_name(git);
+    let ahead = git.repo().map_or(0, |r| r.ahead);
+    modal(
+        ctx,
+        "change_repo",
+        480.0,
+        "Change repository",
+        Some(&format!("This workspace uses {current}. What would you like to do?")),
+        |ui| {
+            body(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if option_card(
+                    ui,
+                    *other_project,
+                    true,
+                    "Open another project",
+                    c::TEXT,
+                    Some("RECOMMENDED"),
+                    "Download another collection from Git into its own folder and switch to it. This one stays as \
+                     it is — come back to it any time from File › Open Recent.",
+                ) {
+                    *other_project = true;
+                }
+                let desc = if ahead > 0 {
+                    format!(
+                        "For when the repository moved, e.g. to another server. {} only on this computer will \
+                         go to the new remote with the next push.",
+                        plural(ahead, "commit")
+                    )
+                } else {
+                    "For when the repository moved, e.g. to another server. Your files and history stay here."
+                        .to_string()
+                };
+                if option_card(
+                    ui,
+                    !*other_project,
+                    true,
+                    "Point this folder to another remote",
+                    c::TEXT,
+                    None,
+                    &desc,
+                ) {
+                    *other_project = false;
+                }
+            });
+            foot(
+                ui,
+                out,
+                |ui, out| {
+                    if small_link(ui, "Disconnect instead…", c::MUTED).clicked() {
+                        out.push(Action::AskDisconnect);
+                    }
+                },
+                |ui, out| {
+                    if primary_button_enabled(ui, "Continue", true).clicked() {
+                        out.push(Action::ChangeRepoNext);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        out.push(Action::CloseDialog);
+                    }
+                },
+            );
+        },
+    )
+}
+
+pub fn disconnect(ctx: &egui::Context, git: &GitState, out: &mut Vec<Action>) -> bool {
+    let current = repo_name(git);
+    let ahead = git.repo().map_or(0, |r| r.ahead);
+    modal(
+        ctx,
+        "disconnect",
+        480.0,
+        &format!("Disconnect from {current}?"),
+        None,
+        |ui| {
+            body(ui, |ui| {
+                ui.label(RichText::new("What happens").font(font::sans(11.5)).color(c::MUTED));
+                outcome(
+                    ui,
+                    false,
+                    "Push and pull stop: the link to the remote is removed from this folder.",
+                );
+                if ahead > 0 {
+                    outcome(
+                        ui,
+                        false,
+                        &format!(
+                            "{} only on this computer won't reach the team until you connect again.",
+                            plural(ahead, "commit")
+                        ),
+                    );
+                }
+                outcome(ui, true, "Your collections, history and commits stay in this folder.");
+                outcome(
+                    ui,
+                    true,
+                    "Your account stays signed in; connect again any time with Git › Connect….",
+                );
+            });
+            foot(
+                ui,
+                out,
+                |_, _| {},
+                |ui, out| {
+                    if danger_button(ui, "Disconnect").clicked() {
+                        out.push(Action::ConfirmDisconnect);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        out.push(Action::CloseDialog);
+                    }
+                },
+            );
+        },
+    )
+}

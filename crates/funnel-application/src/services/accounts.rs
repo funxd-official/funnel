@@ -187,8 +187,10 @@ impl AccountService {
         let host = host_of(host);
         let list = self.list();
         let on_host = |a: &&Account| a.host() == host;
+        // The newest sign-in wins when a server has two accounts.
         list.iter()
             .filter(on_host)
+            .rev()
             .find(|a| a.active())
             .or_else(|| list.iter().find(on_host))
             .cloned()
@@ -225,6 +227,13 @@ impl AccountService {
 }
 
 impl GitCredentials for AccountService {
+    fn blocked(&self, host: &str) -> bool {
+        match self.for_server(host) {
+            None => false,
+            Some(a) => !a.active() || self.tokens.get(&a.key()).is_none(),
+        }
+    }
+
     fn for_host(&self, host: &str) -> Option<(String, String)> {
         let account = self.for_server(host).filter(Account::active)?;
         let token = self.tokens.get(&account.key())?;
@@ -330,9 +339,12 @@ mod tests {
         assert_eq!(a.key(), "gitlab:git.company.id:imam");
         assert_eq!(s.for_host("git.company.id"), Some(("oauth2".into(), "good".into())));
 
+        assert!(!s.blocked("git.company.id"));
+        assert!(!s.blocked("github.com"), "no account: the computer's sign-in");
         let (before, token) = s.sign_out(&a.key()).unwrap();
         assert_eq!(s.list()[0].status, AccountStatus::SignedOut);
         assert_eq!(s.for_host("git.company.id"), None);
+        assert!(s.blocked("git.company.id"), "signed out: no saved passwords either");
         s.restore(before, token);
         assert_eq!(s.for_host("git.company.id").unwrap().1, "good");
 

@@ -89,7 +89,14 @@ impl GitCli {
         }
         let repo = parsed.filter(RemoteRepo::is_https);
         if let (Some(repo), Some(creds)) = (repo, &self.credentials) {
-            if let Some((user, token)) = creds.for_host(&repo.host) {
+            if creds.blocked(&repo.host) {
+                // Signed out in Funnel: no password saved on this computer
+                // (Keychain, Credential Manager) may push or pull instead.
+                c.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "credential.helper")
+                    .env("GIT_CONFIG_VALUE_0", "")
+                    .env("GCM_INTERACTIVE", "never");
+            } else if let Some((user, token)) = creds.for_host(&repo.host) {
                 // Through the environment, so the token never shows in a process list.
                 let scheme = repo.scheme.as_deref().unwrap_or("https");
                 c.env("GIT_CONFIG_COUNT", "1")
@@ -307,6 +314,14 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Written by "Connect" when it starts a new repository.
+const GIT_ATTRIBUTES: &str = "# Written by Funnel: the workspace files use LF on every computer.\n\
+*.yaml text eol=lf\n\
+*.yml text eol=lf\n\
+*.proto text eol=lf\n\
+*.csv text eol=lf\n\
+*.binpb binary\n";
 
 /// Fields and records in `--format` output.
 const FS: char = '\u{1f}';
@@ -557,6 +572,13 @@ impl GitPort for GitCli {
         run(dir, &["init", "--quiet"])?;
         // `git init -b` needs Git 2.28; this works everywhere.
         run(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
+        // Same line endings on every computer: a teammate on Windows with
+        // core.autocrlf doesn't turn every line of the YAML into a change.
+        let attributes = dir.join(".gitattributes");
+        if !attributes.exists() {
+            std::fs::write(&attributes, GIT_ATTRIBUTES)
+                .map_err(|e| GitError(format!("Can't write .gitattributes: {e}")))?;
+        }
         Ok(())
     }
 
@@ -1191,6 +1213,13 @@ impl GitPort for GitCli {
 
     fn abort_merge(&self, root: &Path) -> GitResult<()> {
         run(root, &["merge", "--abort"]).map(drop)
+    }
+
+    fn remove_remote(&self, root: &Path) -> GitResult<()> {
+        match main_remote(root) {
+            Some(remote) => run(root, &["remote", "remove", &remote]).map(drop),
+            None => Ok(()),
+        }
     }
 
     fn set_system_ssh(&self, on: bool) {

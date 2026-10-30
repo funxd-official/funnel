@@ -105,15 +105,44 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "Choose workspace folder…", "", true) {
                 out.push(Action::ChooseWorkspace);
             }
+            let recent: Vec<_> = state
+                .settings
+                .recent_workspaces
+                .iter()
+                .filter(|p| **p != state.workspace.path)
+                .cloned()
+                .collect();
+            ui.add_enabled_ui(!recent.is_empty() && !state.workspace.from_env, |ui| {
+                ui.menu_button(
+                    RichText::new("Open Recent").font(font::sans(font::BODY)).color(c::TEXT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for path in recent {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let gone = !path.is_dir();
+                            let label = if gone {
+                                format!("{name} (moved or deleted)")
+                            } else {
+                                name
+                            };
+                            if item(ui, &label, "", !gone) {
+                                out.push(Action::SwitchWorkspaceTo(path.clone()));
+                            }
+                        }
+                    },
+                );
+            });
             if item(ui, "Reload workspace", "", true) {
                 out.push(Action::ReloadWorkspace);
             }
-            let connect = if state.git.snapshot.is_some() {
-                "Change Git remote…"
-            } else {
-                "Connect Git repository…"
-            };
-            if item(ui, connect, "", true) {
+            if state.git.snapshot.is_some() {
+                if item(ui, "Change repository…", "", true) {
+                    out.push(Action::OpenChangeRepo);
+                }
+            } else if item(ui, "Connect Git repository…", "", true) {
                 out.push(Action::OpenGitConnect);
             }
             sep(ui);

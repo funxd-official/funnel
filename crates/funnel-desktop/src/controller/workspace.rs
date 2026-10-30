@@ -72,6 +72,7 @@ impl Controller {
         self.services.tests = parts.tests;
         self.services.load = parts.load;
         self.services.paths.workspace_dir = d.path.clone();
+        state.settings.remember_workspace(&d.path);
         state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then_some(d.path);
         state.mark_settings_dirty();
         self.reload_workspace(state);

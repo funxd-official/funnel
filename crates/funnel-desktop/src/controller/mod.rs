@@ -282,6 +282,16 @@ impl Controller {
             }
             Action::GitSaveIdentity => self.git_save_identity(state),
             Action::OpenGitConnect => self.open_git_connect(state),
+            Action::OpenChangeRepo => {
+                state.dialog = Some(crate::state::Dialog::ChangeRepo { other_project: true });
+            }
+            Action::ChangeRepoNext => self.change_repo_next(state),
+            Action::AskDisconnect => {
+                if state.git.repo().is_some_and(|r| r.remote.is_some()) {
+                    state.dialog = Some(crate::state::Dialog::Disconnect);
+                }
+            }
+            Action::ConfirmDisconnect => self.git_disconnect(state),
             Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
@@ -486,6 +496,42 @@ impl Controller {
                 if let Err(e) = self.services.workspace.save(c) {
                     errors.push(e.to_string());
                 }
+            }
+        }
+        // Name the requests steps and load tests use, for people reading the files.
+        let label = |state: &AppState, c: funnel_domain::CollectionId, r: funnel_domain::RequestId| {
+            state
+                .collection(c)
+                .and_then(|c| c.find_request(r))
+                .map(|r| format!("{} {}", r.badge(), r.name))
+        };
+        for id in state.dirty.suites.clone() {
+            let names: Vec<Option<String>> = state
+                .tests
+                .suite(id)
+                .map(|s| {
+                    s.steps
+                        .iter()
+                        .map(|st| label(state, st.collection, st.request))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(suite) = state.tests.suite_mut(id) {
+                for (step, name) in suite.steps.iter_mut().zip(names) {
+                    if let Some(name) = name {
+                        step.request_name = name;
+                    }
+                }
+            }
+        }
+        for id in state.dirty.loads.clone() {
+            let name = state
+                .tests
+                .load
+                .test(id)
+                .and_then(|t| label(state, t.collection, t.request));
+            if let (Some(test), Some(name)) = (state.tests.load.tests.iter_mut().find(|t| t.id == id), name) {
+                test.request_name = name;
             }
         }
         for id in std::mem::take(&mut state.dirty.suites) {

@@ -194,6 +194,12 @@ pub enum Action {
     GitCreateBranch(String),
     GitSaveIdentity,
     OpenGitConnect,
+    /// The repo card's ⋯ › Change repository….
+    OpenChangeRepo,
+    /// Continue from Change repository: another project, or another remote.
+    ChangeRepoNext,
+    AskDisconnect,
+    ConfirmDisconnect,
     GitChooseConnectFolder,
     ConfirmGitConnect,
     /// Load an account's repositories (connect / clone).

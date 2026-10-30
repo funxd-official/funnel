@@ -204,6 +204,7 @@ impl GitState {
         self.accounts
             .iter()
             .filter(on_host)
+            .rev()
             .find(|a| a.status == AccountStatus::Connected)
             .or_else(|| self.accounts.iter().find(on_host))
     }

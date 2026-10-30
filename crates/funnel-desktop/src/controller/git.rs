@@ -1085,8 +1085,60 @@ impl Controller {
             d.repo = r.path.clone();
         }
         d.clone_from = state.git.accounts.iter().find(|a| a.active()).map(|a| a.provider);
+        d.unpushed = state.git.repo().map_or(0, |r| r.ahead);
         state.dialog = Some(Dialog::GitConnect(d));
         self.load_repos_for_dialog(state);
+    }
+
+    /// Change repository: the clone tab (another project) or this folder's
+    /// remote (another remote).
+    pub(super) fn change_repo_next(&mut self, state: &mut AppState) {
+        let Some(Dialog::ChangeRepo { other_project }) = state.dialog.take() else {
+            return;
+        };
+        self.open_git_connect(state);
+        if let Some(Dialog::GitConnect(d)) = &mut state.dialog {
+            if other_project {
+                d.mode = ConnectMode::Clone;
+                d.clone_from = d.clone_from.or(state.git.provider());
+                d.repos = Default::default();
+            }
+        }
+        self.load_repos_for_dialog(state);
+    }
+
+    /// Remove the remote: push and pull stop, commits and files stay.
+    pub(super) fn git_disconnect(&mut self, state: &mut AppState) {
+        if !matches!(state.dialog, Some(Dialog::Disconnect)) {
+            return;
+        }
+        state.dialog = None;
+        if self.git_wait_first(state) {
+            return;
+        }
+        let Some(root) = self.git_root(state) else { return };
+        let what = state
+            .git
+            .remote_repo()
+            .map(|r| {
+                state
+                    .git
+                    .provider()
+                    .map_or_else(|| r.path.clone(), |p| r.display_path(p))
+            })
+            .unwrap_or_else(|| "the remote".into());
+        match self.services.git.disconnect(&root) {
+            Ok(()) => {
+                state.git.push_queued = false;
+                state.git.push_rejected = false;
+                state.git.last_push = None;
+                state.toast(format!(
+                    "Disconnected from {what}. Commits and files stay; connect again with Git › Connect…."
+                ));
+            }
+            Err(e) => state.toast_error(e.0),
+        }
+        self.git_refresh(state);
     }
 
     /// Load the repositories of the account behind the chosen card / tab.
@@ -1184,6 +1236,7 @@ impl Controller {
         self.services.tests = parts.tests;
         self.services.load = parts.load;
         self.services.paths.workspace_dir = folder.clone();
+        state.settings.remember_workspace(&folder);
         state.settings.workspace_dir = (folder != self.services.paths.default_workspace()).then_some(folder);
         state.mark_settings_dirty();
         self.reload_from_disk(state);
@@ -1302,6 +1355,7 @@ fn connect_dialog_for(folder: PathBuf, url: String) -> GitConnectDialog {
         clone_url: String::new(),
         clone_folder: parent.join("team-workspace"),
         clone_branch: String::new(),
+        unpushed: 0,
         folder,
     }
 }

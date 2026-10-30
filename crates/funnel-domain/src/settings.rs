@@ -31,6 +31,17 @@ pub struct Settings {
     pub proto_folders: Vec<PathBuf>,
     /// Remotes that start with `git@` use this computer's SSH keys.
     pub git_ssh: bool,
+    /// Workspaces opened before, newest first (File › Open Recent).
+    pub recent_workspaces: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Put a workspace at the top of Open Recent (at most 8, no repeats).
+    pub fn remember_workspace(&mut self, path: &std::path::Path) {
+        self.recent_workspaces.retain(|p| p != path);
+        self.recent_workspaces.insert(0, path.to_path_buf());
+        self.recent_workspaces.truncate(8);
+    }
 }
 
 impl Default for Settings {
@@ -51,6 +62,7 @@ impl Default for Settings {
             workspace_dir: None,
             proto_folders: Vec::new(),
             git_ssh: true,
+            recent_workspaces: Vec::new(),
         }
     }
 }

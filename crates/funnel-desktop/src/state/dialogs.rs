@@ -33,6 +33,13 @@ pub enum Dialog {
     GitSwitch(SwitchDialog),
     /// Fill in environment values after opening from Git (21.11).
     FillEnv(FillEnvDialog),
+    /// Change repository: open another project, or point this folder
+    /// at another remote (`other_project`).
+    ChangeRepo {
+        other_project: bool,
+    },
+    /// Disconnect the workspace from its remote.
+    Disconnect,
 }
 
 /// What happens after signing in.
@@ -192,6 +199,8 @@ pub struct GitConnectDialog {
     pub clone_url: String,
     pub clone_folder: PathBuf,
     pub clone_branch: String,
+    /// Commits only on this computer (a new remote won't have them).
+    pub unpushed: usize,
 }
 
 impl GitConnectDialog {

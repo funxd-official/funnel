@@ -65,6 +65,46 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
     }
 }
 
+/// A blank line before every request, folder and test step but the first in
+/// its list, so a long file reads in blocks. YAML ignores blank lines, and
+/// text inside block scalars (bodies, messages) is left alone.
+fn spaced(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + yaml.len() / 20);
+    // Indentation of the key whose `|` / `>` block is being read.
+    let mut block: Option<usize> = None;
+    let mut prev = "";
+    for line in yaml.lines() {
+        let indent = line.len() - line.trim_start().len();
+        if let Some(key) = block {
+            if line.trim().is_empty() || indent > key {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            block = None;
+        }
+        let item = line.trim_start();
+        let starts_entry = item.starts_with("- node: ") || (indent == 0 && item.starts_with("- id: "));
+        let first_in_list = prev.trim_end().ends_with(':') && !prev.trim_start().starts_with("- ");
+        if starts_entry && !first_in_list && !prev.trim().is_empty() {
+            out.push('\n');
+        }
+        let value = line.trim_end();
+        if value.ends_with('|')
+            || value.ends_with("|-")
+            || value.ends_with("|+")
+            || value.ends_with('>')
+            || value.ends_with(">-")
+        {
+            block = Some(indent + usize::from(item.starts_with("- ")) * 2);
+        }
+        out.push_str(line);
+        out.push('\n');
+        prev = line;
+    }
+    out
+}
+
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
@@ -167,7 +207,7 @@ impl CollectionRepository for YamlCollectionRepository {
         }
         let mut portable = collection.clone();
         self.make_portable(&mut portable)?;
-        let yaml = serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?;
+        let yaml = spaced(&serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?);
         let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
         write_atomic(&target, format!("{header}{yaml}").as_bytes())
     }
@@ -459,7 +499,7 @@ impl TestRepository for FileTestRepository {
                 let _ = fs::remove_file(old);
             }
         }
-        let yaml = serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?;
+        let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
         write_atomic(&target, format!("# Funnel test suite.\n{yaml}").as_bytes())
     }
 
@@ -729,6 +769,46 @@ impl funnel_application::ports::AccountRepository for JsonAccountRepository {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[test]
+    fn requests_and_steps_are_spaced_but_bodies_are_left_alone() {
+        let yaml = "nodes:\n- node: folder\n  children:\n  - node: request\n    json: |-\n      {\n      - node: x\n      }\n  - node: request\n- node: folder\n";
+        assert_eq!(
+            spaced(yaml),
+            "nodes:\n- node: folder\n  children:\n  - node: request\n    json: |-\n      {\n      - node: x\n      }\n\n  - node: request\n\n- node: folder\n"
+        );
+        let steps = "steps:\n- id: a\n  request: x\n- id: b\n";
+        assert_eq!(spaced(steps), "steps:\n- id: a\n  request: x\n\n- id: b\n");
+    }
+
+    #[test]
+    fn short_yaml_reads_back_and_old_files_still_read() {
+        use funnel_domain::loadtest::{LoadTest, StopWhen};
+        let mut c = Collection::new("Shop");
+        c.nodes.push(Node::Request(Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        let text = spaced(&serde_yaml::to_string(&c).unwrap());
+        assert!(
+            !text.contains("enabled: true") && !text.contains("null") && !text.contains("auth:"),
+            "{text}"
+        );
+        assert_eq!(serde_yaml::from_str::<Collection>(&text).unwrap(), c);
+
+        let mut t = LoadTest::new("Load", c.id, funnel_domain::RequestId::new());
+        t.stop = StopWhen::Seconds(30);
+        let text = serde_yaml::to_string(&t).unwrap();
+        assert!(text.contains("stop:\n  seconds: 30") && !text.contains('!'), "{text}");
+        assert_eq!(serde_yaml::from_str::<LoadTest>(&text).unwrap(), t);
+        let old = text.replace("stop:\n  seconds: 30", "stop: !requests 500");
+        assert_eq!(
+            serde_yaml::from_str::<LoadTest>(&old).unwrap().stop,
+            StopWhen::Requests(500)
+        );
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<LoadTest>(&json).unwrap(), t);
+    }
 
     #[test]
     fn history_appends_from_many_threads_stay_whole_lines() {

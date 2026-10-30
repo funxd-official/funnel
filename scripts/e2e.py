@@ -571,6 +571,118 @@ def race_cases(tmp, platform=None):
     return results
 
 
+def journey_cases(tmp, platform=None):
+    """One user from sign-in to sign-out, against a real Git server over HTTP
+    that wants the GitLab token: connect, commit & push, sign out (push asks
+    to sign in, even with a password saved on the computer), sign in again,
+    point to another remote, open another project, Open Recent, disconnect."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "journey" + tag)
+    srv = os.path.join(d, "srv")
+    for repo in ("team/shop.git", "team/other.git"):
+        subprocess.run(["git", "init", "-q", "--bare", os.path.join(srv, repo)], check=True)
+    base = edge_server(srv)
+    host = base.split("//")[1]
+    # A password saved on this computer (like Keychain / Credential Manager).
+    gitconfig = os.path.join(d, "gitconfig")
+    store = os.path.join(d, "saved-passwords")
+    with open(store, "w") as f:
+        f.write("http://oauth2:glpat-good@%s\n" % host)
+    with open(gitconfig, "w") as f:
+        f.write("[credential]\n\thelper = store --file=%s\n" % store)
+    env = {"GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
+    if platform:
+        env["FUNNEL_PLATFORM"] = platform
+    home = os.path.join(d, "home")
+    project2 = os.path.join(d, "projects", "shop-copy")
+
+    def remote_log(repo):
+        return subprocess.run(["git", "--git-dir", os.path.join(srv, repo), "log", "--format=%s", "--all"],
+                              capture_output=True, text=True).stdout
+
+    script = ",".join([
+        # Sign in (21.1–21.3).
+        "signin:gitlab:%s" % base, "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "signindone",
+        "dump:login",
+        # Connect with the GitLab card, commit & push (21, 22.3).
+        "sample", "git", "x", "gitconnect", "x", "gitremote:gitlab:team/shop", "gitconfirm", "gitwait", "gitwho",
+        "gitwait", "x", "gitmsg:First collection", "gitcommitpush", "gitwait", "x", "gitwait", "dump:pushed",
+        # Sign out (21.6–21.7): the next push asks to sign in (22.2).
+        "accounts", "x", "signout:0", "x", "acctok", "x", "git", "tab:2", "seturl:{{api}}/second", "x", "x", "git",
+        "gitwait", "gitmsg:Second", "gitcommitpush", "gitwait", "x", "dump:signedout",
+        # Sign in & push.
+        "gitsigninpush", "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "gitwait", "x", "gitwait",
+        "dump:again",
+        # Change repository › another remote.
+        "close", "changerepo", "x", "changerepo:remote", "changereponext", "x", "gitremote:gitlab:team/other",
+        "gitconfirm", "gitwait", "x", "gitpush", "gitwait", "x", "gitwait", "dump:moved",
+        # Change repository › another project (clone, Funnel repositories first).
+        "changerepo", "x", "changerepo:other", "changereponext", "x", "gitclonefrom:gitlab", "x", "x", "x",
+        "gitclonefolder:%s" % project2, "gitclone", "gitwait", "x", "gitwait", "x", "dump:opened",
+        # Open Recent back to the first one.
+        "close", "openrecent:0", "x", "confirmws", "x", "gitwait", "x", "dump:recent",
+        # Disconnect, then sign out.
+        "git", "x", "disconnect", "x", "dump:askdisconnect", "disconnectok", "gitwait", "x", "dump:disconnected",
+        "accounts", "x", "signout:0", "x", "acctok", "x", "dump:end",
+    ])
+    run_app(home, script, wait=800, timeout=420, env=env)
+
+    def state(name):
+        try:
+            return read(os.path.join(home, "state-%s.txt" % name))
+        except OSError:
+            return ""
+
+    def name(n, text):
+        return ("J%s%d " % (tag, n)) + text
+
+    s = state("login")
+    results.append((name(1, "Sign in with a token: the account is connected"),
+                    "Connected Imam Hidayat" in field(s, "accounts"), s, d))
+    s = state("pushed")
+    results.append((name(2, "Connect with the GitLab card, commit & push with the token"),
+                    "First collection" in remote_log("team/shop.git") and '@imam.h Connected' in field(s, "git_card")
+                    and 'Some("team/shop")' in field(s, "git_card"), s + remote_log("team/shop.git"), d))
+    s = state("signedout")
+    results.append((name(3, "After sign out, push asks to sign in — the saved password isn't used"),
+                    "dialog=push-sign-in" in s and '("Second", false)' in s
+                    and "SignedOut" in field(s, "git_card") and "queued=true" in s, s, d))
+    s = state("again")
+    results.append((name(4, "Sign in & push sends the waiting commit"),
+                    "Second" in remote_log("team/shop.git") and "@imam.h Connected" in field(s, "git_card"),
+                    s + remote_log("team/shop.git"), d))
+    s = state("moved")
+    results.append((name(5, "Change repository › another remote: history goes to the new one"),
+                    "First collection" in remote_log("team/other.git") and "team/other" in field(s, "git_card"),
+                    s + remote_log("team/other.git"), d))
+    s = state("opened")
+    results.append((name(6, "Change repository › another project: cloned into its own folder"),
+                    project2 in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+    s = state("recent")
+    results.append((name(7, "Open Recent goes back to the first workspace"),
+                    os.path.join(home, "workspace") in field(s, "workspace") and "team/other" in field(s, "git_card")
+                    and "shop-copy" in field(s, "recent"), s, d))
+    s = state("askdisconnect")
+    results.append((name(8, "Disconnect asks first"), "dialog=disconnect" in s, s, d))
+    s = state("disconnected")
+    results.append((name(9, "Disconnect removes the remote; commits and files stay"),
+                    "git_remote=None" in s and "git_repo=true" in s and "tree Shop Backend" in s
+                    and "Disconnected from" in field(s, "toasts"), s, d))
+    s = state("end")
+    results.append((name(10, "Sign out at the end keeps the account in the list"),
+                    "SignedOut" in field(s, "accounts"), s, d))
+
+    # Without an account in Funnel, the computer's saved sign-in still works.
+    other = os.path.join(d, "no-account")
+    s = run_app(other, "sample,git,x,gitconnect,giturl:%s/team/shop.git,x,gitconfirm,gitwait,gitwho,gitwait,x,"
+                       "gitfetch,gitwait,x,dump" % base, env=env)
+    results.append((name(11, "No account in Funnel: the computer's saved sign-in is used"),
+                    "git_fetch_error=None" in s and "Checked the remote" in field(s, "toasts")
+                    and "account=None" in s, s, d))
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -776,7 +888,10 @@ def deep_cases(tmp, platform=None):
     return results
 
 
-def edge_server():
+GOOD_TOKEN_BASIC = "Basic " + __import__("base64").b64encode(b"oauth2:glpat-good").decode()
+
+
+def edge_server(git_root=None):
     """Local HTTP server for negative and edge cases (no network needed)."""
     import http.server
     import threading
@@ -794,8 +909,39 @@ def edge_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def git_backend(self):
+            """Git over HTTP (`git http-backend`), signed in with the GitLab token."""
+            if self.headers.get("Authorization") != GOOD_TOKEN_BASIC:
+                self.reply(401, b"sign in", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))
+                return
+            path, _, query = self.path.partition("?")
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            env = dict(os.environ, GIT_PROJECT_ROOT=git_root, GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path,
+                       QUERY_STRING=query, REQUEST_METHOD=self.command, REMOTE_USER="oauth2",
+                       REMOTE_ADDR="127.0.0.1", CONTENT_TYPE=self.headers.get("Content-Type") or "",
+                       CONTENT_LENGTH=str(len(body)))
+            if self.headers.get("Content-Encoding"):
+                env["HTTP_CONTENT_ENCODING"] = self.headers.get("Content-Encoding")
+            if self.headers.get("Git-Protocol"):
+                env["GIT_PROTOCOL"] = self.headers.get("Git-Protocol")
+            out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+            sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+            head, _, payload = out.partition(sep)
+            code, headers = 200, []
+            for line in head.decode("latin-1").splitlines():
+                k, _, v = line.partition(":")
+                if k.lower() == "status":
+                    code = int(v.strip().split()[0])
+                elif k:
+                    headers.append((k, v.strip()))
+            ctype = dict((k.lower(), v) for k, v in headers).get("content-type", "application/octet-stream")
+            self.reply(code, payload, ctype, [h for h in headers if h[0].lower() != "content-type"])
+
         def do_GET(self):
             path = self.path.split("?")[0]
+            if git_root and path.startswith("/team/") and ".git/" in path and "locked" not in path:
+                self.git_backend()
+                return
             if path == "/status/500":
                 self.reply(500, b'{"error":"boom"}')
             elif path == "/html":
@@ -1037,7 +1183,7 @@ def load_cases(tmp, online):
     yaml = "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", "tests", "load", "*.yaml")))
     results.append(("60 Load test from a request, filled from an oha command",
                     "Get user · load stop=Requests(300) c=10" in field(s, "load_tests")
-                    and "127.0.0.1" in field(s, "load_preview") and "stop: !requests 300" in yaml, s, home))
+                    and "127.0.0.1" in field(s, "load_preview") and "stop:\n  requests: 300" in yaml, s, home))
 
     s = run_app(home, "tests,x,runload,loadwait,x,dump")
     runs = field(s, "load_runs")
@@ -1103,6 +1249,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "journey", "flow"):
+        results += journey_cases(tmp)
+        results += journey_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("git", "race"):
         results += race_cases(tmp)
         results += race_cases(tmp, "windows")

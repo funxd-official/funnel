@@ -283,6 +283,11 @@ impl GitService {
         self.git.finish_merge(root, &out)
     }
 
+    /// Disconnect: push and pull stop; history and files stay.
+    pub fn disconnect(&self, root: &Path) -> GitResult<()> {
+        self.git.remove_remote(root)
+    }
+
     pub fn set_system_ssh(&self, on: bool) {
         self.git.set_system_ssh(on);
     }
@@ -477,6 +482,7 @@ impl GitService {
         let mut col_file: HashMap<CollectionId, String> = HashMap::new();
         let mut suite_file = HashMap::new();
         let mut others = Vec::new();
+        let mut parsed_files = Vec::new();
 
         for ((f, old), new) in files.iter().zip(old_bytes).zip(new_bytes) {
             let text = |b: &Option<Vec<u8>>| b.as_ref().and_then(|b| String::from_utf8(b.clone()).ok());
@@ -528,7 +534,9 @@ impl GitService {
             } else {
                 false
             };
-            if !parsed {
+            if parsed {
+                parsed_files.push((f.clone(), old, new));
+            } else {
                 others.push(file_item(f, old.as_deref(), new.as_deref()));
             }
         }
@@ -558,6 +566,15 @@ impl GitService {
         if let Some((file, o, n)) = env {
             if let Some(item) = changes::diff_env_template(o.as_ref(), n.as_ref()) {
                 out.push(Change { item, file });
+            }
+        }
+        // A file that changed only in how it's written (e.g. a newer Funnel
+        // saved it more tidily) still needs committing: list it as a file.
+        for (f, old, new) in parsed_files {
+            if !out.iter().any(|c| c.file == f.path) {
+                let mut item = file_item(&f, old.as_deref(), new.as_deref());
+                item.item.summary = "Reformatted · nothing in it changed".into();
+                out.push(item);
             }
         }
         out.extend(others);

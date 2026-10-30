@@ -154,41 +154,25 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             let w = ui.available_width();
-            // GitHub  acme/shop-backend-api  ↗
+            // Bitbucket  PSW/1-0old              ⋯
+            // @imam.hidayat ✓ Connected
             if let Some(remote) = state.git.remote_repo() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::click());
-                let who = state
-                    .git
-                    .provider()
-                    .map_or(remote.host.clone(), |p| p.name().to_string());
-                let g = ui.painter().layout_no_wrap(who, font::strong(12.0), c::TEXT);
-                let gw = g.size().x;
-                ui.painter()
-                    .galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, c::TEXT);
-                let path = elided(ui, &remote.path, font::mono(11.5), c::MUTED, w - gw - 32.0);
-                ui.painter().galley(
-                    pos2(rect.left() + gw + 8.0, rect.center().y - path.size().y / 2.0),
-                    path,
-                    c::MUTED,
-                );
-                ui.painter().text(
-                    pos2(rect.right() - 2.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "↗",
-                    font::sans(12.5),
-                    if resp.hovered() { c::ACCENT } else { c::MUTED },
-                );
-                let page = state
-                    .git
-                    .provider()
-                    .map_or_else(|| remote.web_url(), |p| remote.page_url(p));
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(&page)
-                    .clicked()
-                {
-                    out.push(Action::OpenUrl(page));
-                }
+                let provider = state.git.provider();
+                let path = provider.map_or_else(|| remote.path.clone(), |p| remote.display_path(p));
+                let page = provider.map_or_else(|| remote.web_url(), |p| remote.page_url(p));
+                ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let who = provider.map_or(remote.host.clone(), |p| p.name().to_string());
+                    let g = ui.painter().layout_no_wrap(who, font::strong(12.0), c::TEXT);
+                    let gw = g.size().x;
+                    ui.add(egui::Label::new(g).selectable(false));
+                    let path_g = elided(ui, &path, font::mono(11.5), c::MUTED, w - gw - 40.0);
+                    ui.add(egui::Label::new(path_g).selectable(false)).on_hover_text(&page);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        repo_menu(ui, state, &page, provider, out);
+                    });
+                });
+                account_line(ui, state, &remote, out);
                 ui.add_space(-2.0);
                 crate::ui::kit::hline(ui);
             }
@@ -345,6 +329,92 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 }
             }
         });
+}
+
+/// `⋯`: open the repository's page, change repository, use another
+/// account, disconnect.
+fn repo_menu(
+    ui: &mut Ui,
+    state: &AppState,
+    page: &str,
+    provider: Option<funnel_domain::accounts::Provider>,
+    out: &mut Vec<Action>,
+) {
+    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 3, c::INPUT);
+    }
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, "⋯", font::sans(13.0), c::SOFT);
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Repository");
+    let popup = ui.make_persistent_id("repo_menu");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let busy = state.git.working();
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(236.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let open = format!("Open in {} ↗", provider.map_or("the browser", |p| p.name()));
+        if menu::item(ui, &open, "", true) {
+            out.push(Action::OpenUrl(page.to_string()));
+        }
+        menu::sep(ui);
+        if menu::item(ui, "Change repository…", "", !busy) {
+            out.push(Action::OpenChangeRepo);
+        }
+        let https = state.git.remote_repo().is_some_and(|r| r.is_https());
+        if menu::item(ui, "Use another account…", "", https) {
+            out.push(sign_in_here(state));
+        }
+        menu::sep(ui);
+        if menu::danger_item(ui, "Disconnect from Git…", "") {
+            out.push(Action::AskDisconnect);
+        }
+    });
+}
+
+/// Sign in to the remote's server (provider and address filled in).
+fn sign_in_here(state: &AppState) -> Action {
+    let repo = state.git.remote_repo();
+    Action::OpenSignIn {
+        provider: state.git.provider(),
+        server: repo.map(|r| format!("{}://{}", r.scheme.as_deref().unwrap_or("https"), r.host)),
+    }
+}
+
+/// Who push and pull go as: `@imam ✓ Connected`, `Signed out · Sign in`…
+fn account_line(ui: &mut Ui, state: &AppState, remote: &funnel_domain::accounts::RemoteRepo, out: &mut Vec<Action>) {
+    use funnel_domain::accounts::AccountStatus;
+    let account = state.git.remote_account();
+    let (text, color, action) = match account {
+        _ if !remote.is_https() => ("SSH · this computer's key".to_string(), c::DIM, None),
+        Some(a) => match a.status {
+            AccountStatus::Connected => (format!("@{} ✓ Connected", a.user), c::OK, None),
+            AccountStatus::Expired => (format!("@{} · Token expired", a.user), c::ERR, Some("Reconnect")),
+            AccountStatus::SignedOut => (format!("@{} · Signed out", a.user), c::ACCENT, Some("Sign in")),
+        },
+        None => ("This computer's Git sign-in".to_string(), c::DIM, Some("Sign in")),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let tip = match account.map(|a| a.status) {
+            Some(AccountStatus::SignedOut | AccountStatus::Expired) => {
+                "Push and pull to this server wait until you sign in again"
+            }
+            None if remote.is_https() => "No account in Funnel: Git uses what this computer has saved",
+            _ => "Push and pull use this sign-in",
+        };
+        ui.label(RichText::new(text).font(font::sans(11.0)).color(color))
+            .on_hover_text(tip);
+        if let Some(label) = action {
+            if small_link(ui, label, c::ACCENT).clicked() {
+                out.push(sign_in_here(state));
+            }
+        }
+    });
 }
 
 /// Screen 24: local and remote branches in one list.

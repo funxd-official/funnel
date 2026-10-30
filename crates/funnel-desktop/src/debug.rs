@@ -613,6 +613,34 @@ impl Screenshot {
             }
             "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
+            // dump:NAME — also keep a copy as state-NAME.txt (several checks in one session).
+            s if s.starts_with("dump:") => {
+                dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts"))));
+                if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+                    let home = PathBuf::from(home);
+                    let _ = std::fs::copy(home.join("state.txt"), home.join(format!("state-{}.txt", &s[5..])));
+                }
+            }
+            "changerepo" => out.push(Action::OpenChangeRepo),
+            s if s.starts_with("changerepo:") => {
+                if let Some(crate::state::Dialog::ChangeRepo { other_project }) = &mut state.dialog {
+                    *other_project = &s[11..] == "other";
+                }
+            }
+            "changereponext" => out.push(Action::ChangeRepoNext),
+            "disconnect" => out.push(Action::AskDisconnect),
+            "disconnectok" => out.push(Action::ConfirmDisconnect),
+            s if s.starts_with("openrecent:") => {
+                let n = s[11..].parse::<usize>().unwrap_or(0);
+                let path = state
+                    .settings
+                    .recent_workspaces
+                    .iter()
+                    .filter(|p| **p != state.workspace.path)
+                    .nth(n)
+                    .cloned();
+                out.extend(path.map(Action::SwitchWorkspaceTo));
+            }
             "dump" => {
                 dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts"))));
                 // The colour text fields get now (white would mean the OS theme leaked in).
@@ -859,6 +887,8 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             "git-switch {} mode={:?} conflicts={:?}",
             d.branch, d.mode, d.conflicts
         ),
+        Some(Dialog::ChangeRepo { other_project }) => format!("change-repo other={other_project}"),
+        Some(Dialog::Disconnect) => "disconnect".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -1120,6 +1150,25 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             ))
         ));
     }
+    lines.push(format!(
+        "git_card={:?} account={:?} blocked_remote={:?}",
+        git.remote_repo()
+            .map(|r| git.provider().map_or(r.path.clone(), |p| r.display_path(p))),
+        git.remote_account().map(|a| format!("@{} {:?}", a.user, a.status)),
+        git.repo().and_then(|r| r.remote.as_ref()).map(|r| r.url.clone())
+    ));
+    lines.push(format!(
+        "recent={:?}",
+        state
+            .settings
+            .recent_workspaces
+            .iter()
+            .map(|p| p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default())
+            .collect::<Vec<_>>()
+    ));
     lines.push(format!(
         "accounts={:?}",
         git.accounts

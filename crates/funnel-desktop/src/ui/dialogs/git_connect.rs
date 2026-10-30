@@ -255,6 +255,11 @@ fn connect_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out:
             let url = d.url.trim().to_string();
             let help = match (&d.current_url, url.is_empty()) {
                 (Some(cur), true) => format!("Remote now: {cur}. Leave it as it is, or paste a new URL."),
+                (Some(cur), false) if *cur != url && d.unpushed > 0 => format!(
+                    "Replaces the current remote ({cur}). {} only on this computer will go to the new one with \
+                     the next push.",
+                    crate::ui::kit::plural(d.unpushed, "commit")
+                ),
                 (Some(cur), false) if *cur != url => format!("Replaces the current remote ({cur})."),
                 (_, true) => "Uses this computer's SSH keys or Git sign-in. Leave it empty to start on this \
                               computer and add one later."

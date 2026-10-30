@@ -270,7 +270,7 @@ def workspace_cases(tmp, online):
     subprocess.run(["git", "clone", "-q", repo, clone], check=True)
     template = read(os.path.join(repo, "environments.yaml"))
     results.append(("36 Environment names shared, values never",
-                    "name: Staging" in template and "name: token" in template and "secret: true" in template
+                    "name: Staging" in template and "token: API token (secret)" in template
                     and "grpcb.in" not in template and "httpbin" not in template and "token-3f1a" not in template,
                     template, a))
 
@@ -719,7 +719,8 @@ def design_cases(tmp, platform=None):
                     'git_message="Add New environment" suggested=Some("Add New environment")' in s, s, d))
     y = read(os.path.join(a, "workspace", "environments.yaml"))
     results.append((name(6, "environments.yaml lists the variables under each environment"),
-                    "- name: New environment\n  variables:\n  - name: host" in y
+                    "\n\n  - name: New environment\n    variables:\n      host: gRPC server\n" in y
+                    and "      token: API token (secret)\n" in y
                     and y.startswith("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n"),
                     y, d))
     s = run_app(a, "git,gitwait,x,gitmsg:,x,gitcommit,x,dump", env=env)

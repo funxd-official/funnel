@@ -68,6 +68,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
 /// A blank line before every request, folder and test step but the first in
 /// its list, so a long file reads in blocks. YAML ignores blank lines, and
 /// text inside block scalars (bodies, messages) is left alone.
+/// environments.yaml: the list indented under `environments:`, a blank line
+/// before each environment, and `name:` (not `name: null`) for a variable
+/// with no description.
+fn env_layout(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() * 5 / 4);
+    let mut in_list = false;
+    for line in yaml.lines() {
+        if !line.starts_with([' ', '-']) {
+            in_list = line == "environments:";
+            out.push_str(line);
+        } else if in_list {
+            if line.starts_with("- ") {
+                out.push('\n');
+            }
+            if !line.trim().is_empty() {
+                out.push_str("  ");
+            }
+            out.push_str(line);
+        } else {
+            out.push_str(line);
+        }
+        if let Some(key) = out.strip_suffix(": null") {
+            out.truncate(key.len() + 1);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn spaced(yaml: &str) -> String {
     let mut out = String::with_capacity(yaml.len() + yaml.len() / 20);
     // Indentation of the key whose `|` / `>` block is being read.
@@ -248,7 +277,10 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn save_env_template(&self, template: &EnvironmentTemplate) -> StorageResult<()> {
         let yaml = serde_yaml::to_string(template).map_err(|e| err("Can't encode environment names", e))?;
-        let text = format!("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n{yaml}");
+        let text = format!(
+            "# Funnel environments: names only.\n# Values and secrets stay on each computer.\n{}",
+            env_layout(&yaml)
+        );
         let path = self.root.join(ENV_TEMPLATE);
         if fs::read_to_string(&path).is_ok_and(|old| old == text) {
             return Ok(());

@@ -74,8 +74,10 @@ pub struct EnvironmentSet {
 /// checks it out sees which variables to fill in.
 ///
 /// In the file every environment lists the variables under it (they are
-/// the same for all: each environment has its own value for each one).
-/// The older form, with one `variables:` list at the top, is still read.
+/// the same for all: each environment has its own value for each one), one
+/// line each: `token: API token (secret)`. Older forms — a list of
+/// `{name, description, secret}`, or one `variables:` list at the top —
+/// are still read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EnvironmentTemplate {
     pub environments: Vec<TemplateEnvironment>,
@@ -88,8 +90,8 @@ struct TemplateFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     environments: Vec<TemplateFileEnvironment>,
     /// Only when there's no environment to put them under (and from older files).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    variables: Vec<TemplateVariable>,
+    #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
+    variables: TemplateVars,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,8 +99,83 @@ struct TemplateFileEnvironment {
     name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     protected: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    variables: Vec<TemplateVariable>,
+    #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
+    variables: TemplateVars,
+}
+
+/// Variables in the file: `name: description`, ` (secret)` at the end of a
+/// secret one, nothing after the colon when there's neither. A list of
+/// `{name, description, secret}` (the older form) is read too.
+#[derive(Default)]
+struct TemplateVars(Vec<TemplateVariable>);
+
+const SECRET_SUFFIX: &str = "(secret)";
+
+impl TemplateVars {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for TemplateVars {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for v in &self.0 {
+            let text = match (v.description.trim(), v.secret) {
+                ("", false) => None,
+                ("", true) => Some(SECRET_SUFFIX.to_string()),
+                (d, false) => Some(d.to_string()),
+                (d, true) => Some(format!("{d} {SECRET_SUFFIX}")),
+            };
+            map.serialize_entry(&v.name, &text)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TemplateVars {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TemplateVars;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("variables as `name: description`, or a list")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<TemplateVars, E> {
+                Ok(TemplateVars::default())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TemplateVars, A::Error> {
+                let mut out = Vec::new();
+                while let Some((name, text)) = map.next_entry::<String, Option<String>>()? {
+                    let text = text.unwrap_or_default();
+                    let text = text.trim();
+                    let (description, secret) = match text.strip_suffix(SECRET_SUFFIX) {
+                        Some(rest) => (rest.trim_end(), true),
+                        None => (text, false),
+                    };
+                    out.push(TemplateVariable {
+                        name,
+                        description: description.to_string(),
+                        secret,
+                    });
+                }
+                Ok(TemplateVars(out))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TemplateVars, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<TemplateVariable>()? {
+                    out.push(v);
+                }
+                Ok(TemplateVars(out))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
 }
 
 impl Serialize for EnvironmentTemplate {
@@ -111,10 +188,10 @@ impl Serialize for EnvironmentTemplate {
                 .map(|e| TemplateFileEnvironment {
                     name: e.name.clone(),
                     protected: e.protected,
-                    variables: self.variables.clone(),
+                    variables: TemplateVars(self.variables.clone()),
                 })
                 .collect(),
-            variables: if nested { Vec::new() } else { self.variables.clone() },
+            variables: TemplateVars(if nested { Vec::new() } else { self.variables.clone() }),
         }
         .serialize(s)
     }
@@ -126,8 +203,9 @@ impl<'de> Deserialize<'de> for EnvironmentTemplate {
         let mut variables: Vec<TemplateVariable> = Vec::new();
         let all = file
             .variables
+            .0
             .into_iter()
-            .chain(file.environments.iter().flat_map(|e| e.variables.iter().cloned()));
+            .chain(file.environments.iter().flat_map(|e| e.variables.0.iter().cloned()));
         for v in all {
             match variables.iter_mut().find(|x| x.name == v.name) {
                 Some(x) => {
@@ -544,12 +622,32 @@ mod template_file {
         let mut token = Variable::new("token");
         token.secret = true;
         set.variables = vec![Variable::new("base_url"), token, Variable::new("timeout")];
+        set.variables[0].description = "REST base URL".into();
+        set.variables[1].description = "API token".into();
         let t = set.template();
         let json = serde_json::to_value(&t).unwrap();
-        assert_eq!(json["environments"][0]["variables"][1]["secret"], true);
+        assert_eq!(
+            json["environments"][0]["variables"],
+            serde_json::json!({"base_url": "REST base URL", "token": "API token (secret)", "timeout": null})
+        );
         assert!(json.get("variables").is_none());
-        let back: EnvironmentTemplate = serde_json::from_value(json).unwrap();
-        assert_eq!(back, t);
+        // Through text: a JSON `Value` would sort the names.
+        let back: EnvironmentTemplate = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t, "order, descriptions and secret come back");
+
+        // A secret with no description.
+        let only = serde_json::json!({"environments": [{"name": "Dev", "variables": {"key": "(secret)", "x": ""}}]});
+        let read: EnvironmentTemplate = serde_json::from_value(only).unwrap();
+        assert!(read.variables[0].secret && read.variables[0].description.is_empty());
+        assert!(!read.variables[1].secret);
+
+        // The list form of the previous version.
+        let list = serde_json::json!({
+            "environments": [{"name": "Dev", "variables": [{"name": "api"}, {"name": "token", "secret": true}]}]
+        });
+        let read: EnvironmentTemplate = serde_json::from_value(list).unwrap();
+        assert_eq!(read.variables.len(), 2);
+        assert!(read.variables[1].secret);
 
         let old = serde_json::json!({
             "environments": [{"name": "Staging"}],

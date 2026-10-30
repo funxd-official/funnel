@@ -1,0 +1,257 @@
+//! Intents emitted by views. The controller turns them into use-case calls,
+//! so views stay free of IO and async work.
+
+use crate::state::{DeleteTarget, GitTab, RenameTarget, Section, SettingsPage, TabId};
+use funnel_domain::changes::ItemKey;
+use funnel_domain::loadtest::{LoadRunId, LoadTestId};
+use funnel_domain::testing::{RunId, SuiteId};
+use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, NodeKey, RequestId};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    // Navigation
+    Section(Section),
+    OpenSettings(SettingsPage),
+    OpenRequest {
+        collection: CollectionId,
+        request: RequestId,
+        preview: bool,
+    },
+    ActivateTab(usize),
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    CloseSavedTabs,
+    CloseAllTabs,
+
+    // Create
+    NewHttp,
+    NewWebSocket,
+    NewGrpc,
+    NewFolder,
+    NewCollection,
+    NewEnvironment,
+    NewVariable,
+    /// From a tree row's menu: create right there (folder `None` = top level).
+    NewIn {
+        collection: CollectionId,
+        folder: Option<FolderId>,
+        kind: NewKind,
+    },
+    Duplicate {
+        collection: CollectionId,
+        id: RequestId,
+    },
+    /// Drag & drop or "Move to": a request or folder to a new place.
+    MoveNode {
+        from: CollectionId,
+        key: NodeKey,
+        to: CollectionId,
+        place: DropPlace,
+    },
+    /// Import dialog aimed at this collection.
+    ImportInto(CollectionId),
+
+    // Requests
+    Send(TabId),
+    ConfirmedSend(TabId),
+    Cancel(TabId),
+    RetryWithTimeout(TabId, u32),
+    WsConnect(TabId),
+    WsDisconnect(TabId),
+    WsSend(TabId),
+    CopyAsCurl(TabId),
+    CopyAsGrpcurl(TabId),
+    SaveResponse(TabId),
+    FillExample(TabId),
+    /// Pick another method from the proto; the message follows its input type.
+    SelectGrpcMethod {
+        tab: TabId,
+        service: String,
+        method: String,
+    },
+    /// Read services from the request's server (reflection) via the Import dialog.
+    LoadServicesFromServer(TabId),
+
+    // Data
+    OpenImport(Vec<PathBuf>),
+    BrowseImportFiles,
+    /// Load the services of the server typed in the Import dialog.
+    ImportFromServer,
+    ApplyImport,
+    /// A folder to find imported .proto files in (when an import is missing).
+    ChooseProtoFolder,
+    /// The same with the folder already known (the e2e scripts use it).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    AddProtoFolder(PathBuf),
+    RemoveProtoFolder(PathBuf),
+    CreateSample,
+    ImportPasted(String),
+    AskDelete(DeleteTarget),
+    ConfirmDelete,
+    Undo,
+    AskRename(RenameTarget),
+    ConfirmRename,
+    SetActiveEnv(Option<EnvironmentId>),
+    CycleEnv,
+    ImportDotEnv(EnvironmentId),
+    Resend(HistoryId),
+    OpenHistoryInTab(HistoryId),
+    ClearHistory,
+    EditVariable(String),
+
+    // Tests (screen 17)
+    NewTestSuite,
+    /// "Add to test" from a request: into `suite`, or a new suite.
+    AddToSuite {
+        collection: CollectionId,
+        request: RequestId,
+        suite: Option<SuiteId>,
+    },
+    SelectSuite(SuiteId),
+    OpenRun(RunId),
+    RunSuite(SuiteId),
+    StopTestRun,
+
+    // Load tests (screens 19–20)
+    /// For this request, or (`None`) the open / first REST or gRPC request.
+    NewLoadTest(Option<(CollectionId, RequestId)>),
+    SelectLoadTest(LoadTestId),
+    OpenLoadRun(LoadRunId),
+    RunLoadTest(LoadTestId),
+    StopLoadTest,
+    /// Fill the form from the pasted ghz / oha / hey command.
+    ApplyLoadCommand(LoadTestId),
+    ChooseLoadDataFile(LoadTestId),
+
+    // Workspace (where collections and tests are stored)
+    ChooseWorkspace,
+    /// Prepare switching to this folder (asks to confirm).
+    SwitchWorkspaceTo(PathBuf),
+    ConfirmSwitchWorkspace,
+    /// Re-read collections and tests from disk, e.g. after `git pull`.
+    ReloadWorkspace,
+    OpenWorkspaceFolder,
+
+    // Git (screens 21–24)
+    /// Read the repository again (changes, branch, ahead/behind).
+    GitRefresh,
+    GitTab(GitTab),
+    GitSelect(ItemKey),
+    GitSelectCommit(String),
+    /// Unfold or fold one item of a commit.
+    GitToggleCommitItem(ItemKey),
+    /// Readable (false) or Raw file (true).
+    GitRawView(bool),
+    GitCommit {
+        push: bool,
+    },
+    GitPush,
+    GitPull,
+    GitFetch,
+    /// Pull, then push (after a rejected push, 22.1).
+    GitPullPush,
+    /// Close the banner above the Git view (rejected / not published / pull paused).
+    GitCloseBanner,
+    /// Ask before discarding (22.4).
+    GitAskDiscard(ItemKey),
+    /// Put an item back as it is in the last commit.
+    GitDiscard(ItemKey),
+    /// Restore this version (23).
+    GitRestoreVersion(String),
+    /// Compare with now (23); `None` goes back to the commit.
+    GitCompare(Option<String>),
+    /// "Push later": keep the commits queued (22.2).
+    GitPushLater,
+    /// "Sign in & push" (22.2); `true` for another account.
+    GitSignInToPush(bool),
+    GitOpenPullRequest,
+    /// The merge view (26–28).
+    GitMergeSelect(usize),
+    GitMergeChoose {
+        file: usize,
+        block: usize,
+        choice: funnel_domain::merge::Choice,
+    },
+    GitMergeReopen {
+        file: usize,
+        block: usize,
+    },
+    GitMergeEditor(bool),
+    GitFinishMerge,
+    GitAbortMerge,
+    OpenNewBranch,
+    ConfirmNewBranch,
+    ConfirmGitSwitch,
+    /// Open the request or test a change is about.
+    GitOpenItem(ItemKey),
+    GitLoadBranches,
+    GitSwitch {
+        branch: String,
+        remote: Option<String>,
+    },
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    GitCreateBranch(String),
+    GitSaveIdentity,
+    OpenGitConnect,
+    GitChooseConnectFolder,
+    ConfirmGitConnect,
+    /// Load an account's repositories (connect / clone).
+    LoadRepos {
+        key: String,
+        query: String,
+    },
+    ChooseCloneFolder,
+    ConfirmClone,
+    /// 21.11: save the values typed in; Skip closes the dialog.
+    SaveEnvValues,
+
+    // Accounts (21.1–21.9)
+    /// Sign in; `provider` and `server` preset, e.g. for Reconnect.
+    OpenSignIn {
+        provider: Option<funnel_domain::accounts::Provider>,
+        server: Option<String>,
+    },
+    /// Continue in browser / Sign in with the token.
+    StartSignIn,
+    /// Check what runs at the typed self-hosted URL (21.1b).
+    CheckSignInServer,
+    /// Back to the method choice (Try again / Use a token instead).
+    SignInAgain {
+        token: bool,
+    },
+    /// Done: back to where sign-in started.
+    SignInDone,
+    AskSignOut(String),
+    AskRemoveAccount(String),
+    ConfirmAccount,
+
+    // App
+    OpenPalette,
+    /// ⌘P: the sidebar's search box (Collections when the page has none).
+    FocusSearch,
+    OpenUrl(String),
+    OpenShortcuts,
+    CloseDialog,
+    Copy(String),
+    OpenDataFolder,
+    SaveNow,
+    Quit,
+}
+
+/// What "New …" creates from the tree's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewKind {
+    Http,
+    WebSocket,
+    Folder,
+}
+
+/// Where a dragged node lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPlace {
+    /// At the end of a folder (or of the collection's top level for `None`).
+    Into(Option<FolderId>),
+    Before(NodeKey),
+    After(NodeKey),
+}

@@ -1,0 +1,552 @@
+//! Response pane shared by REST and gRPC, including every request state
+//! (screens 03–04, 38–42).
+
+use super::common::{pane_header, PAD};
+use super::Cx;
+use crate::actions::Action;
+use crate::controller::elapsed_label;
+use crate::state::{ResponsePane, RunState, Tab, TabId};
+use crate::ui::kit::{
+    banner, caption, code_view, input, link, muted, primary_button, secondary_button, small_link, tab_strip,
+    BannerKind, Lang, TabItem,
+};
+use crate::ui::theme::{c, font, shortcut, stroke};
+use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
+use funnel_domain::response::{format_bytes, format_ms};
+use funnel_domain::{RequestError, RequestKind, Response, ResponseStatus, Settings};
+
+pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: TabId) {
+    let grpc = matches!(tab.draft.kind, RequestKind::Grpc(_));
+    let header_count = match &tab.view.run {
+        RunState::Done(r) => {
+            if grpc {
+                r.trailers.len()
+            } else {
+                r.headers.len()
+            }
+        }
+        _ => 0,
+    };
+    let body = match &tab.view.run {
+        RunState::Done(r) => Some(r.body.clone()),
+        _ => None,
+    };
+    pane_header(
+        ui,
+        |ui| {
+            tab_strip(
+                ui,
+                &mut tab.view.response_pane,
+                &[
+                    TabItem::new(ResponsePane::Body, if grpc { "Response" } else { "Body" }),
+                    TabItem::new(ResponsePane::Headers, if grpc { "Trailers" } else { "Headers" }).count(header_count),
+                    TabItem::new(ResponsePane::Timing, "Timing"),
+                ],
+            );
+        },
+        |ui| {
+            if let Some(b) = &body {
+                if small_link(ui, "Copy", c::SOFT).clicked() {
+                    out.push(Action::Copy(b.clone()));
+                }
+            }
+        },
+    );
+
+    let rect = ui.available_rect_before_wrap();
+    let footer_h = 36.0;
+    let content = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - footer_h));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content.shrink2(vec2(PAD as f32, 12.0))));
+    child.spacing_mut().item_spacing.y = 10.0;
+    match &tab.view.run {
+        RunState::Idle => idle(&mut child),
+        RunState::Sending { started, phases, .. } => {
+            let host = cx.envs.scope().interpolate(&target_host(tab)).0;
+            sending(&mut child, &host, *started, phases, cx.settings, tab_id, out)
+        }
+        RunState::Done(_) | RunState::Failed(_) => {}
+    }
+    let view = &mut tab.view;
+    match &view.run {
+        RunState::Done(resp) => done(
+            &mut child,
+            resp,
+            view.response_pane,
+            &mut view.banner_closed,
+            view.show_full_body,
+            cx,
+            tab_id,
+            out,
+        ),
+        RunState::Failed(err) => {
+            let err = err.clone();
+            failed(
+                &mut child,
+                &err,
+                &mut view.banner_closed,
+                &mut view.retry_timeout,
+                &tab.draft,
+                cx,
+                tab_id,
+                out,
+            )
+        }
+        _ => {}
+    }
+
+    // Footer actions.
+    let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - footer_h), rect.max);
+    ui.painter().hline(footer.x_range(), footer.min.y, stroke(1.0, c::LINE));
+    let mut f = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(footer.shrink2(vec2(PAD as f32, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    f.spacing_mut().item_spacing.x = 16.0;
+    if grpc {
+        if small_link(&mut f, "Copy as grpcurl", c::SOFT).clicked() {
+            out.push(Action::CopyAsGrpcurl(tab_id));
+        }
+    } else if small_link(&mut f, "Copy as cURL", c::SOFT).clicked() {
+        out.push(Action::CopyAsCurl(tab_id));
+    }
+    if body.is_some() && small_link(&mut f, "Save to file", c::SOFT).clicked() {
+        out.push(Action::SaveResponse(tab_id));
+    }
+    // Same footer row as every other state, rather than a line of its own.
+    if let RunState::Failed(err) = &tab.view.run {
+        if small_link(&mut f, "Copy error", c::SOFT).clicked() {
+            out.push(Action::Copy(format!("{}: {}", err.label(), err.sentence())));
+        }
+    }
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+fn target_host(tab: &Tab) -> String {
+    match &tab.draft.kind {
+        RequestKind::Http(h) => funnel_domain::url::host_of(&h.url),
+        RequestKind::Grpc(g) => g.address.clone(),
+        RequestKind::WebSocket(w) => funnel_domain::url::host_of(&w.url),
+    }
+}
+
+fn idle(ui: &mut Ui) {
+    ui.add_space(ui.available_height() * 0.35);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("No response yet").font(font::strong(13.0)).color(c::TEXT));
+        ui.label(
+            RichText::new(format!("Press Send or {} to see the response here.", shortcut("↵")))
+                .font(font::sans(12.0))
+                .color(c::MUTED),
+        );
+    });
+}
+
+/// Screen 38: per-phase progress while the request is in flight.
+fn sending(
+    ui: &mut Ui,
+    host: &str,
+    started: std::time::Instant,
+    phases: &[funnel_application::ports::Phase],
+    settings: &Settings,
+    tab_id: TabId,
+    out: &mut Vec<Action>,
+) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    Frame::new()
+        .stroke(stroke(1.0, c::LINE_STRONG))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(c::MUTED));
+                ui.label(RichText::new("Waiting for").font(font::sans(font::BODY)).color(c::TEXT));
+                ui.label(RichText::new(host).font(font::mono(12.0)).color(c::TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if link(ui, "Cancel", c::ACCENT).clicked() {
+                        out.push(Action::Cancel(tab_id));
+                    }
+                    ui.label(
+                        RichText::new(elapsed_label(started))
+                            .font(font::mono(11.5))
+                            .color(c::MUTED),
+                    );
+                });
+            });
+        });
+    ui.add_space(4.0);
+    let rows: Vec<(String, Option<f64>)> = if phases.is_empty() {
+        vec![("Preparing request".into(), None)]
+    } else {
+        phases.iter().map(|p| (p.name.clone(), p.done_ms)).collect()
+    };
+    for (name, done) in rows {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.max.y, stroke(1.0, c::LINE));
+        let at = rect.left_center() + vec2(5.0, 0.0);
+        if done.is_some() {
+            crate::ui::kit::icons::mark(ui.painter(), at, true, c::OK);
+        } else {
+            ui.painter().circle_stroke(at, 4.0, stroke(1.2, c::DIM));
+        }
+        ui.painter().text(
+            rect.left_center() + vec2(24.0, 0.0),
+            Align2::LEFT_CENTER,
+            name,
+            font::sans(font::BODY),
+            c::TEXT,
+        );
+        let right = match done {
+            Some(ms) => format_ms(ms),
+            None => elapsed_label(started),
+        };
+        ui.painter().text(
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            right,
+            font::mono(11.5),
+            c::MUTED,
+        );
+    }
+    ui.add_space(14.0);
+    for w in [0.36, 0.56, 0.49, 0.27] {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+        ui.painter()
+            .rect_filled(Rect::from_min_size(r.min, vec2(r.width() * w, 8.0)), 4, c::INPUT);
+    }
+    ui.add_space((ui.available_height() - 20.0).max(0.0));
+    muted(
+        ui,
+        format!(
+            "Timeout after {} s · change in Settings › Requests",
+            settings.timeout_secs
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn done(
+    ui: &mut Ui,
+    resp: &Response,
+    pane: ResponsePane,
+    closed: &mut bool,
+    full: bool,
+    cx: &Cx,
+    tab_id: TabId,
+    out: &mut Vec<Action>,
+) {
+    let meta = format!(
+        "{} · {}",
+        format_ms(resp.timing.total_ms),
+        format_bytes(resp.size_bytes)
+    );
+    if !*closed {
+        let (kind, sentence, action) = status_message(resp, cx, tab_id);
+        let o = banner(
+            ui,
+            kind,
+            &resp.status.label(),
+            &sentence,
+            Some(&meta),
+            action.as_ref().map(|(l, _)| *l),
+            true,
+        );
+        if o.closed {
+            *closed = true;
+        }
+        if o.action {
+            if let Some((_, a)) = action {
+                out.push(a);
+            }
+        }
+    }
+    if resp.truncated && !full {
+        let o = banner(
+            ui,
+            BannerKind::Warning,
+            "Large",
+            &format!("Showing the first 5 MB of {}.", format_bytes(resp.size_bytes)),
+            None,
+            Some("Save to file"),
+            false,
+        );
+        if o.action {
+            out.push(Action::SaveResponse(tab_id));
+        }
+    }
+    match pane {
+        // Keyed by the response too, so a new response starts at the top-left.
+        ResponsePane::Body => code_view(
+            ui,
+            ("resp", tab_id.0, resp.size_bytes, resp.timing.total_ms.to_bits()),
+            &resp.body,
+            Lang::guess(&resp.body),
+        ),
+        ResponsePane::Headers => {
+            let list = if resp.headers.is_empty() {
+                &resp.trailers
+            } else {
+                &resp.headers
+            };
+            if list.is_empty() {
+                muted(ui, "No headers or trailers in this response.");
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("resp_headers")
+                    .num_columns(2)
+                    .spacing(vec2(18.0, 8.0))
+                    .show(ui, |ui| {
+                        for (k, v) in list {
+                            ui.label(RichText::new(k).font(font::mono(12.0)).color(c::INFO));
+                            ui.add(
+                                egui::Label::new(RichText::new(v).font(font::mono(12.0)).color(c::TEXT))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+        }
+        ResponsePane::Timing => timing(ui, &resp.timing),
+    }
+}
+
+fn timing(ui: &mut Ui, t: &funnel_domain::Timing) {
+    let total = t.total_ms.max(1.0);
+    for (name, ms) in &t.phases {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                vec2(190.0, 20.0),
+                egui::Label::new(RichText::new(name).font(font::sans(12.0)).color(c::SOFT)),
+            );
+            let w = ui.available_width() - 80.0;
+            let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+            ui.painter().rect_filled(r, 4, c::INPUT);
+            ui.painter().rect_filled(
+                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total) as f32).max(2.0), 8.0)),
+                4,
+                c::INFO,
+            );
+            ui.label(RichText::new(format_ms(*ms)).font(font::mono(11.5)).color(c::MUTED));
+        });
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Total").font(font::strong(12.0)).color(c::TEXT));
+        ui.label(
+            RichText::new(format_ms(t.total_ms))
+                .font(font::mono_strong(12.0))
+                .color(c::TEXT),
+        );
+    });
+}
+
+/// Plain sentence + optional action for a finished response.
+fn status_message(resp: &Response, cx: &Cx, tab_id: TabId) -> (BannerKind, String, Option<(&'static str, Action)>) {
+    let env = cx
+        .envs
+        .active_env()
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| "the active environment".into());
+    if resp.status.is_success() {
+        return (BannerKind::Ok, "Request succeeded.".into(), None);
+    }
+    if resp.status.is_unauthenticated() {
+        return (
+            BannerKind::Error,
+            format!("The server rejected the credentials. Check {{{{token}}}} in {env}."),
+            Some(("Edit environment", Action::EditVariable("token".into()))),
+        );
+    }
+    // gRPC UNIMPLEMENTED "unknown service": the imported proto doesn't match
+    // what this server runs. Offer to read the server's own services.
+    if let ResponseStatus::Grpc { code: 12, message, .. } = &resp.status {
+        if message.starts_with("unknown service") {
+            return (
+                BannerKind::Error,
+                format!("{message}. This server runs different services than the imported .proto."),
+                Some(("Load from server", Action::LoadServicesFromServer(tab_id))),
+            );
+        }
+    }
+    let sentence = match &resp.status {
+        ResponseStatus::Http { code, .. } if *code >= 500 => {
+            "The server failed while handling the request.".to_string()
+        }
+        ResponseStatus::Http { code, .. } if *code == 404 => "Nothing was found at this URL.".to_string(),
+        ResponseStatus::Http { .. } => "The server rejected the request.".to_string(),
+        ResponseStatus::Grpc { message, .. } if !message.is_empty() => message.clone(),
+        ResponseStatus::Grpc { .. } => "The server returned an error.".to_string(),
+    };
+    (BannerKind::Error, sentence, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failed(
+    ui: &mut Ui,
+    err: &RequestError,
+    closed: &mut bool,
+    retry_timeout: &mut String,
+    draft: &funnel_domain::Request,
+    cx: &Cx,
+    tab_id: TabId,
+    out: &mut Vec<Action>,
+) {
+    let env_name = cx
+        .envs
+        .active_env()
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| "your environment".into());
+    let (action, act): (Option<&str>, Option<Action>) = match err {
+        RequestError::Unreachable { .. } | RequestError::Offline { .. } | RequestError::Cancelled => (
+            Some(if matches!(err, RequestError::Cancelled) {
+                "Send again"
+            } else {
+                "Retry"
+            }),
+            Some(Action::Send(tab_id)),
+        ),
+        RequestError::Timeout { .. } => (Some("Retry"), Some(Action::Send(tab_id))),
+        RequestError::UnresolvedVariables(names) => (
+            Some("Fill in now"),
+            Some(Action::EditVariable(names.first().cloned().unwrap_or_default())),
+        ),
+        _ => (None, None),
+    };
+    if !*closed {
+        let kind = if matches!(err, RequestError::Cancelled) {
+            BannerKind::Warning
+        } else {
+            BannerKind::Error
+        };
+        // Name the environment, like the Env page does, so it's clear where to fill it in.
+        let sentence = match (err, cx.envs.active_env()) {
+            (RequestError::UnresolvedVariables(names), Some(env)) => {
+                let vars: Vec<String> = names.iter().map(|n| format!("{{{{{n}}}}}")).collect();
+                let verb = if names.len() == 1 { "has" } else { "have" };
+                format!("{} {verb} no value in {} yet.", vars.join(", "), env.name)
+            }
+            _ => err.sentence(),
+        };
+        let o = banner(ui, kind, &err.label(), &sentence, None, action, true);
+        if o.closed {
+            *closed = true;
+        }
+        if o.action {
+            if let Some(a) = act.clone() {
+                out.push(a);
+            }
+        }
+    }
+
+    match err {
+        RequestError::Unreachable { host, detail } => {
+            caption(ui, "What to check");
+            check_row(ui, "Is the server running?", "", None, out);
+            check_row(
+                ui,
+                &format!("Is it right in {env_name}?"),
+                host,
+                Some(("Edit environment", Action::Section(crate::state::Section::Env))),
+                out,
+            );
+            if let RequestKind::Grpc(g) = &draft.kind {
+                check_row(
+                    ui,
+                    "Is TLS on the right setting?",
+                    if g.tls { "TLS on" } else { "TLS off" },
+                    None,
+                    out,
+                );
+            } else {
+                check_row(ui, "Do you need a VPN or proxy?", "System proxy", None, out);
+            }
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());
+        }
+        RequestError::Timeout { .. } => {
+            muted(
+                ui,
+                "The server may be slow or stuck. Retry, or give this request more time.",
+            );
+            caption(ui, "Timeout for this request");
+            ui.horizontal(|ui| {
+                input(ui, retry_timeout, 70.0, true, "60");
+                ui.label(RichText::new("s").font(font::mono(12.0)).color(c::MUTED));
+                muted(
+                    ui,
+                    format!("Default {} s · Settings › Requests", cx.settings.timeout_secs),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let secs: u32 = retry_timeout.trim().parse().unwrap_or(60);
+                if primary_button(ui, &format!("Retry with {secs} s")).clicked() {
+                    out.push(Action::RetryWithTimeout(tab_id, secs));
+                }
+                if secondary_button(ui, "Cancel").clicked() {
+                    *closed = true;
+                }
+            });
+        }
+        RequestError::Offline { .. } => {
+            muted(
+                ui,
+                "Requests to localhost still work. Your last response stays readable below once you're back online.",
+            );
+        }
+        RequestError::Tls { detail, .. } => {
+            muted(
+                ui,
+                "For local servers with self-signed certificates, turn off Verify TLS in this request's Options tab.",
+            );
+            ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());
+        }
+        RequestError::Schema { .. } => {
+            muted(ui, "Fix the highlighted line in the Message tab, then send again.");
+        }
+        _ => {}
+    }
+}
+
+fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Action)>, out: &mut Vec<Action>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.max.y, stroke(1.0, c::LINE));
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        question,
+        font::sans(font::BODY),
+        c::TEXT,
+    );
+    let mut x = rect.max.x;
+    if let Some((label, a)) = action {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font::sans(font::BODY), c::ACCENT);
+        let r = Rect::from_min_size(
+            pos2(x - galley.size().x, rect.center().y - galley.size().y / 2.0),
+            galley.size(),
+        );
+        let resp = ui
+            .interact(r, ui.id().with(question), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .galley(r.min, galley, if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT });
+        if resp.clicked() {
+            out.push(a);
+        }
+        x = r.min.x - 12.0;
+    }
+    if !value.is_empty() {
+        ui.painter().text(
+            pos2(x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            value,
+            font::mono(11.5),
+            c::MUTED,
+        );
+    }
+}

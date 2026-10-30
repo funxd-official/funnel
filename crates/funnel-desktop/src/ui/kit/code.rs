@@ -1,0 +1,296 @@
+//! Code editor and viewer with light syntax colouring:
+//! keys in info, strings in success, numbers/literals and `{{vars}}` in accent.
+
+use crate::ui::theme::{c, font};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{pos2, Align2, Color32, FontId, Id, ScrollArea, Sense, TextEdit, Ui, Vec2};
+use funnel_domain::variables::{segments, Segment};
+
+pub const LINE_HEIGHT: f32 = 22.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Json,
+    Xml,
+    Plain,
+}
+
+impl Lang {
+    pub fn guess(text: &str) -> Self {
+        match text.trim_start().chars().next() {
+            Some('{') | Some('[') => Lang::Json,
+            Some('<') => Lang::Xml,
+            _ => Lang::Plain,
+        }
+    }
+}
+
+fn fmt(font: &FontId, color: Color32) -> TextFormat {
+    TextFormat {
+        font_id: font.clone(),
+        color,
+        line_height: Some(LINE_HEIGHT),
+        ..Default::default()
+    }
+}
+
+/// Text with `{{variables}}` in accent (URL bars, header values).
+pub fn highlight_inline(text: &str, font: FontId, base: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    push_with_vars(&mut job, text, &font, base);
+    job
+}
+
+fn push_with_vars(job: &mut LayoutJob, text: &str, font: &FontId, base: Color32) {
+    for seg in segments(text) {
+        match seg {
+            Segment::Text(t) => job.append(t, 0.0, plain(font, base)),
+            Segment::Var { raw, .. } => job.append(raw, 0.0, plain(font, c::ACCENT)),
+        }
+    }
+}
+
+fn plain(font: &FontId, color: Color32) -> TextFormat {
+    TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    }
+}
+
+pub fn highlight(text: &str, lang: Lang, font: &FontId) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    match lang {
+        Lang::Json => json_tokens(&mut job, text, font),
+        Lang::Xml => xml_tokens(&mut job, text, font),
+        Lang::Plain => {
+            for seg in segments(text) {
+                match seg {
+                    Segment::Text(t) => job.append(t, 0.0, fmt(font, c::TEXT)),
+                    Segment::Var { raw, .. } => job.append(raw, 0.0, fmt(font, c::ACCENT)),
+                }
+            }
+        }
+    }
+    job
+}
+
+fn json_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut plain_start = 0;
+    let flush = |job: &mut LayoutJob, from: usize, to: usize| {
+        if to > from {
+            job.append(&text[from..to], 0.0, fmt(font, c::TEXT));
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                flush(job, plain_start, i);
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+                let token = &text[start..i];
+                let rest = text[i..].trim_start_matches([' ', '\t']);
+                let color = if rest.starts_with(':') { c::INFO } else { c::OK };
+                for seg in segments(token) {
+                    match seg {
+                        Segment::Text(t) => job.append(t, 0.0, fmt(font, color)),
+                        Segment::Var { raw, .. } => job.append(raw, 0.0, fmt(font, c::ACCENT)),
+                    }
+                }
+                plain_start = i;
+            }
+            b'-' | b'0'..=b'9' => {
+                flush(job, plain_start, i);
+                let start = i;
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    i += 1;
+                }
+                job.append(&text[start..i], 0.0, fmt(font, c::ACCENT));
+                plain_start = i;
+            }
+            b't' | b'f' | b'n' => {
+                let word = ["true", "false", "null"].into_iter().find(|w| text[i..].starts_with(w));
+                match word {
+                    Some(w) => {
+                        flush(job, plain_start, i);
+                        job.append(w, 0.0, fmt(font, c::ACCENT));
+                        i += w.len();
+                        plain_start = i;
+                    }
+                    None => i += 1,
+                }
+            }
+            b'{' if text[i..].starts_with("{{") => {
+                // A bare {{var}} used as a value, e.g. "qty": {{n}}.
+                if let Some(end) = text[i..].find("}}") {
+                    flush(job, plain_start, i);
+                    job.append(&text[i..i + end + 2], 0.0, fmt(font, c::ACCENT));
+                    i += end + 2;
+                    plain_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                // Advance by a whole UTF-8 char.
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    flush(job, plain_start, bytes.len());
+}
+
+fn xml_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        if start > 0 {
+            push_vars_fmt(job, &rest[..start], font, c::TEXT);
+        }
+        let end = rest[start..].find('>').map_or(rest.len(), |e| start + e + 1);
+        job.append(&rest[start..end], 0.0, fmt(font, c::INFO));
+        rest = &rest[end..];
+    }
+    push_vars_fmt(job, rest, font, c::TEXT);
+}
+
+fn push_vars_fmt(job: &mut LayoutJob, text: &str, font: &FontId, base: Color32) {
+    for seg in segments(text) {
+        match seg {
+            Segment::Text(t) => job.append(t, 0.0, fmt(font, base)),
+            Segment::Var { raw, .. } => job.append(raw, 0.0, fmt(font, c::ACCENT)),
+        }
+    }
+}
+
+/// Editable code with a line-number gutter. Returns true when edited.
+/// Gutter-less editor that wraps long lines, for short messages (WebSocket composer).
+pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String, lang: Lang, height: f32) -> bool {
+    let font = font::mono(font::BODY);
+    let mut changed = false;
+    ScrollArea::vertical()
+        .id_salt(Id::new(("msg", &id_salt)))
+        .auto_shrink([false, false])
+        .max_height(height)
+        .show(ui, |ui| {
+            let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
+                let mut job = highlight(s, lang, &font);
+                job.wrap.max_width = wrap;
+                ui.fonts(|f| f.layout_job(job))
+            };
+            changed = TextEdit::multiline(text)
+                .id_salt(Id::new(("msg-edit", &id_salt)))
+                .code_editor()
+                .font(font.clone())
+                .frame(false)
+                .margin(egui::Margin::symmetric(10, 8))
+                .desired_width(f32::INFINITY)
+                .min_size(Vec2::new(0.0, height))
+                .layouter(&mut layouter)
+                .show(ui)
+                .response
+                .changed();
+        });
+    changed
+}
+
+pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String, lang: Lang, min_height: f32) -> bool {
+    let font = font::mono(font::BODY);
+    let mut changed = false;
+    let gutter = 34.0;
+    ScrollArea::both()
+        .id_salt(Id::new(("code", &id_salt)))
+        .auto_shrink([false, false])
+        .max_height(ui.available_height().max(min_height))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.add_space(gutter);
+                let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
+                    let job = highlight(s, lang, &font);
+                    ui.fonts(|f| f.layout_job(job))
+                };
+                let out = TextEdit::multiline(text)
+                    .id_salt(Id::new(("code-edit", &id_salt)))
+                    .code_editor()
+                    .font(font.clone())
+                    .frame(false)
+                    .margin(egui::Margin::symmetric(4, 0))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .min_size(Vec2::new(0.0, min_height))
+                    .layouter(&mut layouter)
+                    .show(ui);
+                changed = out.response.changed();
+                let mut line = 1;
+                let mut new_line = true;
+                for row in &out.galley.rows {
+                    if new_line {
+                        let y = out.galley_pos.y + row.rect.center().y;
+                        ui.painter().text(
+                            pos2(out.galley_pos.x - 10.0, y),
+                            Align2::RIGHT_CENTER,
+                            line.to_string(),
+                            font::mono(11.5),
+                            c::DIM,
+                        );
+                        line += 1;
+                    }
+                    new_line = row.ends_with_newline;
+                }
+            });
+        });
+    changed
+}
+
+/// Read-only viewer for responses and history; renders only visible lines.
+/// Above this many lines the view stops wrapping and virtualises rows
+/// instead (one fixed-height row per line, horizontal scroll).
+const WRAP_LIMIT: usize = 4000;
+
+pub fn code_view(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &str, lang: Lang) {
+    let font = font::mono(font::BODY);
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() <= WRAP_LIMIT {
+        // Long lines wrap so nothing hides past the right edge.
+        ScrollArea::vertical()
+            .id_salt(Id::new(("view", id_salt)))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let width = ui.available_width();
+                for line in &lines {
+                    let mut job = highlight(line, lang, &font);
+                    job.wrap.max_width = width;
+                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let height = galley.size().y.max(LINE_HEIGHT);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                    let y = rect.min.y + (LINE_HEIGHT - galley.rows.first().map_or(LINE_HEIGHT, |r| r.height())) / 2.0;
+                    ui.painter()
+                        .galley(egui::pos2(rect.min.x, y.max(rect.min.y)), galley, c::TEXT);
+                }
+            });
+        return;
+    }
+    ScrollArea::both()
+        .id_salt(Id::new(("view", id_salt)))
+        .auto_shrink([false, false])
+        .show_rows(ui, LINE_HEIGHT, lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for line in &lines[range] {
+                let galley = ui.fonts(|f| f.layout_job(highlight(line, lang, &font)));
+                let width = galley.size().x.max(ui.available_width());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE_HEIGHT), Sense::hover());
+                let y = rect.center().y - galley.size().y / 2.0;
+                ui.painter().galley(egui::pos2(rect.min.x, y), galley, c::TEXT);
+            }
+        });
+}

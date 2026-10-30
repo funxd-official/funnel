@@ -1,0 +1,1233 @@
+//! Scripted mode (feature `screenshot`, never in release builds): drives
+//! the app for `scripts/e2e.py` (`make e2e`) and takes screenshots for
+//! checking the UI against the mockups. The step list is in the README.
+//!
+//! `FUNNEL_SCREENSHOT=out.png FUNNEL_SCRIPT=sample,send cargo run --features screenshot`
+//!
+//! `drag:` and `click:` inject real pointer events (a drag spans several frames).
+//! Steps run one per second; `FUNNEL_WAIT` adds milliseconds before the shot.
+//! Coordinates in `click:`/`hover:` steps are points, not pixels.
+
+use crate::actions::Action;
+use crate::state::{AppState, DeleteTarget, Section, SettingsPage};
+use funnel_application::services::git::SwitchMode;
+use funnel_domain::accounts::Provider;
+use funnel_domain::merge::Choice;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub struct Screenshot {
+    path: Option<PathBuf>,
+    steps: Vec<String>,
+    /// Set on the first frame, not at process start: a slow first launch
+    /// (e.g. macOS scanning a freshly built binary) must not eat steps.
+    started: Option<Instant>,
+    /// When the last step ran; the screenshot waits for it plus `FUNNEL_WAIT`.
+    last_step: Option<Instant>,
+    next_step: usize,
+    requested: bool,
+    /// Pointer events queued by `hover:`/`rclick:` steps, fed in by `inject`.
+    pending: Vec<egui::Event>,
+    /// Multi-frame gestures (drag): one batch of events per frame.
+    frames: std::collections::VecDeque<Vec<egui::Event>>,
+}
+
+impl Screenshot {
+    pub fn from_env() -> Self {
+        Self {
+            path: std::env::var_os("FUNNEL_SCREENSHOT").map(PathBuf::from),
+            steps: std::env::var("FUNNEL_SCRIPT")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            started: None,
+            last_step: None,
+            next_step: 0,
+            requested: false,
+            pending: Vec::new(),
+            frames: Default::default(),
+        }
+    }
+
+    pub fn script(&mut self, ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
+        if self.path.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let due = (started.elapsed().as_millis() / 1000) as usize;
+        if self.next_step > due {
+            return;
+        }
+        let Some(step) = self.steps.get(self.next_step) else {
+            return;
+        };
+        // `waitserver` holds the script while a reflection request is still loading
+        // (public servers can be slow), up to 20 s.
+        if step == "waitserver" {
+            let loading = matches!(&state.dialog, Some(crate::state::Dialog::Import(d)) if d.server.loading);
+            if loading && started.elapsed() < Duration::from_secs(20 + self.next_step as u64) {
+                return;
+            }
+        }
+        // `loadwait` holds it while a load test runs, up to 60 s.
+        if step == "loadwait"
+            && state.tests.load.running.is_some()
+            && started.elapsed() < Duration::from_secs(60 + self.next_step as u64)
+        {
+            return;
+        }
+        // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
+        if step == "gitwait" {
+            let working = state
+                .git
+                .busy
+                .as_ref()
+                .is_some_and(|op| !matches!(op, crate::state::GitOp::Fetch { quiet: true }))
+                || state.git.refreshing.is_some();
+            if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
+                return;
+            }
+        }
+        self.next_step += 1;
+        self.last_step = Some(Instant::now());
+        let tab = state.active_tab().map(|t| t.id);
+        match step.as_str() {
+            "sample" => out.push(Action::CreateSample),
+            "send" => out.extend(tab.map(Action::Send)),
+            "history" => out.push(Action::Section(Section::History)),
+            "env" => out.push(Action::Section(Section::Env)),
+            "settings" => out.push(Action::OpenSettings(SettingsPage::Requests)),
+            "general" => out.push(Action::OpenSettings(SettingsPage::General)),
+            "about" => out.push(Action::OpenSettings(SettingsPage::About)),
+            // icons:DIR — the app icon as PNGs, for `make icons`.
+            s if s.starts_with("icons:") => write_icons(std::path::Path::new(&s[6..])),
+            "tests" => out.push(Action::Section(Section::Tests)),
+            "git" => out.push(Action::Section(Section::Git)),
+            "palette" => out.push(Action::OpenPalette),
+            "import" => out.push(Action::OpenImport(Vec::new())),
+            "new" => out.push(Action::NewHttp),
+            "delete" => {
+                if let Some(t) = state.active_tab() {
+                    out.push(Action::AskDelete(DeleteTarget::Request {
+                        collection: t.collection,
+                        id: t.request_id,
+                    }));
+                }
+            }
+            "confirm" => out.push(Action::ConfirmDelete),
+            "apply" => out.push(Action::ApplyImport),
+            // drag:X1:Y1:X2:Y2 — press, move in steps over several frames, release.
+            // draghold: the same without releasing, to screenshot a drag in progress.
+            s if s.starts_with("drag:") || s.starts_with("draghold:") => {
+                let hold = s.starts_with("draghold:");
+                let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                if let [x1, y1, x2, y2] = v[..] {
+                    let (a, b) = (egui::pos2(x1, y1), egui::pos2(x2, y2));
+                    let button = |pos, pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    self.frames.push_back(vec![egui::Event::PointerMoved(a)]);
+                    self.frames.push_back(vec![button(a, true)]);
+                    for k in 1..=8 {
+                        let p = a + (b - a) * (k as f32 / 8.0);
+                        self.frames.push_back(vec![egui::Event::PointerMoved(p)]);
+                    }
+                    self.frames.push_back(vec![egui::Event::PointerMoved(b)]);
+                    if !hold {
+                        self.frames.push_back(vec![button(b, false)]);
+                    }
+                }
+            }
+            // moveto:REQUEST:COLLECTION — the "Move to" menu's action, by names.
+            s if s.starts_with("moveto:") => {
+                let mut parts = s[7..].splitn(2, ':');
+                let (req, col) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let from = state
+                    .collections
+                    .iter()
+                    .find_map(|c| c.requests().iter().find(|r| r.name == req).map(|r| (c.id, r.id)));
+                let to = state.collections.iter().find(|c| c.name == col).map(|c| c.id);
+                if let (Some((from, id)), Some(to)) = (from, to) {
+                    out.push(Action::MoveNode {
+                        from,
+                        key: funnel_domain::NodeKey::Request(id),
+                        to,
+                        place: crate::actions::DropPlace::Into(None),
+                    });
+                }
+            }
+            "confirmws" => out.push(Action::ConfirmSwitchWorkspace),
+            "nocopy" => {
+                if let Some(crate::state::Dialog::SwitchWorkspace(d)) = &mut state.dialog {
+                    d.copy = false;
+                }
+            }
+            "reload" => out.push(Action::ReloadWorkspace),
+            s if s.starts_with("workspace:") => out.push(Action::SwitchWorkspaceTo(PathBuf::from(&s[10..]))),
+            "servertls" => {
+                if let Some(crate::state::Dialog::Import(d)) = &mut state.dialog {
+                    d.server.tls = true;
+                }
+            }
+            "undo" => out.push(Action::Undo),
+            // multipart:PATH — the active HTTP request uploads this file.
+            s if s.starts_with("multipart:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.body.kind = funnel_domain::BodyKind::Multipart;
+                        h.body.multipart.push(funnel_domain::MultipartField {
+                            enabled: true,
+                            key: "file".into(),
+                            value: s[10..].to_string(),
+                            is_file: true,
+                        });
+                    }
+                }
+            }
+            // systemlight — what the OS switching to Light Mode does to egui.
+            "systemlight" => ctx.set_theme(egui::Theme::Light),
+            // Edge-case helpers: edit the active request like the user would.
+            s if s.starts_with("setaddr:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Grpc(g) = &mut tab.draft.kind {
+                        g.address = s[8..].to_string();
+                    }
+                }
+            }
+            s if s.starts_with("setmsgfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(tab) = state.active_tab_mut() {
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Grpc(g) => g.message = text,
+                        funnel_domain::RequestKind::Http(h) => {
+                            h.body.kind = funnel_domain::BodyKind::Json;
+                            h.body.json = text;
+                        }
+                        funnel_domain::RequestKind::WebSocket(w) => w.compose = text,
+                    }
+                }
+            }
+            s if s.starts_with("timeout:") => {
+                let secs = s[8..].parse().ok();
+                if let Some(tab) = state.active_tab_mut() {
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Http(h) => h.options.timeout_secs = secs,
+                        funnel_domain::RequestKind::Grpc(g) => g.timeout_secs = secs,
+                        funnel_domain::RequestKind::WebSocket(_) => {}
+                    }
+                }
+            }
+            "noredirect" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.options.follow_redirects = false;
+                    }
+                }
+            }
+            s if s.starts_with("renameto:") => {
+                if let Some(crate::state::Dialog::Rename(r)) = &mut state.dialog {
+                    r.name = s[9..].to_string();
+                }
+                out.push(Action::ConfirmRename);
+            }
+            s if s.starts_with("protofolder:") => out.push(Action::AddProtoFolder(PathBuf::from(&s[12..]))),
+            // capture:STEP:VAR:PATH — save a body field of step STEP (0-based) into {{VAR}}.
+            s if s.starts_with("capture:") => {
+                let parts: Vec<&str> = s[8..].splitn(3, ':').collect();
+                if let [step, var, path] = parts[..] {
+                    let id = state.tests.selected;
+                    if let Some(st) = id
+                        .and_then(|id| state.tests.suite_mut(id))
+                        .and_then(|s| s.steps.get_mut(step.parse::<usize>().unwrap_or(0)))
+                    {
+                        st.captures.push(funnel_domain::testing::Capture {
+                            variable: var.into(),
+                            path: path.into(),
+                        });
+                    }
+                    out.extend(id.map(|_| Action::SaveNow));
+                }
+            }
+            // asserttime:MS — every step must answer faster than MS.
+            s if s.starts_with("asserttime:") => {
+                if let Some(suite) = state.tests.selected.and_then(|id| state.tests.suite_mut(id)) {
+                    for st in &mut suite.steps {
+                        st.assertions.push(funnel_domain::testing::Assertion {
+                            target: funnel_domain::testing::Target::ResponseTime,
+                            op: funnel_domain::testing::Op::LessThan,
+                            expected: s[11..].into(),
+                            enabled: true,
+                        });
+                    }
+                }
+            }
+            s if s.starts_with("iterations:") => {
+                if let Some(suite) = state.tests.selected.and_then(|id| state.tests.suite_mut(id)) {
+                    suite.iterations = s[11..].parse().unwrap_or(1);
+                }
+            }
+            s if s.starts_with("renamecol:") => {
+                let (old, new) = s[10..].split_once(':').unwrap_or(("", ""));
+                if let Some(c) = state.collections.iter_mut().find(|c| c.name == old) {
+                    c.name = new.to_string();
+                    let id = c.id;
+                    state.mark_collection_dirty(id);
+                }
+            }
+            s if s.starts_with("renamereq:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.draft.name = s[10..].to_string();
+                }
+            }
+            "deletefolder" => {
+                let target = state.collections.first().and_then(|c| {
+                    c.nodes.iter().find_map(|n| match n {
+                        funnel_domain::Node::Folder(f) => Some((c.id, f.id)),
+                        _ => None,
+                    })
+                });
+                out.extend(target.map(|(collection, id)| Action::AskDelete(DeleteTarget::Folder { collection, id })));
+            }
+            "deleteallenvs" => {
+                state.envs.environments.clear();
+                state.envs.active = None;
+                state.mark_envs_dirty();
+            }
+            s if s.starts_with("dotenvfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(id) = state.envs.active {
+                    state.envs.import_dotenv(id, &text);
+                    state.mark_envs_dirty();
+                }
+            }
+            "newenv" => out.push(Action::NewEnvironment),
+            "newvar" => out.push(Action::NewVariable),
+            "newtest" => out.push(Action::NewTestSuite),
+            "clearhistory" => out.push(Action::ClearHistory),
+            "fullbody" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.show_full_body = true;
+                }
+            }
+            s if s.starts_with("deletecol:") => {
+                let id = state.collections.iter().find(|c| c.name == s[10..]).map(|c| c.id);
+                out.extend(id.map(|id| Action::AskDelete(DeleteTarget::Collection(id))));
+            }
+            s if s.starts_with("loaddata:") => {
+                if let Some(t) = state.tests.load.selected.and_then(|id| state.tests.load.test_mut(id)) {
+                    t.data_file = Some(s[9..].to_string());
+                }
+            }
+            "deleteload" => {
+                out.extend(
+                    state
+                        .tests
+                        .load
+                        .selected
+                        .map(|id| Action::AskDelete(DeleteTarget::LoadTest(id))),
+                );
+            }
+            s if s.starts_with("renametest:") => {
+                out.extend(
+                    state
+                        .tests
+                        .selected
+                        .map(|id| Action::AskRename(crate::state::RenameTarget::TestSuite(id))),
+                );
+                let _ = &s[11..];
+            }
+            "newcol" => out.push(Action::NewCollection),
+            // pastetext:PATH — paste the file's text into the focused field.
+            s if s.starts_with("pastetext:") => {
+                let text = std::fs::read_to_string(&s[10..]).unwrap_or_default();
+                self.pending.push(egui::Event::Paste(text));
+            }
+            // Headers / metadata as JSON: `kvjson:on|off`, `kvjsonfile:PATH` (types the file in).
+            s if s.starts_with("kvjson:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.http_pane = crate::state::HttpPane::Headers;
+                    tab.view.grpc_pane = crate::state::GrpcPane::Metadata;
+                    tab.view.kv_json = (&s[7..] == "on").then(|| crate::state::KvJson {
+                        text: funnel_domain::kv_to_json(kv_rows(&mut tab.draft.kind)),
+                        error: None,
+                    });
+                }
+            }
+            s if s.starts_with("kvjsonfile:") => {
+                let text = std::fs::read_to_string(&s[11..]).unwrap_or_default();
+                if let Some(tab) = state.active_tab_mut() {
+                    let crate::state::Tab { draft, view, .. } = tab;
+                    if let Some(json) = view.kv_json.as_mut() {
+                        json.text = text;
+                        crate::ui::views::common::apply_kv_json(kv_rows(&mut draft.kind), json);
+                    }
+                }
+            }
+            // Load tests (screens 19–20).
+            s if s.starts_with("newload:") => {
+                let target = s[8..].parse::<usize>().ok().and_then(|i| {
+                    let c = state.collections.first()?;
+                    c.requests().get(i).map(|r| (c.id, r.id))
+                });
+                out.push(Action::NewLoadTest(target));
+            }
+            // loadcmd:COMMAND — paste a ghz / oha command and fill the form.
+            s if s.starts_with("loadcmd:") => {
+                state.tests.load.paste = s[8..].to_string();
+                out.extend(state.tests.load.selected.map(Action::ApplyLoadCommand));
+            }
+            "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
+            "stopload" => out.push(Action::StopLoadTest),
+            "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
+            // Git (screens 21–24).
+            "gitconnect" => out.push(Action::OpenGitConnect),
+            s if s.starts_with("giturl:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.url = s[7..].to_string();
+                }
+            }
+            "gitconfirm" => out.push(Action::ConfirmGitConnect),
+            "gitwho" => {
+                state.git.identity_name = "E2E Tester".into();
+                state.git.identity_email = "e2e@example.com".into();
+                out.push(Action::GitSaveIdentity);
+            }
+            s if s.starts_with("gitmsg:") => state.git.message = s[7..].to_string(),
+            "gitcommit" => out.push(Action::GitCommit { push: false }),
+            "gitcommitpush" => out.push(Action::GitCommit { push: true }),
+            "gitpush" => out.push(Action::GitPush),
+            "gitpull" => out.push(Action::GitPull),
+            "gitfetch" => out.push(Action::GitFetch),
+            "gitrefresh" => out.push(Action::GitRefresh),
+            "gitraw" => out.push(Action::GitRawView(true)),
+            "gitcommits" => out.push(Action::GitTab(crate::state::GitTab::Commits)),
+            "gitchanges" => out.push(Action::GitTab(crate::state::GitTab::Changes)),
+            s if s.starts_with("gitsel:") => {
+                let key = s[7..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.changes().get(i))
+                    .map(|c| c.item.key.clone());
+                out.extend(key.map(Action::GitSelect));
+            }
+            "gitopencommit" => {
+                if let Some(key) = state.git.commit_changes.first().map(|c| c.item.key.clone()) {
+                    out.push(Action::GitToggleCommitItem(key));
+                }
+            }
+            "gitdiscard" => out.extend(state.git.selected.clone().map(Action::GitDiscard)),
+            s if s.starts_with("gitbranch:") => out.push(Action::GitCreateBranch(s[10..].to_string())),
+            s if s.starts_with("gitswitch:") => out.push(Action::GitSwitch {
+                branch: s[10..].to_string(),
+                remote: None,
+            }),
+            s if s.starts_with("gitcheckout:") => out.push(Action::GitSwitch {
+                branch: s[12..].to_string(),
+                remote: Some("origin".into()),
+            }),
+            "gitbranches" => {
+                out.push(Action::GitLoadBranches);
+            }
+            // Git flow (screens 21–28).
+            "gitaskdiscard" => out.extend(state.git.selected.clone().map(Action::GitAskDiscard)),
+            "gitpullpush" => out.push(Action::GitPullPush),
+            "gitdiscardok" => out.extend(state.git.selected.clone().map(Action::GitDiscard)),
+            // gitselcommit:N — the Nth commit of the list (past the end: the oldest).
+            s if s.starts_with("gitselcommit:") => {
+                let n = s[13..].parse::<usize>().unwrap_or(0);
+                let hash = state
+                    .git
+                    .commits
+                    .get(n)
+                    .or(state.git.commits.last())
+                    .map(|c| c.hash.clone());
+                out.extend(hash.map(Action::GitSelectCommit));
+            }
+            "gitswitchok" => out.push(Action::ConfirmGitSwitch),
+            s if s.starts_with("gitswitchmode:") => {
+                if let Some(crate::state::Dialog::GitSwitch(d)) = &mut state.dialog {
+                    d.mode = match &s[14..] {
+                        "stash" => SwitchMode::Stash,
+                        "discard" => SwitchMode::Discard,
+                        _ => SwitchMode::Bring,
+                    };
+                }
+            }
+            "gitnewbranch" => out.push(Action::OpenNewBranch),
+            // gitbranchset:NAME[+leave][+publish][+start=N]
+            s if s.starts_with("gitbranchset:") => {
+                if let Some(crate::state::Dialog::GitNewBranch(d)) = &mut state.dialog {
+                    let mut parts = s[13..].split('+');
+                    d.name = parts.next().unwrap_or_default().to_string();
+                    d.leave = false;
+                    d.publish = false;
+                    for p in parts {
+                        match p {
+                            "leave" => d.leave = true,
+                            "publish" => d.publish = true,
+                            p if p.starts_with("start=") => d.start = p[6..].parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "gitbranchok" => out.push(Action::ConfirmNewBranch),
+            // gitchoose:FILE:BLOCK:ours|theirs|both|custom=TEXT
+            s if s.starts_with("gitchoose:") => {
+                let parts: Vec<&str> = s[10..].splitn(3, ':').collect();
+                if let [file, block, how] = parts[..] {
+                    let choice = match how {
+                        "ours" => Some(Choice::Ours),
+                        "theirs" => Some(Choice::Theirs),
+                        "both" => Some(Choice::Both),
+                        h if h.starts_with("custom=") => Some(Choice::Custom(h[7..].replace("\\n", "\n"))),
+                        _ => None,
+                    };
+                    if let (Ok(file), Ok(block), Some(choice)) = (file.parse(), block.parse(), choice) {
+                        out.push(Action::GitMergeChoose { file, block, choice });
+                    }
+                }
+            }
+            "giteditor" => out.push(Action::GitMergeEditor(true)),
+            "gitreadable" => out.push(Action::GitMergeEditor(false)),
+            "gitfinish" => out.push(Action::GitFinishMerge),
+            "gitabort" => out.push(Action::GitAbortMerge),
+            "gitrestore" => out.extend(state.git.commit.clone().map(Action::GitRestoreVersion)),
+            "gitcompare" => out.push(Action::GitCompare(state.git.commit.clone())),
+            "gitpushlater" => out.push(Action::GitPushLater),
+            "gitsigninpush" => out.push(Action::GitSignInToPush(false)),
+            "accounts" => out.push(Action::OpenSettings(SettingsPage::Accounts)),
+            // signin:PROVIDER[:SERVER] — github / gitlab / bitbucket
+            s if s.starts_with("signin:") => {
+                let mut parts = s[7..].splitn(2, ':');
+                let provider = match parts.next() {
+                    Some("gitlab") => Provider::GitLab,
+                    Some("bitbucket") => Provider::Bitbucket,
+                    _ => Provider::GitHub,
+                };
+                out.push(Action::OpenSignIn {
+                    provider: Some(provider),
+                    server: parts.next().map(str::to_string),
+                });
+            }
+            s if s.starts_with("signintoken:") => {
+                if let Some(crate::state::Dialog::SignIn(d)) = &mut state.dialog {
+                    d.method = funnel_domain::accounts::SignInMethod::Token;
+                    d.token = s[12..].to_string();
+                }
+            }
+            "signinstart" => out.push(Action::StartSignIn),
+            "signindone" => out.push(Action::SignInDone),
+            "signinagain" => out.push(Action::SignInAgain { token: true }),
+            s if s.starts_with("signout:") => {
+                let key = s[8..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.accounts.get(i))
+                    .map(|a| a.key());
+                out.extend(key.map(Action::AskSignOut));
+            }
+            s if s.starts_with("removeacct:") => {
+                let key = s[11..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| state.git.accounts.get(i))
+                    .map(|a| a.key());
+                out.extend(key.map(Action::AskRemoveAccount));
+            }
+            "acctok" => out.push(Action::ConfirmAccount),
+            "gitclonetab" => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.mode = crate::state::ConnectMode::Clone;
+                    d.clone_from = None;
+                }
+            }
+            s if s.starts_with("gitclonefrom:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.mode = crate::state::ConnectMode::Clone;
+                    d.clone_from = match &s[13..] {
+                        "github" => Some(Provider::GitHub),
+                        "gitlab" => Some(Provider::GitLab),
+                        "bitbucket" => Some(Provider::Bitbucket),
+                        _ => None,
+                    };
+                    d.clone_pick = None;
+                    d.repos = Default::default();
+                }
+                out.push(Action::LoadRepos {
+                    key: String::new(),
+                    query: String::new(),
+                });
+            }
+            s if s.starts_with("gitcloneurl:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_from = None;
+                    d.clone_url = s[12..].to_string();
+                }
+            }
+            s if s.starts_with("gitclonefolder:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_folder = std::path::PathBuf::from(&s[15..]);
+                }
+            }
+            "gitclone" => out.push(Action::ConfirmClone),
+            // gitremote:PROVIDER:owner/repo — the Connect dialog's provider card.
+            s if s.starts_with("gitremote:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    let mut parts = s[10..].splitn(2, ':');
+                    d.remote = match parts.next() {
+                        Some("gitlab") => crate::state::RemoteChoice::Provider(Provider::GitLab),
+                        Some("github") => crate::state::RemoteChoice::Provider(Provider::GitHub),
+                        Some("bitbucket") => crate::state::RemoteChoice::Provider(Provider::Bitbucket),
+                        _ => crate::state::RemoteChoice::Url,
+                    };
+                    d.repo = parts.next().unwrap_or_default().to_string();
+                }
+            }
+            // fillenv:VAR=VALUE for the environment shown in 21.11.
+            s if s.starts_with("fillenv:") => {
+                if let (Some(crate::state::Dialog::FillEnv(d)), Some((k, v))) =
+                    (&mut state.dialog, s[8..].split_once('='))
+                {
+                    if let Some(env) = d.env {
+                        d.values.insert((env, k.to_string()), v.to_string());
+                    }
+                }
+            }
+            "fillenvsave" => out.push(Action::SaveEnvValues),
+            // seturl:URL — edit the active HTTP request like typing would.
+            s if s.starts_with("seturl:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    match &mut tab.draft.kind {
+                        funnel_domain::RequestKind::Http(h) => h.url = s[7..].to_string(),
+                        funnel_domain::RequestKind::WebSocket(w) => w.url = s[7..].to_string(),
+                        funnel_domain::RequestKind::Grpc(_) => {}
+                    }
+                }
+            }
+            "close" => out.push(Action::CloseDialog),
+            "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
+            "dump" => {
+                dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts"))));
+                // The colour text fields get now (white would mean the OS theme leaked in).
+                if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+                    let path = PathBuf::from(home).join("state.txt");
+                    let field = ctx.style().visuals.extreme_bg_color;
+                    let line = format!("\ntext_field_bg={:?}", field.to_array());
+                    let _ = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                }
+            }
+            s if s.starts_with("importfile:") => out.push(Action::OpenImport(vec![PathBuf::from(&s[11..])])),
+            s if s.starts_with("pastefile:") => {
+                out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
+            }
+            s if s.starts_with("envname:") => {
+                let id = state.envs.environments.iter().find(|e| e.name == s[8..]).map(|e| e.id);
+                out.push(Action::SetActiveEnv(id));
+            }
+            s if s.starts_with("newin:") => {
+                let target = state.collections.first().map(|c| {
+                    let folder = c.nodes.iter().find_map(|n| match n {
+                        funnel_domain::Node::Folder(f) => Some(f.id),
+                        _ => None,
+                    });
+                    (c.id, folder)
+                });
+                let kind = match &s[6..] {
+                    "ws" => crate::actions::NewKind::WebSocket,
+                    "folder" => crate::actions::NewKind::Folder,
+                    _ => crate::actions::NewKind::Http,
+                };
+                if let Some((collection, folder)) = target {
+                    out.push(Action::NewIn {
+                        collection,
+                        folder,
+                        kind,
+                    });
+                }
+            }
+            s if s.starts_with("key:") => {
+                let spec = &s[4..];
+                let (mods, name) = if let Some(rest) = spec.strip_prefix("cmd+") {
+                    (egui::Modifiers::COMMAND, rest)
+                } else if let Some(rest) = spec.strip_prefix("alt+") {
+                    (egui::Modifiers::ALT, rest)
+                } else {
+                    (egui::Modifiers::NONE, spec)
+                };
+                if let Some(key) = egui::Key::from_name(name) {
+                    for pressed in [true, false] {
+                        self.pending.push(egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: mods,
+                        });
+                    }
+                }
+            }
+            "runtest" => out.extend(state.tests.selected.map(Action::RunSuite)),
+            // A check that can't pass, to see a failure in the report.
+            "failcheck" => {
+                let id = state.tests.selected;
+                if let Some(step) = id
+                    .and_then(|id| state.tests.suite_mut(id))
+                    .and_then(|s| s.steps.last_mut())
+                {
+                    step.assertions.push(funnel_domain::testing::Assertion {
+                        target: funnel_domain::testing::Target::Body("json.user".into()),
+                        op: funnel_domain::testing::Op::Equals,
+                        expected: "imam".into(),
+                        enabled: true,
+                    });
+                }
+            }
+            s if s.starts_with("addtest:") => {
+                let target = s[8..].parse::<usize>().ok().and_then(|i| {
+                    let c = state.collections.first()?;
+                    c.requests().get(i).map(|r| (c.id, r.id))
+                });
+                if let Some((collection, request)) = target {
+                    out.push(Action::AddToSuite {
+                        collection,
+                        request,
+                        suite: state.tests.selected,
+                    });
+                }
+            }
+            s if s.starts_with("hover:") || s.starts_with("rclick:") || s.starts_with("click:") => {
+                let mut parts = s.split(':').skip(1).filter_map(|v| v.parse::<f32>().ok());
+                if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
+                    let pos = egui::pos2(x, y);
+                    self.pending.push(egui::Event::PointerMoved(pos));
+                    let button = if s.starts_with("rclick:") {
+                        Some(egui::PointerButton::Secondary)
+                    } else if s.starts_with("click:") {
+                        Some(egui::PointerButton::Primary)
+                    } else {
+                        None
+                    };
+                    if let Some(button) = button {
+                        for pressed in [true, false] {
+                            self.pending.push(egui::Event::PointerButton {
+                                pos,
+                                button,
+                                pressed,
+                                modifiers: Default::default(),
+                            });
+                        }
+                    }
+                }
+            }
+            s if s.starts_with("server:") => {
+                if let Some(crate::state::Dialog::Import(d)) = &mut state.dialog {
+                    d.server.address = s[7..].to_string();
+                }
+                out.push(Action::ImportFromServer);
+            }
+            s if s.starts_with("tab:") => {
+                if let Ok(i) = s[4..].parse::<usize>() {
+                    let target = state
+                        .collections
+                        .first()
+                        .and_then(|c| c.requests().get(i).map(|r| (c.id, r.id)));
+                    if let Some((collection, request)) = target {
+                        out.push(Action::OpenRequest {
+                            collection,
+                            request,
+                            preview: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Feed queued pointer events into egui's input (from `raw_input_hook`).
+    pub fn inject(&mut self, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.pending);
+        if let Some(batch) = self.frames.pop_front() {
+            raw.events.extend(batch);
+        }
+    }
+
+    pub fn capture(&mut self, ctx: &egui::Context) {
+        let Some(path) = &self.path else { return };
+        let wait: u64 = std::env::var("FUNNEL_WAIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        // Only after every step has run, then `wait` more for its effects.
+        let all_done = self.next_step >= self.steps.len();
+        let since = self.last_step.or(self.started).map_or(Duration::ZERO, |t| t.elapsed());
+        if !self.requested && self.started.is_some() && all_done && since > Duration::from_millis(1000 + wait) {
+            self.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        let image = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+            if let Some(img) = image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, bytes) {
+                let _ = img.save(path);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+/// Plain-text summary of the state for scripted checks (`dump` step),
+/// written to `$FUNNEL_HOME/state.txt`.
+fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
+    use crate::state::Dialog;
+    let dialog = match &state.dialog {
+        None => "none".to_string(),
+        Some(Dialog::Import(d)) => format!(
+            "import sources={} server={} errors={:?}",
+            d.sources.len() + d.pasted.iter().count(),
+            d.server.sources.len(),
+            d.sources
+                .iter()
+                .chain(d.server.sources.iter())
+                .filter_map(|s| s.error.clone())
+                .collect::<Vec<_>>()
+        ),
+        Some(Dialog::Delete(d)) => format!("delete \"{}\" impact={:?}", d.title, d.impact),
+        Some(Dialog::ConfirmProduction { method, env, .. }) => format!("confirm-production {method} {env}"),
+        Some(Dialog::Palette(_)) => "palette".into(),
+        Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
+        Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::SwitchWorkspace(d)) => format!(
+            "switch-workspace existing={:?} current={:?} copy={} git={:?}",
+            d.existing, d.current, d.copy, d.git_branch
+        ),
+        Some(Dialog::GitConnect(d)) => format!(
+            "git-connect mode={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            d.mode,
+            d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
+            d.clone_pick.as_ref().map(|p| p.0.clone()),
+            d.folder.display(),
+            d.repo_branch,
+            d.folder_is_empty,
+            d.url,
+            d.remote,
+            d.repo
+        ),
+        Some(Dialog::SignIn(d)) => {
+            let stage = match &d.stage {
+                crate::state::SignInStage::Choose => "choose".to_string(),
+                crate::state::SignInStage::Waiting { code, .. } => format!("waiting {}", code.user_code),
+                crate::state::SignInStage::Checking => "checking".to_string(),
+                crate::state::SignInStage::Done(a) => format!("done @{}", a.user),
+                crate::state::SignInStage::Failed(l, s) => format!("failed {l}: {s}"),
+            };
+            format!(
+                "sign-in {} server={} check={:?} method={:?} browser={} stage={stage}",
+                d.provider.name(),
+                d.server_url(),
+                d.server_status,
+                d.method,
+                d.browser_ok()
+            )
+        }
+        Some(Dialog::AccountConfirm { key, remove }) => format!("account-confirm {key} remove={remove}"),
+        Some(Dialog::GitDiscard(key)) => format!("git-discard {key:?}"),
+        Some(Dialog::PushSignIn) => "push-sign-in".into(),
+        Some(Dialog::GitNewBranch(d)) => format!(
+            "new-branch name={:?} starts={:?} leave={} publish={}",
+            d.name,
+            d.starts.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+            d.leave,
+            d.publish
+        ),
+        Some(Dialog::GitSwitch(d)) => format!(
+            "git-switch {} mode={:?} conflicts={:?}",
+            d.branch, d.mode, d.conflicts
+        ),
+        Some(Dialog::FillEnv(d)) => format!(
+            "fill-env repo={} missing={}",
+            d.repo,
+            d.env.map_or(0, |e| state.envs.empty_in(e))
+        ),
+    };
+    let mut lines = vec![
+        format!("section={:?}", state.section),
+        format!("dialog={dialog}"),
+        format!("status={}", state.status.text),
+        format!(
+            "tabs={:?}",
+            state.tabs.iter().map(|t| t.draft.name.clone()).collect::<Vec<_>>()
+        ),
+        format!("active={:?}", state.active_tab().map(|t| t.draft.name.clone())),
+        format!(
+            "selected={:?}",
+            state
+                .tree
+                .selected
+                .and_then(|id| state.collections.iter().find_map(|c| c.find_request(id)))
+                .map(|r| r.name.clone())
+        ),
+        format!("env={:?}", state.envs.active_env().map(|e| e.name.clone())),
+        format!(
+            "envs={:?}",
+            state
+                .envs
+                .environments
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        ),
+        format!("unfilled={:?}", state.envs.unfilled()),
+        format!(
+            "variables={:?}",
+            state.envs.variables.iter().map(|v| v.name.clone()).collect::<Vec<_>>()
+        ),
+        format!(
+            "workspace={} git={:?}",
+            state.workspace.path.display(),
+            state.workspace.git
+        ),
+        format!(
+            "toasts={:?}",
+            state.toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+        ),
+        format!("history={}", state.history.entries.len()),
+        format!("focus={:?}", state.env_view.focus_variable),
+        format!(
+            "labels={} {} {:?} {}",
+            crate::platform::shortcut("K"),
+            crate::platform::delete_key(),
+            crate::platform::quit_item(),
+            crate::platform::secret_store()
+        ),
+        format!("search={:?} tests_search={:?}", state.tree.search, state.tests.search),
+        format!(
+            "suites={:?}",
+            state
+                .tests
+                .suites
+                .iter()
+                .map(|s| (s.name.clone(), s.steps.len()))
+                .collect::<Vec<_>>()
+        ),
+        format!(
+            "runs={:?}",
+            state.tests.runs.iter().map(|r| r.headline()).collect::<Vec<_>>()
+        ),
+    ];
+    fn tree(nodes: &[funnel_domain::Node]) -> String {
+        nodes
+            .iter()
+            .map(|n| match n {
+                funnel_domain::Node::Request(r) => r.name.clone(),
+                funnel_domain::Node::Folder(f) => format!("{}{{{}}}", f.name, tree(&f.children)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    for c in &state.collections {
+        lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));
+    }
+    lines.push(format!(
+        "steps={:?}",
+        state
+            .tests
+            .suites
+            .iter()
+            .flat_map(|s| s.steps.iter().map(|st| st.collection.to_string()[..8].to_string()))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "collection_ids={:?}",
+        state
+            .collections
+            .iter()
+            .map(|c| (c.name.clone(), c.id.to_string()[..8].to_string()))
+            .collect::<Vec<_>>()
+    ));
+    for c in &state.collections {
+        lines.push(format!(
+            "collection {} = {:?}",
+            c.name,
+            c.requests().iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+        ));
+    }
+    if let Some(t) = state.active_tab() {
+        lines.push(format!("run_state={:?}", std::mem::discriminant(&t.view.run)));
+        if let crate::state::RunState::Done(r) = &t.view.run {
+            lines.push(format!(
+                "response={} {}",
+                r.status.label(),
+                r.body.chars().take(120).collect::<String>().replace('\n', " ")
+            ));
+        }
+        if let crate::state::RunState::Failed(e) = &t.view.run {
+            lines.push(format!("error={}", e.sentence()));
+        }
+        lines.push(format!("req={}", request_summary(&t.draft)));
+        let mut kind = t.draft.kind.clone();
+        lines.push(format!(
+            "kv_rows={:?}",
+            kv_rows(&mut kind)
+                .iter()
+                .map(|r| format!("{}{}={}", if r.enabled { "" } else { "off:" }, r.key, r.value))
+                .collect::<Vec<_>>()
+        ));
+        lines.push(format!(
+            "kv_json={:?}",
+            t.view.kv_json.as_ref().map(|j| j.error.clone())
+        ));
+        lines.push(format!(
+            "ws_log={:?}",
+            t.view
+                .ws
+                .log
+                .iter()
+                .map(|e| e.text.chars().take(60).collect::<String>())
+                .collect::<Vec<_>>()
+        ));
+    }
+    lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "history_sent={:?}",
+        state.history.entries.first().map(|e| e.sent.headers.clone())
+    ));
+    lines.push(format!(
+        "run_cases={:?}",
+        state.tests.runs.first().map(|r| r
+            .cases
+            .iter()
+            .map(|c| format!("{}#{} {:?} {}", c.step, c.iteration, c.outcome, c.status))
+            .collect::<Vec<_>>())
+    ));
+    lines.push(format!(
+        "variables_values={:?}",
+        state.envs.active.map(|id| state
+            .envs
+            .variables
+            .iter()
+            .map(|v| format!("{}={}", v.name, v.value_in(id)))
+            .collect::<Vec<_>>())
+    ));
+    let git = &state.git;
+    lines.push(format!("git_installed={}", git.version.is_some()));
+    lines.push(format!(
+        "git_repo={} not_a_repo={} branch={:?} busy={:?}",
+        git.snapshot.is_some(),
+        git.not_a_repo,
+        git.branch_label(),
+        git.busy
+    ));
+    if let Some(r) = git.repo() {
+        lines.push(format!(
+            "git_remote={:?} upstream={:?} ahead={} behind={} head={:?}",
+            r.remote.as_ref().map(|r| r.name.clone()),
+            r.upstream,
+            r.ahead,
+            r.behind,
+            r.head.as_ref().map(|h| (h.subject.clone(), h.pushed))
+        ));
+    }
+    lines.push(format!(
+        "git_identity={:?}",
+        git.snapshot.as_ref().map(|s| s.identity.is_some())
+    ));
+    lines.push(format!(
+        "git_changes={:?}",
+        git.changes()
+            .iter()
+            .map(|c| format!(
+                "{} {} {} | {}",
+                c.item.kind.letter(),
+                c.item.badge,
+                c.item.name,
+                c.item.summary
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_selected={:?}",
+        git.selected_change().map(|c| c.item.name.clone())
+    ));
+    lines.push(format!(
+        "git_commits={:?}",
+        git.commits
+            .iter()
+            .map(|c| (c.subject.clone(), c.pushed))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_commit_items={:?}",
+        git.commit_changes
+            .iter()
+            .map(|c| format!("{} {} | {}", c.item.kind.letter(), c.item.name, c.item.summary))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_branches={:?}",
+        git.branches
+            .iter()
+            .map(|b| format!(
+                "{}{}{}",
+                b.remote.as_deref().map(|r| format!("{r}/")).unwrap_or_default(),
+                b.name,
+                if b.current { "*" } else { "" }
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "git_raw={}",
+        git.raw_diff.as_ref().map_or(0, |(_, _, t)| t.lines().count())
+    ));
+    lines.push(format!("git_fetch_error={:?}", git.fetch_error));
+    if let Some(r) = git.repo() {
+        lines.push(format!(
+            "git_flow published={} unpublished={} rejected={} queued={} incoming_by={:?} provider={:?} last_push={:?}",
+            r.published,
+            git.unpublished(),
+            git.push_rejected,
+            git.push_queued,
+            r.incoming_by,
+            git.provider().map(|p| p.name()),
+            git.last_push.as_ref().map(|l| l.commit.subject.clone())
+        ));
+        lines.push(format!(
+            "git_merge={:?}",
+            git.merge.as_ref().map(|m| (
+                m.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                m.labels.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+                m.unresolved(),
+                m.total(),
+                m.files
+                    .iter()
+                    .flat_map(|f| f.conflicts().map(|c| c.context.clone()))
+                    .collect::<Vec<_>>()
+            ))
+        ));
+    }
+    lines.push(format!(
+        "accounts={:?}",
+        git.accounts
+            .iter()
+            .map(|a| format!("{} {:?} {}", a.key(), a.status, a.name))
+            .collect::<Vec<_>>()
+    ));
+    let load = &state.tests.load;
+    lines.push(format!(
+        "load_tests={:?}",
+        load.tests
+            .iter()
+            .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "load_selected={:?} report={} running={}",
+        load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),
+        load.report.is_some(),
+        load.running.is_some()
+    ));
+    lines.push(format!(
+        "load_runs={:?}",
+        load.runs
+            .iter()
+            .map(|r| format!(
+                "{} #{} {} count={} failed={} statuses={:?}",
+                r.name,
+                r.number,
+                r.headline(),
+                r.summary.count,
+                r.summary.failed,
+                r.summary
+                    .statuses
+                    .iter()
+                    .map(|s| (s.label.clone(), s.count))
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "load_preview={:?}",
+        load.preview.as_ref().map(|p| (
+            p.target.clone(),
+            p.host.clone(),
+            p.problem.clone(),
+            p.command.lines().next().map(str::to_string)
+        ))
+    ));
+    if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+        let _ = std::fs::write(PathBuf::from(home).join("state.txt"), lines.join("\n"));
+    }
+}
+
+/// `POST https://x | H: a=b; c=d | body: Json {...} | auth: Basic`.
+fn request_summary(r: &funnel_domain::Request) -> String {
+    match &r.kind {
+        funnel_domain::RequestKind::Http(h) => format!(
+            "{} {} | H: {} | body: {:?} {} | form: {} | auth: {:?}",
+            h.method.as_str(),
+            h.url,
+            h.headers
+                .iter()
+                .map(|k| format!("{}={}", k.key, k.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+            h.body.kind,
+            h.body
+                .json
+                .replace('\n', " ")
+                .chars()
+                .chain(h.body.raw.replace('\n', " ").chars())
+                .collect::<String>(),
+            h.body
+                .multipart
+                .iter()
+                .map(|m| format!("{}={}{}", m.key, if m.is_file { "@" } else { "" }, m.value))
+                .chain(h.body.form.iter().map(|f| format!("{}={}", f.key, f.value)))
+                .collect::<Vec<_>>()
+                .join("; "),
+            h.auth
+        ),
+        other => format!("{other:?}").chars().take(200).collect(),
+    }
+}
+
+/// The headers (REST) or metadata (gRPC) of a request.
+fn kv_rows(kind: &mut funnel_domain::RequestKind) -> &mut Vec<funnel_domain::KeyValue> {
+    match kind {
+        funnel_domain::RequestKind::Http(h) => &mut h.headers,
+        funnel_domain::RequestKind::Grpc(g) => &mut g.metadata,
+        funnel_domain::RequestKind::WebSocket(w) => &mut w.headers,
+    }
+}
+
+/// `mac-<size>.png` (artwork inset like macOS icons) and `win-<size>.png`
+/// (full tile), all from `ui::brand`.
+fn write_icons(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    for (prefix, inset, sizes) in [
+        ("mac", 0.1, &[16u32, 32, 64, 128, 256, 512, 1024][..]),
+        ("win", 0.0, &[16, 24, 32, 48, 64, 128, 256][..]),
+    ] {
+        for &size in sizes {
+            let rgba = crate::ui::brand::rasterize(size, inset);
+            if let Some(img) = image::RgbaImage::from_raw(size, size, rgba) {
+                let _ = img.save(dir.join(format!("{prefix}-{size}.png")));
+            }
+        }
+    }
+}

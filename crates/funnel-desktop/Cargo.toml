@@ -1,0 +1,46 @@
+[package]
+name = "funnel-desktop"
+description = "Funnel desktop app (egui): presentation layer and composition root."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "funnel"
+path = "src/main.rs"
+
+[dependencies]
+funnel-domain.workspace = true
+funnel-application.workspace = true
+funnel-infrastructure.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+whoami = "1"
+
+[build-dependencies]
+# Embeds the app icon (packaging/windows/funnel.ico) into funnel.exe.
+winresource = "0.1"
+
+[package.metadata.bundle]
+name = "Funnel"
+identifier = "app.funnel.Funnel"
+category = "Developer Tool"
+short_description = "Desktop API client for gRPC, REST and WebSocket"
+icon = ["../../packaging/macos/Funnel.icns"]
+copyright = "© Imam Hidayat"
+
+[features]
+# Debug aid: FUNNEL_SCREENSHOT=out.png renders a frame to a PNG and exits.
+screenshot = ["dep:image"]
+
+[dependencies.image]
+version = "0.25"
+optional = true
+default-features = false
+features = ["png"]

@@ -1,0 +1,5 @@
+{
+  "authorization": "Bearer {{token}}",
+  "x-tenant": ["shop-a", "shop-b"],
+  "x-retries": 3
+}

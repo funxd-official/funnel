@@ -1,0 +1,171 @@
+//! Funnel desktop entry point and composition root: the only place that
+//! knows every layer and wires concrete adapters into the use cases.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod actions;
+mod app;
+mod controller;
+#[cfg(feature = "screenshot")]
+mod debug;
+mod platform;
+mod runtime;
+mod services;
+mod state;
+mod ui;
+
+use funnel_application::import::ImportService;
+use funnel_application::{
+    AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
+    TestService, WorkspaceService,
+};
+use funnel_infrastructure::{
+    AppPaths, FileLoadRepository, FileTestRepository, GitCli, HttpGitHosts, JsonAccountRepository,
+    JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository, KeyringSecretStore, MemorySecretStore,
+    NativeLoadTransport, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport, TungsteniteWsTransport,
+    YamlCollectionRepository, YamlFormat,
+};
+use std::sync::Arc;
+
+fn build_services() -> (services::Services, funnel_domain::Settings) {
+    let mut paths = AppPaths::resolve();
+    let protos = Arc::new(ProtoxRegistry::new());
+    // (search folders are set below, once the settings are read)
+
+    let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
+        paths.config_dir.join("settings.json"),
+    )));
+    let loaded_settings = settings.load();
+    paths.use_saved_workspace(loaded_settings.workspace_dir.as_deref());
+    protos.set_search_folders(loaded_settings.proto_folders.clone());
+    let history = Arc::new(HistoryService::new(
+        Arc::new(JsonlHistoryRepository::new(paths.data_dir.join("history.jsonl"))),
+        loaded_settings.history_days,
+    ));
+    let requests = Arc::new(RequestService::new(
+        Arc::new(ReqwestHttpTransport),
+        Arc::new(TonicGrpcTransport::new(protos.clone())),
+        Arc::new(TungsteniteWsTransport),
+        protos.clone(),
+        history.clone(),
+    ));
+    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
+    let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
+        Arc::new(MemorySecretStore::default())
+    } else {
+        Arc::new(KeyringSecretStore::new())
+    };
+    // Git account tokens: keychain service `funnel`, account `<provider>:<host>:<user>`.
+    let tokens: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
+        Arc::new(MemorySecretStore::default())
+    } else {
+        Arc::new(KeyringSecretStore::with_service("funnel"))
+    };
+    let accounts = Arc::new(AccountService::new(
+        Arc::new(JsonAccountRepository::new(paths.config_dir.join("accounts.json"))),
+        Arc::new(HttpGitHosts::default()),
+        tokens,
+    ));
+    let environments = EnvironmentService::new(
+        Arc::new(JsonEnvironmentRepository::new(paths.data_dir.join("environments.json"))),
+        secrets,
+    );
+    let import = ImportService::new(protos.clone());
+    let load_transport = Arc::new(NativeLoadTransport::new(protos.clone()));
+    // Collections and test suites live in the workspace folder (often a Git
+    // repo); test reports stay in the local data folder.
+    let open_workspace: services::WorkspaceFactory = {
+        let (requests, runs) = (requests.clone(), paths.data_dir.join("test_runs.jsonl"));
+        let load_runs = paths.data_dir.join("load_runs.jsonl");
+        let registry: Arc<dyn funnel_application::ports::ProtoRegistry> = protos.clone();
+        // Paths outside the workspace stay on this computer, never in the YAML.
+        let local_paths = paths.data_dir.join("local-paths.json");
+        Box::new(move |dir: &std::path::Path| services::WorkspaceParts {
+            workspace: WorkspaceService::new(Arc::new(YamlCollectionRepository::new(
+                dir.to_path_buf(),
+                local_paths.clone(),
+            ))),
+            tests: Arc::new(TestService::new(
+                Arc::new(FileTestRepository::new(dir.to_path_buf(), runs.clone())),
+                requests.clone(),
+            )),
+            load: Arc::new(LoadService::new(
+                load_transport.clone(),
+                registry.clone(),
+                Arc::new(FileLoadRepository::new(dir.to_path_buf(), load_runs.clone())),
+            )),
+        })
+    };
+    let services::WorkspaceParts { workspace, tests, load } = open_workspace(&paths.workspace_dir);
+
+    let services = services::Services {
+        requests,
+        workspace,
+        environments,
+        history,
+        settings,
+        import,
+        tests,
+        load,
+        git: Arc::new(GitService::new(
+            Arc::new(GitCli::new(accounts.clone())),
+            Arc::new(YamlFormat),
+        )),
+        accounts,
+        paths,
+        open_workspace,
+    };
+    (services, loaded_settings)
+}
+
+fn main() -> eframe::Result {
+    let (services, settings) = build_services();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Funnel")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([1024.0, 640.0])
+        .with_icon(std::sync::Arc::new(platform::app_icon()));
+    if platform::draws_window_controls() {
+        // Funnel draws the title bar (WINDOWS.md §1); Windows 11 adds the
+        // rounded corners and the shadow.
+        viewport = viewport.with_decorations(false).with_transparent(false);
+    } else if cfg!(target_os = "macos") {
+        // Content runs under the traffic lights, like the mockups.
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Funnel",
+        options,
+        Box::new(move |cc| {
+            ui::theme::install(&cc.egui_ctx);
+            let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
+            let (collections, load_error) = match services.workspace.load_all() {
+                Ok(c) => (c, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
+            let envs = services.environments.load();
+            let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
+            state.tests.suites = services.tests.load_suites();
+            state.workspace = state::WorkspaceInfo::read(&services.paths);
+            state.tests.runs = services.tests.load_runs();
+            state.tests.load.tests = services.load.load_tests();
+            state.tests.load.runs = services.load.load_runs();
+            if let Some(e) = load_error {
+                state.toast_error(format!("Some collections couldn't be read: {e}"));
+            }
+            let mut controller = controller::Controller::new(services, runtime);
+            controller.sync_env_template(&mut state);
+            controller.adopt_external_protos(&mut state);
+            controller.git_start(&mut state);
+            Ok(Box::new(app::FunnelApp::new(state, controller)))
+        }),
+    )
+}

@@ -1,0 +1,935 @@
+//! File-backed repositories. Collections are YAML (readable diffs in Git);
+//! local state is JSON.
+
+use funnel_application::ports::{
+    CollectionRepository, EnvironmentRepository, HistoryRepository, LoadRepository, SettingsRepository, StorageError,
+    StorageResult, TestRepository, WorkspaceFormat,
+};
+use funnel_domain::loadtest::{LoadRun, LoadTest, LoadTestId};
+use funnel_domain::testing::SuiteId;
+use funnel_domain::{
+    Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, Settings, TestRun, TestSuite,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// `collections/shop.3f9a1c2e.yaml`: enough to find the file, without the
+/// whole path of this computer in the message.
+fn file_label(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .rev()
+        .take(2)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
+fn err(context: &str, e: impl std::fmt::Display) -> StorageError {
+    StorageError(format!("{context}: {e}"))
+}
+
+/// Write via a temp file + rename so a crash never leaves half a file.
+/// Each write has its own temp file, so two writes of the same file (from
+/// two threads) never mix.
+fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| err("Can't create folder", e))?;
+    }
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| err("Can't write file", e))?;
+    // Windows refuses to replace a file another program has open for a
+    // moment (an editor saving, git status reading it): try a few times.
+    let mut tries = 0;
+    loop {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40 * tries));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err("Can't replace file", e));
+            }
+        }
+    }
+}
+
+fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(err("Can't read file", e)),
+    }
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> StorageResult<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| err("Can't encode", e))?;
+    write_atomic(path, &bytes)
+}
+
+// ------------------------------------------------------------ collections
+
+/// The workspace YAML formats, read from text (e.g. an older version from Git).
+pub struct YamlFormat;
+
+impl WorkspaceFormat for YamlFormat {
+    fn parse_collection(&self, text: &str) -> StorageResult<Collection> {
+        serde_yaml::from_str(text).map_err(|e| err("Can't read collection", e))
+    }
+
+    fn parse_suite(&self, text: &str) -> StorageResult<TestSuite> {
+        serde_yaml::from_str(text).map_err(|e| err("Can't read test suite", e))
+    }
+
+    fn parse_env_template(&self, text: &str) -> StorageResult<EnvironmentTemplate> {
+        serde_yaml::from_str(text).map_err(|e| err("Can't read environment names", e))
+    }
+}
+
+/// Collections as YAML in the workspace. Only workspace-relative paths are
+/// written: a path outside the workspace (a .proto elsewhere, a file to
+/// upload) is kept in `local_paths` — a JSON file on this computer, never in
+/// the workspace — and filled back in on load.
+pub struct YamlCollectionRepository {
+    root: PathBuf,
+    local_paths: PathBuf,
+}
+
+/// `"<collection>/<request>/<field>"` → absolute path on this computer.
+type LocalPaths = std::collections::BTreeMap<String, String>;
+
+impl YamlCollectionRepository {
+    pub fn new(root: PathBuf, local_paths: PathBuf) -> Self {
+        Self { root, local_paths }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root.join("collections")
+    }
+
+    /// `shop-backend.3f9a1c2e.yaml`: readable name plus a stable id suffix.
+    fn file_for(&self, c: &Collection) -> PathBuf {
+        self.dir().join(format!("{}.{}.yaml", slug(&c.name), short_id(c.id)))
+    }
+
+    fn files_with_id(&self, id: CollectionId) -> Vec<PathBuf> {
+        let suffix = format!(".{}.yaml", short_id(id));
+        fs::read_dir(self.dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(&suffix))
+            .collect()
+    }
+}
+
+impl CollectionRepository for YamlCollectionRepository {
+    fn load_all(&self) -> StorageResult<Vec<Collection>> {
+        let mut out = Vec::new();
+        let local: LocalPaths = read_json(&self.local_paths)?;
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return Ok(out);
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let text = fs::read_to_string(&path).map_err(|e| err("Can't read collection", e))?;
+            let mut collection: Collection = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
+            self.restore_paths(&mut collection, &local);
+            out.push(collection);
+        }
+        Ok(out)
+    }
+
+    fn save(&self, collection: &Collection) -> StorageResult<()> {
+        let target = self.file_for(collection);
+        // A rename changes the file name; drop the old one.
+        for old in self.files_with_id(collection.id) {
+            if old != target {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let mut portable = collection.clone();
+        self.make_portable(&mut portable)?;
+        let yaml = serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?;
+        let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
+        write_atomic(&target, format!("{header}{yaml}").as_bytes())
+    }
+
+    fn delete(&self, id: CollectionId) -> StorageResult<()> {
+        for path in self.files_with_id(id) {
+            fs::remove_file(path).map_err(|e| err("Can't delete collection", e))?;
+        }
+        let mut local: LocalPaths = read_json(&self.local_paths)?;
+        let before = local.len();
+        local.retain(|k, _| !k.starts_with(&format!("{id}/")));
+        if local.len() != before {
+            write_json(&self.local_paths, &local)?;
+        }
+        Ok(())
+    }
+
+    fn store_proto(&self, file_name: &str, contents: &[u8]) -> StorageResult<PathBuf> {
+        let path = self.root.join("protos").join(file_name);
+        write_atomic(&path, contents)?;
+        Ok(path)
+    }
+
+    fn stored_proto(&self, file_name: &str) -> Option<Vec<u8>> {
+        fs::read(self.root.join("protos").join(file_name)).ok()
+    }
+
+    fn load_env_template(&self) -> StorageResult<Option<EnvironmentTemplate>> {
+        let path = self.root.join(ENV_TEMPLATE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_yaml::from_str(&text)
+                .map(Some)
+                .map_err(|e| err(&file_label(&path), e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err("Can't read environment names", e)),
+        }
+    }
+
+    fn save_env_template(&self, template: &EnvironmentTemplate) -> StorageResult<()> {
+        let yaml = serde_yaml::to_string(template).map_err(|e| err("Can't encode environment names", e))?;
+        let text = format!("# Funnel environments: names only. Values and secrets stay on each computer.\n{yaml}");
+        let path = self.root.join(ENV_TEMPLATE);
+        if fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        write_atomic(&path, text.as_bytes())
+    }
+
+    fn copy_protos_from(&self, other_root: &Path) -> StorageResult<()> {
+        let from = other_root.join("protos");
+        if from == self.root.join("protos") || !from.is_dir() {
+            return Ok(());
+        }
+        copy_tree(&from, &self.root.join("protos"))
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Environment names shared through the workspace (see `EnvironmentTemplate`).
+const ENV_TEMPLATE: &str = "environments.yaml";
+
+impl YamlCollectionRepository {
+    /// Workspace paths become relative; outside paths leave the YAML and go
+    /// to the local side file (entries of this collection are rewritten, so
+    /// deleted requests don't linger there).
+    fn make_portable(&self, collection: &mut Collection) -> StorageResult<()> {
+        let mut local: LocalPaths = read_json(&self.local_paths)?;
+        let before = local.clone();
+        let prefix = format!("{}/", collection.id);
+        local.retain(|k, _| !k.starts_with(&prefix));
+        let cid = collection.id;
+        for_each_path(&mut collection.nodes, &mut |rid, field, value| {
+            let path = Path::new(value.as_str());
+            if value.is_empty() || !is_machine_path(path) {
+                return;
+            }
+            match path.strip_prefix(&self.root) {
+                Ok(rel) => *value = rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    local.insert(format!("{cid}/{rid}/{field}"), std::mem::take(value));
+                }
+            }
+        });
+        // Outside protos were emptied above: drop them from the list.
+        for_each_grpc(&mut collection.nodes, &mut |g| {
+            g.proto_files.retain(|p| !p.as_os_str().is_empty())
+        });
+        if local != before {
+            write_json(&self.local_paths, &local)?;
+        }
+        Ok(())
+    }
+
+    /// The reverse of `make_portable`: relative paths are joined to the
+    /// workspace, and this computer's outside paths are filled back in.
+    fn restore_paths(&self, collection: &mut Collection, local: &LocalPaths) {
+        let cid = collection.id;
+        for_each_path(&mut collection.nodes, &mut |_, _, value| {
+            if !value.is_empty() && !value.contains("{{") && !is_machine_path(Path::new(value.as_str())) {
+                *value = self.root.join(value.as_str()).to_string_lossy().into_owned();
+            }
+        });
+        restore_local(&mut collection.nodes, &cid.to_string(), local);
+    }
+}
+
+/// A path that only means something on this computer. On Windows `/x` and
+/// `\x` have no drive letter, so they aren't `is_absolute`, yet they still
+/// point at this machine's current drive; on Unix this is just `is_absolute`.
+fn is_machine_path(path: &Path) -> bool {
+    path.is_absolute() || path.has_root()
+}
+
+/// Visit every path-like value: gRPC `.proto` files (`proto`) and multipart
+/// file fields (`multipart:<index>`), with the request id.
+fn for_each_path(nodes: &mut [funnel_domain::Node], f: &mut impl FnMut(funnel_domain::RequestId, &str, &mut String)) {
+    use funnel_domain::{Node, RequestKind};
+    for node in nodes {
+        match node {
+            Node::Folder(folder) => for_each_path(&mut folder.children, f),
+            Node::Request(r) => match &mut r.kind {
+                RequestKind::Grpc(g) => {
+                    let mut outside = 0;
+                    for p in g.proto_files.iter_mut() {
+                        let mut s = p.to_string_lossy().into_owned();
+                        let was_absolute = is_machine_path(p);
+                        f(r.id, &format!("proto:{outside}"), &mut s);
+                        if was_absolute && s.is_empty() {
+                            outside += 1;
+                        }
+                        *p = PathBuf::from(s);
+                    }
+                }
+                RequestKind::Http(h) => {
+                    for (i, field) in h.body.multipart.iter_mut().enumerate() {
+                        if field.is_file {
+                            f(r.id, &format!("multipart:{i}"), &mut field.value);
+                        }
+                    }
+                }
+                RequestKind::WebSocket(_) => {}
+            },
+        }
+    }
+}
+
+fn for_each_grpc(nodes: &mut [funnel_domain::Node], f: &mut impl FnMut(&mut funnel_domain::GrpcRequest)) {
+    for node in nodes {
+        match node {
+            funnel_domain::Node::Folder(folder) => for_each_grpc(&mut folder.children, f),
+            funnel_domain::Node::Request(r) => {
+                if let funnel_domain::RequestKind::Grpc(g) = &mut r.kind {
+                    f(g);
+                }
+            }
+        }
+    }
+}
+
+/// Put this computer's outside paths back (`proto:<n>` are appended in order).
+fn restore_local(nodes: &mut [funnel_domain::Node], cid: &str, local: &LocalPaths) {
+    use funnel_domain::{Node, RequestKind};
+    for node in nodes {
+        match node {
+            Node::Folder(folder) => restore_local(&mut folder.children, cid, local),
+            Node::Request(r) => {
+                let key = |field: String| format!("{cid}/{}/{field}", r.id);
+                match &mut r.kind {
+                    RequestKind::Grpc(g) => {
+                        let mut n = 0;
+                        while let Some(p) = local.get(&key(format!("proto:{n}"))) {
+                            g.proto_files.push(PathBuf::from(p));
+                            n += 1;
+                        }
+                    }
+                    RequestKind::Http(h) => {
+                        for (i, field) in h.body.multipart.iter_mut().enumerate() {
+                            if field.is_file && field.value.is_empty() {
+                                if let Some(p) = local.get(&key(format!("multipart:{i}"))) {
+                                    field.value = p.clone();
+                                }
+                            }
+                        }
+                    }
+                    RequestKind::WebSocket(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Recursive copy that never overwrites an existing file.
+fn copy_tree(from: &Path, to: &Path) -> StorageResult<()> {
+    fs::create_dir_all(to).map_err(|e| err("Can't create folder", e))?;
+    for entry in fs::read_dir(from).map_err(|e| err("Can't read folder", e))?.flatten() {
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if src.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else if !dst.exists() {
+            fs::copy(&src, &dst).map_err(|e| err("Can't copy file", e))?;
+        }
+    }
+    Ok(())
+}
+
+fn slug(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    // Short enough for Windows paths (260 characters in all) even when the
+    // workspace sits deep in a folder tree.
+    let s = s[..s.len().min(40)].trim_end_matches('-').to_string();
+    if s.is_empty() {
+        "collection".into()
+    } else {
+        s
+    }
+}
+
+fn short_id(id: impl std::fmt::Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+// ------------------------------------------------------------ tests
+
+/// Suites as `workspace/tests/<name>.<id>.yaml` (shared through Git like
+/// collections); run reports as JSON lines in the local data folder.
+pub struct FileTestRepository {
+    suites_dir: PathBuf,
+    runs_file: PathBuf,
+}
+
+impl FileTestRepository {
+    pub fn new(workspace: PathBuf, runs_file: PathBuf) -> Self {
+        Self {
+            suites_dir: workspace.join("tests"),
+            runs_file,
+        }
+    }
+
+    fn files_with_id(&self, id: SuiteId) -> Vec<PathBuf> {
+        let suffix = format!(".{}.yaml", short_id(id));
+        fs::read_dir(&self.suites_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(&suffix))
+            .collect()
+    }
+}
+
+impl TestRepository for FileTestRepository {
+    fn load_suites(&self) -> StorageResult<Vec<TestSuite>> {
+        let Ok(entries) = fs::read_dir(&self.suites_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            let text = fs::read_to_string(&path).map_err(|e| err("Can't read test suite", e))?;
+            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
+        }
+        Ok(out)
+    }
+
+    fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
+        let target = self
+            .suites_dir
+            .join(format!("{}.{}.yaml", slug(&suite.name), short_id(suite.id)));
+        for old in self.files_with_id(suite.id) {
+            if old != target {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let yaml = serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?;
+        write_atomic(&target, format!("# Funnel test suite.\n{yaml}").as_bytes())
+    }
+
+    fn delete_suite(&self, id: SuiteId) -> StorageResult<()> {
+        for path in self.files_with_id(id) {
+            fs::remove_file(path).map_err(|e| err("Can't delete test suite", e))?;
+        }
+        Ok(())
+    }
+
+    fn load_runs(&self) -> StorageResult<Vec<TestRun>> {
+        match fs::read_to_string(&self.runs_file) {
+            Ok(text) => Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err("Can't read test runs", e)),
+        }
+    }
+
+    fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()> {
+        let mut runs = self.load_runs()?;
+        runs.push(run.clone());
+        let drop = runs.len().saturating_sub(keep);
+        let mut text = String::new();
+        for r in &runs[drop..] {
+            text.push_str(&serde_json::to_string(r).map_err(|e| err("Can't encode test run", e))?);
+            text.push('\n');
+        }
+        write_atomic(&self.runs_file, text.as_bytes())
+    }
+}
+
+// ------------------------------------------------------------ load tests
+
+/// Load tests as `workspace/tests/load/<name>.<id>.yaml` (shared like the
+/// functional tests); reports as JSON lines in the local data folder.
+pub struct FileLoadRepository {
+    workspace: PathBuf,
+    runs_file: PathBuf,
+}
+
+impl FileLoadRepository {
+    pub fn new(workspace: PathBuf, runs_file: PathBuf) -> Self {
+        Self { workspace, runs_file }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.workspace.join("tests").join("load")
+    }
+
+    fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
+        let suffix = format!(".{}.yaml", short_id(id));
+        fs::read_dir(self.dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(&suffix))
+            .collect()
+    }
+}
+
+impl LoadRepository for FileLoadRepository {
+    fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return Ok(Vec::new());
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            let text = fs::read_to_string(&path).map_err(|e| err("Can't read load test", e))?;
+            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
+        }
+        Ok(out)
+    }
+
+    fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
+        let target = self
+            .dir()
+            .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
+        for old in self.files_with_id(test.id) {
+            if old != target {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
+        let text = format!("# Funnel load test.\n{yaml}");
+        if fs::read_to_string(&target).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        write_atomic(&target, text.as_bytes())
+    }
+
+    fn delete_test(&self, id: LoadTestId) -> StorageResult<()> {
+        for path in self.files_with_id(id) {
+            fs::remove_file(path).map_err(|e| err("Can't delete load test", e))?;
+        }
+        Ok(())
+    }
+
+    fn load_runs(&self) -> StorageResult<Vec<LoadRun>> {
+        match fs::read_to_string(&self.runs_file) {
+            Ok(text) => Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err("Can't read load test reports", e)),
+        }
+    }
+
+    fn append_run(&self, run: &LoadRun, keep: usize) -> StorageResult<()> {
+        let mut runs = self.load_runs()?;
+        runs.push(run.clone());
+        let drop = runs.len().saturating_sub(keep);
+        let mut text = String::new();
+        for r in &runs[drop..] {
+            text.push_str(&serde_json::to_string(r).map_err(|e| err("Can't encode load test report", e))?);
+            text.push('\n');
+        }
+        write_atomic(&self.runs_file, text.as_bytes())
+    }
+
+    fn read_data_file(&self, path: &str) -> StorageResult<String> {
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.workspace.join(p)
+        };
+        // Short reasons: the message is shown in the app, not a log.
+        fs::read_to_string(&full).map_err(|e| {
+            StorageError(match e.kind() {
+                std::io::ErrorKind::NotFound => "not found".into(),
+                std::io::ErrorKind::PermissionDenied => "no permission to read it".into(),
+                _ if e.kind() == std::io::ErrorKind::InvalidData => "not a text file".into(),
+                _ => e.kind().to_string(),
+            })
+        })
+    }
+}
+
+// ------------------------------------------------------------ environments
+
+pub struct JsonEnvironmentRepository {
+    path: PathBuf,
+}
+
+impl JsonEnvironmentRepository {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl EnvironmentRepository for JsonEnvironmentRepository {
+    fn load(&self) -> StorageResult<EnvironmentSet> {
+        read_json(&self.path)
+    }
+
+    fn save(&self, set: &EnvironmentSet) -> StorageResult<()> {
+        write_json(&self.path, set)
+    }
+}
+
+// ------------------------------------------------------------ history
+
+/// One JSON object per line; appends are cheap and a bad line is skipped.
+pub struct JsonlHistoryRepository {
+    path: PathBuf,
+    /// Appends and rewrites (clear, trim) never overlap.
+    writing: std::sync::Mutex<()>,
+}
+
+impl JsonlHistoryRepository {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            writing: Default::default(),
+        }
+    }
+}
+
+impl HistoryRepository for JsonlHistoryRepository {
+    fn load(&self) -> StorageResult<Vec<HistoryEntry>> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(err("Can't read history", e)),
+        }
+    }
+
+    fn append(&self, entry: &HistoryEntry) -> StorageResult<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).map_err(|e| err("Can't create folder", e))?;
+        }
+        let line = serde_json::to_string(entry).map_err(|e| err("Can't encode history", e))?;
+        // One line in one write: requests finishing together never mix lines.
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| err("Can't open history", e))?;
+        file.write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| err("Can't write history", e))
+    }
+
+    fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()> {
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut text = String::new();
+        for e in entries.iter().rev() {
+            text.push_str(&serde_json::to_string(e).map_err(|e| err("Can't encode history", e))?);
+            text.push('\n');
+        }
+        write_atomic(&self.path, text.as_bytes())
+    }
+}
+
+// ------------------------------------------------------------ settings
+
+pub struct JsonSettingsRepository {
+    path: PathBuf,
+}
+
+impl JsonSettingsRepository {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl SettingsRepository for JsonSettingsRepository {
+    fn load(&self) -> StorageResult<Settings> {
+        read_json(&self.path)
+    }
+
+    fn save(&self, settings: &Settings) -> StorageResult<()> {
+        write_json(&self.path, settings)
+    }
+}
+
+/// Settings › Accounts, as JSON in the config folder (no tokens).
+pub struct JsonAccountRepository {
+    path: PathBuf,
+}
+
+impl JsonAccountRepository {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl funnel_application::ports::AccountRepository for JsonAccountRepository {
+    fn load(&self) -> StorageResult<Vec<funnel_domain::accounts::Account>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        read_json(&self.path)
+    }
+
+    fn save(&self, accounts: &[funnel_domain::accounts::Account]) -> StorageResult<()> {
+        write_json(&self.path, &accounts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[test]
+    fn history_appends_from_many_threads_stay_whole_lines() {
+        let path = std::env::temp_dir().join(format!("funnel-hist-{}.jsonl", CollectionId::new()));
+        let repo = std::sync::Arc::new(JsonlHistoryRepository::new(path.clone()));
+        let entry = HistoryEntry {
+            id: funnel_domain::HistoryId::new(),
+            at: chrono::Utc::now(),
+            request_id: None,
+            name: "Get user".into(),
+            protocol: funnel_domain::Protocol::Http,
+            badge: "GET".into(),
+            environment: None,
+            sent: funnel_domain::SentRequest::default(),
+            outcome: funnel_domain::HistoryOutcome::Failed(funnel_domain::RequestError::Other("x".repeat(3000))),
+            duration_ms: 1.0,
+        };
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (repo, entry) = (repo.clone(), entry.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        repo.append(&entry).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(repo.load().unwrap().len(), 320);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn writes_of_one_file_from_two_threads_never_mix() {
+        let dir = std::env::temp_dir().join(format!("funnel-atomic-{}", CollectionId::new()));
+        let path = dir.join("same.json");
+        let threads: Vec<_> = (0..6)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let text = format!("{i}").repeat(20_000);
+                    for _ in 0..25 {
+                        write_atomic(&path, text.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let first = text.chars().next().unwrap();
+        assert!(text.len() == 20_000 && text.chars().all(|c| c == first), "a mixed file");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp files left");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_names_stay_short_and_plain() {
+        assert_eq!(slug("Shop: Backend/API?"), "shop-backend-api");
+        assert_eq!(slug("支付 💳"), "collection");
+        let long = slug(&"Very long collection name ".repeat(10));
+        assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn collection_round_trips_and_renames() {
+        let root = std::env::temp_dir().join(format!("funnel-test-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut c = Collection::new("Shop Backend");
+        c.folder_mut("Public API").children.push(Node::Request(Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        repo.save(&c).unwrap();
+        c.name = "Shop API".into();
+        repo.save(&c).unwrap();
+
+        let loaded = repo.load_all().unwrap();
+        assert_eq!(loaded, vec![c.clone()]);
+        repo.delete(c.id).unwrap();
+        assert!(repo.load_all().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yaml_has_no_machine_paths_and_this_computer_keeps_them() {
+        let base = std::env::temp_dir().join(format!("funnel-rel-{}", CollectionId::new()));
+        let (root, local) = (base.join("ws"), base.join("local-paths.json"));
+        let repo = YamlCollectionRepository::new(root.clone(), local.clone());
+        let inside = repo.store_proto("orders.binpb", b"x").unwrap();
+        let outside = PathBuf::from("/elsewhere/orders.proto");
+        let upload = "/Users/someone/Pictures/avatar.png".to_string();
+        let mut c = Collection::new("Shop");
+        c.nodes.push(Node::Request(Request::new(
+            "CreateOrder",
+            RequestKind::Grpc(funnel_domain::GrpcRequest {
+                proto_files: vec![inside.clone(), outside.clone()],
+                ..Default::default()
+            }),
+        )));
+        let mut http = HttpRequest::default();
+        http.body.multipart = vec![
+            funnel_domain::MultipartField {
+                enabled: true,
+                key: "avatar".into(),
+                value: upload.clone(),
+                is_file: true,
+            },
+            funnel_domain::MultipartField {
+                enabled: true,
+                key: "note".into(),
+                value: "/not/a/file, just text".into(),
+                is_file: false,
+            },
+        ];
+        c.nodes
+            .push(Node::Request(Request::new("Upload", RequestKind::Http(http))));
+        repo.save(&c).unwrap();
+
+        // The YAML holds only workspace-relative paths.
+        let yaml = fs::read_to_string(repo.file_for(&c)).unwrap();
+        assert!(yaml.contains("- protos/orders.binpb"), "{yaml}");
+        for leaked in [base.display().to_string(), "/elsewhere".into(), "/Users/someone".into()] {
+            assert!(!yaml.contains(&leaked), "{leaked} leaked into:\n{yaml}");
+        }
+        assert!(
+            yaml.contains("/not/a/file, just text"),
+            "plain text fields are left alone"
+        );
+        // …and this computer still has everything.
+        assert_eq!(repo.load_all().unwrap(), vec![c.clone()]);
+        let side = fs::read_to_string(&local).unwrap();
+        assert!(
+            side.contains("/elsewhere/orders.proto") && side.contains("avatar.png"),
+            "{side}"
+        );
+
+        // Another machine (another root, no side file): relative paths resolve to
+        // its own folder; outside paths are simply absent.
+        let moved = std::env::temp_dir().join(format!("funnel-rel-{}", CollectionId::new()));
+        let other = YamlCollectionRepository::new(moved.clone(), moved.join("local-paths.json"));
+        other.copy_protos_from(&root).unwrap();
+        fs::create_dir_all(other.dir()).unwrap();
+        fs::copy(repo.file_for(&c), other.file_for(&c)).unwrap();
+        let loaded = other.load_all().unwrap();
+        let RequestKind::Grpc(g) = &loaded[0].requests()[0].kind else {
+            panic!()
+        };
+        assert_eq!(g.proto_files, vec![moved.join("protos/orders.binpb")]);
+        assert!(g.proto_files[0].exists());
+        let RequestKind::Http(h) = &loaded[0].requests()[1].kind else {
+            panic!()
+        };
+        assert_eq!(h.body.multipart[0].value, "", "upload path stays on its computer");
+
+        // Deleting the collection also forgets its local paths.
+        repo.delete(c.id).unwrap();
+        assert!(!fs::read_to_string(&local).unwrap().contains("elsewhere"));
+        let _ = (fs::remove_dir_all(base), fs::remove_dir_all(moved));
+    }
+
+    #[test]
+    fn test_suites_and_runs_round_trip() {
+        use funnel_domain::testing::{Assertion, Op, RunId, Target};
+        let root = std::env::temp_dir().join(format!("funnel-tests-{}", CollectionId::new()));
+        let repo = FileTestRepository::new(root.join("ws"), root.join("runs.jsonl"));
+        let mut suite = TestSuite::new("Checkout end-to-end");
+        let mut step = funnel_domain::TestStep::new(CollectionId::new(), funnel_domain::RequestId::new());
+        step.assertions.push(Assertion {
+            target: Target::Body("data.id".into()),
+            op: Op::Exists,
+            expected: String::new(),
+            enabled: true,
+        });
+        suite.steps.push(step);
+        repo.save_suite(&suite).unwrap();
+        assert_eq!(repo.load_suites().unwrap(), vec![suite.clone()]);
+
+        for n in 1..=3 {
+            let run = TestRun {
+                id: RunId::new(),
+                suite: suite.id,
+                suite_name: suite.name.clone(),
+                number: n,
+                started_at: chrono::Utc::now(),
+                duration_ms: 1.0,
+                environment: None,
+                iterations: 1,
+                cases: Vec::new(),
+                cancelled: false,
+            };
+            repo.append_run(&run, 2).unwrap();
+        }
+        let numbers: Vec<u32> = repo.load_runs().unwrap().iter().map(|r| r.number).collect();
+        assert_eq!(numbers, [2, 3], "only the newest runs are kept");
+
+        repo.delete_suite(suite.id).unwrap();
+        assert!(repo.load_suites().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+}

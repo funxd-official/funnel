@@ -1,0 +1,1128 @@
+#!/usr/bin/env python3
+"""End-to-end check of every Funnel feature in the real app.
+
+Each case starts the app (built with `--features screenshot`) with its own
+temporary data folder, plays a script of steps — real clicks and key
+presses, see `crates/funnel-desktop/src/debug.rs` — and then checks the state
+the app wrote (`state.txt`) and the files it saved.
+
+    make e2e                       # everything (needs internet)
+    python3 scripts/e2e.py --offline   # only cases without network
+    python3 scripts/e2e.py -k delete   # cases whose name contains "delete"
+    python3 scripts/e2e.py -k git      # only the workspace / Git sharing cases
+    python3 scripts/e2e.py -k privacy  # only the "no machine paths in YAML" cases
+
+Opens real windows for a few seconds each; leave the machine alone while it runs.
+"""
+
+import argparse
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "target", "debug", "funnel" + (".exe" if os.name == "nt" else ""))
+FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
+
+
+class Case:
+    def __init__(self, name, script, check, online=False, wait=800):
+        self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
+
+
+def run_app(home, script, wait=800, timeout=120, env=None):
+    """Run one scripted session in `home`; return the dumped state text."""
+    os.makedirs(home, exist_ok=True)
+    extra = env or {}
+    env = dict(
+        os.environ,
+        FUNNEL_HOME=home,
+        FUNNEL_SECRETS="memory",
+        FUNNEL_SCREENSHOT=os.path.join(home, "shot.png"),
+        FUNNEL_SCRIPT=script,
+        FUNNEL_WAIT=str(wait),
+    )
+    env.pop("FUNNEL_WORKSPACE", None)
+    env.update(extra)
+    try:
+        subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return ""
+    try:
+        with open(os.path.join(home, "state.txt"), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def field(state, key):
+    m = re.search(r"^%s=(.*)$" % re.escape(key), state, re.M)
+    return m.group(1) if m else ""
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def toast_height(state):
+    """Height in points of the toast area, from `toast_area=Some([[x y] - [x y]])`."""
+    m = re.search(r"toast_area=Some\(\[\[[\d.]+ ([\d.]+)\] - \[[\d.]+ ([\d.]+)\]\]\)", state)
+    return float(m.group(2)) - float(m.group(1)) if m else None
+
+
+def yaml_in(home, kind="collections"):
+    return "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", kind, "*.yaml")))
+
+
+def fx(name):
+    return os.path.join(FX, name)
+
+
+SAMPLE = "Shop Backend = [\"SayHello\", \"Get user\", \"Create session\", \"Logout\", \"Echo feed\"]"
+
+CASES = [
+    # ---- requests
+    Case("01 sample collection", "sample,dump", lambda h, s: SAMPLE in s),
+    Case("02 REST GET", "sample,tab:1,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
+    Case("03 REST POST", "sample,tab:2,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
+    Case("04 REST DELETE", "sample,tab:3,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
+    Case("05 gRPC unary (proto)", "sample,tab:0,send,x,x,x,x,dump",
+         lambda h, s: '"hello Funnel"' in field(s, "response"), online=True),
+    Case("06 WebSocket connect, send, echo", "sample,tab:4,send,x,x,x,x,send,x,x,dump",
+         lambda h, s: field(s, "ws_log").count("subscribe") >= 2, online=True),
+    Case("07 Cancel with Esc", "pastefile:%s,x,send,key:Escape,x,dump" % fx("slow.txt"),
+         lambda h, s: "cancelled" in field(s, "error"), online=True),
+    Case("08 Production asks before POST", "sample,envname:Production,tab:2,send,x,dump",
+         lambda h, s: field(s, "dialog").startswith("confirm-production POST")),
+    # ---- import
+    Case("09 Import .proto (bundled into workspace)", "importfile:%s,x,apply,x,dump" % fx("orders.proto"),
+         lambda h, s: "CreateOrder" in s
+         and os.path.exists(os.path.join(h, "workspace", "protos", "orders.binpb"))
+         and "protos/orders.binpb" in yaml_in(h)),
+    Case("10 Import Postman", "importfile:%s,x,apply,x,dump" % fx("postman.json"),
+         lambda h, s: "List pets" in s and "Add pet" in s),
+    Case("11 Import .env (secret goes to keychain)", "sample,importfile:%s,x,apply,x,dump" % fx(".env.qa"),
+         lambda h, s: "Qa" in read(os.path.join(h, "environments.json"))
+         and "secret123" not in read(os.path.join(h, "environments.json"))),
+    Case("12 Paste cURL and send", "pastefile:%s,x,send,x,x,dump" % fx("curl.txt"),
+         lambda h, s: "POST /post" in s and field(s, "response").startswith("200"), online=True),
+    Case("13 Import from server (reflection, TLS)", "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,send,x,x,dump",
+         lambda h, s: "Sum" in s and field(s, "response").startswith("OK"), online=True),
+    Case("14 Import from a server that is down", "import,server:localhost:1,x,x,apply,x,dump",
+         lambda h, s: field(s, "dialog").startswith("import") and "collection Imported" not in s),
+    # ---- collections
+    Case("15 New request in a folder", "sample,newin:http,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
+    Case("16 New folder asks for a name", "sample,newin:folder,x,dump", lambda h, s: field(s, "dialog") == 'rename "New folder"'),
+    Case("17 Duplicate (cmd+D)", "sample,tab:1,key:cmd+D,x,dump", lambda h, s: field(s, "active") == 'Some("Get user copy")'),
+    Case("18 Rename (F2)", "sample,tab:1,key:F2,x,dump", lambda h, s: field(s, "dialog") == 'rename "Get user"'),
+    Case("19 Delete asks first", "sample,tab:1,key:Backspace,x,dump",
+         lambda h, s: field(s, "dialog").startswith('delete "Delete "Get user"?"')),
+    Case("20 Delete then Undo", "sample,tab:1,key:Backspace,confirm,x,undo,x,dump",
+         lambda h, s: "Restored" in field(s, "toasts") and SAMPLE in s),
+    Case("21 Delete warns about tests using it", "sample,addtest:1,tab:1,key:Delete,x,dump",
+         lambda h, s: "Used by the test" in field(s, "dialog")),
+    # ---- drag & drop (real pointer drags over several frames)
+    Case("39 Drag a request into a folder", "sample,drag:170:339:150:209,x,dump",
+         lambda h, s: "Public API{Get user, Create session, Logout, Echo feed}, Realtime{}" in s),
+    Case("40 Drag to reorder (drop above)", "sample,drag:170:287:170:228,x,dump",
+         lambda h, s: "Public API{Logout, Get user, Create session}" in s),
+    Case("41 A folder can't go into itself", "sample,drag:150:131:170:157,x,dump",
+         lambda h, s: "can't be moved into itself" in field(s, "toasts") and "hello.proto{HelloService{SayHello}}" in s),
+    Case("42 Undo a move", "sample,drag:170:339:150:209,x,undo,x,dump",
+         lambda h, s: "Realtime{Echo feed}" in s and "Restored" in field(s, "toasts")),
+    Case("45 Undo toasts stay compact", "sample,tab:1,key:Backspace,confirm,x,dump",
+         lambda h, s: toast_height(s) is not None and toast_height(s) < 200),
+    Case("43 Move across collections keeps tests pointing right", "sample,addtest:1,newcol,close,moveto:Get user:New collection,x,dump",
+         lambda h, s: "tree New collection = Get user" in s
+         and re.search(r'"New collection", "(\w+)"', field(s, "collection_ids")).group(1) in field(s, "steps")),
+    Case("44 Click still opens a request", "sample,click:170:235,x,dump", lambda h, s: field(s, "active") == 'Some("Get user")'),
+    Case("66 gRPC metadata from JSON, saved like typed rows",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,x,x,dump" % fx("metadata.json"),
+         lambda h, s: field(s, "kv_rows") == '["authorization=Bearer {{token}}", "x-tenant=shop-a", "x-tenant=shop-b", "x-retries=3"]'
+         and "key: x-tenant" in yaml_in(h)),
+    Case("67 Broken metadata JSON says where and keeps the rows",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,kvjsonfile:%s,x,dump" % (fx("metadata.json"), fx("metadata-broken.json")),
+         lambda h, s: "Line 4" in field(s, "kv_json") and field(s, "kv_rows").count("=") == 4),
+    Case("68 REST headers from JSON",
+         "sample,tab:1,kvjson:on,kvjsonfile:%s,x,dump" % fx("metadata.json"),
+         lambda h, s: "x-retries=3" in field(s, "kv_rows") and field(s, "kv_rows").count("x-tenant") == 2),
+    Case("69 gRPC with JSON metadata still sends",
+         "sample,tab:0,kvjson:on,kvjsonfile:%s,x,send,x,x,x,dump" % fx("metadata.json"),
+         lambda h, s: '"hello Funnel"' in field(s, "response"), online=True),
+    Case("71 OS in Light Mode keeps Funnel's dark text fields",
+         "sample,tab:0,systemlight,x,dump",
+         lambda h, s: field(s, "text_field_bg") == "[35, 36, 39, 255]"),
+    Case("72 Cmd+P searches the sidebar from any page",
+         "sample,git,x,key:cmd+P,x,pastetext:%s,x,dump" % fx("search.txt"),
+         lambda h, s: field(s, "section") == "Collections" and field(s, "search") == '"logout" tests_search=""'),
+    Case("65 Delete an environment from its column header",
+         "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
+    # ---- shortcuts & navigation
+    Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
+    Case("23 cmd+N new request", "sample,key:cmd+N,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
+    Case("24 cmd+W closes, tree follows the active tab", "sample,tab:1,key:cmd+W,x,dump",
+         lambda h, s: field(s, "active") == field(s, "selected")),
+    Case("25 cmd+E switches environment", "sample,key:cmd+E,x,dump", lambda h, s: field(s, "env") == 'Some("Production")'),
+    Case("26 cmd+I opens Import", "key:cmd+I,x,dump", lambda h, s: field(s, "dialog").startswith("import")),
+    Case("27 cmd+, opens Settings", "sample,key:cmd+Comma,x,dump", lambda h, s: field(s, "section") == "Settings"),
+    # ---- history & tests
+    Case("28 History resend", "sample,tab:1,send,x,x,history,resend,x,x,dump",
+         lambda h, s: field(s, "history") == "2", online=True),
+    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,x,x,x,x,x,dump",
+         lambda h, s: "all passed" in field(s, "runs") and yaml_in(h, "tests")
+         and os.path.exists(os.path.join(h, "test_runs.jsonl")), online=True),
+    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,x,x,x,x,dump",
+         lambda h, s: "1 failed" in field(s, "runs"), online=True),
+]
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-c", "user.email=e2e@funnel", "-c", "user.name=e2e", *args], cwd=cwd, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+LEAKS = ("/Users/", "/private/", "/var/folders/", "/home/")
+WIN_PATH = re.compile(r"\b[A-Za-z]:[\\/]")
+
+
+def has_path(text, path):
+    """`path` in `text`, also as JSON writes it (Windows backslashes doubled)."""
+    return path in text or path.replace("\\", "\\\\") in text
+
+
+def leaked_paths(home):
+    """Lines in any workspace YAML that hold a path from this computer."""
+    out = []
+    for p in glob.glob(os.path.join(home, "workspace", "**", "*.yaml"), recursive=True):
+        for line in read(p).splitlines():
+            if any(m in line for m in LEAKS) or WIN_PATH.search(line) or line.strip().startswith("- /"):
+                out.append("%s: %s" % (os.path.basename(p), line.strip()))
+    return out
+
+
+def privacy_cases(tmp, online):
+    """The shared YAML never holds a path from this computer."""
+    results = []
+    h = os.path.join(tmp, "privacy")
+    upload = fx("curl.txt")
+    s = run_app(h, "sample,importfile:%s,x,apply,x,newin:http,multipart:%s,x,x,dump" % (fx("orders.proto"), upload))
+    leaks = leaked_paths(h)
+    local = read(os.path.join(h, "local-paths.json")) if os.path.exists(os.path.join(h, "local-paths.json")) else ""
+    results.append(("46 YAML has no machine paths (outside .proto + upload)",
+                     not leaks and os.path.exists(os.path.join(h, "workspace", "protos", "orders.binpb"))
+                     and has_path(local, upload), s + "\nleaks: %s\nlocal: %s" % (leaks, local[:300]), h))
+
+    s = run_app(h, "x,dump")
+    results.append(("47 Upload path still there after restart (this computer only)",
+                     "New request" in s and os.path.exists(os.path.join(h, "local-paths.json"))
+                     and has_path(read(os.path.join(h, "local-paths.json")), upload) and not leaked_paths(h), s, h))
+
+    # Old data, like collections saved before this change: an absolute path in the YAML.
+    old = os.path.join(tmp, "legacy")
+    run_app(old, "sample,dump")
+    for p in glob.glob(os.path.join(old, "workspace", "collections", "*.yaml")):
+        text = read(p).replace("- protos/hello.proto", "- %s" % fx("orders.proto"))
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+    before = leaked_paths(old)
+    s = run_app(old, "x,x,dump")
+    results.append(("48 Old YAML with a machine path is cleaned on open",
+                     bool(before) and not leaked_paths(old) and "Copied orders.proto" in field(s, "toasts"),
+                     s + "\nbefore: %s\nafter: %s" % (before, leaked_paths(old)), old))
+    return results
+
+
+def workspace_cases(tmp, online):
+    """Sharing through Git, in order: each step builds on the previous one."""
+    results = []
+    repo = os.path.join(tmp, "git", "repo")
+    clone = os.path.join(tmp, "git", "clone")
+    os.makedirs(repo)
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    a, b = os.path.join(tmp, "machine-a"), os.path.join(tmp, "machine-b")
+
+    s = run_app(a, "sample,addtest:1,workspace:%s,dump" % repo)
+    results.append(("31 Switch dialog sees Git and an empty folder",
+                    "existing=(0, 0)" in s and "copy=true" in s and 'git=Some("main")' in s, s, a))
+
+    s = run_app(a, "workspace:%s,confirmws,x,dump" % repo)
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(repo, "collections", "*.yaml")))
+    results.append(("32 Switch copies work, paths relative, choice saved",
+                    "protos/hello.proto" in yaml and tmp not in yaml
+                    and bool(glob.glob(os.path.join(repo, "tests", "*.yaml")))
+                    and has_path(read(os.path.join(a, "settings.json")), repo), s, a))
+
+    if online:
+        s = run_app(a, "tab:0,send,x,x,x,x,dump")
+        results.append(("33 Restart keeps workspace, gRPC still works",
+                        repo in field(s, "workspace") and '"hello Funnel"' in field(s, "response"), s, a))
+
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "Funnel collections")
+    subprocess.run(["git", "clone", "-q", repo, clone], check=True)
+    template = read(os.path.join(repo, "environments.yaml"))
+    results.append(("36 Environment names shared, values never",
+                    "name: Staging" in template and "name: token" in template and "secret: true" in template
+                    and "grpcb.in" not in template and "httpbin" not in template and "token-3f1a" not in template,
+                    template, a))
+
+    s = run_app(b, "workspace:%s,confirmws,x,dump" % clone)
+    results.append(("34 Second machine (git clone) loads everything",
+                    "Get user test" in s and "SayHello" in s and "main" in field(s, "workspace"), s, b))
+    results.append(("37 Teammate gets the names to fill in",
+                    "Staging" in field(s, "envs") and "token" in field(s, "unfilled")
+                    and "from your team" in field(s, "toasts"), s, b))
+    s = run_app(b, "tab:0,send,x,x,dump")
+    results.append(("38 Sending with an empty variable says which one",
+                    "host" in field(s, "error"), s, b))
+
+    for p in glob.glob(os.path.join(repo, "collections", "*.yaml")):
+        text = read(p).replace("name: Logout\n", "name: Logout (pulled)\n")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+    s = run_app(a, "x,reload,x,dump")
+    results.append(("35 Reload picks up outside changes (git pull)", "Logout (pulled)" in s, s, a))
+    return results
+
+
+def git_cases(tmp):
+    """The Git panel (screens 21–24): two computers share one remote on disk."""
+    results = []
+    remote = os.path.join(tmp, "gitpanel", "remote.git")
+    os.makedirs(remote)
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    a, b = os.path.join(tmp, "git-a"), os.path.join(tmp, "git-b")
+
+    s = run_app(a, "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,dump,gitwho,gitwait,x" % remote)
+    results.append(("51 Git connect: git init + remote, changes in plain words",
+                    "git_repo=true" in s and 'git_remote=Some("origin")' in s
+                    and "New collection · 5 requests" in field(s, "git_changes")
+                    and "Connected to Git" in field(s, "toasts"), s, a))
+
+    s = run_app(a, "git,x,gitmsg:Add Shop collection,gitcommitpush,gitwait,x,dump")
+    pushed = subprocess.run(["git", "--git-dir", remote, "log", "--format=%s", "main"],
+                            capture_output=True, text=True).stdout
+    results.append(("52 Git commit & push from the app",
+                    "Add Shop collection" in pushed and "git_changes=[]" in s
+                    and '("Add Shop collection", true)' in field(s, "git_remote"), s + pushed, a))
+
+    s = run_app(a, "tab:2,seturl:{{api}}/v2/sessions,x,x,git,gitwait,x,gitsel:0,gitraw,x,dump")
+    results.append(("53 Git edit shows per request (and the raw file diff)",
+                    "M POST Create session | URL changed" in field(s, "git_changes")
+                    and int(field(s, "git_raw") or 0) > 3, s, a))
+
+    s = run_app(a, "git,gitwait,x,gitsel:0,gitdiscard,gitwait,x,dump,undo,x,gitwait,x,x")
+    results.append(("54 Git discard puts one request back; undo brings the edit back",
+                    "git_changes=[]" in s and "Discarded changes to Create session" in field(s, "toasts")
+                    and "/v2/sessions" in "".join(read(p) for p in glob.glob(
+                        os.path.join(a, "workspace", "collections", "*.yaml"))), s, a))
+
+    s = run_app(b, "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,dump" % remote)
+    results.append(("55 Git teammate connects an empty workspace: gets the team's collections",
+                    "tree Shop Backend" in s and "git_changes=[]" in s
+                    and 'upstream=Some("origin/main")' in s, s, b))
+
+    s = run_app(b, "tab:1,seturl:{{api}}/users/42,x,x,git,gitwait,gitmsg:Get user 42,gitcommitpush,gitwait,x,dump")
+    s2 = run_app(a, "git,gitwait,x,gitpull,gitwait,x,dump")
+    results.append(("56 Git pull over uncommitted edits of the same file stops and keeps them",
+                    "Pull didn't finish" in field(s2, "toasts")
+                    and "M POST Create session" in field(s2, "git_changes"), s + s2, a))
+    s3 = run_app(a, "git,gitwait,x,gitmsg:New sessions URL,gitcommit,gitwait,gitpull,gitwait,x,dump")
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(a, "workspace", "collections", "*.yaml")))
+    results.append(("57 Git pull merges a teammate's commit with yours",
+                    "Pulled 1 commit" in field(s3, "toasts") and "/users/42" in yaml and "/v2/sessions" in yaml
+                    and "git_changes=[]" in s3, s3, a))
+
+    s = run_app(a, "git,gitwait,x,gitbranch:feature/refresh-token,gitwait,x,gitbranches,x,dump")
+    results.append(("58 Git new branch and the branch list",
+                    'branch=Some("feature/refresh-token")' in s
+                    and "feature/refresh-token*" in field(s, "git_branches") and "main" in field(s, "git_branches"),
+                    s, a))
+
+    s = run_app(a, "git,gitwait,gitswitch:main,gitwait,x,gitcommits,x,dump")
+    results.append(("59 Git switch back and read the commits",
+                    'branch=Some("main")' in s and "Get user 42" in field(s, "git_commits")
+                    and "M Get user | URL changed" in field(s, "git_commit_items"), s, a))
+    return results
+
+
+def git_flow_cases(tmp, platform=None):
+    """The whole Git flow (screens 21–28): accounts, push outcomes, branches,
+    conflicts, restore and opening a collection from Git. With
+    `platform="windows"` the same flows run with the Windows look."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    base = edge_server()
+    d = os.path.join(tmp, "flow" + tag)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("F%s%d " % (tag, n)) + text
+
+    # 21.1–21.9 accounts, against a self-hosted GitLab on this computer.
+    s = app("acc", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,dump" % base)
+    results.append((name(1, "Sign in to a self-hosted GitLab with a token"),
+                    "stage=done @imam.h" in field(s, "dialog") and "Connected Imam Hidayat" in field(s, "accounts"),
+                    s, d))
+    s = app("acc-bad", "signin:gitlab:%s,x,signintoken:glpat-bad,signinstart,x,x,x,x,dump" % base)
+    results.append((name(2, "A refused token says why and adds no account"),
+                    "failed REFUSED" in field(s, "dialog") and field(s, "accounts") == "[]", s, d))
+    s = app("acc", "accounts,x,signout:0,x,acctok,x,dump")
+    results.append((name(3, "Sign out keeps the account in the list"),
+                    "SignedOut" in field(s, "accounts") and "Signed out of GitLab" in field(s, "toasts"), s, d))
+    s = app("acc", "accounts,x,removeacct:0,x,acctok,x,dump")
+    results.append((name(4, "Remove takes a signed-out account off the list"),
+                    field(s, "accounts") == "[]" and "Removed @imam.h" in field(s, "toasts"), s, d))
+    # Tokens live in memory during e2e, so these run in one session each.
+    s = app("acc2", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
+                    "signout:0,x,acctok,x,undo,x,x,dump" % base)
+    results.append((name(5, "Undo after sign out signs back in"),
+                    "Connected" in field(s, "accounts") and "Restored" in field(s, "toasts"), s, d))
+    s = app("acc3", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
+                    "git,x,gitconnect,x,gitclonefrom:gitlab,x,x,x,x,dump" % base)
+    results.append((name(21, "Open from Git lists the account's repositories, Funnel ones first"),
+                    "repos=[\"team/shop Some(true)\", \"team/plain Some(false)\"]" in s
+                    and 'clone_pick=Some("team/shop")' in s, s, d))
+
+    # 21.1b: Bitbucket Server / Data Center.
+    s = app("dc", "signin:bitbucket:%s,x,x,x,dump" % base)
+    results.append((name(25, "Bitbucket Server URL is checked as you type"),
+                    'check=Ok("Bitbucket Data Center 8.19")' in field(s, "dialog")
+                    and "method=Token" in field(s, "dialog"), s, d))
+    s = app("dc-other", "signin:bitbucket:%s/other,x,x,x,dump" % base)
+    results.append((name(26, "An address that isn't Bitbucket says so"),
+                    "doesn't look like a Bitbucket server" in field(s, "dialog"), s, d))
+    s = app("dc", "signin:bitbucket:%s,x,x,signintoken:bb-good,signinstart,x,x,x,x,dump" % base)
+    results.append((name(27, "Sign in to Bitbucket Data Center with an HTTP access token"),
+                    "stage=done @imam.hidayat" in field(s, "dialog")
+                    and "bitbucket-dc:127.0.0.1:" in field(s, "accounts") and "Imam Hidayat" in field(s, "accounts"),
+                    s, d))
+    s = app("dc2", "signin:bitbucket:%s,x,x,signintoken:bb-good,signinstart,x,x,x,x,signindone,"
+                   "git,x,gitconnect,x,gitclonefrom:bitbucket,x,x,x,x,dump" % base)
+    results.append((name(28, "Open from Git lists Data Center repositories, Funnel ones first"),
+                    "repos=[\"SHOP/api Some(true)\", \"OPS/notes Some(false)\"]" in s
+                    and 'clone_pick=Some("SHOP/api")' in s, s, d))
+    s = app("dc-bad", "signin:bitbucket:%s,x,x,signintoken:bb-bad,signinstart,x,x,x,x,dump" % base)
+    results.append((name(29, "A refused Data Center token says why"),
+                    "failed REFUSED" in field(s, "dialog") and field(s, "accounts") == "[]", s, d))
+
+    # Two teammates, one remote on disk.
+    remote = os.path.join(d, "remote.git")
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    app("a", "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:Add Shop,gitcommitpush,gitwait,x" % remote)
+    app("b", "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x" % remote)
+    app("b", "tab:2,seturl:{{api}}/v9/rina,x,x,git,gitwait,gitmsg:Rina URL,gitcommitpush,gitwait,x")
+    s = app("a", "tab:2,seturl:{{api}}/v2/imam,x,x,git,gitwait,gitmsg:Imam URL,gitcommitpush,gitwait,x,gitwait,x,x,dump")
+    results.append((name(6, "Push rejected: the commit stays, the banner offers Pull & push"),
+                    "rejected=true" in s and "ahead=1 behind=1" in s and "Push rejected" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitpullpush,gitwait,x,gitwait,x,dump")
+    merge = field(s, "git_merge")
+    results.append((name(7, "Pull & push stops on a conflict per field (not raw markers)"),
+                    "Shop Backend" in merge and "Create session · url" in merge and ", 1, 1," in merge
+                    and "Some collections couldn't be read" not in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitabort,gitwait,x,dump")
+    results.append((name(8, "Abort pull puts everything back"),
+                    field(s, "git_merge") == "None" and "Pull undone" in field(s, "toasts")
+                    and "git_changes=[]" in s, s, d))
+    s = app("a", "git,gitwait,x,gitpullpush,gitwait,x,gitwait,x,gitchoose:0:0:theirs,x,"
+                 "gitfinish,gitwait,x,gitwait,x,gitwait,x,dump")
+    log = subprocess.run(["git", "--git-dir", remote, "log", "--format=%s", "-3", "main"],
+                         capture_output=True, text=True).stdout
+    results.append((name(9, "Choosing theirs finishes the merge and the waiting push goes out"),
+                    "/v9/rina" in yaml_in(os.path.join(d, "a")) and "Merge" in log and "Imam URL" in log
+                    and field(s, "git_merge") == "None", s + log, d))
+    s = app("a", "tab:1,seturl:{{api}}/users/7,x,x,git,gitwait,x,gitnewbranch,x,gitbranchset:feature/retry+leave+publish,"
+                 "gitbranchok,gitwait,x,gitwait,x,dump")
+    remote_branches = subprocess.run(["git", "--git-dir", remote, "branch"], capture_output=True, text=True).stdout
+    results.append((name(10, "New branch: leave changes on main, publish now"),
+                    'branch=Some("feature/retry")' in s and "git_changes=[]" in s and "feature/retry" in remote_branches,
+                    s + remote_branches, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitwait,x,dump")
+    results.append((name(11, "Back on main the changes left there return"),
+                    'branch=Some("main")' in s and "M GET Get user | URL changed" in field(s, "git_changes"), s, d))
+    s = app("a", "git,gitwait,x,gitswitch:feature/retry,x,dump")
+    results.append((name(12, "Switching with changes asks what to do with them"),
+                    "git-switch feature/retry mode=Bring" in field(s, "dialog"), s, d))
+    s = app("a", "git,gitwait,x,gitswitch:feature/retry,x,gitswitchmode:stash,gitswitchok,gitwait,x,gitwait,x,dump")
+    results.append((name(22, "Stash sets the changes aside on the branch you leave"),
+                    'branch=Some("feature/retry")' in s and "git_changes=[]" in s, s, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitwait,x,gitnewbranch,x,gitbranchset:local-only,gitbranchok,gitwait,x,gitwait,x,dump")
+    results.append((name(13, "A branch that isn't published says so (Push becomes Publish)"),
+                    "unpublished=true" in s and 'branch=Some("local-only")' in s, s, d))
+    s = app("a", "git,gitwait,x,gitsel:0,gitaskdiscard,x,dump")
+    results.append((name(14, "Discard asks first and shows what goes"), "dialog=git-discard" in s, s, d))
+    s = app("a", "git,gitwait,x,gitsel:0,gitaskdiscard,x,gitdiscardok,gitwait,x,x,dump")
+    results.append((name(23, "Confirmed discard puts the request back"),
+                    "git_changes=[]" in s and "Discarded changes to Get user" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,gitswitch:main,gitwait,x,gitcommits,x,gitselcommit:99,x,gitrestore,gitwait,x,"
+                 "undo,x,gitrefresh,gitwait,x,dump")
+    results.append((name(16, "Undo after restore puts the files back"),
+                    "git_changes=[]" in s and "Restored 1 file" not in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,x,gitcommits,x,gitselcommit:99,x,gitrestore,gitwait,x,dump")
+    results.append((name(15, "Restore this version brings a commit's items back as changes"),
+                    "Restored" in field(s, "toasts") and field(s, "git_changes") != "[]", s, d))
+
+    # 21.10–21.11: open the team's collection in a new folder, fill values.
+    target = os.path.join(d, "opened", "shop")
+    s = app("c", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,gitwait,x,gitwait,x,dump"
+            % (remote, target))
+    results.append((name(17, "Open from Git: new folder becomes the workspace, values are asked for"),
+                    target in field(s, "workspace") and "fill-env" in field(s, "dialog")
+                    and "tree Shop Backend" in s, s, d))
+    s = app("c", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,gitwait,x,dump"
+            % (remote, target))
+    results.append((name(18, "Opening into a folder that has files is refused"),
+                    "already has files" in field(s, "toasts"), s, d))
+
+    # 41 / 22.2: offline, and a remote that wants a sign-in.
+    ws_a = os.path.join(d, "a", "workspace")
+    subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", "http://127.0.0.1:9/team/shop.git"])
+    s = app("a", "tab:2,seturl:{{api}}/offline,x,x,git,gitwait,gitmsg:Offline,gitcommitpush,gitwait,x,dump")
+    results.append((name(19, "Offline: the commit is kept and the push is queued"),
+                    "queued=true" in s and "Offline: the push is queued" in field(s, "toasts"), s, d))
+    subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", base + "/team/locked.git"])
+    s = app("a", "git,gitwait,x,gitpush,gitwait,x,dump")
+    results.append((name(20, "A remote that wants a sign-in asks for one"),
+                    "dialog=push-sign-in" in s and "queued=true" in s, s, d))
+    s = app("a", "git,gitwait,x,gitpush,gitwait,x,gitpushlater,x,dump")
+    results.append((name(24, "Push later keeps the commits queued"),
+                    "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    return results
+
+
+def race_cases(tmp, platform=None):
+    """Editing while Git works: a slow pull (a post-merge hook sleeps) must
+    neither lose the teammate's change nor the user's edit."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    d = os.path.join(tmp, "race" + tag)
+    os.makedirs(d, exist_ok=True)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("R%s%d " % (tag, n)) + text
+
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    app("a", "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:Add Shop,gitcommitpush,gitwait,x" % remote)
+    app("b", "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x" % remote)
+    hook = os.path.join(d, "a", "workspace", ".git", "hooks", "post-merge")
+    with open(hook, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\nsleep 4\n")
+    os.chmod(hook, 0o755)
+
+    # R1: an edit in a tab while the pull runs is kept on top of the pulled version.
+    app("b", "tab:1,seturl:{{api}}/teammate-1,x,x,git,gitwait,gitmsg:Teammate 1,gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitpull,x,tab:2,seturl:{{api}}/during-pull,x,x,gitwait,x,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(1, "An edit made during a pull is kept and the pull isn't undone"),
+                    "/teammate-1" in y and "/during-pull" in y and "left out" not in field(s, "toasts"), s + y, d))
+
+    # R2: a tree edit (rename) during the pull doesn't overwrite the pulled files.
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:1,seturl:{{api}}/teammate-2,x,x,git,gitwait,gitmsg:Teammate 2,"
+             "gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitmsg:Mine,gitcommit,gitwait,x,gitpull,x,renamecol:Shop Backend:Shop Renamed,x,x,"
+                 "gitwait,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(2, "A rename during a pull is left out (with a word) instead of undoing the pull"),
+                    "/teammate-2" in y and "left out" in field(s, "toasts"), s + y, d))
+
+    # R3: Git work that runs right away waits for the running operation.
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:1,seturl:{{api}}/teammate-3,x,x,git,gitwait,gitmsg:Teammate 3,"
+             "gitcommitpush,gitwait,x")
+    s = app("a", "git,gitwait,x,gitcommits,x,gitselcommit:99,x,gitpull,x,gitrestore,x,dump")
+    results.append((name(3, "Restore during a pull waits instead of fighting over the index"),
+                    "Wait a moment" in field(s, "toasts"), s, d))
+    app("a", "git,gitwait,x,x,x,x")
+
+    # R4: quitting while a merge holds unsaved edits asks first.
+    os.remove(hook)
+    app("b", "git,gitwait,x,gitpull,gitwait,x,tab:2,seturl:{{api}}/theirs-4,x,x,git,gitwait,gitmsg:Theirs 4,"
+             "gitcommitpush,gitwait,x")
+    app("a", "git,gitwait,x,gitpull,gitwait,x,tab:2,seturl:{{api}}/mine-4,x,x,git,gitwait,gitmsg:Mine 4,gitcommit,gitwait,x")
+    s = app("a", "git,gitwait,x,gitpull,gitwait,x,gitwait,x,tab:1,seturl:{{api}}/while-merging,x,x,key:cmd+q,x,dump")
+    restart = app("a", "x,x,dump")
+    on_disk = "".join(read(p) for p in glob.glob(os.path.join(d, "a", "workspace", "collections", "*.yaml")))
+    results.append((name(4, "Edits during a merge wait (the conflicted file isn't overwritten); Quit asks first"),
+                    "Unsaved edits wait for the merge" in field(s, "toasts") and "<<<<<<<" in on_disk
+                    and field(s, "git_merge") != "None", s, d))
+    results.append((name(6, "Opened again mid-merge: collections show your version, no read error"),
+                    "tree Shop Backend" in restart and "couldn't be read" not in field(restart, "toasts"),
+                    restart, d))
+    s = app("a", "git,gitwait,x,gitchoose:0:0:theirs,x,gitfinish,gitwait,x,gitwait,x,dump")
+    y = yaml_in(os.path.join(d, "a"))
+    results.append((name(5, "After the merge the result is saved, conflict markers gone"),
+                    "/theirs-4" in y and "<<<<<<<" not in y and field(s, "git_merge") == "None", s + y, d))
+    return results
+
+
+def pointer_cases(tmp):
+    """Cases that need the pointer to rest on something for a few seconds:
+    run one at a time, so no other app window takes the mouse meanwhile."""
+    home = os.path.join(tmp, "64")
+    # The row's ⋯ menu must stay open while the pointer moves into it.
+    s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
+                      "click:1095:416,x,confirm,x,dump")
+    results = [("64 Delete a variable from its row menu",
+                field(s, "variables") == '["host", "api", "token"]', s, home)]
+    # A JSON object pasted into an empty key cell becomes rows.
+    home = os.path.join(tmp, "70")
+    s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:243,x,click:448:243,x,pastetext:%s,x,x,dump"
+                % fx("metadata.json"))
+    results.append(("70 Paste a JSON object into the metadata table",
+                    field(s, "kv_rows").count("=") == 4, s, home))
+    return results
+
+
+def git_edge_cases(tmp):
+    """Git when things go wrong: one repository, one step after another."""
+    results = []
+    home = os.path.join(tmp, "G")
+    s = run_app(home, "sample,git,x,gitconnect,x,gitconfirm,gitwait,dump,gitwho,gitwait,x")
+    results.append(("G1 Git connect without a remote: local repository, push hidden",
+                    "git_repo=true" in s and "git_remote=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitmsg:,gitcommit,x,dump")
+    results.append(("G2 Commit without a message is refused, nothing committed",
+                    "commit message first" in field(s, "toasts") and "head=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitmsg:First,gitcommit,gitwait,x,gitcommit,x,dump")
+    results.append(("G3 Commit with nothing changed says so",
+                    "Nothing to commit" in field(s, "toasts") and '("First", false)' in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitpush,gitwait,x,dump")
+    results.append(("G4 Push without a remote explains it",
+                    "no remote yet" in field(s, "toasts") and "busy=None" in s, s, home))
+    s = run_app(home, "git,gitwait,x,gitbranch:has space,gitwait,x,dump")
+    results.append(("G5 Invalid branch name is refused",
+                    "can't be a branch name" in field(s, "toasts") and 'branch=Some("main")' in s, s, home))
+    s = run_app(home, "git,gitwait,x,renamecol:Shop Backend:Shop API,x,x,x,gitrefresh,gitwait,x,dump")
+    results.append(("G8 Renaming a collection is one change, not a delete and an add",
+                    field(s, "git_changes").count("COL") == 1 and "Renamed from" in field(s, "git_changes")
+                    and "D COL" not in field(s, "git_changes"), s, home))
+    s = run_app(home, "tab:3,delete,confirm,x,x,x,gitrefresh,gitwait,x,dump")
+    results.append(("G9 A deleted request shows as D with its method",
+                    "D DEL Logout | Deleted" in field(s, "git_changes"), s, home))
+    other = os.path.join(tmp, "G-clone")
+    s = run_app(other, "git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,x,dump" % os.path.join(tmp, "no-such-repo.git"))
+    results.append(("G6 Connecting to a repository that doesn't exist fails clearly",
+                    "didn't finish" in field(s, "toasts") and "dialog=git-connect" in s, s, other))
+    nogit = os.path.join(tmp, "G-nogit")
+    s = run_app(nogit, "sample,git,x,dump", env={"PATH": "/nonexistent"})
+    results.append(("G7 Without Git installed the Git page says so and nothing breaks",
+                    "git_installed=false" in s and "tree Shop Backend" in s, s, nogit))
+    ws = os.path.join(tmp, "K", "brand", "new", "folder")
+    kh = os.path.join(tmp, "K-home")
+    s = run_app(kh, "sample,workspace:%s,confirmws,x,dump" % ws)
+    results.append(("K1 Workspace in a folder that doesn't exist yet is created",
+                    ws in field(s, "workspace") and bool(glob.glob(os.path.join(ws, "collections", "*.yaml"))), s, kh))
+    mac = run_app(os.path.join(tmp, "P-mac"), "x,dump", env={"FUNNEL_PLATFORM": "macos"})
+    win = run_app(os.path.join(tmp, "P-win"), "x,dump", env={"FUNNEL_PLATFORM": "windows"})
+    results.append(("P1 Labels follow the platform (Mac: ⌘, Windows: Ctrl, Exit, Credential Manager)",
+                    field(mac, "labels").startswith("⌘K ⌫") and
+                    field(win, "labels") == 'Ctrl+K Del ("Exit", "Alt+F4") Windows Credential Manager',
+                    mac + win, tmp))
+    return results
+
+
+def proto_import_cases(tmp):
+    """.proto files that import others: roots above the file, option-only
+    protos that aren't around, and a folder chosen by the user."""
+    base = os.path.join(tmp, "protos-src")
+
+    def write(rel, text):
+        p = os.path.join(base, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    write("repo/proto/common/v1/money.proto",
+          'syntax = "proto3";\npackage common.v1;\nmessage Money { int64 units = 1; }\n')
+    orders = write("repo/proto/orders/v1/orders.proto",
+                   'syntax = "proto3";\npackage orders.v1;\nimport "common/v1/money.proto";\n'
+                   'import "google/api/annotations.proto";\nimport "validate/validate.proto";\n'
+                   'service Orders {\n  rpc Create (Req) returns (common.v1.Money) {\n'
+                   '    option (google.api.http) = { post: "/v1/orders" body: "*" };\n  }\n}\n'
+                   'message Req { string id = 1 [(validate.rules).string.min_len = 1]; common.v1.Money total = 2; }\n')
+    lost = write("elsewhere/svc.proto",
+                 'syntax = "proto3";\nimport "shared/types.proto";\nservice S { rpc A (shared.T) returns (shared.T); }\n')
+    write("libs/shared/types.proto", 'syntax = "proto3";\npackage shared;\nmessage T { string v = 1; }\n')
+
+    results = []
+    home = os.path.join(tmp, "73")
+    s = run_app(home, "importfile:%s,x,apply,x,dump" % orders)
+    results.append(("73 Import a .proto whose imports start above it (google.api / validate options too)",
+                    "Create" in s and bool(glob.glob(os.path.join(home, "workspace", "protos", "*.binpb"))),
+                    s, home))
+    home = os.path.join(tmp, "74")
+    s = run_app(home, "importfile:%s,x,dump" % lost)
+    results.append(("74 A missing import says which file and what to choose",
+                    "Can't find shared/types.proto" in field(s, "dialog"),
+                    s, home))
+    s = run_app(home, "importfile:%s,x,protofolder:%s,x,dump" % (lost, os.path.join(base, "libs")))
+    results.append(("75 Choosing the folder fixes it and is remembered on this computer",
+                    "errors=[]" in field(s, "dialog") and "libs" in read(os.path.join(home, "settings.json")),
+                    s, home))
+    return results
+
+
+def deep_cases(tmp, platform=None):
+    """Second round: flows across features, messy input, names and paths."""
+    base = edge_server()
+    tag = "D" if not platform else "V"
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    fixtures = os.path.join(tmp, "deep-fixtures-" + tag)
+    os.makedirs(fixtures, exist_ok=True)
+
+    def fixture(name, text, newline="\n"):
+        p = os.path.join(fixtures, name)
+        with open(p, "w", newline=newline, encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    curl_rich = fixture("curl-rich.txt",
+                        "curl -X PUT '%s/put' -u alice:s3cret -H 'X-A: 1' -H 'X-B: 2' --data-raw '{\"a\":1}' --compressed -k\n" % base)
+    curl_form = fixture("curl-form.txt", "curl -F 'name=bo' -F 'avatar=@/tmp/me.png' %s/upload\n" % base)
+    dotenv = fixture("messy.env", "# team values\r\nexport API_URL=%s\r\nQUOTED=\"a b\"\r\nINLINE=val # note\r\n=orphan\r\nDB_PASSWORD=p\r\n" % base,
+                     newline="")
+    users = fixture("users.csv", "user\nana\nbo\n")
+    ws = os.path.join(tmp, "Mi Workspace Ü " + tag, "api")
+    long_name = "Very long collection name " * 8
+    cases = [
+        ("01 Test: a value captured in step 1 is used by step 2",
+         "sample,tab:1,seturl:%s/token,tab:2,seturl:%s/me,x,newtest,close,addtest:1,addtest:2,capture:0:token:data.token,x,runtest,x,x,x,dump" % (base, base),
+         lambda h, s: "all passed" in field(s, "runs") and "1#1 Passed 200" in field(s, "run_cases")),
+        ("02 Test: without the capture step 2 fails with what came back",
+         "sample,tab:1,seturl:%s/token,tab:2,seturl:%s/me,x,newtest,close,addtest:1,addtest:2,x,runtest,x,x,x,dump" % (base, base),
+         lambda h, s: "1#1 Failed 401" in field(s, "run_cases")),
+        ("03 Test: 3 iterations run every step 3 times",
+         "sample,tab:1,seturl:%s/ok,x,newtest,close,addtest:1,iterations:3,x,runtest,x,x,x,dump" % base,
+         lambda h, s: field(s, "run_cases").count("Passed") == 3),
+        ("04 Test: an impossible response-time check fails",
+         "sample,tab:1,seturl:%s/slow,timeout:10,x,newtest,close,addtest:1,asserttime:1,x,runtest,x,x,x,x,x,x,x,dump" % base,
+         lambda h, s: "Failed" in field(s, "run_cases")),
+        ("05 cURL: -X, -u, several -H, --data-raw; unknown flags ignored",
+         "pastefile:%s,x,dump" % curl_rich,
+         lambda h, s: field(s, "req").startswith("PUT %s/put" % base) and "X-A=1; X-B=2" in field(s, "req")
+         and '"a": 1' in field(s, "req") and 'username: "alice"' in field(s, "req")),
+        ("06 cURL: -F fields and files become multipart",
+         "pastefile:%s,x,dump" % curl_form,
+         lambda h, s: "Multipart" in field(s, "req") and "name=bo" in field(s, "req") and "avatar=@" in field(s, "req")),
+        ("07 .env from Windows (CRLF), quotes, inline comments, bad lines",
+         "sample,dotenvfile:%s,x,dump" % dotenv,
+         lambda h, s: "QUOTED=a b" in field(s, "variables_values") and "INLINE=val'" not in field(s, "variables_values")
+         and "INLINE=val\"" in field(s, "variables_values") + '"' and '"="' not in field(s, "variables_values")
+         and "API_URL=%s" % base in field(s, "variables_values")),
+        ("08 History never shows a secret",
+         "sample,tab:2,seturl:%s/ok,x,send,x,x,dump" % base,
+         lambda h, s: "staging-token-3f1a" not in field(s, "history_sent") and "Bearer" in field(s, "history_sent")),
+        ("09 Load test keeps to the rate limit",
+         "sample,tab:1,seturl:%s/ok,x,newload:1,close,loadcmd:oha -z 3s -c 8 -q 40,x,runload,loadwait,x,dump" % base,
+         lambda h, s: 100 <= int((re.search(r"count=(\d+)", field(s, "load_runs")) or [0, 0])[1]) <= 140),
+        ("10 Load test with ramp-up finishes",
+         "sample,tab:1,seturl:%s/ok,x,newload:1,close,loadcmd:oha -z 3s -c 6 --concurrency-start 1 --concurrency-step-duration 2s,x,runload,loadwait,x,dump" % base,
+         lambda h, s: "Passed" in field(s, "load_runs")),
+        ("11 Load test sends one data-file row per call",
+         "sample,tab:1,seturl:%s/user/{{user}},x,newload:1,close,loadcmd:oha -n 40 -c 4 --data-file %s,x,runload,loadwait,x,dump" % (base, users),
+         lambda h, s: "count=40 failed=0" in field(s, "load_runs")),
+        ("12 Unicode and emoji names survive a restart",
+         "sample,tab:1,renamereq:Bayar 💳 tagihan,renamecol:Shop Backend:日本 API,x,x,x,dump",
+         lambda h, s: "Bayar 💳 tagihan" in s and "日本 API" in s and yaml_in(h).count("Bayar") == 1),
+        ("13 A very long collection name makes a short file name",
+         "sample,renamecol:Shop Backend:%s,x,x,x,dump" % long_name.strip(),
+         lambda h, s: all(len(os.path.basename(p)) <= 60 for p in glob.glob(os.path.join(h, "workspace", "collections", "*.yaml")))
+         and bool(glob.glob(os.path.join(h, "workspace", "collections", "*.yaml")))),
+        ("14 Workspace path with spaces and Ü", "sample,workspace:%s,confirmws,x,dump" % ws,
+         lambda h, s: ws in field(s, "workspace") and bool(glob.glob(os.path.join(ws, "collections", "*.yaml")))),
+        ("15 Delete a folder with requests, then Undo brings them all back",
+         "sample,deletefolder,confirm,x,undo,x,dump",
+         lambda h, s: collection_line(s).count('"') == 10),
+        ("16 Switching environment with none left", "sample,deleteallenvs,x,key:cmd+E,x,dump",
+         lambda h, s: "No environments yet" in field(s, "toasts")),
+    ]
+    results = []
+
+    def run(case):
+        name, script, check = case
+        home = os.path.join(tmp, "%s%s" % (tag, name.split()[0]))
+        state = run_app(home, script, env=env)
+        try:
+            ok = bool(state) and bool(check(home, state))
+        except (OSError, ValueError, TypeError, IndexError):
+            ok = False
+        return ("%s%s" % (tag, name), ok, state, home)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results += list(pool.map(run, cases))
+    if platform == "windows":
+        # Alt+F4 quits (Funnel draws its own title bar there): no screenshot is taken.
+        home = os.path.join(tmp, "V17")
+        s = run_app(home, "sample,x,dump,key:alt+F4,x,x", env=env)
+        results.append(("V17 Alt+F4 quits on Windows",
+                        bool(s) and not os.path.exists(os.path.join(home, "shot.png")), s, home))
+    return results
+
+
+def edge_server():
+    """Local HTTP server for negative and edge cases (no network needed)."""
+    import http.server
+    import threading
+    import time
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def reply(self, code, body, ctype="application/json", extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/status/500":
+                self.reply(500, b'{"error":"boom"}')
+            elif path == "/html":
+                self.reply(200, b"<html><body>hi</body></html>", "text/html")
+            elif path == "/slow":
+                time.sleep(4)
+                self.reply(200, b'{"slow":true}')
+            elif path == "/redirect":
+                self.reply(302, b"", extra=(("Location", "/ok"),))
+            elif path == "/big":
+                self.reply(200, b'{"data":"' + b"x" * (3 * 1024 * 1024) + b'"}')
+            elif path == "/empty":
+                self.reply(204, b"")
+            elif path == "/token":
+                self.reply(200, b'{"data":{"token":"t-1"}}')
+            elif path == "/me":
+                ok = self.headers.get("Authorization") == "Bearer t-1"
+                self.reply(200 if ok else 401, b'{"me":true}' if ok else b'{"error":"no token"}')
+            elif path.startswith("/user/"):
+                name = path[6:]
+                self.reply(200 if name in ("ana", "bo") else 404, b'{"user":"%s"}' % name.encode())
+            # A self-hosted GitLab for Settings › Accounts (21.1–21.9).
+            elif path == "/api/v4/user":
+                ok = self.headers.get("Authorization") == "Bearer glpat-good"
+                body = b'{"username":"imam.h","name":"Imam Hidayat"}' if ok else b'{"message":"401 Unauthorized"}'
+                self.reply(200 if ok else 401, body)
+            elif path == "/api/v4/projects":
+                ok = self.headers.get("Authorization") == "Bearer glpat-good"
+                host = self.headers.get("Host")
+                body = ('[{"path_with_namespace":"team/plain","http_url_to_repo":"http://%s/team/plain.git",'
+                        '"default_branch":"main","last_activity_at":"2026-10-28T08:00:00Z"},'
+                        '{"path_with_namespace":"team/shop","http_url_to_repo":"http://%s/team/shop.git",'
+                        '"default_branch":"main","last_activity_at":"2026-10-20T08:00:00Z"}]' % (host, host))
+                self.reply(200 if ok else 401, body.encode() if ok else b'{"message":"401"}')
+            elif path.startswith("/api/v4/projects/team%2Fshop/repository/files/environments.yaml"):
+                self.reply(200, b'{"file_name":"environments.yaml"}')
+            elif path.startswith("/api/v4/projects/"):
+                self.reply(404, b'{"message":"404 Not Found"}')
+            # A Bitbucket Server / Data Center (21.1b).
+            elif path == "/rest/api/1.0/application-properties":
+                auth = self.headers.get("Authorization")
+                if auth and auth != "Bearer bb-good":
+                    self.reply(401, b'{"errors":[{"message":"Authentication failed"}]}')
+                else:
+                    extra = (("X-AUSERNAME", "imam.hidayat"),) if auth else ()
+                    self.reply(200, b'{"version":"8.19.0","buildNumber":"8019000","displayName":"Bitbucket"}',
+                               extra=extra)
+            elif path == "/rest/api/1.0/users/imam.hidayat":
+                self.reply(200, b'{"slug":"imam.hidayat","displayName":"Imam Hidayat"}')
+            elif path == "/rest/api/1.0/repos":
+                host = self.headers.get("Host")
+                body = ('{"values":[{"slug":"notes","project":{"key":"OPS"},"links":{"clone":'
+                        '[{"href":"http://%s/scm/ops/notes.git","name":"http"}]}},'
+                        '{"slug":"api","project":{"key":"SHOP"},"links":{"clone":'
+                        '[{"href":"http://%s/scm/shop/api.git","name":"http"}]}}]}' % (host, host))
+                self.reply(200, body.encode())
+            elif path == "/rest/api/1.0/projects/SHOP/repos/api/browse/environments.yaml":
+                self.reply(200, b'{"lines":[]}')
+            elif path.startswith("/rest/api/1.0/projects/"):
+                self.reply(404, b'{"errors":[]}')
+            # A Git remote over HTTP that wants a sign-in (22.2).
+            elif path.startswith("/team/locked.git/"):
+                self.reply(401, b"", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))
+            else:
+                self.reply(200, b'{"ok":true}')
+
+        do_POST = do_GET
+        do_DELETE = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def edge_cases(tmp, platform=None):
+    """Negative and edge cases for every feature. With `platform="windows"`
+    the same flows run with the Windows look (labels, title bar)."""
+    base = edge_server()
+    closed = "127.0.0.1:9"  # nothing listens there
+    tag = "W" if platform else "E"
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    cases = [
+        # --- REST
+        ("01 REST invalid URL says why", "sample,tab:1,seturl:not a url,send,x,dump",
+         lambda h, s: "not a valid URL" in field(s, "error") or "valid" in field(s, "error")),
+        ("02 REST closed port: refused", "sample,tab:1,seturl:http://%s/x,send,x,x,dump" % closed,
+         lambda h, s: "refused" in field(s, "error")),
+        ("03 REST 500 is a response, not a failure", "sample,tab:1,seturl:%s/status/500,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("500")),
+        ("04 REST HTML body", "sample,tab:1,seturl:%s/html,send,x,x,dump" % base,
+         lambda h, s: "<html>" in field(s, "response")),
+        ("05 REST timeout after the request's limit", "sample,tab:1,seturl:%s/slow,timeout:1,send,x,x,x,dump" % base,
+         lambda h, s: "No response after 1 s" in field(s, "error")),
+        ("06 REST redirect followed", "sample,tab:1,seturl:%s/redirect,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("200")),
+        ("07 REST redirect not followed when off", "sample,tab:1,seturl:%s/redirect,noredirect,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("302")),
+        ("08 REST 3 MB response doesn't hang", "sample,tab:1,seturl:%s/big,send,x,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("200")),
+        ("09 REST 204 empty body", "sample,tab:1,seturl:%s/empty,send,x,x,dump" % base,
+         lambda h, s: field(s, "response").startswith("204")),
+        ("10 REST empty URL", "sample,tab:1,seturl:,send,x,dump",
+         lambda h, s: field(s, "error") != ""),
+        # --- gRPC
+        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,dump" % closed,
+         lambda h, s: "refused" in field(s, "error") or "connect" in field(s, "error").lower()),
+        ("12 gRPC message of the wrong type names the field, before sending",
+         "sample,tab:0,setaddr:%s,setmsgfile:%s,send,x,dump" % (closed, fx("grpc-bad-message.json")),
+         lambda h, s: field(s, "error") == "greeting must be text (string), not a number."),
+        ("13 gRPC empty address", "sample,tab:0,setaddr:,send,x,dump",
+         lambda h, s: field(s, "error") != ""),
+        # --- WebSocket
+        ("14 WebSocket closed port", "sample,tab:4,seturl:ws://%s/x,send,x,x,dump" % closed,
+         lambda h, s: "Connected" not in field(s, "ws_log") and field(s, "ws_log") != "[]"),
+        # --- Import
+        ("15 Import a broken .proto says where", "importfile:%s,x,dump" % fx("broken.proto"),
+         lambda h, s: "broken.proto" in field(s, "dialog") and "errors=[]" not in field(s, "dialog")),
+        ("16 Import a broken Postman file", "importfile:%s,x,dump" % fx("postman-broken.json"),
+         lambda h, s: "errors=[]" not in field(s, "dialog")),
+        ("17 Import an empty file", "importfile:%s,x,dump" % fx("empty.json"),
+         lambda h, s: "errors=[]" not in field(s, "dialog")),
+        ("18 Paste text that isn't cURL", "pastefile:%s,x,dump" % fx("garbage.txt"),
+         lambda h, s: field(s, "tabs") == "[]"),
+        ("19 Import the same .proto twice: no duplicates",
+         "importfile:%s,x,apply,x,importfile:%s,x,apply,x,dump" % (fx("orders.proto"), fx("orders.proto")),
+         lambda h, s: len([l for l in s.splitlines() if l.startswith("tree ")]) == 1
+         and field(s, "collection_ids").count("(") == 1),
+        # --- Collections
+        ("20 Rename to an empty name keeps the dialog and the old name", "sample,tab:1,key:F2,x,renameto:,x,dump",
+         lambda h, s: '"Get user"' in collection_line(s) and field(s, "dialog").startswith("rename")),
+        ("21 Rename to spaces keeps the dialog and the old name", "sample,tab:1,key:F2,x,renameto:   ,x,dump",
+         lambda h, s: '"Get user"' in collection_line(s) and field(s, "dialog").startswith("rename")),
+        ("22 Delete a collection then Undo", "sample,deletecol:Shop Backend,x,confirm,x,undo,x,dump",
+         lambda h, s: "tree Shop Backend" in s),
+        ("23 Deleted collection leaves no file", "sample,deletecol:Shop Backend,x,confirm,x,x,x,x,x,x,x,x,x,x,x,dump",
+         lambda h, s: "tree Shop Backend" not in s and yaml_in(h) == ""),
+        # --- Environments
+        ("24 New environment gets a unique name", "sample,env,newenv,close,newenv,close,x,dump",
+         lambda h, s: len(set(json_list(field(s, "envs")))) == len(json_list(field(s, "envs")))),
+        ("25 Rename an environment to a taken name is refused", "sample,env,newenv,renameto:staging,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "New environment"]'
+         and "already called" in field(s, "toasts")),
+        ("26 Production: cancel doesn't send", "sample,tab:2,envname:Production,send,x,close,x,dump",
+         lambda h, s: field(s, "history") == "0" and field(s, "dialog") == "none"),
+        # --- History
+        ("27 Clear history", "sample,tab:1,seturl:%s/ok,send,x,x,clearhistory,x,dump" % base,
+         lambda h, s: field(s, "history") == "0"),
+        ("28 Resend after the request was deleted",
+         "sample,tab:1,seturl:%s/ok,send,x,x,delete,confirm,x,resend,x,x,dump" % base,
+         lambda h, s: int(field(s, "history") or 0) >= 1),
+        # --- Tests
+        ("29 Run an empty test", "sample,newtest,close,x,runtest,x,x,dump",
+         lambda h, s: "running=" not in field(s, "status") and field(s, "dialog") == "none"),
+        ("30 Test whose request was deleted", "sample,addtest:1,tab:1,delete,confirm,x,runtest,x,x,x,dump",
+         lambda h, s: field(s, "runs") != "[]"),
+        # --- Load tests
+        ("31 Load test with a missing variable can't start", "sample,tab:1,seturl:{{nope}}/x,x,newload:1,close,x,dump",
+         lambda h, s: "nope" in field(s, "load_preview")),
+        ("32 Load test to a closed port reports the errors",
+         "sample,tab:1,seturl:http://%s/x,x,newload:1,close,loadcmd:oha -n 20 -c 2,x,runload,loadwait,x,dump" % closed,
+         lambda h, s: "count=20 failed=20" in field(s, "load_runs") and "Failed" in field(s, "load_runs")),
+        ("33 Load test data file missing", "sample,tab:1,seturl:%s/ok,x,newload:1,close,loaddata:nope.csv,x,runload,loadwait,x,dump" % base,
+         lambda h, s: "Data file nope.csv isn't in the workspace" in field(s, "load_runs") and "/" not in field(s, "load_runs")),
+        ("34 Load test isn't offered for WebSocket", "sample,newload:4,x,dump",
+         lambda h, s: field(s, "load_tests") == "[]"),
+        ("35 Delete a load test while it runs is refused",
+         "sample,tab:1,seturl:%s/slow,x,newload:1,close,loadcmd:oha -n 4 -c 1,x,runload,x,deleteload,confirm,x,dump" % base,
+         lambda h, s: "Get user · load" in field(s, "load_tests")),
+    ]
+    results = []
+
+    def run(case):
+        name, script, check = case
+        home = os.path.join(tmp, "%s%s" % (tag, name.split()[0]))
+        state = run_app(home, script, env=env)
+        try:
+            ok = bool(state) and bool(check(home, state))
+        except (OSError, ValueError):
+            ok = False
+        return ("%s%s" % (tag, name), ok, state, home)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results += list(pool.map(run, cases))
+    return results
+
+
+def collection_line(state):
+    """`collection <name> = [...]` of the first collection."""
+    return next((l for l in state.splitlines() if l.startswith("collection ")), "")
+
+
+def json_list(text):
+    import json
+    try:
+        return json.loads(text)
+    except ValueError:
+        return []
+
+
+def load_server():
+    """A local HTTP server for load tests: every 25th call is a 503."""
+    import http.server
+    import threading
+    count = [0]
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            with lock:
+                count[0] += 1
+                i = count[0]
+            code, body = (503, b"busy") if i % 25 == 0 else (200, b'{"ok":true}')
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def load_cases(tmp, online):
+    """Load tests (screens 19–20) against a server on this machine."""
+    results = []
+    base = load_server()
+    home = os.path.join(tmp, "load")
+    s = run_app(home, "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump" % base)
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", "tests", "load", "*.yaml")))
+    results.append(("60 Load test from a request, filled from an oha command",
+                    "Get user · load stop=Requests(300) c=10" in field(s, "load_tests")
+                    and "127.0.0.1" in field(s, "load_preview") and "stop: !requests 300" in yaml, s, home))
+
+    s = run_app(home, "tests,x,runload,loadwait,x,dump")
+    runs = field(s, "load_runs")
+    results.append(("61 Load test runs every call and reports statuses and pass/fail",
+                    "count=300 failed=12" in runs and "503 Service Unavailable" in runs
+                    and "Failed · errors 4% ≥ 1%" in runs and "report=true" in s, s, home))
+
+    s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
+    results.append(("62 Load test Stop ends the run and keeps a report",
+                    "#2 Stopped" in field(s, "load_runs") and "running=false" in s, s, home))
+
+    if online:
+        h = os.path.join(tmp, "load-grpc")
+        s = run_app(h, "sample,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
+        results.append(("63 gRPC load test over shared connections",
+                        "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--offline", action="store_true", help="skip cases that need the internet")
+    ap.add_argument("-k", default="", help="only cases whose name contains this text")
+    ap.add_argument("-j", type=int, default=3, help="parallel app instances (default 3)")
+    ap.add_argument("--keep", action="store_true", help="keep the temporary folders")
+    args = ap.parse_args()
+
+    if not os.path.exists(BIN):
+        sys.exit("Build first: cargo build -p funnel-desktop --features screenshot")
+    tmp = tempfile.mkdtemp(prefix="funnel-e2e-")
+    cases = [c for c in CASES if (not args.offline or not c.online) and args.k.lower() in c.name.lower()]
+
+    def check(case):
+        home = os.path.join(tmp, case.name.split()[0])
+        state = run_app(home, case.script, case.wait)
+        try:
+            ok = bool(state) and bool(case.check(home, state))
+        except (OSError, ValueError):
+            ok = False
+        return case.name, ok, state, home
+
+    with ThreadPoolExecutor(max_workers=args.j) as pool:
+        results = list(pool.map(check, cases))
+    if not args.k or args.k.lower() in ("workspace", "git"):
+        results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
+        results += pointer_cases(tmp)
+    if not args.k or args.k.lower() in ("edge", "negative"):
+        results += edge_cases(tmp)
+        results += git_edge_cases(tmp)
+    if not args.k or args.k.lower() in ("windows", "edge", "negative"):
+        results += edge_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("deep", "edge", "negative"):
+        results += deep_cases(tmp)
+        results += deep_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("proto", "imports"):
+        results += proto_import_cases(tmp)
+    if not args.k or args.k.lower() in ("load", "loadtest"):
+        results += load_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in ("git", "gitpanel"):
+        results += git_cases(tmp)
+    if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
+        results += git_flow_cases(tmp)
+    if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
+        results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "race"):
+        results += race_cases(tmp)
+        results += race_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("privacy", "path", "paths"):
+        results += privacy_cases(tmp, not args.offline)
+
+    failed = [r for r in results if not r[1]]
+    for name, ok, state, home in sorted(results):
+        print(("PASS  " if ok else "FAIL  ") + name)
+        if not ok:
+            print("      data: " + home)
+            for line in state.splitlines()[:8]:
+                print("      " + line[:140])
+    print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
+    if failed or args.keep:
+        print("Folders kept in " + tmp)
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

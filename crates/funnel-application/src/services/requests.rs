@@ -1,0 +1,198 @@
+use super::history::HistoryService;
+use super::prepare::{prepare_grpc, prepare_http};
+use crate::ports::{
+    GrpcTransport, HttpTransport, PreparedBody, PreparedHttp, ProgressSink, ProtoRegistry, SchemaIssue, WsConnection,
+    WsEventSink, WsTransport,
+};
+use chrono::Utc;
+use funnel_domain::history::SentRequest;
+use funnel_domain::{
+    HistoryEntry, HistoryId, HistoryOutcome, Request, RequestError, RequestKind, Response, Settings, VariableScope,
+    WsRequest,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Everything a send needs besides the request itself.
+#[derive(Clone)]
+pub struct SendContext {
+    pub scope: VariableScope,
+    pub settings: Settings,
+    pub environment: Option<String>,
+}
+
+/// Use case: send a request, then remember it in History.
+pub struct RequestService {
+    http: Arc<dyn HttpTransport>,
+    grpc: Arc<dyn GrpcTransport>,
+    ws: Arc<dyn WsTransport>,
+    protos: Arc<dyn ProtoRegistry>,
+    history: Arc<HistoryService>,
+}
+
+impl RequestService {
+    pub fn new(
+        http: Arc<dyn HttpTransport>,
+        grpc: Arc<dyn GrpcTransport>,
+        ws: Arc<dyn WsTransport>,
+        protos: Arc<dyn ProtoRegistry>,
+        history: Arc<HistoryService>,
+    ) -> Self {
+        Self {
+            http,
+            grpc,
+            ws,
+            protos,
+            history,
+        }
+    }
+
+    pub fn protos(&self) -> &Arc<dyn ProtoRegistry> {
+        &self.protos
+    }
+
+    /// Fetch a server's own descriptors through gRPC server reflection.
+    pub async fn reflect(&self, address: &str, tls: bool, timeout: Duration) -> Result<Vec<u8>, RequestError> {
+        self.grpc.reflect(address, tls, timeout).await
+    }
+
+    /// Validate a gRPC message against its schema (screen 03).
+    pub fn check_schema(&self, request: &Request) -> Result<(), SchemaIssue> {
+        match &request.kind {
+            RequestKind::Grpc(g) if !g.proto_files.is_empty() => {
+                self.protos.validate(&g.proto_files, &g.service, &g.method, &g.message)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn send(
+        &self,
+        request: Request,
+        ctx: SendContext,
+        progress: ProgressSink,
+    ) -> Result<Response, RequestError> {
+        self.send_inner(request, ctx, progress, true).await
+    }
+
+    /// Same as [`send`](Self::send) but not written to History, so a test
+    /// run with many iterations doesn't bury the user's own requests.
+    pub async fn send_quietly(&self, request: Request, ctx: SendContext) -> Result<Response, RequestError> {
+        self.send_inner(request, ctx, Arc::new(|_| {}), false).await
+    }
+
+    async fn send_inner(
+        &self,
+        request: Request,
+        ctx: SendContext,
+        progress: ProgressSink,
+        record: bool,
+    ) -> Result<Response, RequestError> {
+        let started = Instant::now();
+        let (sent, result) = match &request.kind {
+            RequestKind::Http(h) => match prepare_http(h, &ctx.scope, &ctx.settings) {
+                Ok(p) => (sent_http(&p, &ctx.scope), self.http.send(p, progress).await),
+                Err(e) => (SentRequest::default(), Err(e)),
+            },
+            RequestKind::Grpc(g) => {
+                let prepared = prepare_grpc(g, &ctx.scope, &ctx.settings).and_then(|p| {
+                    if ctx.settings.schema_check {
+                        self.protos
+                            .validate(&p.proto_files, &p.service, &p.method, &p.message_json)
+                            .map_err(|i| RequestError::Schema {
+                                line: i.line,
+                                message: i.message,
+                            })?;
+                    }
+                    Ok(p)
+                });
+                match prepared {
+                    Ok(p) => {
+                        let sent = SentRequest {
+                            target: format!("{}/{}/{}", p.address, p.service, p.method),
+                            headers: mask_pairs(&p.metadata, &ctx.scope),
+                            body: ctx.scope.mask(&p.message_json),
+                        };
+                        (sent, self.grpc.unary(p, progress).await)
+                    }
+                    Err(e) => (SentRequest::default(), Err(e)),
+                }
+            }
+            RequestKind::WebSocket(_) => return Err(RequestError::Other("Use Connect for WebSocket requests.".into())),
+        };
+
+        // Validation problems never reached the server; keep them out of History.
+        let reached_wire = !matches!(
+            result,
+            Err(RequestError::UnresolvedVariables(_)
+                | RequestError::Schema { .. }
+                | RequestError::InvalidTarget(_)
+                | RequestError::Proto(_)
+                | RequestError::Cancelled)
+        );
+        if record && reached_wire {
+            let entry = HistoryEntry {
+                id: HistoryId::new(),
+                at: Utc::now(),
+                request_id: Some(request.id),
+                name: request.name.clone(),
+                protocol: request.protocol(),
+                badge: request.badge().to_string(),
+                environment: ctx.environment.clone(),
+                sent,
+                outcome: match &result {
+                    Ok(r) => HistoryOutcome::Response(r.clone()),
+                    Err(e) => HistoryOutcome::Failed(e.clone()),
+                },
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            self.history.record(entry);
+        }
+        result
+    }
+
+    pub async fn connect_ws(
+        &self,
+        request: &WsRequest,
+        scope: &VariableScope,
+        events: WsEventSink,
+    ) -> Result<Box<dyn WsConnection>, RequestError> {
+        let (url, mut missing) = scope.interpolate(request.url.trim());
+        let mut headers = Vec::new();
+        for h in request.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
+            let (v, m) = scope.interpolate(&h.value);
+            missing.extend(m);
+            headers.push((h.key.clone(), v));
+        }
+        if !missing.is_empty() {
+            missing.dedup();
+            return Err(RequestError::UnresolvedVariables(missing));
+        }
+        if url.is_empty() {
+            return Err(RequestError::InvalidTarget("Enter a ws:// or wss:// URL.".into()));
+        }
+        self.ws.connect(url, headers, events).await
+    }
+}
+
+fn sent_http(p: &PreparedHttp, scope: &VariableScope) -> SentRequest {
+    let body = match &p.body {
+        PreparedBody::None => String::new(),
+        PreparedBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        PreparedBody::Form(pairs) => pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&"),
+        PreparedBody::Multipart(parts) => format!("multipart/form-data · {} fields", parts.len()),
+    };
+    SentRequest {
+        target: format!("{} {}", p.method, scope.mask(&p.url)),
+        headers: mask_pairs(&p.headers, scope),
+        body: scope.mask(&body),
+    }
+}
+
+fn mask_pairs(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String, String)> {
+    pairs.iter().map(|(k, v)| (k.clone(), scope.mask(v))).collect()
+}

@@ -1,0 +1,775 @@
+//! Load tests (screens 19–20): one saved request sent many times, ghz/oha
+//! style. The config, the statistics and the report are pure; the engine
+//! that sends lives in the application layer.
+
+use crate::ids::{CollectionId, RequestId};
+use crate::request::{Request, RequestKind};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+macro_rules! uuid_id {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(Uuid::new_v4())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+uuid_id!(LoadTestId);
+uuid_id!(LoadRunId);
+
+/// When a run ends: after N calls, or after N seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopWhen {
+    Requests(u64),
+    Seconds(u64),
+}
+
+/// Pass limits; empty means "no limit".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_pct: Option<f64>,
+}
+
+/// A saved load test (YAML in the workspace, next to the functional tests).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoadTest {
+    pub id: LoadTestId,
+    pub name: String,
+    pub collection: CollectionId,
+    pub request: RequestId,
+    pub stop: StopWhen,
+    /// Calls in flight at once (virtual users), after the ramp-up.
+    pub concurrency: u32,
+    /// Calls per second at most; `None` = as fast as the server answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u32>,
+    /// Start with this many workers and add the rest over `ramp_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_from: Option<u32>,
+    #[serde(default)]
+    pub ramp_secs: u32,
+    /// gRPC: connections shared by the workers. REST uses keep-alive.
+    #[serde(default = "one")]
+    pub connections: u32,
+    pub timeout_secs: u32,
+    /// CSV whose columns become `{{variables}}`, one row per call (round-robin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file: Option<String>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl LoadTest {
+    pub fn new(name: impl Into<String>, collection: CollectionId, request: RequestId) -> Self {
+        Self {
+            id: LoadTestId::new(),
+            name: name.into(),
+            collection,
+            request,
+            stop: StopWhen::Requests(1000),
+            concurrency: 10,
+            rate: None,
+            ramp_from: None,
+            ramp_secs: 0,
+            connections: 1,
+            timeout_secs: 20,
+            data_file: None,
+            limits: Limits {
+                p95_ms: Some(500),
+                error_pct: Some(1.0),
+            },
+        }
+    }
+
+    /// "About 10,000 calls in ~20 s": calls, and seconds when it can be known.
+    pub fn estimate(&self) -> (Option<u64>, Option<u64>) {
+        match self.stop {
+            StopWhen::Requests(n) => (Some(n), self.rate.filter(|r| *r > 0).map(|r| n.div_ceil(r as u64))),
+            StopWhen::Seconds(s) => (self.rate.map(|r| r as u64 * s), Some(s)),
+        }
+    }
+
+    /// Workers running `secs` into the run (ramp-up grows them linearly).
+    pub fn workers_at(&self, secs: f64) -> u32 {
+        let end = self.concurrency.max(1);
+        match self.ramp_from {
+            Some(start) if self.ramp_secs > 0 && start < end => {
+                let t = (secs / self.ramp_secs as f64).clamp(0.0, 1.0);
+                (start as f64 + (end - start) as f64 * t).floor() as u32
+            }
+            _ => end,
+        }
+        .max(1)
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+/// The equivalent `ghz` (gRPC) or `oha` (REST) command, so the same load
+/// can run in CI. `target` is the request with variables already resolved.
+pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[(String, String)]) -> String {
+    let mut lines = Vec::new();
+    match &request.kind {
+        RequestKind::Grpc(g) => {
+            lines.push(if g.tls {
+                "ghz".to_string()
+            } else {
+                "ghz --insecure".to_string()
+            });
+            lines.push(format!("--call {}.{}", g.service, g.method));
+            let mut load = Vec::new();
+            match test.stop {
+                StopWhen::Requests(n) => load.push(format!("-n {n}")),
+                StopWhen::Seconds(s) => load.push(format!("-z {s}s")),
+            }
+            load.push(format!("-c {}", test.concurrency));
+            if let Some(r) = test.rate {
+                load.push(format!("--rps {r}"));
+            }
+            lines.push(load.join(" "));
+            lines.push(format!("--connections {} -t {}s", test.connections, test.timeout_secs));
+            if let Some(start) = test.ramp_from.filter(|_| test.ramp_secs > 0) {
+                lines.push("--concurrency-schedule line".into());
+                lines.push(format!(
+                    "--concurrency-start {start} --concurrency-end {} --concurrency-step-duration {}s",
+                    test.concurrency, test.ramp_secs
+                ));
+            }
+            if let Some(f) = &test.data_file {
+                lines.push(format!("--data-file {f}"));
+            } else if !g.message.trim().is_empty() {
+                lines.push(format!("-d '{}'", compact_json(&g.message)));
+            }
+            if !headers.is_empty() {
+                let meta: BTreeMap<_, _> = headers.iter().cloned().collect();
+                lines.push(format!("-m '{}'", serde_json::to_string(&meta).unwrap_or_default()));
+            }
+            lines.push(target.to_string());
+        }
+        _ => {
+            lines.push("oha".into());
+            let mut load = Vec::new();
+            match test.stop {
+                StopWhen::Requests(n) => load.push(format!("-n {n}")),
+                StopWhen::Seconds(s) => load.push(format!("-z {s}s")),
+            }
+            load.push(format!("-c {}", test.concurrency));
+            if let Some(r) = test.rate {
+                load.push(format!("-q {r}"));
+            }
+            load.push(format!("-t {}s", test.timeout_secs));
+            lines.push(load.join(" "));
+            if let RequestKind::Http(h) = &request.kind {
+                if h.method.as_str() != "GET" {
+                    lines.push(format!("-m {}", h.method.as_str()));
+                }
+            }
+            for (k, v) in headers {
+                lines.push(format!("-H '{k}: {v}'"));
+            }
+            if let RequestKind::Http(h) = &request.kind {
+                if h.body.kind == crate::request::BodyKind::Json && !h.body.json.trim().is_empty() {
+                    lines.push(format!("-d '{}'", compact_json(&h.body.json)));
+                }
+            }
+            lines.push(format!("'{target}'"));
+        }
+    }
+    lines.join(" \\\n")
+}
+
+fn compact_json(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| text.replace('\n', " "))
+}
+
+/// Read the load settings from a pasted `ghz`, `oha` or `hey` command.
+/// Returns how many settings it found; unknown flags are ignored.
+pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
+    let words = split_words(command);
+    let mut found = 0;
+    let secs = |v: &str| -> Option<u64> {
+        let v = v.trim();
+        if let Some(m) = v.strip_suffix('m') {
+            m.parse::<u64>().ok().map(|m| m * 60)
+        } else {
+            v.trim_end_matches('s').parse().ok()
+        }
+    };
+    let mut i = 0;
+    while i < words.len() {
+        let (flag, inline) = match words[i].split_once('=') {
+            Some((f, v)) if f.starts_with('-') => (f.to_string(), Some(v.to_string())),
+            _ => (words[i].clone(), None),
+        };
+        let value = inline.or_else(|| words.get(i + 1).cloned());
+        let took = |v: &Option<String>| v.is_some();
+        let mut used = false;
+        match flag.as_str() {
+            "-n" | "--total" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
+                    test.stop = StopWhen::Requests(n);
+                    used = true;
+                }
+            }
+            "-z" | "--duration" => {
+                if let Some(s) = value.as_deref().and_then(secs) {
+                    test.stop = StopWhen::Seconds(s);
+                    used = true;
+                }
+            }
+            "-c" | "--concurrency" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
+                    test.concurrency = n;
+                    used = true;
+                }
+            }
+            "-q" | "--rps" | "--qps" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse::<f64>().ok()) {
+                    test.rate = (n > 0.0).then_some(n.round() as u32);
+                    used = true;
+                }
+            }
+            "-t" | "--timeout" => {
+                if let Some(s) = value.as_deref().and_then(secs) {
+                    test.timeout_secs = s as u32;
+                    used = true;
+                }
+            }
+            "--connections" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
+                    test.connections = n;
+                    used = true;
+                }
+            }
+            "--concurrency-start" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
+                    test.ramp_from = Some(n);
+                    used = true;
+                }
+            }
+            "--concurrency-end" => {
+                if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
+                    test.concurrency = n;
+                    used = true;
+                }
+            }
+            "--concurrency-step-duration" => {
+                if let Some(s) = value.as_deref().and_then(secs) {
+                    test.ramp_secs = s as u32;
+                    used = true;
+                }
+            }
+            "--data-file" => {
+                if let Some(f) = value.clone() {
+                    test.data_file = Some(f);
+                    used = true;
+                }
+            }
+            _ => {}
+        }
+        if used {
+            found += 1;
+            if !words[i].contains('=') && took(&value) {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Shell-like split: quotes group words, `\` + newline joins lines.
+fn split_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '\\') if chars.peek().is_some_and(|c| *c == '\n' || *c == '\r') => {}
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- data file
+
+/// Rows of a CSV data file, keyed by the header row. Each column becomes a
+/// `{{variable}}` for one call. Quoted fields may hold commas and `""`.
+pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let mut records = Vec::new();
+    let (mut field, mut record, mut quoted) = (String::new(), Vec::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (quoted, ch) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            (true, '"') => quoted = false,
+            (true, c) => field.push(c),
+            (false, '"') if field.is_empty() => quoted = true,
+            (false, ',') => record.push(std::mem::take(&mut field)),
+            (false, '\r') => {}
+            (false, '\n') => {
+                record.push(std::mem::take(&mut field));
+                records.push(std::mem::take(&mut record));
+            }
+            (false, c) => field.push(c),
+        }
+    }
+    if !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        records.push(record);
+    }
+    records.retain(|r| !(r.len() == 1 && r[0].trim().is_empty()));
+    let mut rows = records.into_iter();
+    let header: Vec<String> = rows
+        .next()
+        .ok_or("The data file is empty.")?
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    if header.iter().any(String::is_empty) {
+        return Err("Every column in the first row needs a name.".into());
+    }
+    let out: Vec<_> = rows
+        .map(|r| {
+            header
+                .iter()
+                .cloned()
+                .zip(r.into_iter().chain(std::iter::repeat(String::new())))
+                .collect()
+        })
+        .collect();
+    if out.is_empty() {
+        return Err("The data file has a header but no rows.".into());
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- stats
+
+/// The outcome of one call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallResult {
+    /// The server answered: its status (`200 OK`, `UNAVAILABLE`) and whether it counts as success.
+    Answered { status: String, ok: bool },
+    /// No answer: timeout, refused connection… in plain words.
+    Failed(String),
+}
+
+/// Collects every call of a run; [`LoadStats::report`] turns it into numbers.
+#[derive(Clone, Debug, Default)]
+pub struct LoadStats {
+    latencies: Vec<f32>,
+    ok: u64,
+    statuses: BTreeMap<String, (bool, u64)>,
+    errors: BTreeMap<String, u64>,
+    /// Per second since the start: (calls, failed, latencies).
+    seconds: Vec<(u64, u64, Vec<f32>)>,
+}
+
+impl LoadStats {
+    pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
+        self.latencies.push(latency_ms as f32);
+        let sec = at_secs.max(0.0) as usize;
+        if self.seconds.len() <= sec {
+            self.seconds.resize_with(sec + 1, Default::default);
+        }
+        let bucket = &mut self.seconds[sec];
+        bucket.0 += 1;
+        bucket.2.push(latency_ms as f32);
+        match result {
+            CallResult::Answered { status, ok } => {
+                let e = self.statuses.entry(status.clone()).or_insert((ok, 0));
+                e.1 += 1;
+                if ok {
+                    self.ok += 1;
+                } else {
+                    bucket.1 += 1;
+                    *self.errors.entry(status).or_default() += 1;
+                }
+            }
+            CallResult::Failed(reason) => {
+                bucket.1 += 1;
+                *self.errors.entry(reason).or_default() += 1;
+            }
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.latencies.len() as u64
+    }
+
+    /// The numbers so far. `elapsed_ms` is the wall time of the run.
+    pub fn summary(&self, elapsed_ms: f64) -> LoadSummary {
+        let mut sorted = self.latencies.clone();
+        sorted.sort_by(f32::total_cmp);
+        let count = sorted.len() as u64;
+        let pct = |p: f64| -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let i = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
+            sorted[i.min(sorted.len() - 1)] as f64
+        };
+        let failed = count - self.ok;
+        let (fastest, slowest) = (
+            sorted.first().copied().unwrap_or(0.0) as f64,
+            sorted.last().copied().unwrap_or(0.0) as f64,
+        );
+        // oha-style histogram: ten even buckets from fastest to slowest.
+        let mut histogram = Vec::new();
+        if count > 0 {
+            let width = ((slowest - fastest) / 10.0).max(0.001);
+            let mut counts = [0u64; 10];
+            for v in &sorted {
+                let i = (((*v as f64) - fastest) / width) as usize;
+                counts[i.min(9)] += 1;
+            }
+            for (i, n) in counts.iter().enumerate() {
+                histogram.push((fastest + width * (i + 1) as f64, *n));
+            }
+        }
+        let mut statuses: Vec<StatusCount> = self
+            .statuses
+            .iter()
+            .map(|(label, (ok, n))| StatusCount {
+                label: label.clone(),
+                ok: *ok,
+                count: *n,
+            })
+            .collect();
+        statuses.sort_by_key(|s| std::cmp::Reverse(s.count));
+        let mut errors: Vec<(String, u64)> = self.errors.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        errors.sort_by_key(|e| std::cmp::Reverse(e.1));
+        errors.truncate(5);
+        let timeline = self
+            .seconds
+            .iter()
+            .map(|(n, f, lat)| {
+                let mut l = lat.clone();
+                l.sort_by(f32::total_cmp);
+                let p95 = if l.is_empty() {
+                    0.0
+                } else {
+                    l[((0.95 * (l.len() - 1) as f64).round() as usize).min(l.len() - 1)] as f64
+                };
+                Tick {
+                    calls: *n,
+                    failed: *f,
+                    p95_ms: p95,
+                }
+            })
+            .collect();
+        LoadSummary {
+            count,
+            failed,
+            duration_ms: elapsed_ms,
+            rps: if elapsed_ms > 0.0 {
+                count as f64 / (elapsed_ms / 1000.0)
+            } else {
+                0.0
+            },
+            avg_ms: if count > 0 {
+                sorted.iter().map(|v| *v as f64).sum::<f64>() / count as f64
+            } else {
+                0.0
+            },
+            fastest_ms: fastest,
+            slowest_ms: slowest,
+            percentiles: PERCENTILES.iter().map(|p| (*p, pct(*p as f64))).collect(),
+            histogram,
+            statuses,
+            errors,
+            timeline,
+        }
+    }
+}
+
+pub const PERCENTILES: [u8; 7] = [10, 25, 50, 75, 90, 95, 99];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusCount {
+    pub label: String,
+    pub ok: bool,
+    pub count: u64,
+}
+
+/// One second of the run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tick {
+    pub calls: u64,
+    pub failed: u64,
+    pub p95_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadSummary {
+    pub count: u64,
+    pub failed: u64,
+    pub duration_ms: f64,
+    pub rps: f64,
+    pub avg_ms: f64,
+    pub fastest_ms: f64,
+    pub slowest_ms: f64,
+    /// `(10, ms)`, `(25, ms)` … `(99, ms)`.
+    pub percentiles: Vec<(u8, f64)>,
+    /// `(bucket upper bound ms, calls)`.
+    pub histogram: Vec<(f64, u64)>,
+    pub statuses: Vec<StatusCount>,
+    /// The most common failures, most frequent first.
+    pub errors: Vec<(String, u64)>,
+    pub timeline: Vec<Tick>,
+}
+
+impl LoadSummary {
+    pub fn percentile(&self, p: u8) -> f64 {
+        self.percentiles.iter().find(|(q, _)| *q == p).map_or(0.0, |(_, v)| *v)
+    }
+
+    pub fn error_pct(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.failed as f64 * 100.0 / self.count as f64
+        }
+    }
+
+    /// Why it failed against the limits (empty: passed).
+    pub fn failures(&self, limits: &Limits) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(max) = limits.p95_ms {
+            let p95 = self.percentile(95);
+            if p95 >= max as f64 {
+                out.push(format!("p95 {} ≥ {max} ms", crate::response::format_ms(p95)));
+            }
+        }
+        if let Some(max) = limits.error_pct {
+            let e = self.error_pct();
+            if e >= max {
+                out.push(format!("errors {} ≥ {}", pct_label(e), pct_label(max)));
+            }
+        }
+        out
+    }
+}
+
+/// `1.2%`, `0%`, `0.04%`.
+pub fn pct_label(v: f64) -> String {
+    if v == 0.0 {
+        "0%".into()
+    } else if v < 0.1 {
+        format!("{v:.2}%")
+    } else if v < 10.0 {
+        format!("{:.1}%", v).replace(".0%", "%")
+    } else {
+        format!("{v:.0}%")
+    }
+}
+
+/// A finished (or stopped) run, kept in the local data folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoadRun {
+    pub id: LoadRunId,
+    pub test: LoadTestId,
+    pub name: String,
+    pub number: u32,
+    pub started_at: DateTime<Utc>,
+    pub environment: Option<String>,
+    /// `POST /v1/sessions`, `RPC orders.v1.OrderService/CreateOrder`.
+    pub target: String,
+    pub host: String,
+    pub config: LoadTest,
+    pub summary: LoadSummary,
+    pub cancelled: bool,
+    /// Couldn't start (bad URL, missing variable…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LoadRun {
+    pub fn failures(&self) -> Vec<String> {
+        self.summary.failures(&self.config.limits)
+    }
+
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && !self.cancelled && self.summary.count > 0 && self.failures().is_empty()
+    }
+
+    /// Short label for chips: `Passed`, `Failed · errors 1.2% ≥ 1%`,
+    /// `Stopped`, `Didn't start`.
+    pub fn verdict(&self) -> String {
+        if self.error.is_some() {
+            return "Didn't start".into();
+        }
+        self.headline()
+    }
+
+    /// `Passed`, `Failed · errors 1.2% ≥ 1%`, `Stopped`.
+    pub fn headline(&self) -> String {
+        if let Some(e) = &self.error {
+            return format!("Didn't start · {e}");
+        }
+        if self.cancelled {
+            return "Stopped".into();
+        }
+        match self.failures().first() {
+            None => "Passed".into(),
+            Some(f) => format!("Failed · {f}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{GrpcRequest, HttpMethod, HttpRequest};
+
+    #[test]
+    fn stats_give_percentiles_statuses_and_errors() {
+        let mut s = LoadStats::default();
+        for i in 1..=100 {
+            let r = if i % 50 == 0 {
+                CallResult::Answered {
+                    status: "503 Service Unavailable".into(),
+                    ok: false,
+                }
+            } else if i == 7 {
+                CallResult::Failed("Timed out after 20 s".into())
+            } else {
+                CallResult::Answered {
+                    status: "200 OK".into(),
+                    ok: true,
+                }
+            };
+            s.record(i as f64 / 50.0, i as f64, r);
+        }
+        let sum = s.summary(2000.0);
+        assert_eq!(sum.count, 100);
+        assert_eq!(sum.failed, 3);
+        assert_eq!(sum.rps, 50.0);
+        assert_eq!(sum.percentile(50), 51.0);
+        assert_eq!(sum.percentile(95), 95.0);
+        assert_eq!(sum.statuses[0].label, "200 OK");
+        assert_eq!(sum.errors[0], ("503 Service Unavailable".into(), 2));
+        assert_eq!(sum.histogram.iter().map(|b| b.1).sum::<u64>(), 100);
+        assert_eq!(sum.timeline.len(), 3);
+        let limits = Limits {
+            p95_ms: Some(300),
+            error_pct: Some(1.0),
+        };
+        assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
+    }
+
+    #[test]
+    fn csv_rows_become_variables() {
+        let rows = parse_csv("user,note\r\nana,\"hi, there\"\nbo,\"say \"\"x\"\"\"\n").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["note"], "hi, there");
+        assert_eq!(rows[1]["note"], "say \"x\"");
+        assert!(parse_csv("a,b\n").is_err());
+    }
+
+    #[test]
+    fn ramp_up_grows_workers() {
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        t.concurrency = 50;
+        t.ramp_from = Some(10);
+        t.ramp_secs = 30;
+        assert_eq!(t.workers_at(0.0), 10);
+        assert_eq!(t.workers_at(15.0), 30);
+        assert_eq!(t.workers_at(60.0), 50);
+    }
+
+    #[test]
+    fn commands_round_trip() {
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        let pasted = "ghz --insecure \\\n --call orders.v1.OrderService.CreateOrder \\\n -n 10000 -c 50 --rps 500 \\\n --connections 5 -t 20s --concurrency-start 10 --concurrency-end 50 --concurrency-step-duration=30s localhost:50051";
+        assert_eq!(apply_command(&mut t, pasted), 8);
+        assert_eq!(t.stop, StopWhen::Requests(10_000));
+        assert_eq!(
+            (t.concurrency, t.rate, t.connections, t.timeout_secs),
+            (50, Some(500), 5, 20)
+        );
+        assert_eq!((t.ramp_from, t.ramp_secs), (Some(10), 30));
+
+        let grpc = Request::new(
+            "CreateOrder",
+            RequestKind::Grpc(GrpcRequest {
+                service: "orders.v1.OrderService".into(),
+                method: "CreateOrder".into(),
+                message: "{\n \"qty\": 1\n}".into(),
+                ..Default::default()
+            }),
+        );
+        let cmd = command_for(&t, &grpc, "localhost:50051", &[]);
+        assert!(cmd.contains("--call orders.v1.OrderService.CreateOrder"), "{cmd}");
+        assert!(cmd.contains("-n 10000 -c 50 --rps 500"), "{cmd}");
+        assert!(cmd.contains("-d '{\"qty\":1}'"), "{cmd}");
+
+        let mut back = LoadTest::new("y", CollectionId::new(), RequestId::new());
+        apply_command(&mut back, &cmd);
+        assert_eq!((back.stop, back.concurrency, back.rate), (t.stop, 50, Some(500)));
+
+        let mut oha = LoadTest::new("z", CollectionId::new(), RequestId::new());
+        assert_eq!(apply_command(&mut oha, "oha -z 2m -c 20 -q 100 'https://x'"), 3);
+        assert_eq!(oha.stop, StopWhen::Seconds(120));
+        let http = Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest {
+                method: HttpMethod::Post,
+                ..Default::default()
+            }),
+        );
+        let cmd = command_for(&oha, &http, "https://api/x", &[("X-Client".into(), "funnel".into())]);
+        assert!(
+            cmd.starts_with("oha \\\n-z 120s -c 20 -q 100 -t 20s \\\n-m POST"),
+            "{cmd}"
+        );
+    }
+}

@@ -1,0 +1,35 @@
+use funnel_application::import::ImportService;
+use funnel_application::{
+    AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
+    TestService, WorkspaceService,
+};
+use funnel_infrastructure::AppPaths;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The services bound to one workspace folder.
+pub struct WorkspaceParts {
+    pub workspace: WorkspaceService,
+    pub tests: Arc<TestService>,
+    pub load: Arc<LoadService>,
+}
+
+/// Builds [`WorkspaceParts`] for a folder; set up by the composition root so
+/// the controller can switch workspaces without knowing the adapters.
+pub type WorkspaceFactory = Box<dyn Fn(&Path) -> WorkspaceParts>;
+
+/// The application use cases the UI is allowed to call.
+pub struct Services {
+    pub requests: Arc<RequestService>,
+    pub workspace: WorkspaceService,
+    pub environments: EnvironmentService,
+    pub history: Arc<HistoryService>,
+    pub settings: SettingsService,
+    pub import: ImportService,
+    pub tests: Arc<TestService>,
+    pub load: Arc<LoadService>,
+    pub git: Arc<GitService>,
+    pub accounts: Arc<AccountService>,
+    pub paths: AppPaths,
+    pub open_workspace: WorkspaceFactory,
+}

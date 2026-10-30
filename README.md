@@ -1,1 +1,196 @@
-# funnel
+# Funnel
+
+Desktop API client for **gRPC, REST and WebSocket**, built with Rust and egui. It runs natively on macOS (Apple Silicon and Intel) and Windows 10/11, with no webview.
+
+The design comes from [`design_handoff_funnel/`](design_handoff_funnel/README.md). This repository contains the **MVP** from the release plan.
+
+## Features (MVP)
+
+| Area | Status | Screens |
+|---|---|---|
+| REST: Params ↔ URL sync, Headers (auto from Body/Auth), Body None/JSON/Form/Multipart/Raw, Auth Bearer/Basic/API key, Options | ✅ | 04–06 |
+| Headers and gRPC metadata as **JSON**: `Table | JSON` switch to paste or edit `{"authorization": "Bearer {{token}}"}` (an array sends a key once per item; invalid JSON says where and keeps the rows), or paste a JSON object straight into an empty Key cell | ✅ | 03–04 |
+| gRPC unary, dynamic from `.proto` files (no `protoc` needed) **or straight from a running server (server reflection)**, TLS on/off, metadata, Fill example. Switching method rebuilds the message from that method's input type. Messages are checked only against the proto itself; Funnel adds no rules of its own | ✅ | 03 |
+| WebSocket: connect, log + filters, JSON inspector (changed values highlighted), composer, saved messages | ✅ | 07–08 |
+| Import from one place: `.proto`, gRPC server (reflection), Postman collection/env, `.env`, cURL (paste or file), with preview. Importing the same service again updates it instead of duplicating it | ✅ | 01–02 |
+| `.proto` files that import others, like `protoc -I` / buf: imports next to the file or relative to a folder above it (`proto/orders/v1/x.proto` importing `common/v1/money.proto` finds `proto/`), Google's well-known types built in, option-only protos (`google/api/annotations.proto`, `validate/validate.proto`, `buf/validate`, openapiv2, gogoproto) left out when their files aren't there — they don't change the message. Anything else missing: the Import dialog names it and **Choose the folder that has …** remembers that folder on this computer (Settings › General › Proto imports). The import is bundled with all its imports into one `.binpb`, so teammates need none of the files | ✅ | 01–02 |
+| Collections tree, preview tabs, ● unsaved, `+ New` menu, **drag & drop** (reorder, into folders, across collections; Esc cancels) and **Move to ▸**, **right-click / `⋯` menu** (new request or folder right there, duplicate ⌘D, rename F2, delete), delete with confirm + **Undo** 10 s | ✅ | 09, 31–32 |
+| Environments matrix, missing values, Production protection, secrets in the **OS keychain** | ✅ | 12 |
+| History with automatic diff against a successful attempt, Resend | ✅ | 10–11 |
+| States: sending (per phase + Cancel), unreachable, timeout + retry, TLS, large response, empty | ✅ | 38–43 |
+| Menu bar, ⌘K command palette, ⌘P sidebar search, shortcuts, Settings | ✅ | 34–37 |
+| **Tests** (functional): a suite runs requests from Collections in order, N iterations. Checks on status, response time, a body field (`data.items[0].id`) or a header. Values saved from a response (`{{token}}`) flow to later steps. A failed step skips the rest of that iteration. Live progress + Stop, then a report with summary, avg/p95, filter and the failed checks with what came back. Suites are YAML in `workspace/tests/`; reports in `test_runs.jsonl`. Test runs stay out of History | ✅ | 17 |
+| **Git panel**: connect a folder (git init, or get the team's repository) with GitHub / GitLab / Bitbucket or any URL; **Open from Git** (clone a team's collection, Funnel repositories first) and fill in environment values after; **Changes** per request, test and environment list in plain words, readable diff or the raw file, Discard with a confirm (Undo); commit (⌘↵) and Commit & Push; Pull / Push with counts, auto-check every 5 min; push outcomes: pushed (toast with **Create pull/merge request ↗**), rejected (**Pull & push**), sign-in needed (**Sign in & push** / Push later), offline (queued); **Commits** history, **Compare with now**, **Restore this version** (Undo); branch list, **New branch** (start point, bring or leave changes, publish now), unpublished branches (**↑ Publish**); switching with uncommitted changes (bring / stash / discard); **pull conflicts resolved in Funnel**: per field (Keep mine / Use theirs / custom value), readable blocks, or the 3-pane merge editor, Abort pull | ✅ | 21–28 |
+| **Settings › Accounts**: sign in to GitHub, GitLab (also self-hosted), Bitbucket Cloud and **Bitbucket Server / Data Center** (server URL checked as you type, HTTP access token sent as a bearer token, Data Center repositories in Open from Git, pull requests opened on the server) with a personal access token (browser sign-in once an OAuth client id is set, see below); Connected / Token expired / Signed out, Sign out and Remove with Undo, expired banner; tokens in the OS keychain (service `funnel`), checked on start-up | ✅ | 21.1–21.9, 21.1b |
+| **Load test** for one REST or gRPC request (ghz/oha style, Funnel's own engine): stop after N calls or N seconds, concurrency, rate limit, ramp-up, gRPC connections, timeout, a CSV data file (columns become `{{variables}}`, one row per call), pass limits (p95, error %). Paste a `ghz` / `oha` / `hey` command to fill the form; the equivalent command updates as you edit. Live requests/s, p50/p95/p99, errors and per-second charts; report with summary, histogram, percentiles, status codes and top errors. Load tests are YAML in `workspace/tests/load/`; reports in `load_runs.jsonl` | ✅ | 19–20 |
+| Scenarios (flow map), multi-step scenario load test, Jev AI (✦ Suggest commit message) | v1.1 / v2 (from the release plan) | 13–16, 18, 29–30 |
+
+### Windows
+
+The same app and the same screens as on macOS (design: `design_handoff_funnel_windows/`). What differs is kept in one module, [`platform.rs`](crates/funnel-desktop/src/platform.rs):
+
+- **Title bar**: Funnel draws it (decorations off): the F-funnel mark, menus, breadcrumb, environment chip and — ☐ ✕ on the right (Close turns red). Drag it to move, double-click to maximize or restore; Win+←/→ snaps; the edges and corners resize. Windows 11 adds the rounded corners and shadow.
+- **Shortcuts** read `Ctrl+K`, `Ctrl+↵`, `Ctrl+E`, `Del`; no ⌘ ⌥ ⇧ anywhere. **File › Exit** (`Alt+F4`) and **File › Settings…** (`Ctrl+,`).
+- **Wording**: `user@HOSTNAME` as Windows names the computer, secrets in **Windows Credential Manager**, **Show in Explorer**.
+- **Folders**: `%APPDATA%\Funnel` for data, `%USERPROFILE%\funnel-workspace` for the workspace.
+- `Funnel.exe` carries the icon and version info; it opens without a console window.
+
+To check the Windows look on a Mac: `FUNNEL_PLATFORM=windows` with a `--features screenshot` build (debug builds only).
+
+## Architecture (clean architecture)
+
+```
+crates/
+├── funnel-domain          Entities + pure rules. No IO, no async, no UI.
+│                          Request, Collection, Environment, History, {{variable}}, URL↔params, header diff,
+│                          changes in plain words (what changed per request / test between two versions)
+├── funnel-application     Use cases + ports (traits). Depends only on the domain.
+│                          RequestService, ImportService (cURL/Postman/.proto), EnvironmentService, HistoryService,
+│                          GitService (behind the GitPort trait)
+├── funnel-infrastructure  Adapters that implement the ports.
+│                          reqwest (HTTP), tonic + prost-reflect + protox (gRPC), tokio-tungstenite (WS),
+│                          YAML/JSON files, keyring (OS keychain), the `git` command (GitCli)
+└── funnel-desktop         Presentation (egui) + composition root (main.rs).
+                           state/ · ui/{theme,kit,shell,views,dialogs} · controller/ · actions.rs
+```
+
+Dependency rule: `desktop → infrastructure → application → domain`, and **the domain knows nothing about the other layers**. Inside the desktop crate:
+
+- **Views** (`ui/views`) only draw the UI and send an `Action`. They never call services or do IO.
+- The **controller** (`controller/`) is the only place that runs use cases and async work (tokio). Results come back through a channel and then trigger `ctx.request_repaint()`.
+- **`ui::kit`** holds the reusable widgets from handoff §04: primary/secondary buttons, status banner, segmented control, toggle, key–value table, code editor, empty state. Every colour and font comes from `ui/theme.rs`, matching the design tokens.
+
+## Running
+
+Requires Rust stable (1.80+). The `Makefile` wraps the usual commands; `make` lists them:
+
+```bash
+make run        # run the app (release)
+make dev        # run with throw-away data in ./.funnel-dev
+make check      # rustfmt + clippy + tests, like CI
+make test-live  # live HTTP / gRPC / WebSocket / reflection tests
+make e2e        # every feature in the real app, scripted (257 cases; `make e2e-offline` without internet)
+make reflect ADDR=localhost:8081   # list a gRPC server's services
+make mac        # Funnel.app for any Mac → dist/Funnel-<version>-macos.zip
+make windows    # Funnel for Windows → dist/Funnel-<version>-windows-x64.zip (from a Mac too)
+```
+
+Or with cargo directly:
+
+```bash
+cargo run -p funnel-desktop            # debug
+cargo run -p funnel-desktop --release  # fast
+cargo test --workspace                 # 21 unit + integration tests
+cargo test -p funnel-infrastructure -- --ignored   # live HTTP/gRPC/WS + reflection tests (needs internet)
+FUNNEL_REFLECT=localhost:8081 cargo test -p funnel-infrastructure reflection -- --ignored --nocapture  # your own server
+```
+
+On first run, click **Try a sample collection** to get REST (httpbin.org), gRPC (grpcb.in, TLS) and WebSocket (postman-echo) requests that can be sent straight away.
+
+### Where data is stored
+
+| Data | Location |
+|---|---|
+| Collections, test suites, imported protos (YAML / `.binpb`, safe to put in Git) | `<workspace>/collections/`, `<workspace>/tests/`, `<workspace>/protos/` — `<workspace>` is `<data>/workspace` unless you choose another folder in Settings |
+| Environments (no secrets) · History · Test reports · Settings · upload paths outside the workspace | `<data>/environments.json` · `history.jsonl` · `test_runs.jsonl` · `settings.json` · `local-paths.json` |
+| Secret values | macOS Keychain / Windows Credential Manager |
+
+`<data>` is `~/Library/Application Support/app.Funnel.Funnel` on macOS and `%APPDATA%\Funnel` on Windows. On Windows the default workspace is `%USERPROFILE%\funnel-workspace` instead of `<data>/workspace` (an existing `%APPDATA%\Funnel\Funnel\data` from an older build keeps being used).
+
+### Sharing with a team through Git
+
+The **workspace** folder holds everything worth sharing: collections, test suites, imported protos and the environment *names* (`environments.yaml`, written automatically, never with values), as YAML.
+
+**The YAML never contains a path from your computer.** Paths inside the workspace are written relative to it. A `.proto` outside the workspace is compiled into one `.binpb` under `protos/` (on import, and for older collections when Funnel opens), so the requests work on every machine; re-import it after changing the `.proto`. A file chosen for a multipart upload outside the workspace is remembered only on this computer (`<data>/local-paths.json`); teammates pick their own.
+
+Everything happens in the **Git** section (rail, or `⎇` in the status bar). Funnel runs the `git` installed on the computer. HTTPS remotes on a server with an account in **Settings › Accounts** use that account's token (sent through the environment, never written to a file or the command line); everything else uses the computer's own sign-in (SSH key or credential manager). Git is never allowed to ask for a password. Install Git from [git-scm.com](https://git-scm.com/downloads) if the Git page says it's missing.
+
+1. **Connect** (Git › Connect…, or File › Connect Git repository…). Pick the folder (the current workspace by default) and, optionally, paste the repository URL from GitHub, GitLab or Bitbucket. The dialog says what will happen before it does it:
+   - the folder isn't a repository yet → `git init` (branch `main`) and the URL becomes `origin`;
+   - the folder has no collections or tests yet and a URL is given → the team's repository is checked out into it (this is how a teammate joins);
+   - it's already a repository → only the remote is added or changed.
+   Choosing a folder other than the workspace switches the workspace to it (and offers to copy your collections, as in Settings).
+2. **Changes** lists what changed since the last commit per request, test, collection or environment list — `M POST Create session · Header X-Client changed` — and the work area shows the readable diff (or **Raw file**). **Discard** puts one item back as in the last commit; Undo brings it back. Only files in the workspace are committed, even if other files in the repository are changed.
+3. Write a message and **Commit** (⌘↵), or **Commit & Push** from the `▾` menu. If Git doesn't know your name and email yet, the panel asks once (saved in this repository only).
+4. **↓ Pull** / **↑ Push** show how many commits each way; Funnel checks the remote every 5 minutes. A push the remote rejects shows **PUSH REJECTED** with **Pull & push**; one that needs a sign-in keeps the commit and offers **Sign in & push**; offline, the push waits and runs when the remote is back. A pull that changes the same lines as yours opens the conflict view: pick **Keep mine** / **Use theirs** / a custom value per field, or use the merge editor (**Raw file**), then **Finish merge** — or **Abort pull** to go back. A pull that would overwrite uncommitted edits stops and says so.
+5. **`⎇ main ▾`** lists local and remote branches: **Switch**, **↓ Checkout** a teammate's branch, or **+ New branch from main…** (name, start point, bring or leave your changes, publish now). With uncommitted changes, switching asks: bring them, stash them (they come back when you return to that branch) or discard them. A branch only on this computer shows **↑ Publish**.
+6. **Commits** shows the history (`↑ not pushed` on local ones); a commit lists what it changed in the same plain words, with **View diff** per item, **Compare with now** and **Restore this version** (as uncommitted changes, with Undo).
+
+**Open from Git** (the second tab of Connect) downloads a team's collection into a new folder and makes it the workspace: pick a repository of a signed-in account (ones with Funnel files first) or paste a URL. Afterwards Funnel asks for the environment values the collection needs (or **Import values…** from a `.env`).
+
+**Accounts.** Settings › Accounts › **+ Add account**: choose GitHub, GitLab or Bitbucket (cloud or a self-hosted URL) and paste a personal access token (GitHub `repo, read:user`; GitLab `read_repository, write_repository`; Bitbucket an API token). For **Bitbucket Server / Data Center** pick Bitbucket › *Bitbucket Server / Data Center*, type the server URL (Funnel checks it as you type and shows the version) and paste an HTTP access token with *Repository write* (Create token ↗ opens the right page); remotes such as `https://host/scm/PROJ/repo.git` and `ssh://git@host:7999/proj/repo.git` both work. Company certificates installed on the computer are trusted. **Sign in with browser** (OAuth device flow) turns on once an OAuth app's client id is set: fill it in [`crates/funnel-infrastructure/src/oauth_apps.rs`](crates/funnel-infrastructure/src/oauth_apps.rs) or build with `FUNNEL_GITHUB_CLIENT_ID=… FUNNEL_GITLAB_CLIENT_ID=… make mac`. Until then the dialog explains it and uses a token.
+
+Teammates get the team's environments and variable **names** (from `environments.yaml`) with empty values: the Env page shows "N to fill" and a **To fill** banner, and **Fill in now** puts the cursor in the first empty value. Values and secrets never leave a computer.
+
+**While Git works.** Autosave waits while a commit, pull, switch, new branch or clone changes the workspace, and while a merge is open, so nothing Funnel writes can undo what Git wrote. Edits made meanwhile in open tabs are kept and saved on top of the new version; an edit made meanwhile to the old version elsewhere (a rename in the tree) is left out, with a toast. Git work that runs right away (discard, restore, finish or abort a merge, Undo) waits for a running operation. Quitting while a merge holds unsaved edits asks first; quitting while Git changes the workspace lets it finish (up to 20 s). Opened in the middle of a merge, conflicted collections show your version until the merge is finished.
+
+Changes made outside Funnel (a `git pull` in a terminal, an editor) show up when you come back to the window; **Reload workspace** (File menu or ⌘K) re-reads the collections.
+
+Environment variables for development:
+
+- `FUNNEL_HOME=/some/folder` puts all data in one folder (portable).
+- `FUNNEL_WORKSPACE=/repo/api` sets the workspace folder and overrides the one chosen in Settings.
+- `FUNNEL_SECRETS=memory` keeps secrets in memory only (testing, does not touch the keychain).
+
+## Building for macOS and Windows
+
+**macOS** (universal: Apple Silicon + Intel, macOS 11 or later):
+
+```bash
+./scripts/build-macos.sh
+# → dist/Funnel.app and dist/Funnel-<version>-macos.zip  (Funnel/Funnel.app + "Read me first.txt")
+```
+
+The script builds both architectures, joins them with `lipo`, signs the app ad-hoc and zips it with `ditto` (which keeps the signature intact). Copy the `.zip` to the other Mac (AirDrop, drive, chat), unzip it and move `Funnel.app` to Applications. Both zips carry a **Read me first.txt** (`packaging/macos/README.txt`, `packaging/windows/README.txt`) with *About Funnel*, the first-launch steps and where data lives; the build fills in the version.
+
+The app is not notarized by Apple, so the **first** launch on another Mac needs one of these:
+
+- System Settings › Privacy & Security › **Open Anyway** (after a blocked launch; the only way on macOS 15 and later), or
+- On macOS 14 and earlier: right-click `Funnel.app` › **Open** › **Open**, or
+- In Terminal (when macOS says the app "is damaged"): `xattr -dr com.apple.quarantine /Applications/Funnel.app`
+
+After that it opens normally. Each Mac keeps its own data (collections, environments, history) in `~/Library/Application Support/app.Funnel.Funnel`; secrets go to that Mac's Keychain. To bring collections and tests along, copy the `workspace` folder or keep it in a Git repo and point `FUNNEL_WORKSPACE` at it.
+
+**App icon.** The F-corong mark (an F that narrows like a funnel, with the amber result underneath) is drawn from one definition in `crates/funnel-desktop/src/ui/brand.rs`: the About page lockup, the window icon, and the packaged icons `packaging/macos/Funnel.icns` and `packaging/windows/funnel.ico` (embedded in `Funnel.exe` by `build.rs`). After changing the mark, run `make icons` (macOS, needs Pillow) and commit the two files.
+
+**Windows** (x64, Windows 10/11):
+
+```bash
+make windows
+# → dist/Funnel-<version>-windows-x64.zip  (Funnel/Funnel.exe + "Read me first.txt")
+```
+
+- On a **Mac or Linux** this cross-compiles with MinGW-w64 (`brew install mingw-w64`, or `apt install mingw-w64`) via `scripts/build-windows.sh`.
+- On **Windows** it runs `scripts/build-windows.ps1` (needs Rust and the Visual Studio Build Tools, "Desktop development with C++"). Without `make`: `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1`.
+
+`Funnel.exe` is a single file with no installer and needs no extra DLLs. Copy the zip to the Windows PC, unzip it anywhere and run `Funnel.exe`. It is not code-signed, so the first launch may show SmartScreen's "Windows protected your PC": click **More info › Run anyway** (once).
+
+The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) does all of this automatically on every push: fmt + clippy + tests on macOS and Windows, then uploads the macOS and Windows zips as artifacts (**Actions › build › Artifacts**: `Funnel-macos-universal`, `Funnel-windows-x64`).
+
+## End-to-end checks and screenshots
+
+`make e2e` runs every feature in the real app: 257 scripted cases covering requests (REST, gRPC, WebSocket, cancel, Production confirm), every import format, collection editing, drag & drop and Undo, keyboard shortcuts, History, Tests, and sharing a workspace through Git (switch, restart, `git clone` on a "second machine", shared environment names, no machine paths in the YAML, reload after a pull) and the Git panel against a local remote (connect, commit & push, a teammate joining, discard + undo, pull that stops on uncommitted edits, pull that merges, branches, commits) the whole Git flow against local remotes and a stand-in GitLab (`-k flow`: sign in with a token, sign out / remove / Undo, repositories listed Funnel-first, push rejected → Pull & push → conflict → abort or resolve per field → push, new branch leaving changes and publishing, switching with stash, unpublished branches, discard confirm, restore + Undo, open from Git + fill values, offline queue, sign-in needed, Bitbucket Data Center sign-in and repositories, each with the Mac and the Windows look) and load tests against a local server (form from an oha command, a full run with statuses and pass/fail, Stop, and gRPC online). Races are covered too (`-k race`): editing, renaming, restoring and quitting while a slow pull or an open merge holds the workspace, and opening the app in the middle of a merge — with both looks. Each case uses its own temporary data folder; failures print the app state and keep the folder for inspection. Negative and edge cases cover every feature too (run with `-k edge`): bad URLs, closed ports, 500/204/HTML/3 MB/redirect responses, timeouts, gRPC type mismatches, broken or empty imports, empty and duplicate names, Production cancel, deleted requests in history and tests, load tests that can't start or can't connect, Git without a message/remote/valid branch/Git installed, and a workspace in a new folder; and deeper flows (`-k deep`): a token captured in one test step and used by the next, iterations, response-time checks, rich cURL (`-u`, `-F`, `--data-raw`, unknown flags), a Windows `.env` with quotes and comments, secrets kept out of History, load-test rate limit / ramp-up / data rows, Unicode and very long names, a workspace path with spaces and Ü, Undo of a folder, Git renames and deletes, and Alt+F4 on Windows — each flow once with the Mac look and once with the Windows look (`FUNNEL_PLATFORM=windows`).
+
+```bash
+make e2e                              # all cases (needs internet)
+make e2e-offline                      # only the cases without network
+python3 scripts/e2e.py -k delete      # only matching cases
+```
+
+It opens real windows for a few seconds each, so leave the machine alone while it runs. It is not part of CI (it needs a desktop session).
+
+The same scripted mode takes screenshots for comparing with the mockups:
+
+```bash
+make screenshot SCRIPT=sample,tab:1,send OUT=shot.png
+```
+
+Steps (one per second; `FUNNEL_WAIT` adds time before the shot): `sample`, `send`, `history`, `env`, `settings`, `general`, `tests`, `git`, `palette`, `import`, `importfile:PATH`, `pastefile:PATH`, `server:HOST:PORT`, `servertls`, `waitserver` (until reflection finishes), `apply`, `tab:N`, `new`, `newin:http|ws|folder`, `envname:NAME`, `delete`, `confirm`, `undo`, `resend`, `addtest:N`, `failcheck`, `runtest`, `workspace:PATH`, `confirmws`, `nocopy`, `reload`, `key:[cmd+]KEY`, `click:X:Y`, `rclick:X:Y`, `hover:X:Y`, `drag:X1:Y1:X2:Y2`, `draghold:X1:Y1:X2:Y2` (not released), `moveto:REQUEST:COLLECTION`, `multipart:PATH`, `newcol`, `close`, Git: `gitconnect`, `giturl:URL`, `gitconfirm`, `gitwho`, `gitmsg:TEXT`, `gitcommit`, `gitcommitpush`, `gitpush`, `gitpull`, `gitfetch`, `gitrefresh`, `gitsel:N`, `gitraw`, `gitdiscard`, `gitcommits`, `gitchanges`, `gitopencommit`, `gitbranches`, `gitbranch:NAME`, `gitswitch:NAME`, `gitcheckout:NAME`, `gitwait` (until Git is done), Git flow: `gitaskdiscard`, `gitdiscardok`, `gitpullpush`, `gitswitchmode:bring|stash|discard`, `gitswitchok`, `gitnewbranch`, `gitbranchset:NAME[+leave][+publish][+start=N]`, `gitbranchok`, `gitchoose:FILE:BLOCK:ours|theirs|both|custom=TEXT`, `giteditor`, `gitreadable`, `gitfinish`, `gitabort`, `gitselcommit:N`, `gitrestore`, `gitcompare`, `gitpushlater`, `gitsigninpush`, `gitclonetab`, `gitclonefrom:PROVIDER`, `gitcloneurl:URL`, `gitclonefolder:PATH`, `gitclone`, `gitremote:PROVIDER:owner/repo`, `fillenv:VAR=VALUE`, `fillenvsave`, accounts: `accounts`, `signin:PROVIDER[:SERVER]`, `signintoken:TOKEN`, `signinstart`, `signindone`, `signinagain`, `signout:N`, `removeacct:N`, `acctok`, `seturl:URL`, `kvjson:on|off`, `kvjsonfile:PATH`, `pastetext:PATH`, `systemlight` (the OS switching to Light Mode), `setaddr:ADDR`, `setmsgfile:PATH`, `timeout:SECS`, `noredirect`, `renameto:NAME`, `newenv`, `newvar`, `newtest`, `clearhistory`, `deletecol:NAME`, `loaddata:PATH`, `deleteload`, `protofolder:PATH`, `capture:STEP:VAR:PATH`, `asserttime:MS`, `iterations:N`, `renamecol:OLD:NEW`, `renamereq:NAME`, `deletefolder`, `deleteallenvs`, `dotenvfile:PATH`, `key:alt+KEY`, load tests: `newload:N`, `loadcmd:COMMAND`, `runload`, `stopload`, `loadconfig`, `loadwait` (until the run ends), `dump` (writes `state.txt` in `FUNNEL_HOME`).
+
+## Known MVP limits
+
+- gRPC: unary only. Streaming methods are imported but cannot be sent yet. Validation rules declared in the proto (`buf.validate` / `protoc-gen-validate`) are not enforced client-side; the server still applies them.
+- On macOS the menu lives inside the window (not the system menu bar) and the app is not code-signed. Gatekeeper will ask for confirmation on first launch.
+- Request timing shows "connect + first byte" and "download". reqwest does not expose separate DNS/TLS times.
+
+Fonts: IBM Plex Sans and JetBrains Mono (SIL Open Font License, see `crates/funnel-desktop/assets/fonts`).

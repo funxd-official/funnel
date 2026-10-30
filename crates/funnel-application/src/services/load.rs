@@ -1,0 +1,457 @@
+use super::prepare::{prepare_grpc, prepare_http};
+use crate::ports::{
+    LoadRepository, LoadTarget, LoadTransport, PreparedGrpc, PreparedHttp, ProtoRegistry, StorageResult,
+};
+use crate::SendContext;
+use chrono::Utc;
+use funnel_domain::loadtest::{parse_csv, LoadRun, LoadRunId, LoadStats, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::url::host_of;
+use funnel_domain::{Request, RequestError, RequestKind, VariableScope};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Reports kept on this computer.
+pub const KEEP_RUNS: usize = 30;
+/// Rows read from a data file at most.
+const MAX_ROWS: usize = 10_000;
+/// How often the live view gets new numbers.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Use case: load tests (screens 19–20). Funnel's own engine: workers send
+/// one prepared request over shared connections, with ramp-up, a rate
+/// limit, and a stop after N calls or N seconds.
+pub struct LoadService {
+    transport: Arc<dyn LoadTransport>,
+    protos: Arc<dyn ProtoRegistry>,
+    repo: Arc<dyn LoadRepository>,
+}
+
+/// A request resolved for display: the URL (or address), its host, and
+/// the headers / metadata with secrets masked.
+pub struct Resolved {
+    pub target: String,
+    pub host: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// The request resolved for every data row, ready to send.
+enum Variants {
+    Http(Vec<PreparedHttp>),
+    Grpc(Vec<PreparedGrpc>),
+}
+
+impl LoadService {
+    pub fn new(
+        transport: Arc<dyn LoadTransport>,
+        protos: Arc<dyn ProtoRegistry>,
+        repo: Arc<dyn LoadRepository>,
+    ) -> Self {
+        Self {
+            transport,
+            protos,
+            repo,
+        }
+    }
+
+    pub fn load_tests(&self) -> Vec<LoadTest> {
+        self.repo.load_tests().unwrap_or_default()
+    }
+
+    pub fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
+        self.repo.save_test(test)
+    }
+
+    pub fn delete_test(&self, id: LoadTestId) -> StorageResult<()> {
+        self.repo.delete_test(id)
+    }
+
+    /// Newest first.
+    pub fn load_runs(&self) -> Vec<LoadRun> {
+        let mut runs = self.repo.load_runs().unwrap_or_default();
+        runs.reverse();
+        runs
+    }
+
+    /// Where the load goes, resolved in the active environment, for the
+    /// header line and the ghz/oha command. Secrets stay masked.
+    pub fn describe(&self, request: &Request, ctx: &SendContext) -> Result<Resolved, RequestError> {
+        match &request.kind {
+            RequestKind::Http(h) => {
+                let p = prepare_http(h, &ctx.scope, &ctx.settings)?;
+                Ok(Resolved {
+                    target: ctx.scope.mask(&p.url),
+                    host: host_of(&p.url),
+                    headers: mask(&p.headers, &ctx.scope),
+                })
+            }
+            RequestKind::Grpc(g) => {
+                let p = prepare_grpc(g, &ctx.scope, &ctx.settings)?;
+                Ok(Resolved {
+                    headers: mask(&p.metadata, &ctx.scope),
+                    target: p.address.clone(),
+                    host: p.address,
+                })
+            }
+            RequestKind::WebSocket(_) => Err(not_for_websocket()),
+        }
+    }
+
+    /// Run `test` against `request`. `progress` gets the numbers twice a
+    /// second; the finished (or stopped) run is saved and returned.
+    pub async fn run(
+        &self,
+        test: LoadTest,
+        request: Request,
+        ctx: SendContext,
+        number: u32,
+        cancel: Arc<AtomicBool>,
+        progress: impl Fn(&LoadRun) + Send + Sync + 'static,
+    ) -> LoadRun {
+        let mut run = LoadRun {
+            id: LoadRunId::new(),
+            test: test.id,
+            name: test.name.clone(),
+            number,
+            started_at: Utc::now(),
+            environment: ctx.environment.clone(),
+            target: target_label(&request),
+            host: String::new(),
+            config: test.clone(),
+            summary: Default::default(),
+            cancelled: false,
+            error: None,
+        };
+        let target = match self.connect(&test, &request, &ctx).await {
+            Ok((target, host)) => {
+                run.host = host;
+                target
+            }
+            Err(e) => {
+                run.error = Some(e);
+                let _ = self.repo.append_run(&run, KEEP_RUNS);
+                return run;
+            }
+        };
+
+        let started = Instant::now();
+        let stats = Arc::new(Mutex::new(LoadStats::default()));
+        let sent = Arc::new(AtomicU64::new(0));
+        let slots = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let test = Arc::new(test);
+
+        let mut workers = Vec::new();
+        for k in 0..test.concurrency.max(1) {
+            let (target, stats, sent, slots, cancel, done, test) = (
+                target.clone(),
+                stats.clone(),
+                sent.clone(),
+                slots.clone(),
+                cancel.clone(),
+                done.clone(),
+                test.clone(),
+            );
+            workers.push(tokio::spawn(async move {
+                // Ramp-up: worker k joins once the ramp reaches k + 1 workers.
+                while test.workers_at(started.elapsed().as_secs_f64()) <= k {
+                    if cancel.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                loop {
+                    if cancel.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let i = match test.stop {
+                        StopWhen::Requests(n) => {
+                            let i = sent.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                done.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            i
+                        }
+                        StopWhen::Seconds(s) => {
+                            if started.elapsed().as_secs() >= s {
+                                done.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            sent.fetch_add(1, Ordering::Relaxed)
+                        }
+                    };
+                    // Rate limit: call number N may start at N / rps seconds.
+                    if let Some(rate) = test.rate.filter(|r| *r > 0) {
+                        let slot = slots.fetch_add(1, Ordering::Relaxed);
+                        let due = started + Duration::from_secs_f64(slot as f64 / rate as f64);
+                        tokio::time::sleep_until(due.into()).await;
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    let t = Instant::now();
+                    let result = target.hit(i as usize).await;
+                    let latency = t.elapsed().as_secs_f64() * 1000.0;
+                    let at = t.duration_since(started).as_secs_f64();
+                    stats.lock().expect("load stats").record(at, latency, result);
+                }
+            }));
+        }
+
+        // Live numbers until every worker is done.
+        let live = {
+            let (stats, run, workers_done) = (stats.clone(), run.clone(), Arc::new(AtomicBool::new(false)));
+            let flag = workers_done.clone();
+            let handle = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(TICK);
+                tick.tick().await;
+                while !flag.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    let summary = stats
+                        .lock()
+                        .expect("load stats")
+                        .summary(started.elapsed().as_secs_f64() * 1000.0);
+                    let mut snapshot = run.clone();
+                    snapshot.summary = summary;
+                    progress(&snapshot);
+                }
+            });
+            (handle, workers_done)
+        };
+        for w in workers {
+            let _ = w.await;
+        }
+        live.1.store(true, Ordering::Relaxed);
+        let _ = live.0.await;
+
+        run.summary = stats
+            .lock()
+            .expect("load stats")
+            .summary(started.elapsed().as_secs_f64() * 1000.0);
+        run.cancelled = cancel.load(Ordering::Relaxed);
+        let _ = self.repo.append_run(&run, KEEP_RUNS);
+        run
+    }
+
+    /// Resolve the request for every data row and open the connections.
+    async fn connect(
+        &self,
+        test: &LoadTest,
+        request: &Request,
+        ctx: &SendContext,
+    ) -> Result<(Arc<dyn LoadTarget>, String), String> {
+        let scopes = self.scopes(test, &ctx.scope)?;
+        let timeout = Duration::from_secs(test.timeout_secs.max(1) as u64);
+        let variants = match &request.kind {
+            RequestKind::Http(h) => Variants::Http(
+                scopes
+                    .iter()
+                    .map(|scope| prepare_http(h, scope, &ctx.settings).map(|p| PreparedHttp { timeout, ..p }))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.sentence())?,
+            ),
+            RequestKind::Grpc(g) => {
+                let prepared: Vec<PreparedGrpc> = scopes
+                    .iter()
+                    .map(|scope| prepare_grpc(g, scope, &ctx.settings).map(|p| PreparedGrpc { timeout, ..p }))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.sentence())?;
+                if let Some(p) = prepared.first() {
+                    self.protos
+                        .validate(&p.proto_files, &p.service, &p.method, &p.message_json)
+                        .map_err(|i| format!("Line {}: {}", i.line, i.message))?;
+                }
+                Variants::Grpc(prepared)
+            }
+            RequestKind::WebSocket(_) => return Err(not_for_websocket().sentence()),
+        };
+        let (host, target) = match variants {
+            Variants::Http(v) => {
+                let host = host_of(&v[0].url);
+                (host, self.transport.http(v).await)
+            }
+            Variants::Grpc(v) => {
+                let host = v[0].address.clone();
+                (host, self.transport.grpc(v, test.connections.max(1) as usize).await)
+            }
+        };
+        target.map(|t| (t, host)).map_err(|e| e.sentence())
+    }
+
+    /// One variable scope per data row (or just the environment's).
+    fn scopes(&self, test: &LoadTest, base: &VariableScope) -> Result<Vec<VariableScope>, String> {
+        let Some(file) = test.data_file.as_deref().filter(|f| !f.trim().is_empty()) else {
+            return Ok(vec![base.clone()]);
+        };
+        let text = self.repo.read_data_file(file).map_err(|e| match e.0.as_str() {
+            "not found" => format!("Data file {file} isn't in the workspace. Choose it again under Data."),
+            reason => format!("Can't read the data file {file}: {reason}."),
+        })?;
+        let rows = parse_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .take(MAX_ROWS)
+            .map(|row| {
+                let mut scope = base.clone();
+                for (k, v) in row {
+                    scope.insert(k, v, false);
+                }
+                scope
+            })
+            .collect())
+    }
+}
+
+fn not_for_websocket() -> RequestError {
+    RequestError::Other("Load tests work with REST and gRPC requests, not WebSocket.".into())
+}
+
+/// `POST /v1/sessions`, `RPC orders.v1.OrderService/CreateOrder`.
+pub fn target_label(request: &Request) -> String {
+    match &request.kind {
+        RequestKind::Http(h) => {
+            let (base, _) = funnel_domain::url::split_query(&h.url);
+            let path = base
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(base)
+                .split_once('/')
+                .map(|(_, p)| format!("/{p}"))
+                .unwrap_or_else(|| base.to_string());
+            format!("{} {path}", h.method.as_str())
+        }
+        RequestKind::Grpc(g) => format!("RPC {}/{}", g.service, g.method),
+        RequestKind::WebSocket(w) => format!("WS {}", w.url),
+    }
+}
+
+fn mask(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String, String)> {
+    pairs.iter().map(|(k, v)| (k.clone(), scope.mask(v))).collect()
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use crate::ports::LoadTransport;
+    use async_trait::async_trait;
+    use funnel_domain::loadtest::CallResult;
+    use funnel_domain::{HttpRequest, Settings};
+    use std::sync::atomic::AtomicUsize;
+
+    /// Answers instantly; every 10th call is a 503.
+    struct Fake(AtomicUsize);
+
+    #[async_trait]
+    impl LoadTarget for Fake {
+        async fn hit(&self, variant: usize) -> CallResult {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let _ = variant;
+            if n % 10 == 9 {
+                CallResult::Answered {
+                    status: "503 Service Unavailable".into(),
+                    ok: false,
+                }
+            } else {
+                CallResult::Answered {
+                    status: "200 OK".into(),
+                    ok: true,
+                }
+            }
+        }
+    }
+
+    struct FakeTransport;
+
+    #[async_trait]
+    impl LoadTransport for FakeTransport {
+        async fn http(&self, variants: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            assert_eq!(variants.len(), 2, "one variant per data row");
+            assert!(variants[1].url.ends_with("/users/bo"));
+            Ok(Arc::new(Fake(AtomicUsize::new(0))))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    struct Repo;
+    impl LoadRepository for Repo {
+        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
+            Ok(vec![])
+        }
+        fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete_test(&self, _: LoadTestId) -> StorageResult<()> {
+            Ok(())
+        }
+        fn load_runs(&self) -> StorageResult<Vec<LoadRun>> {
+            Ok(vec![])
+        }
+        fn append_run(&self, _: &LoadRun, _: usize) -> StorageResult<()> {
+            Ok(())
+        }
+        fn read_data_file(&self, _: &str) -> StorageResult<String> {
+            Ok("user\nana\nbo\n".into())
+        }
+    }
+
+    struct NoProtos;
+    impl ProtoRegistry for NoProtos {
+        fn load(&self, _: &[std::path::PathBuf]) -> Result<crate::ports::ProtoSchema, String> {
+            unreachable!()
+        }
+        fn validate(
+            &self,
+            _: &[std::path::PathBuf],
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), crate::ports::SchemaIssue> {
+            Ok(())
+        }
+        fn example_message(&self, _: &[std::path::PathBuf], _: &str, _: &str) -> Result<String, String> {
+            unreachable!()
+        }
+        fn descriptor_set(&self, _: &[std::path::PathBuf]) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_exactly_n_calls_and_reports_them() {
+        let service = LoadService::new(Arc::new(FakeTransport), Arc::new(NoProtos), Arc::new(Repo));
+        let request = Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/users/{{user}}".into(),
+                ..Default::default()
+            }),
+        );
+        let mut test = LoadTest::new("Get user · load", Default::default(), request.id);
+        test.stop = StopWhen::Requests(200);
+        test.concurrency = 8;
+        test.data_file = Some("users.csv".into());
+        test.limits.error_pct = Some(5.0);
+        let ctx = SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: Some("Staging".into()),
+        };
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t = ticks.clone();
+        let run = service
+            .run(test, request, ctx, 1, Arc::new(AtomicBool::new(false)), move |_| {
+                t.fetch_add(1, Ordering::Relaxed);
+            })
+            .await;
+        assert_eq!(run.error, None);
+        assert_eq!(run.summary.count, 200);
+        assert_eq!(run.summary.failed, 20);
+        assert_eq!(run.host, "api.test");
+        assert_eq!(run.target, "GET /users/{{user}}");
+        assert_eq!(run.headline(), "Failed · errors 10% ≥ 5%");
+    }
+}

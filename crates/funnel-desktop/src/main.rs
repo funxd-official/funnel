@@ -155,6 +155,11 @@ fn main() -> eframe::Result {
             let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
             state.tests.suites = services.tests.load_suites();
             state.workspace = state::WorkspaceInfo::read(&services.paths);
+            state.restore_tree();
+            if state.settings.recent_workspaces.first() != Some(&services.paths.workspace_dir) {
+                state.settings.remember_workspace(&services.paths.workspace_dir);
+                state.mark_settings_dirty();
+            }
             state.tests.runs = services.tests.load_runs();
             state.tests.load.tests = services.load.load_tests();
             state.tests.load.runs = services.load.load_runs();

@@ -5,12 +5,14 @@
 mod accounts;
 mod data;
 mod git;
+mod git_message;
 mod load;
 mod requests;
 mod tests;
 mod workspace;
 
 pub use data::variable_users;
+pub use git_message::suggest as suggest_message;
 
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
@@ -48,6 +50,10 @@ impl Controller {
             Action::OpenSettings(page) => {
                 state.section = Section::Settings;
                 state.settings_page = page;
+            }
+            Action::SetPaneSplit(share) => {
+                state.settings.pane_split = share;
+                state.mark_settings_dirty();
             }
             Action::OpenRequest {
                 collection,
@@ -193,6 +199,16 @@ impl Controller {
                 state.git.push_after_pull = true;
                 self.git_start_op(state, crate::state::GitOp::PullPush)
             }
+            Action::GitCopyFile(file) => {
+                let root = state.git.repo().map(|r| r.root.clone()).unwrap_or_default();
+                match std::fs::read_to_string(root.join(&file)) {
+                    Ok(text) => {
+                        ctx.copy_text(text);
+                        state.toast("Copied the file");
+                    }
+                    Err(e) => state.toast_error(format!("Can't read {file}: {e}")),
+                }
+            }
             Action::GitCloseBanner => {
                 state.git.banner_closed = true;
                 if let Some(m) = &mut state.git.merge {
@@ -282,6 +298,18 @@ impl Controller {
             }
             Action::GitSaveIdentity => self.git_save_identity(state),
             Action::OpenGitConnect => self.open_git_connect(state),
+            Action::SwitchRepository(path) => self.switch_repository(state, path),
+            Action::SwitchRepoCommit => self.switch_repo_commit(state),
+            Action::SwitchRepoStash => self.switch_repo_stash(state),
+            Action::OpenFromGit => self.open_from_git(state),
+            Action::ChangeRemoteUrl => self.change_remote_url(state),
+            Action::AskDisconnect => {
+                if state.git.repo().is_some_and(|r| r.remote.is_some()) {
+                    state.dialog = Some(crate::state::Dialog::Disconnect);
+                }
+            }
+            Action::ConfirmDisconnect => self.git_disconnect(state),
+            Action::GitReconnect => self.git_reconnect(state),
             Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
@@ -292,6 +320,14 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
+            Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
+            Action::ShowAuth(id) => {
+                if let Some(t) = state.tab_mut(id) {
+                    t.view.http_pane = crate::state::HttpPane::Auth;
+                    t.view.grpc_pane = crate::state::GrpcPane::Auth;
+                }
+            }
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
             Action::CloseDialog => {
@@ -486,6 +522,42 @@ impl Controller {
                 if let Err(e) = self.services.workspace.save(c) {
                     errors.push(e.to_string());
                 }
+            }
+        }
+        // Name the requests steps and load tests use, for people reading the files.
+        let label = |state: &AppState, c: funnel_domain::CollectionId, r: funnel_domain::RequestId| {
+            state
+                .collection(c)
+                .and_then(|c| c.find_request(r))
+                .map(|r| format!("{} {}", r.badge(), r.name))
+        };
+        for id in state.dirty.suites.clone() {
+            let names: Vec<Option<String>> = state
+                .tests
+                .suite(id)
+                .map(|s| {
+                    s.steps
+                        .iter()
+                        .map(|st| label(state, st.collection, st.request))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(suite) = state.tests.suite_mut(id) {
+                for (step, name) in suite.steps.iter_mut().zip(names) {
+                    if let Some(name) = name {
+                        step.request_name = name;
+                    }
+                }
+            }
+        }
+        for id in state.dirty.loads.clone() {
+            let name = state
+                .tests
+                .load
+                .test(id)
+                .and_then(|t| label(state, t.collection, t.request));
+            if let (Some(test), Some(name)) = (state.tests.load.tests.iter_mut().find(|t| t.id == id), name) {
+                test.request_name = name;
             }
         }
         for id in std::mem::take(&mut state.dirty.suites) {

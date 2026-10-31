@@ -263,6 +263,13 @@ impl GitError {
 
 /// HTTPS sign-in for Git, from the accounts in Settings › Accounts.
 pub trait GitCredentials: Send + Sync {
+    /// The host has an account in Funnel that can't be used now (signed
+    /// out, expired, or its token is gone): Git mustn't fall back to the
+    /// computer's saved passwords, so push and pull ask to sign in.
+    fn blocked(&self, _host: &str) -> bool {
+        false
+    }
+
     /// `(user, token)` for a host such as `github.com`, when signed in. An
     /// empty user means a bearer token (Bitbucket Data Center).
     fn for_host(&self, host: &str) -> Option<(String, String)>;

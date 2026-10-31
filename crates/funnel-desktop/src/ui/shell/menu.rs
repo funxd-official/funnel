@@ -29,6 +29,8 @@ pub fn heading(ui: &mut Ui, text: &str) {
 
 fn row(ui: &mut Ui, label: &str, keys: &str, enabled: bool, text: egui::Color32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(236.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), label, rect);
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 3, c::INPUT);
     }
@@ -105,15 +107,47 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "Choose workspace folder…", "", true) {
                 out.push(Action::ChooseWorkspace);
             }
+            let recent: Vec<_> = state
+                .settings
+                .recent_workspaces
+                .iter()
+                .filter(|p| **p != state.workspace.path)
+                .cloned()
+                .collect();
+            ui.add_enabled_ui(!recent.is_empty() && !state.workspace.from_env, |ui| {
+                ui.menu_button(
+                    RichText::new("Open Recent").font(font::sans(font::BODY)).color(c::TEXT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for path in recent {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let gone = !path.is_dir();
+                            let label = if gone {
+                                format!("{name} (moved or deleted)")
+                            } else {
+                                name
+                            };
+                            if item(ui, &label, "", !gone) {
+                                out.push(Action::SwitchWorkspaceTo(path.clone()));
+                            }
+                        }
+                    },
+                );
+            });
             if item(ui, "Reload workspace", "", true) {
                 out.push(Action::ReloadWorkspace);
             }
-            let connect = if state.git.snapshot.is_some() {
-                "Change Git remote…"
-            } else {
-                "Connect Git repository…"
-            };
-            if item(ui, connect, "", true) {
+            if item(ui, "Open from Git (clone)…", &shortcut("⇧O"), true) {
+                out.push(Action::OpenFromGit);
+            }
+            if state.git.snapshot.is_some() {
+                if item(ui, "Change remote URL…", "", true) {
+                    out.push(Action::ChangeRemoteUrl);
+                }
+            } else if item(ui, "Connect Git repository…", "", true) {
                 out.push(Action::OpenGitConnect);
             }
             sep(ui);

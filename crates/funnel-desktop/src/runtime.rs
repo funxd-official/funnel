@@ -73,6 +73,11 @@ pub enum AppEvent {
         done: bool,
     },
     Update(UpdateEvent),
+    /// Branches of a repository to open (Open from Git).
+    CloneBranches {
+        url: String,
+        result: Result<funnel_application::ports::RemoteBranches, String>,
+    },
     /// Descriptors read from a server through reflection.
     Reflected {
         address: String,

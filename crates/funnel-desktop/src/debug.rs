@@ -79,6 +79,14 @@ impl Screenshot {
         {
             return;
         }
+        // `branchwait` holds it while Open from Git lists branches, up to 20 s.
+        if step == "branchwait"
+            && matches!(&state.dialog, Some(crate::state::Dialog::GitConnect(d))
+                if matches!(d.clone_branches, crate::state::BranchList::Loading { .. }) || d.clone_url_edited.is_some_and(|t| t.elapsed() < Duration::from_millis(700)))
+            && started.elapsed() < Duration::from_secs(20 + self.next_step as u64)
+        {
+            return;
+        }
         // `updatewait` holds it while an update check or download runs, up to 30 s.
         if step == "updatewait"
             && (state.update.checking() || state.update.downloading())
@@ -643,6 +651,12 @@ impl Screenshot {
                 }
             }
             "gitclone" => out.push(Action::ConfirmClone),
+            // gitclonebranch:NAME — pick a branch in the dropdown (or type it).
+            s if s.starts_with("gitclonebranch:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_branch = s[15..].to_string();
+                }
+            }
             // gitremote:PROVIDER:owner/repo — the Connect dialog's provider card.
             s if s.starts_with("gitremote:") => {
                 if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
@@ -922,7 +936,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.existing, d.current, d.copy, d.git_branch
         ),
         Some(Dialog::GitConnect(d)) => format!(
-            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?} branches={:?} branch={:?}",
             d.mode,
             d.reconnect,
             d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
@@ -932,7 +946,9 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.folder_is_empty,
             d.url,
             d.remote,
-            d.repo
+            d.repo,
+            d.clone_branches,
+            d.clone_branch
         ),
         Some(Dialog::SignIn(d)) => {
             let stage = match &d.stage {

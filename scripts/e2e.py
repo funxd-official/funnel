@@ -910,6 +910,80 @@ def layout_cases(tmp):
     return results
 
 
+def branch_cases(tmp):
+    """Open from Git lists the repository's branches: the default one is
+    marked and chosen, another can be picked, a local folder works too, an
+    unreachable address falls back to typing, and a newer address wins."""
+    results = []
+    d = os.path.join(tmp, "branches")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    bare = os.path.join(served, "shop.git")
+    if not os.path.isdir(bare):
+        git(served, "clone", "-q", "--bare", os.path.join(d, "team", "workspace"), bare)
+        for b in ("stagging", "feature/login"):
+            git(bare, "branch", b, "HEAD")
+        git(bare, "update-server-info")
+    base = slow_git_server(served, 0)
+    url = base + "/shop.git"
+    dialog = lambda s: field(s, "dialog")
+    open_clone = "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,x,branchwait,x,"
+
+    s = app("b1", open_clone % url + "dump")
+    add("B1 A pasted address lists its branches, the default first and chosen",
+        'Loaded' in dialog(s) and '"feature/login"' in dialog(s) and '"stagging"' in dialog(s)
+        and ('branch="main"' in dialog(s) or 'branch="master"' in dialog(s)), s, "b1")
+
+    folder = os.path.join(d, "b2", "shop")
+    s = app("b2", open_clone % url + "gitclonebranch:stagging,gitclonefolder:%s,x,gitclone,gitwait,x,dump" % folder)
+    add("B2 Picking another branch opens that branch, and the toast says so",
+        '"stagging")' in field(s, "workspace") and "branch stagging" in field(s, "toasts"), s, "b2")
+
+    folder = os.path.join(d, "b3", "shop")
+    s = app("b3", open_clone % url + "gitclonefolder:%s,x,gitclone,gitwait,x,dump" % folder)
+    add("B3 Leaving the default opens it, and the toast names it",
+        "branch main" in field(s, "toasts") or "branch master" in field(s, "toasts"), s, "b3")
+
+    s = app("b4", open_clone % bare + "dump")
+    add("B4 A repository folder on this computer lists its branches too",
+        "Loaded" in dialog(s) and '"stagging"' in dialog(s), s, "b4")
+
+    s = app("b5", open_clone % "http://127.0.0.1:9/nothing.git" + "dump")
+    add("B5 Negative: an address that can't be reached falls back to typing a branch",
+        "Failed" in dialog(s) and "Loaded" not in dialog(s), s, "b5")
+
+    s = app("b6", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitcloneurl:http://127.0.0.1:9/other.git,x,branchwait,x,dump" % url)
+    add("B6 Race: changing the address while branches load keeps the newer answer",
+        "Failed" in dialog(s) and "other.git" in dialog(s) and "stagging" not in dialog(s), s, "b6")
+
+    # A private repository: the server wants the GitLab token.
+    srv = os.path.join(d, "srv")
+    private = os.path.join(srv, "team", "shop.git")
+    if not os.path.isdir(private):
+        os.makedirs(os.path.dirname(private), exist_ok=True)
+        git(served, "clone", "-q", "--bare", bare, private)
+    pbase = edge_server(srv)
+    empty_config = os.path.join(d, "gitconfig")
+    open(empty_config, "w").close()
+    penv = {"GIT_CONFIG_GLOBAL": empty_config, "GIT_CONFIG_NOSYSTEM": "1"}
+    signin = "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,signindone," % pbase
+    s = run_app(os.path.join(d, "p1"), signin + open_clone % (pbase + "/team/shop.git") + "dump", env=penv)
+    add("P1 A private repository lists its branches with the signed-in account",
+        "Loaded" in dialog(s) and '"stagging"' in dialog(s), s, "p1")
+    s = run_app(os.path.join(d, "p2"), open_clone % (pbase + "/team/shop.git") + "dump", env=penv)
+    add("P2 Negative: signed out, the private repository falls back to typing a branch",
+        "Failed" in dialog(s) and "Loaded" not in dialog(s), s, "p2")
+    return results
+
+
 def update_server(root):
     """Serve `root` for app updates. Installers support Range requests.
     /slow/… sends slowly (a download to watch or pause), /drop/… stops
@@ -1755,6 +1829,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
+        results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
         results += update_cases(tmp)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):

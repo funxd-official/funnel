@@ -387,6 +387,9 @@ pub trait GitPort: Send + Sync {
     /// Get a repository into `dir` (which may hold Funnel's own files).
     /// `branch`: check out this one instead of the remote's default.
     fn clone_repo(&self, url: &str, dir: &Path, branch: Option<&str>) -> GitResult<()>;
+    /// The branches of a repository that isn't downloaded yet, and which
+    /// one it opens by default (for picking what to open).
+    fn remote_branches(&self, url: &str) -> GitResult<RemoteBranches>;
     /// Add or update `origin`.
     fn set_remote(&self, root: &Path, url: &str) -> GitResult<()>;
     fn state(&self, root: &Path) -> GitResult<RepoState>;
@@ -572,6 +575,75 @@ pub trait LoadRepository: Send + Sync {
     fn append_run(&self, run: &funnel_domain::loadtest::LoadRun, keep: usize) -> StorageResult<()>;
     /// A data file, by a path relative to the workspace (or absolute).
     fn read_data_file(&self, path: &str) -> StorageResult<String>;
+}
+
+/// Branches on a remote, by name, and the one it opens by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteBranches {
+    /// Sorted, the default first.
+    pub branches: Vec<String>,
+    pub default: Option<String>,
+}
+
+impl RemoteBranches {
+    /// Read `git ls-remote --symref <url> HEAD refs/heads/*`.
+    pub fn parse(out: &str) -> Self {
+        let mut head = None;
+        let mut branches = Vec::new();
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("ref: ") {
+                // `ref: refs/heads/main<TAB>HEAD`
+                if let Some((target, "HEAD")) = rest.split_once('\t') {
+                    head = target.strip_prefix("refs/heads/").map(str::to_string);
+                }
+            } else if let Some((_, name)) = line.split_once('\t') {
+                if let Some(b) = name.strip_prefix("refs/heads/") {
+                    branches.push(b.to_string());
+                }
+            }
+        }
+        branches.sort();
+        branches.dedup();
+        // HEAD can name a branch nobody pushed (an old bare repo says
+        // `master`): then main, master or the first one.
+        let default = head
+            .filter(|h| branches.contains(h))
+            .or_else(|| {
+                ["main", "master"]
+                    .iter()
+                    .find(|b| branches.iter().any(|x| x == *b))
+                    .map(|b| b.to_string())
+            })
+            .or_else(|| branches.first().cloned());
+        if let Some(d) = &default {
+            branches.retain(|b| b != d);
+            branches.insert(0, d.clone());
+        }
+        Self { branches, default }
+    }
+}
+
+#[cfg(test)]
+mod remote_branch_tests {
+    use super::RemoteBranches;
+
+    #[test]
+    fn the_default_comes_first() {
+        let out = "ref: refs/heads/main\tHEAD\nabc\tHEAD\nabc\trefs/heads/main\ndef\trefs/heads/stagging\n111\trefs/heads/feature/login\n";
+        let b = RemoteBranches::parse(out);
+        assert_eq!(b.default.as_deref(), Some("main"));
+        assert_eq!(b.branches, ["main", "feature/login", "stagging"]);
+    }
+
+    #[test]
+    fn a_head_nobody_pushed_falls_back() {
+        let out = "ref: refs/heads/master\tHEAD\nabc\trefs/heads/develop\ndef\trefs/heads/main\n";
+        assert_eq!(RemoteBranches::parse(out).default.as_deref(), Some("main"));
+        let only = RemoteBranches::parse("abc\trefs/heads/develop\n");
+        assert_eq!(only.default.as_deref(), Some("develop"));
+        let empty = RemoteBranches::parse("");
+        assert!(empty.branches.is_empty() && empty.default.is_none());
+    }
 }
 
 /// Why checking for an update didn't give a manifest.

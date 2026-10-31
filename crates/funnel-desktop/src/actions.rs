@@ -255,6 +255,8 @@ pub enum Action {
     /// ⌘P: the sidebar's search box (Collections when the page has none).
     FocusSearch,
     OpenUrl(String),
+    /// List the branches of the repository Open from Git would download.
+    ListCloneBranches(String),
     // App updates (37.x)
     CheckForUpdates,
     PauseUpdate,

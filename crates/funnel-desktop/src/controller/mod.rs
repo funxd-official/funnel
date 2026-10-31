@@ -322,6 +322,7 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::ListCloneBranches(url) => self.list_clone_branches(state, url),
             Action::CheckForUpdates => self.check_for_updates(state, true),
             Action::PauseUpdate => self.pause_update(state),
             Action::ResumeUpdate => self.start_download(state),
@@ -629,6 +630,7 @@ impl Controller {
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::Update(event) => self.on_update_event(state, event),
+            AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),

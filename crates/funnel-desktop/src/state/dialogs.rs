@@ -33,6 +33,10 @@ pub enum Dialog {
     GitSwitch(SwitchDialog),
     /// Fill in environment values after opening from Git (21.11).
     FillEnv(FillEnvDialog),
+    /// Switching repository with uncommitted changes: Commit · Stash · Cancel.
+    SwitchRepo(PathBuf),
+    /// Disconnect the workspace from its remote.
+    Disconnect,
 }
 
 /// What happens after signing in.
@@ -180,6 +184,8 @@ pub struct GitConnectDialog {
     /// The remote the repository already has.
     pub current_url: Option<String>,
     pub mode: ConnectMode,
+    /// The folder was disconnected from this remote: offer to reconnect.
+    pub reconnect: Option<String>,
     pub remote: RemoteChoice,
     /// `acme/shop-backend-api` (or a URL) for the chosen provider.
     pub repo: String,
@@ -192,6 +198,8 @@ pub struct GitConnectDialog {
     pub clone_url: String,
     pub clone_folder: PathBuf,
     pub clone_branch: String,
+    /// Commits only on this computer (a new remote won't have them).
+    pub unpushed: usize,
 }
 
 impl GitConnectDialog {

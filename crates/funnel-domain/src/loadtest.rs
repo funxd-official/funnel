@@ -38,12 +38,66 @@ macro_rules! uuid_id {
 uuid_id!(LoadTestId);
 uuid_id!(LoadRunId);
 
-/// When a run ends: after N calls, or after N seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// When a run ends: after N calls, or after N seconds. Written as
+/// `stop: { requests: 1000 }` (plain YAML); the older `stop: !requests 1000`
+/// is still read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopWhen {
     Requests(u64),
     Seconds(u64),
+}
+
+impl Serialize for StopWhen {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(1))?;
+        match self {
+            StopWhen::Requests(n) => map.serialize_entry("requests", n)?,
+            StopWhen::Seconds(n) => map.serialize_entry("seconds", n)?,
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StopWhen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = StopWhen;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("{ requests: N } or { seconds: N }")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<StopWhen, A::Error> {
+                let Some((key, n)) = map.next_entry::<String, u64>()? else {
+                    return Err(serde::de::Error::custom("say requests: N or seconds: N"));
+                };
+                StopWhen::from_key(&key, n)
+                    .ok_or_else(|| serde::de::Error::unknown_field(&key, &["requests", "seconds"]))
+            }
+
+            // `!requests 1000` (YAML tag) and `{"requests": 1000}` (JSON) from before.
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<StopWhen, A::Error> {
+                use serde::de::VariantAccess;
+                let (key, variant): (String, _) = data.variant()?;
+                let n: u64 = variant.newtype_variant()?;
+                StopWhen::from_key(&key, n)
+                    .ok_or_else(|| serde::de::Error::unknown_variant(&key, &["requests", "seconds"]))
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
+impl StopWhen {
+    fn from_key(key: &str, n: u64) -> Option<StopWhen> {
+        match key {
+            "requests" => Some(StopWhen::Requests(n)),
+            "seconds" => Some(StopWhen::Seconds(n)),
+            _ => None,
+        }
+    }
 }
 
 /// Pass limits; empty means "no limit".
@@ -62,6 +116,9 @@ pub struct LoadTest {
     pub name: String,
     pub collection: CollectionId,
     pub request: RequestId,
+    /// `RPC SayHello`: for people reading the file; Funnel goes by `request`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_name: String,
     pub stop: StopWhen,
     /// Calls in flight at once (virtual users), after the ramp-up.
     pub concurrency: u32,
@@ -71,21 +128,29 @@ pub struct LoadTest {
     /// Start with this many workers and add the rest over `ramp_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_from: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub ramp_secs: u32,
     /// gRPC: connections shared by the workers. REST uses keep-alive.
-    #[serde(default = "one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub connections: u32,
     pub timeout_secs: u32,
     /// CSV whose columns become `{{variables}}`, one row per call (round-robin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_file: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::request::is_default")]
     pub limits: Limits,
 }
 
 fn one() -> u32 {
     1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl LoadTest {
@@ -95,6 +160,7 @@ impl LoadTest {
             name: name.into(),
             collection,
             request,
+            request_name: String::new(),
             stop: StopWhen::Requests(1000),
             concurrency: 10,
             rate: None,

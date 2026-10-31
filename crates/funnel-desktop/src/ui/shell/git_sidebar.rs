@@ -3,7 +3,7 @@
 
 use super::menu;
 use crate::actions::Action;
-use crate::state::{AppState, GitTab};
+use crate::state::{AppState, GitTab, RepoAuth};
 use crate::ui::kit::{ago, caption, elided, input, muted, plural, segmented, sized_button, small_link};
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
@@ -129,6 +129,19 @@ fn not_connected(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         if crate::ui::kit::secondary_button(ui, "Connect Git…").clicked() {
             out.push(Action::OpenGitConnect);
         }
+        if let Some(d) = state.settings.disconnected(&ws.path) {
+            let name = funnel_domain::accounts::RemoteRepo::parse(&d.last_remote).map_or_else(
+                || d.last_remote.clone(),
+                |r| {
+                    funnel_domain::accounts::Provider::guess(&r.host)
+                        .map_or_else(|| r.path.clone(), |p| r.display_path(p))
+                },
+            );
+            ui.add_space(4.0);
+            if small_link(ui, &format!("Reconnect to {name}"), c::ACCENT).clicked() {
+                out.push(Action::GitReconnect);
+            }
+        }
         ui.add_space(6.0);
         if !ws.from_env && small_link(ui, "Use another workspace folder…", c::ACCENT).clicked() {
             out.push(Action::ChooseWorkspace);
@@ -154,41 +167,22 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             let w = ui.available_width();
-            // GitHub  acme/shop-backend-api  ↗
+            // Bitbucket  psw/1-0old ▾                 ↗
             if let Some(remote) = state.git.remote_repo() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::click());
-                let who = state
-                    .git
-                    .provider()
-                    .map_or(remote.host.clone(), |p| p.name().to_string());
-                let g = ui.painter().layout_no_wrap(who, font::strong(12.0), c::TEXT);
-                let gw = g.size().x;
-                ui.painter()
-                    .galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, c::TEXT);
-                let path = elided(ui, &remote.path, font::mono(11.5), c::MUTED, w - gw - 32.0);
-                ui.painter().galley(
-                    pos2(rect.left() + gw + 8.0, rect.center().y - path.size().y / 2.0),
-                    path,
-                    c::MUTED,
-                );
-                ui.painter().text(
-                    pos2(rect.right() - 2.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "↗",
-                    font::sans(12.5),
-                    if resp.hovered() { c::ACCENT } else { c::MUTED },
-                );
-                let page = state
-                    .git
-                    .provider()
-                    .map_or_else(|| remote.web_url(), |p| remote.page_url(p));
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(&page)
-                    .clicked()
-                {
-                    out.push(Action::OpenUrl(page));
-                }
+                let provider = state.git.provider();
+                let page = provider.map_or_else(|| remote.web_url(), |p| remote.page_url(p));
+                ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    repo_menu(ui, state, &remote, provider, &page, w - 30.0, out);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let name = provider.map_or("the remote", |p| p.name());
+                        if small_link(ui, "↗", c::MUTED)
+                            .on_hover_text(format!("Open on {name}"))
+                            .clicked()
+                        {
+                            out.push(Action::OpenUrl(page.clone()));
+                        }
+                    });
+                });
                 ui.add_space(-2.0);
                 crate::ui::kit::hline(ui);
             }
@@ -233,7 +227,7 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                         ui.painter()
                             .text(r.center(), Align2::CENTER_CENTER, "↻", font::sans(13.0), c::SOFT);
                     }
-                    let tip = if repo.remote.is_some() {
+                    let tip = if state.git.can_sync() {
                         "Check the remote for new commits"
                     } else {
                         "Read the repository again"
@@ -243,7 +237,7 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                         .on_hover_text(tip)
                         .clicked()
                     {
-                        out.push(if repo.remote.is_some() {
+                        out.push(if state.git.can_sync() {
                             Action::GitFetch
                         } else {
                             Action::GitRefresh
@@ -257,21 +251,40 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             let unpublished = state.git.unpublished();
             match &repo.remote {
                 Some(_) => {
+                    let auth = state.git.auth();
+                    let can_sync = state.git.can_sync();
+                    let provider = state.git.provider().map_or("the remote", |p| p.name());
+                    match &auth {
+                        RepoAuth::SignedOut | RepoAuth::Expired => signed_out_banner(ui, state, &auth, provider, out),
+                        _ if repo.ahead == 0 && repo.behind == 0 && repo.upstream.is_some() && !merging => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new("✓").font(font::sans(12.5)).color(c::OK));
+                                ui.label(
+                                    RichText::new(format!("Up to date with {provider}"))
+                                        .font(font::sans(12.0))
+                                        .color(c::TEXT),
+                                );
+                            });
+                        }
+                        _ => {}
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let half = (w - 8.0) / 2.0;
-                        let pull = format!("↓ Pull {}", repo.behind);
-                        let resp = outlined_button(
-                            ui,
-                            &pull,
-                            half,
-                            repo.behind > 0 && state.git.push_rejected,
-                            !busy && !merging,
-                        )
-                        .on_hover_text(match repo.behind {
-                            0 => "Nothing new on the remote (as of the last check)".to_string(),
-                            n => format!("{} on the remote you don't have yet", plural(n, "commit")),
-                        });
+                        // Counts only when there's something to move.
+                        let pull = match repo.behind {
+                            0 => "↓ Pull".to_string(),
+                            n => format!("↓ Pull {n}"),
+                        };
+                        let enabled = !busy && !merging && can_sync;
+                        let resp =
+                            outlined_button(ui, &pull, half, repo.behind > 0 && state.git.push_rejected, enabled)
+                                .on_hover_text(match (can_sync, repo.behind) {
+                                    (false, _) => "Sign in to pull".to_string(),
+                                    (_, 0) => "Nothing new on the remote (as of the last check)".to_string(),
+                                    (_, n) => format!("{} on the remote you don't have yet", plural(n, "commit")),
+                                });
                         if resp.clicked() {
                             out.push(Action::GitPull);
                         }
@@ -282,22 +295,31 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                             )
                         } else {
                             (
-                                format!("↑ Push {}", repo.ahead),
+                                match repo.ahead {
+                                    0 => "↑ Push".to_string(),
+                                    n => format!("↑ Push {n}"),
+                                },
                                 match repo.ahead {
                                     0 => "Nothing to push".to_string(),
                                     n => format!("{} only on this computer", plural(n, "commit")),
                                 },
                             )
                         };
-                        let primary = (repo.ahead > 0 || unpublished) && !merging;
-                        let resp = sized_button(ui, &push, half, primary, !busy && !merging).on_hover_text(tip);
+                        let primary = (repo.ahead > 0 || unpublished) && !merging && can_sync;
+                        let tip = if can_sync { tip } else { "Sign in to push".into() };
+                        let resp = sized_button(ui, &push, half, primary, enabled).on_hover_text(tip);
                         if resp.clicked() {
                             out.push(Action::GitPush);
                         }
                     });
                     let upstream = repo.upstream.clone().unwrap_or_else(|| "the remote".into());
-                    let (text, color) = match (&state.git.busy, &state.git.fetch_error, state.git.fetched_at) {
-                        (Some(op), _, _) => (op.busy_label(), c::ACCENT),
+                    let when = state.git.fetched_at.map(|t| match t.elapsed().as_secs() {
+                        0..=59 => "fetched just now".to_string(),
+                        s => format!("fetched {} min ago", s / 60),
+                    });
+                    let (text, color) = match (&state.git.busy, &state.git.fetch_error) {
+                        (Some(op), _) => (op.busy_label(), c::ACCENT),
+                        _ if !can_sync => ("Auto-fetch paused · signed out".to_string(), c::DIM),
                         _ if merging => ("Merging… Pull and Push are paused until you finish".to_string(), c::ERR),
                         _ if unpublished => ("Only on this computer".to_string(), c::ACCENT),
                         _ if state.git.push_queued && repo.ahead > 0 => {
@@ -311,23 +333,43 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                             ),
                             c::ACCENT,
                         ),
-                        (None, None, Some(t)) if state.git.last_push.is_some() && t.elapsed().as_secs() < 60 => {
-                            ("Pushed just now".to_string(), c::DIM)
-                        }
-                        (None, Some(_), _) => ("Couldn't reach the remote · retry with ↻".to_string(), c::ERR),
-                        (None, None, Some(t)) => {
-                            let secs = t.elapsed().as_secs();
-                            let when = match secs {
-                                0..=59 => "just now".to_string(),
-                                s => format!("{} min ago", s / 60),
-                            };
-                            (format!("Fetched {when} · auto every 5 min"), c::DIM)
-                        }
-                        (None, None, None) => ("Not checked yet".into(), c::DIM),
+                        (None, Some(_)) => ("Couldn't reach the remote · retry with ↻".to_string(), c::ERR),
+                        _ => (String::new(), c::DIM),
                     };
-                    let resp = ui.add(egui::Label::new(RichText::new(text).font(font::sans(11.0)).color(color)).wrap());
-                    if let Some(e) = &state.git.fetch_error {
-                        resp.on_hover_text(e);
+                    if !text.is_empty() {
+                        let resp =
+                            ui.add(egui::Label::new(RichText::new(text).font(font::sans(11.0)).color(color)).wrap());
+                        if let Some(e) = &state.git.fetch_error {
+                            resp.on_hover_text(e);
+                        }
+                    } else {
+                        // ● imamhdyx · fetched just now
+                        let mut job = egui::text::LayoutJob::default();
+                        let mut add = |t: &str, color| {
+                            job.append(
+                                t,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font::sans(11.0),
+                                    color,
+                                    ..Default::default()
+                                },
+                            )
+                        };
+                        let https = state.git.remote_repo().is_some_and(|r| r.is_https());
+                        match &auth {
+                            RepoAuth::SignedIn(Some(user)) => {
+                                add("● ", c::OK);
+                                add(user, c::SOFT);
+                            }
+                            _ if https => add("This computer's Git sign-in", c::DIM),
+                            _ => add("SSH key", c::DIM),
+                        }
+                        add(
+                            &format!(" · {}", when.unwrap_or_else(|| "not checked yet".into())),
+                            c::DIM,
+                        );
+                        ui.label(job);
                     }
                 }
                 None => {
@@ -345,6 +387,163 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 }
             }
         });
+}
+
+/// SIGNED OUT: commits still work; Sign in to Bitbucket (22.7).
+fn signed_out_banner(ui: &mut Ui, state: &AppState, auth: &RepoAuth, provider: &str, out: &mut Vec<Action>) {
+    Frame::new()
+        .fill(crate::ui::theme::tint(c::ACCENT, 14))
+        .stroke(stroke(1.0, crate::ui::theme::tint(c::ACCENT, 110)))
+        .corner_radius(4)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let label = if *auth == RepoAuth::Expired {
+                "TOKEN EXPIRED"
+            } else {
+                "SIGNED OUT"
+            };
+            ui.label(RichText::new(label).font(font::mono_strong(10.5)).color(c::ACCENT));
+            ui.add(
+                egui::Label::new(
+                    RichText::new("You can still commit on this computer. Sign in to pull and push.")
+                        .font(font::sans(12.0))
+                        .color(c::TEXT),
+                )
+                .wrap(),
+            );
+            let w = ui.available_width();
+            if sized_button(ui, &format!("Sign in to {provider}"), w, true, true).clicked() {
+                out.push(sign_in_here(state));
+            }
+        });
+}
+
+/// `Bitbucket psw/1-0old ▾`: switch repository, open from Git, change or
+/// copy the remote URL, open on the provider, disconnect (22.8).
+fn repo_menu(
+    ui: &mut Ui,
+    state: &AppState,
+    remote: &funnel_domain::accounts::RemoteRepo,
+    provider: Option<funnel_domain::accounts::Provider>,
+    page: &str,
+    max_w: f32,
+    out: &mut Vec<Action>,
+) {
+    let who = provider.map_or(remote.host.clone(), |p| p.name().to_string());
+    let path = provider.map_or_else(|| remote.path.clone(), |p| remote.display_path(p));
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |t: &str, font: egui::FontId, color| {
+        job.append(
+            t,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color,
+                ..Default::default()
+            },
+        )
+    };
+    add(&who, font::strong(12.0), c::TEXT);
+    add("  ", font::sans(12.0), c::TEXT);
+    add(&path, font::mono(11.5), c::SOFT);
+    add("  ▾", font::sans(11.0), c::MUTED);
+    let g = crate::ui::kit::elided_job(ui, job, max_w);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 8.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 3, c::INPUT);
+    }
+    ui.painter()
+        .galley(pos2(rect.left() + 4.0, rect.center().y - g.size().y / 2.0), g, c::TEXT);
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Repository");
+    let popup = ui.make_persistent_id("repo_menu");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let busy = state.git.working();
+    let url = state
+        .git
+        .repo()
+        .and_then(|r| r.remote.as_ref())
+        .map(|r| r.url.clone())
+        .unwrap_or_default();
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        const W: f32 = 320.0;
+        ui.set_width(W);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            caption(ui, "Switch repository");
+        });
+        ui.add_space(4.0);
+        for r in &state.git.recent {
+            let current = r.path == state.workspace.path;
+            let (title, sub) = r.describe(current, &state.git.accounts);
+            let (row, resp) = ui.allocate_exact_size(vec2(W, 44.0), Sense::click());
+            if resp.hovered() && !current {
+                ui.painter().rect_filled(row, 3, c::INPUT);
+            }
+            if current {
+                ui.painter().text(
+                    pos2(row.left() + 14.0, row.top() + 15.0),
+                    Align2::LEFT_CENTER,
+                    "✓",
+                    font::sans(12.0),
+                    c::OK,
+                );
+            }
+            let x = row.left() + 34.0;
+            let g = elided(ui, &title, font::sans(12.5), c::TEXT, W - 46.0);
+            ui.painter().galley(pos2(x, row.top() + 6.0), g, c::TEXT);
+            let g = elided(ui, &sub, font::sans(11.0), c::DIM, W - 46.0);
+            ui.painter().galley(pos2(x, row.top() + 24.0), g, c::DIM);
+            let resp = resp.on_hover_text(r.path.display().to_string());
+            if resp.clicked() && !current && !busy {
+                out.push(Action::SwitchRepository(r.path.clone()));
+            }
+        }
+        menu::sep(ui);
+        if menu::item(ui, "Open from Git (clone)…", &crate::ui::theme::shortcut("⇧O"), !busy) {
+            out.push(Action::OpenFromGit);
+        }
+        if menu::item(ui, "Change remote URL…", "", !busy) {
+            out.push(Action::ChangeRemoteUrl);
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Same repo, new address (renamed or moved)")
+                    .font(font::sans(11.0))
+                    .color(c::DIM),
+            );
+        });
+        ui.add_space(4.0);
+        if menu::item(ui, "Copy remote URL", "", !url.is_empty()) {
+            out.push(Action::Copy(url.clone()));
+        }
+        let open = format!("Open on {} ↗", provider.map_or("the web", |p| p.name()));
+        if menu::item(ui, &open, "", true) {
+            out.push(Action::OpenUrl(page.to_string()));
+        }
+        menu::sep(ui);
+        if menu::danger_item(ui, "Disconnect from this folder…", "") {
+            out.push(Action::AskDisconnect);
+        }
+        ui.add_space(4.0);
+    });
+}
+
+/// Sign in to the remote's server (provider and address filled in).
+fn sign_in_here(state: &AppState) -> Action {
+    let repo = state.git.remote_repo();
+    Action::OpenSignIn {
+        provider: state.git.provider(),
+        server: repo.map(|r| format!("{}://{}", r.scheme.as_deref().unwrap_or("https"), r.host)),
+    }
 }
 
 /// Screen 24: local and remote branches in one list.
@@ -696,7 +895,7 @@ pub fn open_label(key: &ItemKey) -> &'static str {
 /// Folder changes and environment names are changed where they live.
 pub fn can_discard(change: &funnel_application::services::git::Change) -> bool {
     match &change.item.key {
-        ItemKey::Environments => false,
+        ItemKey::Environments | ItemKey::Environment(_) => false,
         ItemKey::Collection(_) if change.item.kind == ChangeKind::Modified => {
             !change.item.sections.iter().any(|s| s.title == "Folders")
         }
@@ -838,7 +1037,23 @@ fn commit_box(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 }
             });
     }
-    ui.label(RichText::new("Commit message").font(font::sans(11.0)).color(c::DIM));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Commit message").font(font::sans(11.0)).color(c::DIM));
+        let suggested = state
+            .git
+            .suggested
+            .as_deref()
+            .is_some_and(|s| s == state.git.message && !s.is_empty());
+        if suggested {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Suggested · edit if you like")
+                        .font(font::sans(11.0))
+                        .color(c::DIM),
+                );
+            });
+        }
+    });
     let w = ui.available_width();
     ui.add(
         egui::TextEdit::multiline(&mut state.git.message)
@@ -847,7 +1062,7 @@ fn commit_box(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             .desired_width(w)
             .desired_rows(3)
             .margin(Margin::symmetric(8, 6))
-            .hint_text(RichText::new("What changed, e.g. Raise checkout timeout").color(c::DIM)),
+            .hint_text(RichText::new("What changed, e.g. Add Local dev environment").color(c::DIM)),
     );
     let merging = state.git.merging();
     let ready = count > 0 && !busy && !merging && !state.git.message.trim().is_empty();
@@ -900,9 +1115,17 @@ fn commit_box(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             },
         );
     });
-    ui.label(
-        RichText::new(format!("{} to commit · Commit & Push is in the ▾ menu", shortcut("↵")))
-            .font(font::sans(11.0))
-            .color(c::DIM),
-    );
+    if count > 0 && state.git.message.trim().is_empty() {
+        ui.label(
+            RichText::new("Write a message to commit.")
+                .font(font::sans(11.0))
+                .color(c::ACCENT),
+        );
+    } else {
+        ui.label(
+            RichText::new(format!("{} to commit · Commit & Push is in the ▾ menu", shortcut("↵")))
+                .font(font::sans(11.0))
+                .color(c::DIM),
+        );
+    }
 }

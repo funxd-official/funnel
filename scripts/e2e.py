@@ -161,6 +161,12 @@ CASES = [
     Case("72 Cmd+P searches the sidebar from any page",
          "sample,git,x,key:cmd+P,x,pastetext:%s,x,dump" % fx("search.txt"),
          lambda h, s: field(s, "section") == "Collections" and field(s, "search") == '"logout" tests_search=""'),
+    Case("73 A {{variable}} in the Basic password with no value is named",
+         "sample,tab:1,authpass:{{ data}},x,dump",
+         lambda h, s: field(s, "auth_missing") == '["data"]'),
+    Case("74 Once Env has it, the Basic password variable is found",
+         "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
+         lambda h, s: field(s, "auth_missing") == "[]"),
     Case("65 Delete an environment from its column header",
          "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
@@ -270,7 +276,7 @@ def workspace_cases(tmp, online):
     subprocess.run(["git", "clone", "-q", repo, clone], check=True)
     template = read(os.path.join(repo, "environments.yaml"))
     results.append(("36 Environment names shared, values never",
-                    "name: Staging" in template and "name: token" in template and "secret: true" in template
+                    "name: Staging" in template and "token: API token (secret)" in template
                     and "grpcb.in" not in template and "httpbin" not in template and "token-3f1a" not in template,
                     template, a))
 
@@ -386,9 +392,10 @@ def git_flow_cases(tmp, platform=None):
                     field(s, "accounts") == "[]" and "Removed @imam.h" in field(s, "toasts"), s, d))
     # Tokens live in memory during e2e, so these run in one session each.
     s = app("acc2", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
-                    "signout:0,x,acctok,x,undo,x,x,dump" % base)
-    results.append((name(5, "Undo after sign out signs back in"),
-                    "Connected" in field(s, "accounts") and "Restored" in field(s, "toasts"), s, d))
+                    "signout:0,x,acctok,x,dump" % base)
+    results.append((name(5, "Sign out asks first, then offers no Undo: the token is gone"),
+                    "Signed out of GitLab" in field(s, "toasts") and "[Undo]" not in field(s, "toasts")
+                    and "Connected" not in field(s, "accounts"), s, d))
     s = app("acc3", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
                     "git,x,gitconnect,x,gitclonefrom:gitlab,x,x,x,x,dump" % base)
     results.append((name(21, "Open from Git lists the account's repositories, Funnel ones first"),
@@ -571,6 +578,335 @@ def race_cases(tmp, platform=None):
     return results
 
 
+def journey_cases(tmp, platform=None):
+    """One user from sign-in to sign-out, against a real Git server over HTTP
+    that wants the GitLab token: connect, commit & push, sign out (push asks
+    to sign in, even with a password saved on the computer), sign in again,
+    point to another remote, open another project, Open Recent, disconnect."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "journey" + tag)
+    srv = os.path.join(d, "srv")
+    for repo in ("team/shop.git", "team/other.git"):
+        subprocess.run(["git", "init", "-q", "--bare", os.path.join(srv, repo)], check=True)
+    base = edge_server(srv)
+    host = base.split("//")[1]
+    # A password saved on this computer (like Keychain / Credential Manager).
+    gitconfig = os.path.join(d, "gitconfig")
+    store = os.path.join(d, "saved-passwords")
+    with open(store, "w") as f:
+        f.write("http://oauth2:glpat-good@%s\n" % host)
+    with open(gitconfig, "w") as f:
+        f.write("[credential]\n\thelper = store --file=%s\n" % store)
+    env = {"GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
+    if platform:
+        env["FUNNEL_PLATFORM"] = platform
+    home = os.path.join(d, "home")
+    project2 = os.path.join(d, "projects", "shop-copy")
+
+    def remote_log(repo):
+        return subprocess.run(["git", "--git-dir", os.path.join(srv, repo), "log", "--format=%s", "--all"],
+                              capture_output=True, text=True).stdout
+
+    script = ",".join([
+        # Sign in (21.1–21.3).
+        "signin:gitlab:%s" % base, "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "signindone",
+        "dump:login",
+        # Connect with the GitLab card, commit & push (21, 22.3).
+        "sample", "git", "x", "gitconnect", "x", "gitremote:gitlab:team/shop", "gitconfirm", "gitwait", "gitwho",
+        "gitwait", "x", "gitmsg:First collection", "gitcommitpush", "gitwait", "x", "gitwait", "dump:pushed",
+        # Sign out (21.6–21.7): the next push asks to sign in (22.2).
+        "accounts", "x", "signout:0", "x", "acctok", "x", "git", "tab:2", "seturl:{{api}}/second", "x", "x", "git",
+        "gitwait", "gitmsg:Second", "gitcommitpush", "gitwait", "x", "dump:signedout",
+        # Sign in & push.
+        "gitsigninpush", "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "gitwait", "x", "gitwait",
+        "dump:again",
+        # Change repository › another remote.
+        "close", "changeremote", "x", "giturl:%s/team/other.git" % base,
+        "gitconfirm", "gitwait", "x", "gitpush", "gitwait", "x", "gitwait", "dump:moved",
+        # Change repository › another project (clone, Funnel repositories first).
+        "openfromgit", "x", "gitclonefrom:gitlab", "x", "x", "x",
+        "gitclonefolder:%s" % project2, "gitclone", "gitwait", "x", "gitwait", "x", "dump:opened",
+        # Open Recent back to the first one.
+        "close", "openrecent:0", "x", "confirmws", "x", "gitwait", "x", "dump:recent",
+        # Disconnect, then sign out.
+        "git", "x", "disconnect", "x", "dump:askdisconnect", "disconnectok", "gitwait", "x", "dump:disconnected",
+        "gitconnect", "x", "dump:offer", "reconnect", "gitwait", "x", "gitwait", "dump:reconnected",
+        "accounts", "x", "signout:0", "x", "acctok", "x", "dump:end",
+    ])
+    run_app(home, script, wait=800, timeout=420, env=env)
+
+    def state(name):
+        try:
+            return read(os.path.join(home, "state-%s.txt" % name))
+        except OSError:
+            return ""
+
+    def name(n, text):
+        return ("J%s%d " % (tag, n)) + text
+
+    s = state("login")
+    results.append((name(1, "Sign in with a token: the account is connected"),
+                    "Connected Imam Hidayat" in field(s, "accounts"), s, d))
+    s = state("pushed")
+    results.append((name(2, "Connect with the GitLab card, commit & push with the token"),
+                    "First collection" in remote_log("team/shop.git") and '@imam.h Connected' in field(s, "git_card")
+                    and 'Some("team/shop")' in field(s, "git_card"), s + remote_log("team/shop.git"), d))
+    s = state("signedout")
+    results.append((name(3, "After sign out, push asks to sign in — the saved password isn't used"),
+                    "dialog=push-sign-in" in s and '("Second", false)' in s
+                    and "auth=SignedOut can_sync=false" in s
+                    and "SignedOut" in field(s, "git_card") and "queued=true" in s, s, d))
+    s = state("again")
+    results.append((name(4, "Sign in & push sends the waiting commit"),
+                    "Second" in remote_log("team/shop.git") and "@imam.h Connected" in field(s, "git_card"),
+                    s + remote_log("team/shop.git"), d))
+    s = state("moved")
+    results.append((name(5, "Change repository › another remote: history goes to the new one"),
+                    "First collection" in remote_log("team/other.git") and "team/other" in field(s, "git_card"),
+                    s + remote_log("team/other.git"), d))
+    s = state("opened")
+    results.append((name(6, "Change repository › another project: cloned into its own folder"),
+                    project2 in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+    s = state("recent")
+    results.append((name(7, "Open Recent goes back to the first workspace"),
+                    os.path.join(home, "workspace") in field(s, "workspace") and "team/other" in field(s, "git_card")
+                    and "shop-copy" in field(s, "recent"), s, d))
+    s = state("askdisconnect")
+    results.append((name(8, "Disconnect asks first"), "dialog=disconnect" in s, s, d))
+    s = state("disconnected")
+    config = read(os.path.join(home, "workspace", ".git", "config"))
+    results.append((name(9, "Disconnect stops syncing; .git and the remote stay on disk"),
+                    "git_repo=false" in s and "tree Shop Backend" in s and "team/other.git" in config
+                    and "Disconnected from Git" in field(s, "toasts") and "team/other.git" in field(s, "git_message"),
+                    s + config, d))
+    s = state("offer")
+    results.append((name(12, "Connect offers Reconnect to the last repository"),
+                    'reconnect=Some("team/other")' in field(s, "dialog"), s, d))
+    s = state("reconnected")
+    results.append((name(13, "Reconnect: synced again with the same remote"),
+                    "git_repo=true" in s and "team/other" in field(s, "git_card")
+                    and "disconnected=[]" in s, s, d))
+    s = state("end")
+    results.append((name(10, "Sign out at the end keeps the account in the list"),
+                    "SignedOut" in field(s, "accounts"), s, d))
+
+    # Without an account in Funnel, the computer's saved sign-in still works.
+    other = os.path.join(d, "no-account")
+    s = run_app(other, "sample,git,x,gitconnect,giturl:%s/team/shop.git,x,gitconfirm,gitwait,gitwho,gitwait,x,"
+                       "gitfetch,gitwait,x,dump" % base, env=env)
+    results.append((name(11, "No account in Funnel: the computer's saved sign-in is used"),
+                    "git_fetch_error=None" in s and "Checked the remote" in field(s, "toasts")
+                    and "account=None" in s, s, d))
+    return results
+
+
+def design_cases(tmp, platform=None):
+    """Screens 22.5–22.9: a new environment in readable form, the commit
+    message Funnel suggests, the nested environments.yaml, and switching
+    repository with uncommitted changes (Stash · Commit)."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    d = os.path.join(tmp, "design" + tag)
+    a, b = os.path.join(d, "a"), os.path.join(d, "b-ws")
+    os.makedirs(b, exist_ok=True)
+
+    def name(n, text):
+        return ("D22%s.%d " % (tag, n)) + text
+
+    s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
+    results.append((name(5, "A new environment reads as one change with its variables (names only)"),
+                    "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
+                    s, d))
+    results.append((name(51, "The commit message is suggested"),
+                    'git_message="Add New environment" suggested=Some("Add New environment")' in s, s, d))
+    y = read(os.path.join(a, "workspace", "environments.yaml"))
+    results.append((name(6, "environments.yaml lists the variables under each environment"),
+                    "\n\n  - name: New environment\n    variables:\n      host: gRPC server\n" in y
+                    and "      token: API token (secret)\n" in y
+                    and y.startswith("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n"),
+                    y, d))
+    s = run_app(a, "git,gitwait,x,gitmsg:,x,gitcommit,x,dump", env=env)
+    results.append((name(7, "An empty message can't be committed"),
+                    "commit message first" in field(s, "toasts") and '("First"' in field(s, "git_remote"), s, d))
+
+    # 22.8 Switch repository with uncommitted changes.
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,dump", env=env)
+    results.append((name(8, "Switching repository with changes asks Commit · Stash · Cancel"),
+                    "dialog=switch-repo " in s and b in field(s, "dialog"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchstash,x,x,dump", env=env)
+    results.append((name(81, "Stash sets the changes aside and switches"),
+                    b in field(s, "workspace"), s, d))
+    s = run_app(a, "git,x,switchrepo:0,x,gitwait,x,dump", env=env)
+    results.append((name(82, "Back in the first workspace the changes come back"),
+                    "A ENV New environment" in field(s, "git_changes") and "are back" in field(s, "toasts"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchcommit,gitwait,x,x,dump", env=env)
+    log = subprocess.run(["git", "-C", os.path.join(a, "workspace"), "log", "--format=%s", "-1"],
+                         capture_output=True, text=True).stdout
+    results.append((name(83, "Commit commits with the suggested message, then switches"),
+                    "Add New environment" in log and b in field(s, "workspace"), s + log, d))
+    return results
+
+
+def slow_git_server(root, delay):
+    """Serve `root` over Git's dumb HTTP; the first answer per path waits
+    `delay` seconds (a slow network). Paths under /stuck/ never answer."""
+    import http.server
+    import threading
+    import time
+    import urllib.parse
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=root, **kw)
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith("/stuck/"):
+                time.sleep(120)
+                return
+            if path.endswith("/info/refs"):
+                time.sleep(delay)
+            self.path = path
+            super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def hardening_cases(tmp, platform=None):
+    """Long Git work and odd input: a clone shows that it's working, can be
+    hidden, gives up on a server that never answers, and doesn't take over
+    a dialog or a running test when it ends; a URL with `%` before a
+    non-ASCII letter doesn't crash."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    env["FUNNEL_GIT_STALL_SECS"] = "6"
+    d = os.path.join(tmp, "hard" + tag)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("H%s%d " % (tag, n)) + text
+
+    # A team repository with Funnel files, served slowly.
+    app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    bare = os.path.join(served, "shop.git")
+    if not os.path.isdir(bare):
+        git(served, "clone", "-q", "--bare", os.path.join(d, "team", "workspace"), bare)
+        git(bare, "update-server-info")
+    base = slow_git_server(served, 4)
+    clone = "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,x"
+
+    s = app("c1", "sample," + clone % (base + "/shop.git", os.path.join(d, "c1", "shop")) + ",dump:loading,gitwait,x,dump")
+    loading = read(os.path.join(d, "c1", "state-loading.txt"))
+    results.append((name(1, "While a clone runs, its dialog says so (and only there, not in the status bar)"),
+                    "dialog=git-connect" in loading and "busy=Some(Clone" in loading
+                    and "status_shown=false" in loading, loading, d))
+    results.append((name(2, "The clone then opens the new workspace"),
+                    os.path.join(d, "c1", "shop") in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+
+    s = app("c2", "sample," + clone % (base + "/shop.git", os.path.join(d, "c2", "shop")) + ",close,x,dump:hidden,palette,gitwait,x,dump")
+    hidden = read(os.path.join(d, "c2", "state-hidden.txt"))
+    results.append((name(3, "Hide, open something else: the clone ends without closing it"),
+                    "dialog=palette" in s and os.path.join(d, "c2", "shop") in field(s, "workspace"), s, d))
+    results.append((name(8, "Hidden, the clone's progress moves to the status bar"),
+                    "busy=Some(Clone" in hidden and "status_shown=true" in hidden, hidden, d))
+
+    s = app("c3", "sample," + clone % (base + "/stuck/shop.git", os.path.join(d, "c3", "shop"))
+            + ",gitwait,x,dump")
+    results.append((name(4, "A server that never answers: Git gives up and says why"),
+                    "sent nothing for 6 seconds" in field(s, "toasts") and "busy=None" in s
+                    and os.path.join(d, "c3", "shop") not in field(s, "workspace"), s, d))
+
+    load = load_server()
+    loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 60s -c 2,x," % load
+    s = app("c4", loadtest + "runload,x," + clone % (base + "/shop.git", os.path.join(d, "c4", "shop"))
+            + ",dump,stopload,loadwait,x")
+    results.append((name(5, "Open from Git while a load test runs is refused"),
+                    "Stop the running test" in field(s, "toasts") and "busy=None" in s, s, d))
+    s = app("c5", loadtest + clone % (base + "/shop.git", os.path.join(d, "c5", "shop"))
+            + ",close,x,tests,x,runload,gitwait,x,dump,stopload,loadwait,x")
+    results.append((name(7, "A load test started during a clone keeps its workspace; Open is offered"),
+                    "A test is running" in field(s, "toasts") and "running=true" in s
+                    and os.path.join(d, "c5", "shop") not in field(s, "workspace"),
+                    s, d))
+
+    url = os.path.join(d, "pct-url.txt")
+    with open(url, "w", encoding="utf-8") as f:
+        f.write("https://example.com/search?q=%1é&r=50%")
+    s = app("pct", "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % url)
+    results.append((name(6, "A URL with % before a non-ASCII letter doesn't crash"),
+                    "search?q=%1é&r=50%" in s and "toasts=[]" in s, s, d))
+    return results
+
+
+def layout_cases(tmp):
+    """The window opens the way it was left: closed folders in the tree stay
+    closed, and the request/response divider stays where it was dragged."""
+    results = []
+    d = os.path.join(tmp, "layout")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def divider(s):
+        m = re.search(r"^divider_x=Some\(([\d.]+)\)", s, re.M)
+        return float(m.group(1)) if m else None
+
+    # Tree: close a folder, quit, open again.
+    s = app("tree", "sample,x,click:150:131,x,dump")
+    closed = field(s, "collapsed")
+    add("L1 Closing a folder hides its rows", closed not in ("", "[]"), s, "tree")
+    s = app("tree", "x,dump")
+    add("L2 After a restart the folder is still closed", field(s, "collapsed") == closed, s, "tree")
+    s = app("tree", "x,click:150:131,x,dump")
+    s2 = app("tree", "x,dump")
+    add("L3 Opened again, it stays open after a restart",
+        field(s, "collapsed") == "[]" and field(s2, "collapsed") == "[]", s + s2, "tree")
+    s = app("tree2", "sample,x,dump")
+    add("L4 Another data folder starts with everything open", field(s, "collapsed") == "[]", s, "tree2")
+
+    # Divider: where it starts, dragged, kept, clamped, reset.
+    s = app("split", "sample,new,x,dump")
+    x0 = divider(s)
+    add("L5 The divider starts at the default split", x0 is not None and field(s, "pane_split") == "None", s, "split")
+    if x0 is None:
+        return results
+    s = app("split", "new,x,drag:%d:500:%d:500,x,dump" % (x0, x0 - 150))
+    x1 = divider(s)
+    add("L6 Dragging the divider moves it",
+        x1 is not None and abs(x1 - (x0 - 150)) <= 2 and field(s, "pane_split").startswith("Some("), s, "split")
+    if x1 is None:
+        return results
+    s = app("split", "new,x,dump")
+    add("L7 After a restart the divider is where it was left",
+        divider(s) is not None and abs(divider(s) - x1) <= 2, s, "split")
+    s = app("split", "new,x,drag:%d:500:1275:500,x,dump" % x1)
+    add("L8 Edge: the response pane keeps at least 320 px",
+        divider(s) is not None and 1280 - divider(s) >= 319, s, "split")
+    x2 = divider(s) or x1
+    s = app("split", "new,x,dblclick:%d:500,x,dump" % x2)
+    add("L9 Double-click puts the divider back",
+        field(s, "pane_split") == "None" and divider(s) is not None and abs(divider(s) - x0) <= 2, s, "split")
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -586,6 +922,13 @@ def pointer_cases(tmp):
                 % fx("metadata.json"))
     results.append(("70 Paste a JSON object into the metadata table",
                     field(s, "kv_rows").count("=") == 4, s, home))
+    # A cURL command (Postman's code snippet) pasted into the URL fills the request.
+    home = os.path.join(tmp, "71")
+    s = run_app(home, "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % fx("postman-curl.txt"))
+    results.append(("71 Paste a cURL command into the URL: method, headers, body",
+                    "req=POST https://api.example.com:5556/gateway/apiBRIFAST/1.0/report/transactions | "
+                    "H: Authorization=; Cookie=session=abc; X-Teller-Id=0000001; X-Channel-Id=TEST | body: Json" in s
+                    and "Filled in from the cURL command" in field(s, "toasts"), s, home))
     return results
 
 
@@ -776,7 +1119,10 @@ def deep_cases(tmp, platform=None):
     return results
 
 
-def edge_server():
+GOOD_TOKEN_BASIC = "Basic " + __import__("base64").b64encode(b"oauth2:glpat-good").decode()
+
+
+def edge_server(git_root=None):
     """Local HTTP server for negative and edge cases (no network needed)."""
     import http.server
     import threading
@@ -794,8 +1140,39 @@ def edge_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def git_backend(self):
+            """Git over HTTP (`git http-backend`), signed in with the GitLab token."""
+            if self.headers.get("Authorization") != GOOD_TOKEN_BASIC:
+                self.reply(401, b"sign in", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))
+                return
+            path, _, query = self.path.partition("?")
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            env = dict(os.environ, GIT_PROJECT_ROOT=git_root, GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path,
+                       QUERY_STRING=query, REQUEST_METHOD=self.command, REMOTE_USER="oauth2",
+                       REMOTE_ADDR="127.0.0.1", CONTENT_TYPE=self.headers.get("Content-Type") or "",
+                       CONTENT_LENGTH=str(len(body)))
+            if self.headers.get("Content-Encoding"):
+                env["HTTP_CONTENT_ENCODING"] = self.headers.get("Content-Encoding")
+            if self.headers.get("Git-Protocol"):
+                env["GIT_PROTOCOL"] = self.headers.get("Git-Protocol")
+            out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+            sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+            head, _, payload = out.partition(sep)
+            code, headers = 200, []
+            for line in head.decode("latin-1").splitlines():
+                k, _, v = line.partition(":")
+                if k.lower() == "status":
+                    code = int(v.strip().split()[0])
+                elif k:
+                    headers.append((k, v.strip()))
+            ctype = dict((k.lower(), v) for k, v in headers).get("content-type", "application/octet-stream")
+            self.reply(code, payload, ctype, [h for h in headers if h[0].lower() != "content-type"])
+
         def do_GET(self):
             path = self.path.split("?")[0]
+            if git_root and path.startswith("/team/") and ".git/" in path and "locked" not in path:
+                self.git_backend()
+                return
             if path == "/status/500":
                 self.reply(500, b'{"error":"boom"}')
             elif path == "/html":
@@ -1037,7 +1414,7 @@ def load_cases(tmp, online):
     yaml = "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", "tests", "load", "*.yaml")))
     results.append(("60 Load test from a request, filled from an oha command",
                     "Get user · load stop=Requests(300) c=10" in field(s, "load_tests")
-                    and "127.0.0.1" in field(s, "load_preview") and "stop: !requests 300" in yaml, s, home))
+                    and "127.0.0.1" in field(s, "load_preview") and "stop:\n  requests: 300" in yaml, s, home))
 
     s = run_app(home, "tests,x,runload,loadwait,x,dump")
     runs = field(s, "load_runs")
@@ -1083,7 +1460,9 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
-    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
+    if not args.k or args.k in ("layout", "tree", "divider", "edge"):
+        results += layout_cases(tmp)
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):
         results += edge_cases(tmp)
@@ -1103,6 +1482,15 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
+        results += hardening_cases(tmp)
+        results += hardening_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "design", "flow"):
+        results += design_cases(tmp)
+        results += design_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "journey", "flow"):
+        results += journey_cases(tmp)
+        results += journey_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("git", "race"):
         results += race_cases(tmp)
         results += race_cases(tmp, "windows")

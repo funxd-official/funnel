@@ -31,6 +31,9 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 let h = value(&word)?;
                 if let Some((k, v)) = h.split_once(':') {
                     req.headers.push(KeyValue::new(k.trim(), v.trim()));
+                } else if let Some(k) = h.trim().strip_suffix(';') {
+                    // `Name;` sends the header with an empty value.
+                    req.headers.push(KeyValue::new(k.trim(), ""));
                 }
             }
             "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--data-urlencode" => {
@@ -257,6 +260,29 @@ mod tests {
         assert_eq!(req.body.kind, BodyKind::Json);
         assert!(req.headers.is_empty(), "content-type and auth are derived");
         assert!(matches!(req.auth, Auth::Bearer { ref token, .. } if token == "abc"));
+    }
+
+    #[test]
+    fn parses_postman_code_snippet() {
+        let req = parse(
+            "curl --location 'https://api.example.com:5556/gateway/report/transactions' \\\n\
+             --header 'Content-Type: application/json' \\\n\
+             --header 'Authorization;' \\\n\
+             --header 'Cookie: a=b' \\\n\
+             --header 'X-Channel-Id: INDS' \\\n\
+             --data '{\n    \"filter\": {\"status\": \"0004\"},\n    \"pagination\": {\"page\": \"1\"\n\n    }\n}'",
+        )
+        .unwrap();
+        assert_eq!(req.method, HttpMethod::Post);
+        assert_eq!(req.url, "https://api.example.com:5556/gateway/report/transactions");
+        let headers: Vec<_> = req.headers.iter().map(|h| (h.key.as_str(), h.value.as_str())).collect();
+        assert_eq!(
+            headers,
+            [("Authorization", ""), ("Cookie", "a=b"), ("X-Channel-Id", "INDS")]
+        );
+        assert_eq!(req.body.kind, BodyKind::Json);
+        assert!(req.body.json.contains("\"status\": \"0004\""));
+        assert!(req.options.follow_redirects);
     }
 
     #[test]

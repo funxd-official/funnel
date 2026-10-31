@@ -1434,3 +1434,152 @@ pub fn fill_env(
         );
     })
 }
+
+// ------------------------------------------------------------------ change repository
+
+/// Switching repository with uncommitted changes (22.8): Commit · Stash · Cancel.
+pub fn switch_repo(ctx: &egui::Context, path: &std::path::Path, git: &GitState, out: &mut Vec<Action>) -> bool {
+    let target = git
+        .recent
+        .iter()
+        .find(|r| r.path == path)
+        .map(|r| r.describe(false, &git.accounts).0)
+        .unwrap_or_else(|| path.display().to_string());
+    let n = git.changes().len();
+    let message = if git.message.trim().is_empty() {
+        crate::controller::suggest_message(git.changes())
+    } else {
+        git.message.trim().lines().next().unwrap_or_default().to_string()
+    };
+    modal(
+        ctx,
+        "switch_repo",
+        480.0,
+        &format!("Switch to {target}?"),
+        Some(&format!(
+            "You have {} here. What should happen to {}?",
+            plural(n, "uncommitted change"),
+            if n == 1 { "it" } else { "them" }
+        )),
+        |ui| {
+            body(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let row = |ui: &mut Ui, title: &str, text: &str| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(RichText::new(title).font(font::strong(12.5)).color(c::TEXT));
+                        ui.label(RichText::new(text).font(font::sans(12.5)).color(c::SOFT));
+                    });
+                };
+                row(ui, "Commit", &format!(" · saved in Git as “{message}”, then switch."));
+                row(
+                    ui,
+                    "Stash",
+                    " · set aside; they come back when you open this workspace again.",
+                );
+                row(ui, "Cancel", " · stay here.");
+            });
+            foot(
+                ui,
+                out,
+                |_, _| {},
+                |ui, out| {
+                    if primary_button_enabled(ui, "Commit", true).clicked() {
+                        out.push(Action::SwitchRepoCommit);
+                    }
+                    if secondary_button(ui, "Stash").clicked() {
+                        out.push(Action::SwitchRepoStash);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        out.push(Action::CloseDialog);
+                    }
+                },
+            );
+        },
+    )
+}
+
+/// Disconnect (22.9).
+pub fn disconnect(ctx: &egui::Context, git: &GitState, workspace: &str, out: &mut Vec<Action>) -> bool {
+    let (repo, provider) = match (git.remote_repo(), git.provider()) {
+        (Some(r), Some(p)) => (r.display_path(p), p.name().to_string()),
+        (Some(r), None) => (r.path.clone(), r.host.clone()),
+        _ => ("the remote".to_string(), "the server".to_string()),
+    };
+    let n = git.changes().len();
+    let mut close = false;
+    let closed = modal(
+        ctx,
+        "disconnect",
+        500.0,
+        &format!("Disconnect {workspace} from Git?"),
+        None,
+        |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 0,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let t = |s: &str| RichText::new(s).font(font::sans(12.5)).color(c::MUTED);
+                        ui.label(t("Funnel stops syncing this folder with "));
+                        ui.label(RichText::new(&repo).font(font::mono_strong(12.0)).color(c::TEXT));
+                        ui.label(t(&format!(" on {provider}.")));
+                    });
+                });
+            body(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                outcome(
+                    ui,
+                    true,
+                    "Collections, requests, environments and scenarios stay on this computer.",
+                );
+                outcome(ui, true, &format!("Nothing is deleted on {provider}."));
+                outcome(
+                    ui,
+                    true,
+                    "Git history is kept, so you can reconnect later from the Git tab.",
+                );
+                if n > 0 {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new("!").font(font::strong(12.5)).color(c::ACCENT));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                RichText::new(plural(n, "change"))
+                                    .font(font::strong(12.5))
+                                    .color(c::TEXT),
+                            );
+                            ui.label(
+                                RichText::new(" is not committed. It stays as a normal local edit.")
+                                    .font(font::sans(12.5))
+                                    .color(c::TEXT),
+                            );
+                        });
+                    });
+                }
+            });
+            foot(
+                ui,
+                out,
+                |ui, _| {
+                    muted(ui, "Want to keep syncing? Commit first.");
+                },
+                |ui, out| {
+                    if danger_button(ui, "Disconnect").clicked() {
+                        out.push(Action::ConfirmDisconnect);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        close = true;
+                    }
+                },
+            );
+        },
+    );
+    closed || close
+}

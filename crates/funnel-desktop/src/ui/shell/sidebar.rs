@@ -417,11 +417,7 @@ fn nodes(
                     );
                 }
                 if resp.clicked() {
-                    if collapsed {
-                        state.tree.collapsed.remove(&key);
-                    } else {
-                        state.tree.collapsed.insert(key);
-                    }
+                    state.set_folder_collapsed(key, !collapsed);
                 }
                 let target = Target::Folder(col.id, f.id);
                 resp.context_menu(|ui| tree_menu::show(ui, target, cx, out));

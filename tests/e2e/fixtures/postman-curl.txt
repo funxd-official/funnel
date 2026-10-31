@@ -1,0 +1,17 @@
+curl --location 'https://api.example.com:5556/gateway/apiBRIFAST/1.0/report/transactions' \
+--header 'Content-Type: application/json' \
+--header 'Authorization;' \
+--header 'Cookie: session=abc' \
+--header 'X-Teller-Id: 0000001' \
+--header 'X-Channel-Id: TEST' \
+--data '{
+    "filter": {
+        "counterpart": "BRICAMS",
+        "status": "0004"
+    },
+    "pagination": {
+        "page": "1",
+        "limit": "10"
+
+    }
+}'

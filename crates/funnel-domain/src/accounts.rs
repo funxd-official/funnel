@@ -303,6 +303,14 @@ impl RemoteRepo {
         Some((project.to_string(), repo.to_string()))
     }
 
+    /// `acme/api`, or `psw/1-0old` on Bitbucket Data Center (no `scm/`).
+    pub fn display_path(&self, provider: Provider) -> String {
+        match self.data_center(provider) {
+            Some((project, repo)) => format!("{project}/{repo}"),
+            None => self.path.clone(),
+        }
+    }
+
     /// The repository's page for this provider (Data Center has its own layout).
     pub fn page_url(&self, provider: Provider) -> String {
         match self.data_center(provider) {
@@ -388,6 +396,7 @@ mod tests {
             r.pr_url(Provider::Bitbucket, "feature/x"),
             "https://bitbucket.company.id/projects/shop/repos/api/pull-requests?create&sourceBranch=refs/heads/feature/x"
         );
+        assert_eq!(r.display_path(Provider::Bitbucket), "shop/api");
         let r = RemoteRepo::parse("ssh://git@bitbucket.company.id:7999/shop/api.git").unwrap();
         assert_eq!(
             r.page_url(Provider::Bitbucket),

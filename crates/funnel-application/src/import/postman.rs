@@ -34,7 +34,9 @@ pub fn is_environment(v: &Value) -> bool {
 
 pub fn parse_collection(v: &Value) -> PostmanCollection {
     let mut out = PostmanCollection {
-        name: str_at(v, &["info", "name"]).unwrap_or("Postman collection").to_string(),
+        name: str_at(v, &["info", "name"])
+            .unwrap_or("Imported collection")
+            .to_string(),
         nodes: Vec::new(),
         request_count: 0,
         folder_count: 0,

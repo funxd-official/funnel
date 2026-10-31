@@ -181,7 +181,7 @@ fn new_menu(ui: &mut Ui, out: &mut Vec<Action>) {
     ui.painter().text(
         rect.left_center() + vec2(70.0, 0.0),
         Align2::LEFT_CENTER,
-        ".proto · server · cURL · Postman · .env",
+        ".proto · server · cURL · JSON · .env",
         font::sans(11.0),
         c::DIM,
     );
@@ -260,7 +260,7 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenImport(Vec::new()));
         }
         ui.label(
-            RichText::new(".proto · server · cURL · Postman")
+            RichText::new(".proto · server · cURL · JSON")
                 .font(font::sans(11.5))
                 .color(c::DIM),
         );

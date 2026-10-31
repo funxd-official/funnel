@@ -8,7 +8,7 @@ Funnel is a desktop API client for gRPC, REST and WebSocket.
 
   - Send REST requests, gRPC calls (from .proto files or straight from a
     running server) and WebSocket messages.
-  - Import .proto files, Postman collections, cURL commands and .env files.
+  - Import .proto files, JSON collections, cURL commands and .env files.
   - Keep environments (Local, Staging, Production); secret values stay in
     Windows Credential Manager and never in your files.
   - History of every request, functional Tests and Load tests.

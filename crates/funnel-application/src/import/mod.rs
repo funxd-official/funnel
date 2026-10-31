@@ -34,8 +34,8 @@ impl SourceKind {
         match self {
             SourceKind::Proto => ".proto",
             SourceKind::Server => "gRPC server",
-            SourceKind::Postman => "Postman",
-            SourceKind::PostmanEnv => "Postman env",
+            SourceKind::Postman => "Collection",
+            SourceKind::PostmanEnv => "Environment",
             SourceKind::Curl => "cURL",
             SourceKind::DotEnv => ".env",
             SourceKind::Unknown => "Unknown",
@@ -402,7 +402,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
             return ImportSource::failed(
                 SourceKind::Unknown,
                 name,
-                "Not a format Funnel knows: .proto, Postman .json, .env or a cURL command.".into(),
+                "Not a format Funnel knows: .proto, collection .json, .env or a cURL command.".into(),
             )
         }
     };
@@ -411,10 +411,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
         ImportSource {
             kind: SourceKind::Postman,
             title: name,
-            detail: format!(
-                "Postman collection · {} requests · {} folders",
-                c.request_count, c.folder_count
-            ),
+            detail: format!("Collection · {} requests · {} folders", c.request_count, c.folder_count),
             warning: (c.script_count > 0)
                 .then(|| format!("{} scripts can't be imported and are skipped", c.script_count)),
             error: None,
@@ -434,7 +431,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
         ImportSource::failed(
             SourceKind::Unknown,
             name,
-            "This JSON is not a Postman collection or environment.".into(),
+            "This JSON isn’t a collection or an environment Funnel can read.".into(),
         )
     }
 }

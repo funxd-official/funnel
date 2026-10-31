@@ -60,6 +60,11 @@ impl Controller {
 
     /// Generate and write in the background ("Generating report…").
     pub(super) fn write_report(&mut self, state: &mut AppState, run: ReportRun, format: ReportFormat, path: PathBuf) {
+        // Two writers on one file would leave it broken.
+        if self.reports_saving.contains(&path) {
+            state.toast("That report is still being saved.");
+            return;
+        }
         let Some(report) = self.build_report(state, run) else {
             state.toast_error("That run isn't there any more.");
             return;
@@ -77,6 +82,7 @@ impl Controller {
             _ => None,
         };
         state.set_status("Generating report…", StatusKind::Busy);
+        self.reports_saving.insert(path.clone());
         let pdf = self.services.reports.clone();
         let emit = self.runtime.emitter();
         let version = crate::build_info::version().to_string();
@@ -108,6 +114,7 @@ impl Controller {
     }
 
     pub(super) fn on_report_saved(&mut self, state: &mut AppState, saved: ReportSaved) {
+        self.reports_saving.remove(&saved.path);
         let file = saved
             .path
             .file_name()
@@ -115,7 +122,10 @@ impl Controller {
             .unwrap_or_default();
         match saved.result {
             Ok((pages, bytes)) => {
-                state.set_status("Report saved", StatusKind::Normal);
+                // Another export still running keeps "Generating report…".
+                if self.reports_saving.is_empty() {
+                    state.set_status("Report saved", StatusKind::Normal);
+                }
 
                 let mut facts = vec![short_folder(&saved.path)];
                 if pages > 0 {
@@ -137,7 +147,9 @@ impl Controller {
                 });
             }
             Err(reason) => {
-                state.set_status("Couldn't save the report", StatusKind::Error);
+                if self.reports_saving.is_empty() {
+                    state.set_status("Couldn't save the report", StatusKind::Error);
+                }
                 state.toasts.push(Toast {
                     title: "FAILED · Couldn't save the report".into(),
                     detail: Some(reason),

@@ -30,6 +30,9 @@ pub struct Controller {
     pub runtime: Runtime,
     /// Set to stop the browser sign-in that is waiting for approval.
     device_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Report files being written now: a second export to the same file
+    /// waits instead of writing over it at the same time.
+    reports_saving: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Controller {
@@ -38,6 +41,7 @@ impl Controller {
             services,
             runtime,
             device_cancel: Default::default(),
+            reports_saving: Default::default(),
         }
     }
 

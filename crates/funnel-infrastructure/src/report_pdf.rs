@@ -142,7 +142,11 @@ fn build(report: &Report, f: &Fonts, info: &PdfInfo, total: Option<usize>) -> Re
             while done < rows.len() {
                 // "(continued)" only once part of it is on an earlier page.
                 let continued = done > 0;
+                let before = done;
                 page(&mut doc, &mut |c| done += c.command(&rows[done..], continued))?;
+                if done == before {
+                    break; // a page that fits nothing would never end
+                }
             }
         }
         ReportBody::Scenario { .. } => {

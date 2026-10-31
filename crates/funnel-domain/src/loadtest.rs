@@ -487,6 +487,11 @@ pub struct LoadStats {
 /// Calls kept for the CSV export; a longer run keeps its first ones.
 pub const MAX_CALL_ROWS: usize = 200_000;
 
+/// Different statuses / messages kept for the CSV; more (a server that puts
+/// an id in every error) share one "(other)" entry, so recording stays fast.
+const MAX_OUTCOMES: usize = 500;
+const OTHER_OUTCOME: &str = "(other)";
+
 impl LoadStats {
     pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
         self.latencies.push(latency_ms as f32);
@@ -504,10 +509,17 @@ impl LoadStats {
             };
             let idx = match self.outcomes.iter().position(|o| o == text) {
                 Some(i) => i,
-                None => {
+                None if self.outcomes.len() < MAX_OUTCOMES => {
                     self.outcomes.push(text.to_string());
                     self.outcomes.len() - 1
                 }
+                None => match self.outcomes.iter().position(|o| o == OTHER_OUTCOME) {
+                    Some(i) => i,
+                    None => {
+                        self.outcomes.push(OTHER_OUTCOME.to_string());
+                        self.outcomes.len() - 1
+                    }
+                },
             };
             let answered = matches!(result, CallResult::Answered { .. });
             // Answered: the status column; no answer: the error column.
@@ -799,6 +811,23 @@ impl LoadRun {
 mod tests {
     use super::*;
     use crate::request::{GrpcRequest, HttpMethod, HttpRequest};
+
+    #[test]
+    fn many_different_errors_share_one_entry_in_the_call_log() {
+        let mut s = LoadStats::default();
+        for i in 0..2000 {
+            s.record(
+                i as f64 / 1000.0,
+                1.0,
+                CallResult::Failed(format!("request {i} failed")),
+            );
+        }
+        assert!(s.outcomes.len() <= MAX_OUTCOMES + 1);
+        let rows = s.csv_rows("x");
+        assert_eq!(rows.len(), 2000);
+        assert_eq!(rows[0].error, "request 0 failed");
+        assert_eq!(rows[1999].error, "(other)");
+    }
 
     #[test]
     fn every_call_becomes_a_csv_row_in_time_order() {

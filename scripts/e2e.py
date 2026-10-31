@@ -512,6 +512,60 @@ def git_flow_cases(tmp, platform=None):
     return results
 
 
+def repo_menu_cases(tmp, platform=None):
+    """Changing repository with real clicks on the repository menu: it's there
+    with no remote, a folder as the remote, and a server address."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "repomenu" + tag)
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    home = os.path.join(d, "home")
+    ws = os.path.join(home, "workspace")
+
+    def app(script):
+        return run_app(home, script, env=env)
+
+    def name(n, text):
+        return ("M%s%d " % (tag, n)) + text
+
+    def menu(item):
+        return "git,gitwait,x,x,clickon:repo-menu,x,x,clickon:%s,x,x,dump" % item
+
+    # No remote yet: a commit, so switching away has nothing to ask about.
+    app("sample,git,x,gitconnect,x,gitconfirm,gitwait,x,gitwait,x,gitwho,gitwait,x,"
+        "gitmsg:First,gitcommit,gitwait,x,dump")
+    s = app(menu("Add a remote…"))
+    results.append((name(1, "No remote yet: the menu offers Add a remote"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git(ws, "remote", "add", "origin", remote)
+    s = app(menu("Change remote URL…"))
+    results.append((name(2, "A folder as the remote: the menu offers Change remote URL"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    git(ws, "remote", "set-url", "origin", "http://127.0.0.1:9/team/shop.git")
+    s = app(menu("Change remote URL…"))
+    results.append((name(3, "A server remote: Change remote URL from the menu"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+    s = app(menu("Open from Git (clone)…"))
+    results.append((name(4, "Open from Git from the menu"), field(s, "dialog").startswith("git-connect mode=Clone"),
+                    s, d))
+
+    # A second workspace, then back to the first from the menu's list.
+    other = os.path.join(d, "projects", "other")
+    app("workspace:%s,confirmws,x,x,dump" % other)
+    # Committed: changes here would ask Commit · Stash · Cancel first.
+    git(other, "init", "-q")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "--allow-empty", "-m", "Other")
+    s = app(menu("repo-row:workspace"))
+    results.append((name(5, "Clicking another repository in the menu switches to it"),
+                    has_path(field(s, "workspace"), ws) and "projects" not in field(s, "workspace"), s, d))
+    return results
+
+
 def race_cases(tmp, platform=None):
     """Editing while Git works: a slow pull (a post-merge hook sleeps) must
     neither lose the teammate's change nor the user's edit."""
@@ -597,10 +651,12 @@ def journey_cases(tmp, platform=None):
     # A password saved on this computer (like Keychain / Credential Manager).
     gitconfig = os.path.join(d, "gitconfig")
     store = os.path.join(d, "saved-passwords")
-    with open(store, "w") as f:
+    # LF as Git writes it: a CR would become part of the host name.
+    with open(store, "w", newline="\n") as f:
         f.write("http://oauth2:glpat-good@%s\n" % host)
     with open(gitconfig, "w") as f:
-        f.write("[credential]\n\thelper = store --file=%s\n" % store)
+        # Forward slashes: a backslash in a Git config file is an escape.
+        f.write("[credential]\n\thelper = store --file=%s\n" % store.replace("\\", "/"))
     env = {"GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
     if platform:
         env["FUNNEL_PLATFORM"] = platform
@@ -2006,6 +2062,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "repomenu"):
+        results += repo_menu_cases(tmp)
+        results += repo_menu_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
         results += hardening_cases(tmp)
         results += hardening_cases(tmp, "windows")

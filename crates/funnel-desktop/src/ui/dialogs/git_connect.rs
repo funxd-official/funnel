@@ -4,7 +4,7 @@
 
 use super::{footer, modal};
 use crate::actions::Action;
-use crate::state::{ConnectMode, GitConnectDialog, GitState, RemoteChoice};
+use crate::state::{BranchList, ConnectMode, GitConnectDialog, GitState, RemoteChoice};
 use crate::ui::kit::{
     ago, banner, elided, field_label, input, muted, primary_button_enabled, secondary_button, segmented, BannerKind,
 };
@@ -466,6 +466,7 @@ fn repo_combo(ui: &mut Ui, d: &mut GitConnectDialog, w: f32, signed_in: bool) {
 }
 
 fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &mut Vec<Action>) {
+    list_branches_when_ready(ui, d, out);
     field_label(ui, "1 · Repository");
     ui.horizontal(|ui| {
         let labels: Vec<(Option<Provider>, String)> = Provider::ALL
@@ -501,13 +502,17 @@ fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &
     match d.clone_from {
         None => {
             let w = ui.available_width();
-            input(
+            if input(
                 ui,
                 &mut d.clone_url,
                 w,
                 true,
                 "https://github.com/team/api.git  or  git@github.com:team/api.git",
-            );
+            )
+            .changed()
+            {
+                d.clone_url_edited = Some(std::time::Instant::now());
+            }
             muted(ui, "HTTPS uses your signed-in account; SSH uses this computer's keys.");
         }
         Some(p) if signed_in(accounts, p).is_none() => {
@@ -544,7 +549,7 @@ fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let branch_w = 120.0;
+        let branch_w = 200.0;
         let w = ui.available_width() - branch_w - ui.spacing().item_spacing.x;
         ui.vertical(|ui| {
             ui.set_width(w);
@@ -560,9 +565,19 @@ fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &
         ui.vertical(|ui| {
             ui.set_width(branch_w);
             field_label(ui, "Branch");
-            input(ui, &mut d.clone_branch, branch_w, true, "default");
+            branch_field(ui, d, branch_w);
         });
     });
+    if let BranchList::Failed { error, .. } = &d.clone_branches {
+        ui.label(
+            RichText::new(format!(
+                "Couldn’t list branches ({}). Type one, or leave it empty for the repository’s default.",
+                short_error(error)
+            ))
+            .font(font::sans(11.0))
+            .color(c::DIM),
+        );
+    }
     ui.add_space(6.0);
     banner(
         ui,
@@ -661,4 +676,115 @@ fn repo_list(ui: &mut Ui, d: &mut GitConnectDialog) {
                 }
             });
         });
+}
+
+/// Ask for the repository's branches once it is chosen: right away for a
+/// repository from the list, after a short pause while a URL is typed.
+fn list_branches_when_ready(ui: &Ui, d: &mut GitConnectDialog, out: &mut Vec<Action>) {
+    let Some(url) = d.clone_source() else {
+        if d.clone_branches != BranchList::Idle {
+            d.clone_branches = BranchList::Idle;
+        }
+        return;
+    };
+    if d.clone_branches.url() == Some(url.as_str()) {
+        return;
+    }
+    const REST: std::time::Duration = std::time::Duration::from_millis(600);
+    let typed = d.clone_from.is_none();
+    match d.clone_url_edited {
+        Some(t) if typed && t.elapsed() < REST => ui.ctx().request_repaint_after(REST - t.elapsed()),
+        _ => {
+            d.clone_branches = BranchList::Loading { url: url.clone() };
+            out.push(Action::ListCloneBranches(url));
+        }
+    }
+}
+
+/// The Branch field: a dropdown of the repository's branches (the default
+/// one marked and chosen), a spinner while they load, or a text field when
+/// they can't be listed.
+fn branch_field(ui: &mut Ui, d: &mut GitConnectDialog, width: f32) {
+    match d.clone_branches.clone() {
+        BranchList::Idle if d.clone_source().is_none() && d.clone_url.trim().is_empty() && d.clone_pick.is_none() => {
+            disabled_box(ui, width, "Choose a repository first");
+        }
+        BranchList::Idle => {
+            input(ui, &mut d.clone_branch, width, true, "main");
+        }
+        BranchList::Loading { .. } => {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.add(egui::Spinner::new().size(12.0).color(c::MUTED));
+                muted(ui, "Loading branches…");
+            });
+        }
+        BranchList::Failed { .. } => {
+            input(ui, &mut d.clone_branch, width, true, "main")
+                .on_hover_text("Leave empty to get the repository’s default branch (usually main).");
+        }
+        BranchList::Loaded { branches, .. } if branches.is_empty() => {
+            disabled_box(ui, width, "No branches yet");
+        }
+        BranchList::Loaded { branches, default, .. } => {
+            let label = |b: &str| {
+                if default.as_deref() == Some(b) {
+                    format!("{b}  · default")
+                } else {
+                    b.to_string()
+                }
+            };
+            let selected = if d.clone_branch.is_empty() {
+                default.clone().unwrap_or_default()
+            } else {
+                d.clone_branch.clone()
+            };
+            egui::ComboBox::from_id_salt("clone_branch")
+                .icon(crate::ui::kit::caret)
+                .width(width)
+                .selected_text(RichText::new(label(&selected)).font(font::mono(font::BODY)))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(width);
+                    if branches.len() > 8 {
+                        input(ui, &mut d.clone_branch_query, width - 8.0, false, "Find a branch…");
+                        ui.add_space(4.0);
+                    }
+                    let shown = crate::state::filter_branches(&branches, &d.clone_branch_query);
+                    if shown.is_empty() {
+                        muted(ui, "No branch matches.");
+                    }
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for b in shown {
+                            let text = RichText::new(label(b)).font(font::mono(font::BODY));
+                            if ui.selectable_label(*b == selected, text).clicked() {
+                                d.clone_branch = b.clone();
+                            }
+                        }
+                    });
+                });
+        }
+    }
+}
+
+fn disabled_box(ui: &mut Ui, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
+    ui.painter()
+        .rect(rect, 4, c::MAIN, stroke(1.0, c::LINE), egui::StrokeKind::Inside);
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font::sans(12.0),
+        c::DIM,
+    );
+}
+
+/// The first line of Git's message, short enough for a hint.
+fn short_error(error: &str) -> String {
+    let line = error.lines().next().unwrap_or(error).trim().trim_end_matches('.');
+    if line.chars().count() > 70 {
+        format!("{}…", line.chars().take(70).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }

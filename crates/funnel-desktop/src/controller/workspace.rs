@@ -222,6 +222,7 @@ impl Controller {
                     created: std::time::Instant::now(),
                     ttl: std::time::Duration::from_secs(8),
                     error: false,
+                    links: Vec::new(),
                 });
             }
             Ok(_) => {}
@@ -271,6 +272,7 @@ impl Controller {
             created: std::time::Instant::now(),
             ttl: std::time::Duration::from_secs(8),
             error: false,
+            links: Vec::new(),
         });
     }
 }

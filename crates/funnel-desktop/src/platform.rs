@@ -141,7 +141,29 @@ pub fn open_folder_label() -> &'static str {
     }
 }
 
+/// Link that shows a saved file in the file manager.
+pub fn show_file_label() -> &'static str {
+    if is_windows() {
+        "Show in Explorer"
+    } else {
+        "Show in Finder"
+    }
+}
+
 // ---------------------------------------------------------------- files
+
+/// Open a file with the app the system uses for it (Preview for a PDF…).
+pub fn open_file(path: &std::path::Path) {
+    use std::process::Command;
+    let result = if cfg!(target_os = "windows") {
+        Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn()
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(path).spawn()
+    } else {
+        Command::new("xdg-open").arg(path).spawn()
+    };
+    drop(result);
+}
 
 /// Show a folder in the file manager, or a file selected in its folder
 /// (Explorer `/select,`, Finder `-R`).

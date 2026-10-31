@@ -153,6 +153,11 @@ pub fn git_info(dir: &Path) -> Option<(PathBuf, String)> {
     Some((root, branch))
 }
 
+/// The user's Downloads folder (where reports go by default).
+pub fn downloads_dir() -> Option<PathBuf> {
+    directories::UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
+}
+
 #[cfg(test)]
 mod remote_url_tests {
     use super::*;

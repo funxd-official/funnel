@@ -67,7 +67,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         );
     });
     let rect = ui.available_rect_before_wrap();
-    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, hint_top - 8.0));
+    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, hint_top - 12.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
     ScrollArea::vertical()
         .id_salt("tests_list")
@@ -241,9 +241,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     font::sans(11.0),
                     c::DIM,
                 );
-                if resp.on_hover_text(run.headline()).clicked() {
+                let resp = resp.on_hover_text(run.headline());
+                if resp.clicked() {
                     out.push(Action::OpenRun(run.id));
                 }
+                let id = run.id;
+                resp.context_menu(|ui| export_menu(ui, crate::actions::ReportRun::Test(id), out));
             }
         });
 }
@@ -352,8 +355,36 @@ fn load_run_row(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Acti
         font::sans(11.0),
         c::DIM,
     );
-    if resp.on_hover_text(run.headline()).clicked() {
+    let resp = resp.on_hover_text(run.headline());
+    if resp.clicked() {
         out.push(Action::OpenLoadRun(run.id));
+    }
+    let id = run.id;
+    resp.context_menu(|ui| export_menu(ui, crate::actions::ReportRun::Load(id), out));
+}
+
+/// Right-click on a run in Recent runs (20.1).
+fn export_menu(ui: &mut egui::Ui, run: crate::actions::ReportRun, out: &mut Vec<Action>) {
+    use crate::actions::ReportFormat;
+    use crate::ui::shell::menu;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if menu::item(
+        ui,
+        "Export report (PDF)…",
+        &crate::ui::views::report_export::shift_shortcut(),
+        true,
+    ) {
+        out.push(Action::ExportReport(run, ReportFormat::Pdf));
+    }
+    if menu::item(ui, "Export as JSON…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Json));
+    }
+    if menu::item(ui, "Export as CSV…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Csv));
+    }
+    menu::sep(ui);
+    if menu::item(ui, "Copy summary", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Summary));
     }
 }
 

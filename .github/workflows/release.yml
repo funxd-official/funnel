@@ -1,0 +1,130 @@
+name: release
+
+# Push a tag like v1.3.0 on a commit in `production` (Stable), or
+# v1.3.0-beta.1 on a commit in `stagging` (Beta). The installers are built
+# with the tag's version, a signed latest.json (latest-beta.json) is written,
+# and both are published to a public repository's releases, which is the
+# update endpoint Funnel reads. This repository can stay private.
+#
+# Settings › Secrets and variables › Actions:
+#   vars.UPDATE_REPO            owner/name of the public repo holding releases
+#   vars.FUNNEL_UPDATE_PUBKEY   public key (funnel-release keygen); built into the app
+#   secrets.FUNNEL_UPDATE_SECRET  the matching secret key
+#   secrets.UPDATE_REPO_TOKEN   token that can create releases in UPDATE_REPO
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  FUNNEL_UPDATE_URL: https://github.com/${{ vars.UPDATE_REPO }}/releases/download/channels/
+  FUNNEL_UPDATE_PUBKEY: ${{ vars.FUNNEL_UPDATE_PUBKEY }}
+  STABLE_BRANCH: production
+  BETA_BRANCH: stagging
+
+jobs:
+  channel:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Which branch the tag is on
+        id: pick
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::$TAG isn't a version tag like v1.3.0 or v1.3.0-beta.1"; exit 1
+          fi
+          git fetch --no-tags origin "$STABLE_BRANCH" "$BETA_BRANCH" 2>/dev/null || true
+          on() { git rev-parse -q --verify "origin/$1" >/dev/null && git merge-base --is-ancestor "$GITHUB_SHA" "origin/$1"; }
+          case "$VERSION" in
+            *-*) on "$BETA_BRANCH" || { echo "::error::Beta tag $TAG must be on $BETA_BRANCH"; exit 1; } ;;
+            *) on "$STABLE_BRANCH" || { echo "::error::Stable tag $TAG must be on $STABLE_BRANCH"; exit 1; } ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: channel
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # The app must report the tag's version, or it would be offered this update again.
+      - name: Use the tag's version
+        run: sed -i '' -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"${{ needs.channel.outputs.version }}\"/" Cargo.toml
+      - run: ./scripts/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/Funnel-*-macos.zip
+
+  windows:
+    needs: channel
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Use the tag's version
+        shell: bash
+        run: sed -i -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"${{ needs.channel.outputs.version }}\"/" Cargo.toml
+      - shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Funnel-*-windows-x64.zip
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.UPDATE_REPO_TOKEN }}
+      REPO: ${{ vars.UPDATE_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p funnel-infrastructure --bin funnel-release
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write and sign the manifest
+        env:
+          FUNNEL_UPDATE_SECRET: ${{ secrets.FUNNEL_UPDATE_SECRET }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          case "$VERSION" in *-*) CHANNEL=beta; FILE=latest-beta.json ;; *) CHANNEL=stable; FILE=latest.json ;; esac
+          # Release notes: the tag's message (git tag -a v1.3.0 -m "- …").
+          git tag -l --format='%(contents)' "$TAG" > notes.md
+          MAC=$(ls dist/Funnel-*-macos.zip)
+          WIN=$(ls dist/Funnel-*-windows-x64.zip)
+          BASE="https://github.com/$REPO/releases/download/$TAG"
+          ./target/release/funnel-release manifest --version "$VERSION" --channel "$CHANNEL" --notes notes.md \
+            --asset "macos-arm64=$MAC=$BASE/$(basename "$MAC")" \
+            --asset "macos-x64=$MAC=$BASE/$(basename "$MAC")" \
+            --asset "windows-x64=$WIN=$BASE/$(basename "$WIN")" \
+            --out "$FILE"
+          ./target/release/funnel-release sign "$FILE"
+          echo "MANIFEST=$FILE" >> "$GITHUB_ENV"
+          echo "CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
+      - name: Publish the installers, then the manifest
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRE=""; [ "$CHANNEL" = beta ] && PRE="--prerelease"
+          gh release create "$TAG" dist/Funnel-*.zip --repo "$REPO" --title "Funnel ${TAG#v}" --notes-file notes.md $PRE
+          # The manifest goes last, so it never points at files not uploaded yet.
+          gh release view channels --repo "$REPO" >/dev/null 2>&1 \
+            || gh release create channels --repo "$REPO" --title "Update channels" --notes "latest.json and latest-beta.json for Funnel's updater." --prerelease
+          gh release upload channels "$MANIFEST" --repo "$REPO" --clobber

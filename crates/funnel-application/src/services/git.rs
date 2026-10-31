@@ -188,6 +188,15 @@ impl GitService {
     }
 
     /// Get a team's repository into a new (or empty) folder (screen 21.10).
+    /// Branches to choose from before opening a repository.
+    pub fn remote_branches(&self, url: &str) -> GitResult<crate::ports::RemoteBranches> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(GitError("Choose a repository first.".into()));
+        }
+        self.git.remote_branches(url)
+    }
+
     pub fn clone_repository(&self, url: &str, folder: &Path, branch: Option<&str>) -> GitResult<PathBuf> {
         let url = url.trim();
         if url.is_empty() {

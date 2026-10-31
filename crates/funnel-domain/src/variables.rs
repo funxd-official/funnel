@@ -82,6 +82,11 @@ impl VariableScope {
         (out, missing)
     }
 
+    /// The values of secret variables (to hide them anywhere they show up).
+    pub fn secret_values(&self) -> &[String] {
+        &self.secrets
+    }
+
     /// Hide secret values in text that is shown on screen or stored in history.
     pub fn mask(&self, text: &str) -> String {
         let mut out = text.to_string();

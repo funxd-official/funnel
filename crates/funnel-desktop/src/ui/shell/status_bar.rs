@@ -32,11 +32,19 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                         let g = fit(ui, c::ERR);
                         status_label(ui, g, &state.status.text);
                     }
+                    // About & updates says "Ready" (37.1), whatever was saved last.
+                    StatusKind::Normal
+                        if state.section == Section::Settings
+                            && state.settings_page == crate::state::SettingsPage::About =>
+                    {
+                        ui.label(RichText::new("Ready").font(font::sans(11.0)).color(c::DIM));
+                    }
                     StatusKind::Normal => {
                         let g = fit(ui, c::DIM);
                         status_label(ui, g, &state.status.text);
                     }
                 }
+                update_chip(ui, state, out);
                 if state.section == Section::Env {
                     ui.label(
                         RichText::new(format!("Secrets are stored in {}", crate::platform::secret_store()))
@@ -47,18 +55,22 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
-                    // ⌘↵ does what the page is for.
+                    // ⌘↵ does what the page is for (nothing on About & updates).
                     let enter = match state.section {
-                        Section::Git if state.git.snapshot.is_some() => "commit",
-                        Section::Tests => "run test",
-                        _ => "send",
+                        Section::Git if state.git.snapshot.is_some() => Some("commit"),
+                        Section::Tests => Some("run test"),
+                        Section::Settings if state.settings_page == crate::state::SettingsPage::About => None,
+                        _ => Some("send"),
                     };
-                    for (keys, label) in [
+                    let mut keys = vec![
                         ("?".to_string(), "shortcuts"),
                         (shortcut("E"), "switch env"),
                         (shortcut("K"), "commands"),
-                        (shortcut("↵"), enter),
-                    ] {
+                    ];
+                    if let Some(enter) = enter {
+                        keys.push((shortcut("↵"), enter));
+                    }
+                    for (keys, label) in keys {
                         ui.label(
                             RichText::new(format!("{keys} {label}"))
                                 .font(font::sans(11.0))
@@ -230,5 +242,59 @@ fn short(text: &str, max: usize) -> String {
     } else {
         let head: String = text.chars().take(max - 1).collect();
         format!("{head}…")
+    }
+}
+
+/// 37.5a / 37.5: the update in the status bar, when there is something to
+/// see: downloading (with a thin progress line), paused, failed or ready.
+/// Clicking it opens Settings › About & updates.
+fn update_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    use funnel_domain::update::UpdateState;
+    let open = Action::OpenSettings(crate::state::SettingsPage::About);
+    match &state.update.state {
+        UpdateState::Downloading { .. } => {
+            let pct = state.update.state.percent().unwrap_or(0);
+            let resp =
+                small_link(ui, &format!("Downloading update · {pct}%"), c::MUTED).on_hover_text("Open About & updates");
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(60.0, 3.0), egui::Sense::hover());
+            ui.painter().rect_filled(bar, 1, c::LINE_STRONG);
+            let filled = egui::Rect::from_min_size(bar.min, egui::vec2(60.0 * f32::from(pct) / 100.0, 3.0));
+            ui.painter().rect_filled(filled, 1, c::ACCENT);
+            if resp.clicked() {
+                out.push(open);
+            }
+        }
+        UpdateState::Paused { .. } => {
+            if small_link(ui, "Update paused ·", c::MUTED).clicked() {
+                out.push(open);
+            }
+            if small_link(ui, "Resume", c::ACCENT).clicked() {
+                out.push(Action::ResumeUpdate);
+            }
+        }
+        UpdateState::Failed { .. } => {
+            if small_link(ui, "Update failed · Try again", c::ERR).clicked() {
+                out.push(open);
+            }
+        }
+        UpdateState::Ready { .. } => {
+            let mut job = egui::text::LayoutJob::default();
+            let fmt = |color, strong: bool| egui::TextFormat {
+                font_id: if strong { font::strong(11.0) } else { font::sans(11.0) },
+                color,
+                ..Default::default()
+            };
+            job.append("● ", 0.0, fmt(c::ACCENT, false));
+            job.append("Update ready · ", 0.0, fmt(c::SOFT, false));
+            job.append("Restart", 0.0, fmt(c::ACCENT, true));
+            let resp = ui
+                .add(egui::Label::new(job).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open About & updates");
+            if resp.clicked() {
+                out.push(open);
+            }
+        }
+        _ => {}
     }
 }

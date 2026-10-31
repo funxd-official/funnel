@@ -450,10 +450,19 @@ impl Controller {
     }
 
     /// Leaving: a Git operation that is changing the workspace finishes
-    /// first (up to 20 s), so edits made meanwhile are saved on top of it.
+    /// first (up to 20 s), so edits made meanwhile are saved on top of it;
+    /// a report being written finishes too (up to 10 s).
     pub fn before_exit(&mut self, state: &mut AppState) {
         let until = Instant::now() + Duration::from_secs(20);
         while state.git.busy.as_ref().is_some_and(crate::state::GitOp::changes_files) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            for event in self.runtime.drain() {
+                self.apply_event(state, event);
+            }
+        }
+        // A report being written finishes too, so its file isn't left half done.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !self.reports_saving.is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
             for event in self.runtime.drain() {
                 self.apply_event(state, event);

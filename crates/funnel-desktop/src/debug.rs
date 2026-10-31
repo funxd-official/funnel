@@ -1204,6 +1204,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     let divider = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split").with("x")));
     lines.push(format!("divider_x={divider:?}"));
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
+    lines.push(format!(
+        "load_command={}",
+        state.tests.load.preview.as_ref().map(|p| p.command.replace('\n', " ⏎ ")).unwrap_or_default()
+    ));
     for c in &state.collections {
         lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));
     }

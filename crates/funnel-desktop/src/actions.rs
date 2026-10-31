@@ -255,6 +255,35 @@ pub enum Action {
     /// ⌘P: the sidebar's search box (Collections when the page has none).
     FocusSearch,
     OpenUrl(String),
+    /// Env column ⋯ › Export…
+    AskExportEnv(EnvironmentId),
+    ConfirmExportEnv,
+    /// Import a `.env` file into an environment (asks for a password if
+    /// locked). The menu goes through the file picker; scripted runs use this.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    ImportDotEnvFrom(EnvironmentId, PathBuf),
+    /// Try the password typed in the Unlock dialog.
+    UnlockFile,
+    /// Show a file selected in Finder / Explorer.
+    RevealPath(PathBuf),
+    /// List the branches of the repository Open from Git would download.
+    ListCloneBranches(String),
+    // App updates (37.x)
+    CheckForUpdates,
+    PauseUpdate,
+    /// Resume a paused download, or Try again after a failed one.
+    ResumeUpdate,
+    SkipUpdate,
+    RestartToUpdate,
+    /// "Restart when the test finishes".
+    RestartWhenIdle,
+    UpdateLater,
+    SetUpdateChannel(funnel_domain::update::Channel),
+    SetUpdateAutoCheck(bool),
+    SetUpdateAutoDownload(bool),
+    CopyVersionInfo,
+    /// Open the running load test (or the Tests section when several jobs run).
+    OpenRunningJob,
     OpenShortcuts,
     CloseDialog,
     Copy(String),

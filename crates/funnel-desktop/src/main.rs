@@ -5,6 +5,7 @@
 
 mod actions;
 mod app;
+mod build_info;
 mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
@@ -112,6 +113,8 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             Arc::new(YamlFormat),
         )),
         accounts,
+        sealer: Arc::new(funnel_infrastructure::PasswordSealer),
+        updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,
         open_workspace,
     };
@@ -170,6 +173,7 @@ fn main() -> eframe::Result {
             controller.sync_env_template(&mut state);
             controller.adopt_external_protos(&mut state);
             controller.git_start(&mut state);
+            controller.update_start(&mut state);
             Ok(Box::new(app::FunnelApp::new(state, controller)))
         }),
     )

@@ -4,7 +4,7 @@ use super::menu;
 use super::tree_dnd::{self, DragItem, DropRow};
 use super::tree_menu::{self, Target};
 use crate::actions::Action;
-use crate::state::{AppState, DeleteTarget, HistoryFilter, RenameTarget, Section, SettingsPage};
+use crate::state::{AppState, HistoryFilter, Section, SettingsPage};
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{caption, dashed_rect, elided, input, primary_button, small_link};
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke};
@@ -181,7 +181,7 @@ fn new_menu(ui: &mut Ui, out: &mut Vec<Action>) {
     ui.painter().text(
         rect.left_center() + vec2(70.0, 0.0),
         Align2::LEFT_CENTER,
-        ".proto · server · cURL · Postman · .env",
+        ".proto · server · cURL · JSON · .env",
         font::sans(11.0),
         c::DIM,
     );
@@ -260,7 +260,7 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenImport(Vec::new()));
         }
         ui.label(
-            RichText::new(".proto · server · cURL · Postman")
+            RichText::new(".proto · server · cURL · JSON")
                 .font(font::sans(11.5))
                 .color(c::DIM),
         );
@@ -775,21 +775,10 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::SetActiveEnv(Some(env.id)));
         }
         let id = env.id;
-        resp.context_menu(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if menu::item(ui, "Set active", "", !active) {
-                out.push(Action::SetActiveEnv(Some(id)));
-            }
-            if menu::item(ui, "Rename", "", true) {
-                out.push(Action::AskRename(RenameTarget::Environment(id)));
-            }
-            if menu::item(ui, "Import .env file…", "", true) {
-                out.push(Action::ImportDotEnv(id));
-            }
-            menu::sep(ui);
-            if menu::danger_item(ui, "Delete environment…", "") {
-                out.push(Action::AskDelete(DeleteTarget::Environment(id)));
-            }
+        resp.context_menu(|ui| menu::env_menu(ui, id, active, out));
+        let btn = egui::Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 20.0));
+        menu::more_button(ui, rect, btn, false, ui.id().with(("env_more", id)), |ui| {
+            menu::env_menu(ui, id, active, out)
         });
     }
     ui.add_space(8.0);

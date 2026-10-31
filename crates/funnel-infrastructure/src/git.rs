@@ -603,6 +603,16 @@ impl GitPort for GitCli {
         Ok(())
     }
 
+    fn remote_branches(&self, url: &str) -> GitResult<funnel_application::ports::RemoteBranches> {
+        // ls-remote needs no repository; it runs from the temp folder.
+        let out = self.run_remote(
+            &std::env::temp_dir(),
+            Some(url),
+            &["ls-remote", "--symref", url, "HEAD", "refs/heads/*"],
+        )?;
+        Ok(funnel_application::ports::RemoteBranches::parse(&out))
+    }
+
     fn clone_repo(&self, url: &str, dir: &Path, wanted: Option<&str>) -> GitResult<()> {
         // Not `git clone`: the folder may already hold Funnel's own files
         // (e.g. environments.yaml), which clone refuses. Same result.

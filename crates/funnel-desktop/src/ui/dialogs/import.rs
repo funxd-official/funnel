@@ -68,7 +68,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 ui.painter().text(
                     pos2(rect.min.x + 66.0, rect.min.y + 44.0),
                     Align2::LEFT_CENTER,
-                    ".proto · Postman .json · .env · cURL in a text file",
+                    ".proto · collection .json · .env · cURL in a text file",
                     font::sans(11.0),
                     c::DIM,
                 );

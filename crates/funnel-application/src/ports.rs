@@ -387,6 +387,9 @@ pub trait GitPort: Send + Sync {
     /// Get a repository into `dir` (which may hold Funnel's own files).
     /// `branch`: check out this one instead of the remote's default.
     fn clone_repo(&self, url: &str, dir: &Path, branch: Option<&str>) -> GitResult<()>;
+    /// The branches of a repository that isn't downloaded yet, and which
+    /// one it opens by default (for picking what to open).
+    fn remote_branches(&self, url: &str) -> GitResult<RemoteBranches>;
     /// Add or update `origin`.
     fn set_remote(&self, root: &Path, url: &str) -> GitResult<()>;
     fn state(&self, root: &Path) -> GitResult<RepoState>;
@@ -572,4 +575,146 @@ pub trait LoadRepository: Send + Sync {
     fn append_run(&self, run: &funnel_domain::loadtest::LoadRun, keep: usize) -> StorageResult<()>;
     /// A data file, by a path relative to the workspace (or absolute).
     fn read_data_file(&self, path: &str) -> StorageResult<String>;
+}
+
+/// Branches on a remote, by name, and the one it opens by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteBranches {
+    /// Sorted, the default first.
+    pub branches: Vec<String>,
+    pub default: Option<String>,
+}
+
+impl RemoteBranches {
+    /// Read `git ls-remote --symref <url> HEAD refs/heads/*`.
+    pub fn parse(out: &str) -> Self {
+        let mut head = None;
+        let mut branches = Vec::new();
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("ref: ") {
+                // `ref: refs/heads/main<TAB>HEAD`
+                if let Some((target, "HEAD")) = rest.split_once('\t') {
+                    head = target.strip_prefix("refs/heads/").map(str::to_string);
+                }
+            } else if let Some((_, name)) = line.split_once('\t') {
+                if let Some(b) = name.strip_prefix("refs/heads/") {
+                    branches.push(b.to_string());
+                }
+            }
+        }
+        branches.sort();
+        branches.dedup();
+        // HEAD can name a branch nobody pushed (an old bare repo says
+        // `master`): then main, master or the first one.
+        let default = head
+            .filter(|h| branches.contains(h))
+            .or_else(|| {
+                ["main", "master"]
+                    .iter()
+                    .find(|b| branches.iter().any(|x| x == *b))
+                    .map(|b| b.to_string())
+            })
+            .or_else(|| branches.first().cloned());
+        if let Some(d) = &default {
+            branches.retain(|b| b != d);
+            branches.insert(0, d.clone());
+        }
+        Self { branches, default }
+    }
+}
+
+#[cfg(test)]
+mod remote_branch_tests {
+    use super::RemoteBranches;
+
+    #[test]
+    fn the_default_comes_first() {
+        let out = "ref: refs/heads/main\tHEAD\nabc\tHEAD\nabc\trefs/heads/main\ndef\trefs/heads/stagging\n111\trefs/heads/feature/login\n";
+        let b = RemoteBranches::parse(out);
+        assert_eq!(b.default.as_deref(), Some("main"));
+        assert_eq!(b.branches, ["main", "feature/login", "stagging"]);
+    }
+
+    #[test]
+    fn a_head_nobody_pushed_falls_back() {
+        let out = "ref: refs/heads/master\tHEAD\nabc\trefs/heads/develop\ndef\trefs/heads/main\n";
+        assert_eq!(RemoteBranches::parse(out).default.as_deref(), Some("main"));
+        let only = RemoteBranches::parse("abc\trefs/heads/develop\n");
+        assert_eq!(only.default.as_deref(), Some("develop"));
+        let empty = RemoteBranches::parse("");
+        assert!(empty.branches.is_empty() && empty.default.is_none());
+    }
+}
+
+/// Why checking for an update didn't give a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckError {
+    /// No connection: silent, tried again later.
+    Offline,
+    /// The manifest's signature didn't match this build's key.
+    BadSignature,
+    /// Anything else (a server error, an unreadable file).
+    Other(String),
+}
+
+/// Why a download stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadError {
+    /// Paused by the user; resumes from `done`.
+    Stopped { done: u64 },
+    /// The connection dropped at `done`; Try again resumes.
+    Network { done: u64 },
+    /// Size or checksum didn't match: the file was removed.
+    Damaged,
+}
+
+/// A downloaded, checked and unpacked update, waiting for a restart.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedUpdate {
+    pub version: String,
+    /// The new `Funnel.app` (macOS) or executable.
+    pub payload: PathBuf,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Where updates come from and how they are installed (37.x).
+#[async_trait]
+pub trait Updates: Send + Sync {
+    /// Shown only in Copy version info.
+    fn endpoint_host(&self) -> String;
+    /// Fetch the channel's manifest and check its signature.
+    async fn check(
+        &self,
+        channel: funnel_domain::update::Channel,
+    ) -> Result<funnel_domain::update::Manifest, UpdateCheckError>;
+    /// Bytes of `manifest`'s installer already on disk (to resume).
+    fn downloaded(&self, manifest: &funnel_domain::update::Manifest) -> u64;
+    /// Download (resuming), check, then unpack it for the next restart.
+    async fn download(
+        &self,
+        manifest: &funnel_domain::update::Manifest,
+        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StagedUpdate, UpdateDownloadError>;
+    /// The update waiting for a restart, if any.
+    fn staged(&self) -> Option<StagedUpdate>;
+    /// Remove downloads and staged files.
+    fn discard(&self);
+    /// Start the helper that swaps in `staged` once this process exits,
+    /// then opens Funnel again. The caller quits right after.
+    fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String>;
+}
+
+/// Unlocks one `ENC[…]` token: `None` for a wrong password or a changed token.
+pub type Unlock = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// Locks and unlocks exported environment values with a password
+/// (`ENC[v1:…]` tokens). The password is never stored.
+pub trait Sealer: Send + Sync {
+    /// Locks values with `password`; the key is made once per call.
+    fn lock_with(&self, password: &str) -> Box<dyn Fn(&str) -> String>;
+    /// Unlocks `ENC[…]` tokens with `password`: `None` for a wrong password
+    /// or a changed token.
+    fn unlock_with(&self, password: &str) -> Unlock;
 }

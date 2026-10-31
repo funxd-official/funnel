@@ -79,6 +79,21 @@ impl Screenshot {
         {
             return;
         }
+        // `branchwait` holds it while Open from Git lists branches, up to 20 s.
+        if step == "branchwait"
+            && matches!(&state.dialog, Some(crate::state::Dialog::GitConnect(d))
+                if matches!(d.clone_branches, crate::state::BranchList::Loading { .. }) || d.clone_url_edited.is_some_and(|t| t.elapsed() < Duration::from_millis(700)))
+            && started.elapsed() < Duration::from_secs(20 + self.next_step as u64)
+        {
+            return;
+        }
+        // `updatewait` holds it while an update check or download runs, up to 30 s.
+        if step == "updatewait"
+            && (state.update.checking() || state.update.downloading())
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
         if step == "gitwait" {
             let working = state
@@ -144,6 +159,70 @@ impl Screenshot {
                     }
                 }
             }
+            // Export / import environments.
+            "askexport" => out.extend(state.envs.active.map(Action::AskExportEnv)),
+            s if s.starts_with("exportformat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.format = if &s[13..] == "json" {
+                        funnel_domain::environment::ExportFormat::Json
+                    } else {
+                        funnel_domain::environment::ExportFormat::DotEnv
+                    };
+                }
+            }
+            s if s.starts_with("exportsecrets:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.with_secrets = &s[14..] == "on";
+                }
+            }
+            // exportpassword:PW (and repeated), exportrepeat:PW to make them differ.
+            s if s.starts_with("exportpassword:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.protect = true;
+                    d.password = s[15..].to_string();
+                    d.repeat = s[15..].to_string();
+                }
+            }
+            s if s.starts_with("exportrepeat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.repeat = s[13..].to_string();
+                }
+            }
+            s if s.starts_with("exportto:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.path = Some(PathBuf::from(&s[9..]));
+                }
+                out.push(Action::ConfirmExportEnv);
+            }
+            s if s.starts_with("importdotenv:") => {
+                out.extend(
+                    state
+                        .envs
+                        .active
+                        .map(|e| Action::ImportDotEnvFrom(e, PathBuf::from(&s[13..]))),
+                );
+            }
+            s if s.starts_with("unlockpw:") => {
+                if let Some(crate::state::Dialog::Unlock(d)) = &mut state.dialog {
+                    d.password = s[9..].to_string();
+                }
+                out.push(Action::UnlockFile);
+            }
+            // App updates (37.x).
+            "checkupdate" => out.push(Action::CheckForUpdates),
+            "pauseupdate" => out.push(Action::PauseUpdate),
+            "resumeupdate" => out.push(Action::ResumeUpdate),
+            "skipupdate" => out.push(Action::SkipUpdate),
+            "restartupdate" => out.push(Action::RestartToUpdate),
+            "restartidle" => out.push(Action::RestartWhenIdle),
+            "copyversion" => out.push(Action::CopyVersionInfo),
+            s if s.starts_with("updatechannel:") => out.push(Action::SetUpdateChannel(if &s[14..] == "beta" {
+                funnel_domain::update::Channel::Beta
+            } else {
+                funnel_domain::update::Channel::Stable
+            })),
+            s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
+            s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
             // dblclick:X:Y — two quick clicks, one frame apart.
             s if s.starts_with("dblclick:") => {
                 let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
@@ -621,6 +700,12 @@ impl Screenshot {
                 }
             }
             "gitclone" => out.push(Action::ConfirmClone),
+            // gitclonebranch:NAME — pick a branch in the dropdown (or type it).
+            s if s.starts_with("gitclonebranch:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_branch = s[15..].to_string();
+                }
+            }
             // gitremote:PROVIDER:owner/repo — the Connect dialog's provider card.
             s if s.starts_with("gitremote:") => {
                 if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
@@ -895,12 +980,20 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::ExportEnv(d)) => format!(
+            "export-env format={:?} secrets={} protect={} problem={:?}",
+            d.format,
+            d.with_secrets,
+            d.locks(),
+            d.problem()
+        ),
+        Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
         Some(Dialog::SwitchWorkspace(d)) => format!(
             "switch-workspace existing={:?} current={:?} copy={} git={:?}",
             d.existing, d.current, d.copy, d.git_branch
         ),
         Some(Dialog::GitConnect(d)) => format!(
-            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?} branches={:?} branch={:?}",
             d.mode,
             d.reconnect,
             d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
@@ -910,7 +1003,9 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.folder_is_empty,
             d.url,
             d.remote,
-            d.repo
+            d.repo,
+            d.clone_branches,
+            d.clone_branch
         ),
         Some(Dialog::SignIn(d)) => {
             let stage = match &d.stage {
@@ -1055,6 +1150,22 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     }
     lines.push(format!("collapsed={collapsed:?}"));
     lines.push(format!("pane_split={:?}", state.settings.pane_split));
+    lines.push(format!("update_state={:?}", state.update.state));
+    lines.push(format!(
+        "update_release={:?}",
+        state.update.release.as_ref().map(|r| r.version.clone())
+    ));
+    lines.push(format!(
+        "update_settings=channel:{:?} auto_check:{} auto_download:{} skipped:{:?} installing:{:?} checked:{}",
+        state.settings.update_channel,
+        state.settings.update_auto_check,
+        state.settings.update_auto_download,
+        state.settings.update_skipped,
+        state.settings.update_installing,
+        state.settings.update_last_checked.is_some()
+    ));
+    lines.push(format!("update_waiting={}", state.update.restart_when_idle));
+    lines.push(format!("app_version={}", crate::build_info::version()));
     let auth_missing = state.active_tab().map(|t| match &t.draft.kind {
         funnel_domain::RequestKind::Http(h) => crate::ui::views::common::missing_vars(&h.auth, &state.envs.scope()),
         _ => Vec::new(),

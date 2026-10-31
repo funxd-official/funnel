@@ -22,45 +22,49 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         SettingsPage::Shortcuts => ("Everything in the menus is also in the command palette.", false),
         SettingsPage::About => ("", false),
     };
-    Frame::new()
-        .inner_margin(Margin {
-            left: 28,
-            right: 28,
-            top: 20,
-            bottom: 14,
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(RichText::new(page.title()).font(font::strong(18.0)).color(c::TEXT));
-                    let subtitle = match page {
-                        SettingsPage::Accounts => format!(
-                            "Git providers Funnel can push and pull with. Tokens are stored in {}, never in \
+    if page == SettingsPage::About {
+        super::about::header(ui, out);
+    } else {
+        Frame::new()
+            .inner_margin(Margin {
+                left: 28,
+                right: 28,
+                top: 20,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(page.title()).font(font::strong(18.0)).color(c::TEXT));
+                        let subtitle = match page {
+                            SettingsPage::Accounts => format!(
+                                "Git providers Funnel can push and pull with. Tokens are stored in {}, never in \
                              your workspace.",
-                            crate::platform::keychain_name()
-                        ),
-                        _ => subtitle.to_string(),
-                    };
-                    if !subtitle.is_empty() {
-                        ui.label(RichText::new(subtitle).font(font::sans(12.5)).color(c::MUTED));
-                    }
-                });
-                if page == SettingsPage::Accounts {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        super::accounts::header_button(ui, out);
-                    });
-                }
-                if resettable {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
-                        if small_link(ui, "Reset section", c::ACCENT).clicked() {
-                            reset(&mut state.settings, page);
-                            state.mark_settings_dirty();
+                                crate::platform::keychain_name()
+                            ),
+                            _ => subtitle.to_string(),
+                        };
+                        if !subtitle.is_empty() {
+                            ui.label(RichText::new(subtitle).font(font::sans(12.5)).color(c::MUTED));
                         }
                     });
-                }
+                    if page == SettingsPage::Accounts {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            super::accounts::header_button(ui, out);
+                        });
+                    }
+                    if resettable {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                            if small_link(ui, "Reset section", c::ACCENT).clicked() {
+                                reset(&mut state.settings, page);
+                                state.mark_settings_dirty();
+                            }
+                        });
+                    }
+                });
             });
-        });
+    }
     crate::ui::kit::hline(ui);
 
     let before = state.settings.clone();
@@ -82,7 +86,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 SettingsPage::Appearance => appearance(ui, &mut state.settings),
                 SettingsPage::DataPrivacy => data(ui, state, out),
                 SettingsPage::Shortcuts => shortcuts_list(ui),
-                SettingsPage::About => about(ui, state, out),
+                SettingsPage::About => super::about::page(ui, state, out),
             }
         });
     });
@@ -375,44 +379,6 @@ fn shortcuts_list(ui: &mut Ui) {
                 ui.end_row();
             }
         });
-}
-
-fn about(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
-    // Lockup 2b: the F-corong mark is the F of "Funnel".
-    Frame::new()
-        .fill(c::CHROME)
-        .stroke(crate::ui::theme::stroke(1.0, c::LINE))
-        .corner_radius(8)
-        .inner_margin(Margin::symmetric(32, 28))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(560.0));
-            crate::ui::brand::lockup(ui, 44.0);
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                    .font(font::mono(12.0))
-                    .color(c::MUTED),
-            );
-        });
-    ui.add_space(16.0);
-    ui.label(
-        RichText::new("Desktop API client for gRPC, REST and WebSocket.")
-            .font(font::sans(12.5))
-            .color(c::SOFT),
-    );
-    ui.label(
-        RichText::new("Made by Imam Hidayat · funnel.app")
-            .font(font::sans(12.5))
-            .color(c::SOFT),
-    );
-    ui.add_space(10.0);
-    muted(ui, format!("Signed in as {}", state.user_host));
-    ui.add_space(10.0);
-    if small_link(ui, "Open data folder", c::ACCENT).clicked() {
-        out.push(Action::OpenDataFolder);
-    }
-    ui.add_space(10.0);
-    muted(ui, "Fonts: IBM Plex Sans and JetBrains Mono (SIL Open Font License).");
 }
 
 fn reset(s: &mut Settings, page: SettingsPage) {

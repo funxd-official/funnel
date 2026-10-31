@@ -5,12 +5,14 @@ mod dialogs;
 mod git;
 mod tabs;
 mod tests;
+mod update;
 mod ws;
 
 pub use dialogs::*;
 pub use git::*;
 pub use tabs::*;
 pub use tests::*;
+pub use update::*;
 pub use ws::*;
 
 use funnel_domain::{Collection, CollectionId, EnvironmentSet, HistoryEntry, HistoryId, Protocol, Settings};
@@ -57,7 +59,7 @@ impl SettingsPage {
             SettingsPage::Requests => "Requests",
             SettingsPage::DataPrivacy => "Data & privacy",
             SettingsPage::Shortcuts => "Keyboard shortcuts",
-            SettingsPage::About => "About Funnel",
+            SettingsPage::About => "About & updates",
         }
     }
 }
@@ -148,6 +150,9 @@ pub struct Toast {
     pub created: Instant,
     pub ttl: Duration,
     pub error: bool,
+    /// Buttons under the text (the first is the main one), with a × to
+    /// close: "Open · Show in Finder" after saving a report.
+    pub links: Vec<(String, crate::actions::Action)>,
 }
 
 /// Snapshot to restore when the user clicks Undo.
@@ -187,6 +192,8 @@ pub struct AppState {
     pub welcome_paste: String,
     /// Quit was refused once (unsaved edits during a merge).
     pub quit_asked: Option<Instant>,
+    /// App updates (37.x).
+    pub update: UpdateUi,
     next_tab: u64,
     next_job: u64,
 }
@@ -217,6 +224,7 @@ impl AppState {
             dirty: Dirty::default(),
             welcome_paste: String::new(),
             quit_asked: None,
+            update: UpdateUi::default(),
             next_tab: 1,
             next_job: 1,
         }
@@ -300,6 +308,23 @@ impl AppState {
         }
     }
 
+    /// The finished run whose report is on screen in Tests, if any.
+    pub fn open_report(&self) -> Option<crate::actions::ReportRun> {
+        if self.section != Section::Tests {
+            return None;
+        }
+        if let Some(id) = self.tests.load.report.filter(|id| self.tests.load.run(*id).is_some()) {
+            return Some(crate::actions::ReportRun::Load(id));
+        }
+        if self.tests.load.selected.is_some() {
+            return None;
+        }
+        self.tests
+            .report
+            .filter(|id| self.tests.run(*id).is_some() && self.tests.running.is_none())
+            .map(crate::actions::ReportRun::Test)
+    }
+
     /// A clone or connect shows its progress in its own dialog, so the
     /// status bar leaves it out until the dialog is hidden.
     pub fn progress_in_dialog(&self) -> bool {
@@ -328,6 +353,7 @@ impl AppState {
             created: Instant::now(),
             ttl: Duration::from_secs(4),
             error: false,
+            links: Vec::new(),
         });
     }
 
@@ -340,6 +366,7 @@ impl AppState {
             created: Instant::now(),
             ttl: Duration::from_secs(7),
             error: true,
+            links: Vec::new(),
         });
     }
 

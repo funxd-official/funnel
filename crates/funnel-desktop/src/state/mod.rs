@@ -286,6 +286,32 @@ impl AppState {
         self.dirty.touch();
     }
 
+    /// Open or close a folder in the tree; remembered for next launch.
+    pub fn set_folder_collapsed(&mut self, folder: String, collapsed: bool) {
+        let changed = if collapsed {
+            self.tree.collapsed.insert(folder)
+        } else {
+            self.tree.collapsed.remove(&folder)
+        };
+        if changed {
+            let folders = self.tree.collapsed.iter().cloned().collect();
+            self.settings.set_collapsed(&self.workspace.path, folders);
+            self.mark_settings_dirty();
+        }
+    }
+
+    /// A clone or connect shows its progress in its own dialog, so the
+    /// status bar leaves it out until the dialog is hidden.
+    pub fn progress_in_dialog(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::GitConnect(_)))
+            && matches!(self.git.busy, Some(GitOp::Connect { .. } | GitOp::Clone { .. }))
+    }
+
+    /// The tree as it was left in this workspace.
+    pub fn restore_tree(&mut self) {
+        self.tree.collapsed = self.settings.collapsed_in(&self.workspace.path).into_iter().collect();
+    }
+
     pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
         self.status = Status {
             text: text.into(),

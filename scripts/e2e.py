@@ -161,6 +161,12 @@ CASES = [
     Case("72 Cmd+P searches the sidebar from any page",
          "sample,git,x,key:cmd+P,x,pastetext:%s,x,dump" % fx("search.txt"),
          lambda h, s: field(s, "section") == "Collections" and field(s, "search") == '"logout" tests_search=""'),
+    Case("73 A {{variable}} in the Basic password with no value is named",
+         "sample,tab:1,authpass:{{ data}},x,dump",
+         lambda h, s: field(s, "auth_missing") == '["data"]'),
+    Case("74 Once Env has it, the Basic password variable is found",
+         "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
+         lambda h, s: field(s, "auth_missing") == "[]"),
     Case("65 Delete an environment from its column header",
          "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
@@ -806,14 +812,18 @@ def hardening_cases(tmp, platform=None):
 
     s = app("c1", "sample," + clone % (base + "/shop.git", os.path.join(d, "c1", "shop")) + ",dump:loading,gitwait,x,dump")
     loading = read(os.path.join(d, "c1", "state-loading.txt"))
-    results.append((name(1, "While a clone runs, its dialog says so"),
-                    "dialog=git-connect" in loading and "busy=Some(Clone" in loading, loading, d))
+    results.append((name(1, "While a clone runs, its dialog says so (and only there, not in the status bar)"),
+                    "dialog=git-connect" in loading and "busy=Some(Clone" in loading
+                    and "status_shown=false" in loading, loading, d))
     results.append((name(2, "The clone then opens the new workspace"),
                     os.path.join(d, "c1", "shop") in field(s, "workspace") and "tree Shop Backend" in s, s, d))
 
-    s = app("c2", "sample," + clone % (base + "/shop.git", os.path.join(d, "c2", "shop")) + ",close,x,palette,gitwait,x,dump")
+    s = app("c2", "sample," + clone % (base + "/shop.git", os.path.join(d, "c2", "shop")) + ",close,x,dump:hidden,palette,gitwait,x,dump")
+    hidden = read(os.path.join(d, "c2", "state-hidden.txt"))
     results.append((name(3, "Hide, open something else: the clone ends without closing it"),
                     "dialog=palette" in s and os.path.join(d, "c2", "shop") in field(s, "workspace"), s, d))
+    results.append((name(8, "Hidden, the clone's progress moves to the status bar"),
+                    "busy=Some(Clone" in hidden and "status_shown=true" in hidden, hidden, d))
 
     s = app("c3", "sample," + clone % (base + "/stuck/shop.git", os.path.join(d, "c3", "shop"))
             + ",gitwait,x,dump")
@@ -840,6 +850,60 @@ def hardening_cases(tmp, platform=None):
     s = app("pct", "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % url)
     results.append((name(6, "A URL with % before a non-ASCII letter doesn't crash"),
                     "search?q=%1é&r=50%" in s and "toasts=[]" in s, s, d))
+    return results
+
+
+def layout_cases(tmp):
+    """The window opens the way it was left: closed folders in the tree stay
+    closed, and the request/response divider stays where it was dragged."""
+    results = []
+    d = os.path.join(tmp, "layout")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def divider(s):
+        m = re.search(r"^divider_x=Some\(([\d.]+)\)", s, re.M)
+        return float(m.group(1)) if m else None
+
+    # Tree: close a folder, quit, open again.
+    s = app("tree", "sample,x,click:150:131,x,dump")
+    closed = field(s, "collapsed")
+    add("L1 Closing a folder hides its rows", closed not in ("", "[]"), s, "tree")
+    s = app("tree", "x,dump")
+    add("L2 After a restart the folder is still closed", field(s, "collapsed") == closed, s, "tree")
+    s = app("tree", "x,click:150:131,x,dump")
+    s2 = app("tree", "x,dump")
+    add("L3 Opened again, it stays open after a restart",
+        field(s, "collapsed") == "[]" and field(s2, "collapsed") == "[]", s + s2, "tree")
+    s = app("tree2", "sample,x,dump")
+    add("L4 Another data folder starts with everything open", field(s, "collapsed") == "[]", s, "tree2")
+
+    # Divider: where it starts, dragged, kept, clamped, reset.
+    s = app("split", "sample,new,x,dump")
+    x0 = divider(s)
+    add("L5 The divider starts at the default split", x0 is not None and field(s, "pane_split") == "None", s, "split")
+    if x0 is None:
+        return results
+    s = app("split", "new,x,drag:%d:500:%d:500,x,dump" % (x0, x0 - 150))
+    x1 = divider(s)
+    add("L6 Dragging the divider moves it",
+        x1 is not None and abs(x1 - (x0 - 150)) <= 2 and field(s, "pane_split").startswith("Some("), s, "split")
+    if x1 is None:
+        return results
+    s = app("split", "new,x,dump")
+    add("L7 After a restart the divider is where it was left",
+        divider(s) is not None and abs(divider(s) - x1) <= 2, s, "split")
+    s = app("split", "new,x,drag:%d:500:1275:500,x,dump" % x1)
+    add("L8 Edge: the response pane keeps at least 320 px",
+        divider(s) is not None and 1280 - divider(s) >= 319, s, "split")
+    x2 = divider(s) or x1
+    s = app("split", "new,x,dblclick:%d:500,x,dump" % x2)
+    add("L9 Double-click puts the divider back",
+        field(s, "pane_split") == "None" and divider(s) is not None and abs(divider(s) - x0) <= 2, s, "split")
     return results
 
 
@@ -1396,6 +1460,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k in ("layout", "tree", "divider", "edge"):
+        results += layout_cases(tmp)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):

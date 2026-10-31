@@ -96,7 +96,7 @@ impl Controller {
             return;
         }
         if let Some(fid) = folder {
-            state.tree.collapsed.remove(&fid.to_string());
+            state.set_folder_collapsed(fid.to_string(), false);
         }
         state.mark_collection_dirty(cid);
         state.section = Section::Collections;
@@ -1059,7 +1059,7 @@ impl Controller {
             return;
         }
         if let DropPlace::Into(Some(fid)) = place {
-            state.tree.collapsed.remove(&fid.to_string());
+            state.set_folder_collapsed(fid.to_string(), false);
         }
         for id in [from, to] {
             state.mark_collection_dirty(id);

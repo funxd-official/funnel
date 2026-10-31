@@ -170,6 +170,7 @@ impl Controller {
             state.tests.load.selected = None;
         }
         state.workspace = WorkspaceInfo::read(&self.services.paths);
+        state.restore_tree();
         self.sync_env_template(state);
         self.adopt_external_protos(state);
         self.git_refresh(state);

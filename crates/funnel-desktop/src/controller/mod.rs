@@ -51,6 +51,10 @@ impl Controller {
                 state.section = Section::Settings;
                 state.settings_page = page;
             }
+            Action::SetPaneSplit(share) => {
+                state.settings.pane_split = share;
+                state.mark_settings_dirty();
+            }
             Action::OpenRequest {
                 collection,
                 request,

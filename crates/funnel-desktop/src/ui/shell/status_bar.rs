@@ -22,6 +22,7 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 let fit =
                     |ui: &Ui, color| crate::ui::kit::elided(ui, &state.status.text, font::sans(11.0), color, room);
                 match state.status.kind {
+                    StatusKind::Busy if state.progress_in_dialog() => {}
                     StatusKind::Busy => {
                         ui.add(egui::Spinner::new().size(12.0).color(c::ACCENT));
                         let g = fit(ui, c::ACCENT);

@@ -1395,6 +1395,7 @@ impl Controller {
         state.mark_settings_dirty();
         self.reload_from_disk(state);
         state.workspace = crate::state::WorkspaceInfo::read(&self.services.paths);
+        state.restore_tree();
         self.sync_env_template(state);
         state.git.fetched_at = None;
         state.git.snapshot = None;

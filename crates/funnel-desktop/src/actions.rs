@@ -13,6 +13,8 @@ pub enum Action {
     // Navigation
     Section(Section),
     OpenSettings(SettingsPage),
+    /// The request/response divider was dragged (`None` = back to default).
+    SetPaneSplit(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

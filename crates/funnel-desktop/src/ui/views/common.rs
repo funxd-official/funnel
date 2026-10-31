@@ -17,9 +17,69 @@ pub enum Side {
 
 /// Split the remaining area into a left and right pane with a divider.
 /// `pane` is called once per side, so it can borrow the same state.
-pub fn split(ui: &mut Ui, ratio: f32, mut pane: impl FnMut(&mut Ui, Side)) {
+pub fn split(ui: &mut Ui, ratio: f32, pane: impl FnMut(&mut Ui, Side)) {
     let rect = ui.available_rect_before_wrap();
     let x = (rect.min.x + rect.width() * ratio).round();
+    panes(ui, rect, x, pane);
+}
+
+/// Neither pane gets narrower than this while dragging the divider.
+pub const MIN_PANE_W: f32 = 320.0;
+
+/// Like `split`, but the divider can be dragged; double-click puts it back.
+/// `saved` is the remembered share of the left pane (`None` = `ratio`).
+/// Returns the new share when a drag ends (`Some(None)` after a reset),
+/// for the caller to remember.
+pub fn split_resizable(
+    ui: &mut Ui,
+    ratio: f32,
+    saved: Option<f32>,
+    pane: impl FnMut(&mut Ui, Side),
+) -> Option<Option<f32>> {
+    let rect = ui.available_rect_before_wrap();
+    let id = egui::Id::new("pane_split");
+    // While dragging, the divider follows the pointer before it's saved.
+    let live = ui.data(|d| d.get_temp::<f32>(id));
+    let share = clamp_share(live.or(saved).unwrap_or(ratio), rect.width());
+    let x = (rect.min.x + rect.width() * share).round();
+    panes(ui, rect, x, pane);
+    ui.data_mut(|d| d.insert_temp(id.with("x"), x));
+
+    let handle = Rect::from_x_y_ranges(x - 3.0..=x + 4.0, rect.y_range());
+    let resp = ui.interact(handle, id, Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let color = if resp.dragged() { c::ACCENT } else { c::DIM };
+        ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, color));
+    }
+    if resp.double_clicked() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+        return Some(None);
+    }
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let share = clamp_share((p.x - rect.min.x) / rect.width(), rect.width());
+            ui.data_mut(|d| d.insert_temp(id, share));
+        }
+    }
+    if resp.drag_stopped() {
+        let share = ui.data_mut(|d| d.remove_temp::<f32>(id));
+        return share.map(Some);
+    }
+    None
+}
+
+/// Keep both panes at least `MIN_PANE_W` wide when there's room for it.
+fn clamp_share(share: f32, width: f32) -> f32 {
+    let min = MIN_PANE_W / width;
+    if min >= 0.5 {
+        0.5
+    } else {
+        share.clamp(min, 1.0 - min)
+    }
+}
+
+fn panes(ui: &mut Ui, rect: Rect, x: f32, mut pane: impl FnMut(&mut Ui, Side)) {
     let l = Rect::from_min_max(rect.min, pos2(x, rect.max.y));
     let r = Rect::from_min_max(pos2(x + 1.0, rect.min.y), rect.max);
     ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, c::LINE));
@@ -146,16 +206,20 @@ pub fn auth_editor(
                 changed |= input_with_vars(ui, username, field_w, "user", font::BODY).changed()
             });
             row(ui, "Password", &mut |ui| {
-                let hide = !password.contains("{{");
-                changed |= ui
-                    .add(
+                // A `{{variable}}` is a name, not the secret: show it like
+                // the other fields; a typed password stays hidden.
+                changed |= if password.contains("{{") {
+                    input_with_vars(ui, password, field_w, "", font::BODY).changed()
+                } else {
+                    ui.add(
                         egui::TextEdit::singleline(password)
-                            .password(hide)
+                            .password(true)
                             .font(font::mono(font::BODY))
                             .desired_width(field_w)
                             .margin(Margin::symmetric(10, 6)),
                     )
                     .changed()
+                }
             });
         }
         Auth::ApiKey { key, value, location } => {
@@ -182,6 +246,31 @@ pub fn auth_editor(
             .position(|h| h.enabled && h.key.trim().eq_ignore_ascii_case(name))
             .map(|i| (i, headers))
     });
+    let missing = missing_vars(auth, scope);
+    if !missing.is_empty() {
+        ui.add_space(8.0);
+        let names = missing
+            .iter()
+            .map(|m| format!("{{{{{m}}}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::ui::kit::banner(
+            ui,
+            crate::ui::kit::BannerKind::Error,
+            "Not found",
+            &format!(
+                "{names} {} in the active environment. Add it in Env, or pick another environment.",
+                if missing.len() == 1 {
+                    "has no value"
+                } else {
+                    "have no values"
+                }
+            ),
+            None,
+            None,
+            false,
+        );
+    }
     if let Some((i, headers)) = overridden {
         ui.add_space(8.0);
         let name = headers[i].key.trim().to_string();
@@ -226,6 +315,25 @@ pub fn auth_editor(
             );
         });
     changed
+}
+
+/// Variables in the Auth fields that have no value right now.
+pub fn missing_vars(auth: &Auth, scope: &VariableScope) -> Vec<String> {
+    let fields: Vec<&str> = match auth {
+        Auth::None => Vec::new(),
+        Auth::Bearer { token, .. } => vec![token],
+        Auth::Basic { username, password } => vec![username, password],
+        Auth::ApiKey { key, value, .. } => vec![key, value],
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for f in fields {
+        for m in scope.interpolate(f).1 {
+            if !missing.contains(&m) {
+                missing.push(m);
+            }
+        }
+    }
+    missing
 }
 
 fn will_send(auth: &Auth, scope: &VariableScope) -> Option<String> {
@@ -376,4 +484,29 @@ pub fn kv_json_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &mut Vec
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_variables_without_a_value_are_named() {
+        let mut scope = VariableScope::new();
+        scope.insert("user", "imam", false);
+        scope.insert("empty", "", false);
+        let basic = Auth::Basic {
+            username: "{{user}}".into(),
+            password: "{{ data}}".into(),
+        };
+        assert_eq!(missing_vars(&basic, &scope), ["data"]);
+        let bearer = Auth::Bearer {
+            token: "{{empty}}{{empty}}".into(),
+            prefix: "Bearer".into(),
+        };
+        assert_eq!(missing_vars(&bearer, &scope), ["empty"]);
+        scope.insert("data", "s3cret", true);
+        assert!(missing_vars(&basic, &scope).is_empty());
+        assert!(missing_vars(&Auth::None, &scope).is_empty());
+    }
 }

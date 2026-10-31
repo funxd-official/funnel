@@ -11,6 +11,7 @@ pub mod environment;
 pub mod history;
 pub mod ids;
 pub mod loadtest;
+pub mod masking;
 pub mod merge;
 pub mod report;
 pub mod request;

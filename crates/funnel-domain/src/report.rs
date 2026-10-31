@@ -108,7 +108,8 @@ pub enum ReportBody {
         summary: LoadSummary,
         /// `(label, value)`: total requests or duration, concurrency, rate…
         config: Vec<(String, String)>,
-        /// `oha -n 10000 -c 50 -m POST 'https://staging…/v1/sessions'`.
+        /// The command that repeats the test: `oha …` / `ghz …`, complete,
+        /// secrets masked, one flag per line (each but the last ends in ` \`).
         command: Option<String>,
     },
     Scenario {
@@ -233,7 +234,15 @@ impl Report {
             body: ReportBody::Load {
                 summary: s.clone(),
                 config,
-                command: run.error.is_none().then(|| safe_command(run)),
+                // The full command saved with the run (secrets masked); a run
+                // from before has only its load settings.
+                command: run.error.is_none().then(|| {
+                    if run.command.is_empty() {
+                        safe_command(run)
+                    } else {
+                        run.command.clone()
+                    }
+                }),
             },
         }
     }
@@ -736,6 +745,7 @@ mod tests {
             target: "POST /v1/sessions".into(),
             host: "staging.api.example.com".into(),
             scheme: "https".into(),
+            command: String::new(),
             config,
             summary: LoadSummary {
                 count: 10_000,
@@ -791,6 +801,21 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_command_is_used_whole() {
+        let mut run = load_run();
+        run.command = "oha \\\n-n 10000 -c 50 \\\n-H 'Authorization: ••••' \\\n-d '{\"a\":1}' \\\n'https://x/y'".into();
+        let r = Report::from_load(&run);
+        let ReportBody::Load { command, .. } = &r.body else {
+            panic!()
+        };
+        assert_eq!(command.as_deref(), Some(run.command.as_str()));
+        assert_eq!(
+            r.to_json("1").get("command").and_then(|c| c.as_str()),
+            Some(run.command.as_str())
+        );
+    }
+
+    #[test]
     fn the_command_has_no_full_host_headers_or_body() {
         let r = Report::from_load(&load_run());
         let ReportBody::Load { command, .. } = &r.body else {
@@ -843,6 +868,24 @@ mod tests {
             "time_ms,step,status,latency_ms,bytes,error\n12,\"Create, session\",503,41.3,,\"said \"\"no\"\"\"\n"
         );
         assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn the_file_name_follows_the_pattern() {
+        let run = load_run();
+        let stamp = run.started_at.with_timezone(&Local).format("%Y-%m-%d %H%M").to_string();
+        let r = Report::from_load(&run);
+        assert_eq!(
+            r.file_name("pdf"),
+            format!("Funnel Report - Load Test - Create session - {stamp}.pdf")
+        );
+        assert_eq!(
+            r.file_name("json"),
+            format!("Funnel Report - Load Test - Create session - {stamp}.json")
+        );
+        assert!(stamp.len() == 15 && stamp.as_bytes()[10] == b' ', "YYYY-MM-DD HHmm");
+        assert_eq!(safe_file_name("a/b\\c:d*e?f\"g<h>i|j"), "a-b-c-d-e-f-g-h-i-j");
+        assert_eq!(safe_file_name("  ..  "), "Funnel Report");
     }
 
     #[test]

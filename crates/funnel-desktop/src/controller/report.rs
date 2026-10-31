@@ -116,19 +116,14 @@ impl Controller {
         match saved.result {
             Ok((pages, bytes)) => {
                 state.set_status("Report saved", StatusKind::Normal);
-                let what = match saved.format {
-                    ReportFormat::Pdf => "PDF report saved",
-                    ReportFormat::Json => "JSON report saved",
-                    ReportFormat::Csv => "CSV saved",
-                    ReportFormat::Summary => "Summary saved",
-                };
+
                 let mut facts = vec![short_folder(&saved.path)];
                 if pages > 0 {
                     facts.push(format!("{pages} pages"));
                 }
                 facts.push(size_label(bytes));
                 state.toasts.push(Toast {
-                    title: what.to_string(),
+                    title: "Report saved".into(),
                     detail: Some(format!("{file}\n{}", facts.join(" · "))),
                     undo: None,
                     action: None,

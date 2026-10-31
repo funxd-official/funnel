@@ -60,7 +60,6 @@ const W: f32 = 595.28;
 const H: f32 = 841.89;
 const M: f32 = 48.0;
 const CONTENT_W: f32 = W - 2.0 * M;
-const PAGES: usize = 2;
 
 fn ink() -> rgb::Color {
     rgb::Color::new(0x1a, 0x1b, 0x1d)
@@ -93,6 +92,14 @@ fn drop_amber() -> rgb::Color {
 /// Build the PDF.
 pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<Vec<u8>, String> {
     let f = Fonts::load(fonts)?;
+    // A long command can need more pages; the first pass counts them so
+    // the footer can say "Page X of Y".
+    let (_, pages) = build(report, &f, info, None)?;
+    let (bytes, _) = build(report, &f, info, Some(pages))?;
+    Ok(bytes)
+}
+
+fn build(report: &Report, f: &Fonts, info: &PdfInfo, total: Option<usize>) -> Result<(Vec<u8>, usize), String> {
     let mut doc = Document::new();
     doc.set_metadata(
         Metadata::new()
@@ -101,35 +108,76 @@ pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<Vec
             .creator(format!("Funnel {}", info.version))
             .producer(format!("Funnel {}", info.version)),
     );
-    for page in 0..PAGES {
+    let total = total.unwrap_or(0);
+    let mut number = 0;
+    let mut page = |doc: &mut Document, body: &mut dyn FnMut(&mut Canvas)| -> Result<(), String> {
+        number += 1;
         let mut p = doc.start_page_with(PageSettings::from_wh(W, H).ok_or("Bad page size.")?);
         let mut s = p.surface();
         watermark(&mut s);
-        header(&mut s, &f, report);
-        let mut c = Canvas {
-            s: &mut s,
-            f: &f,
-            y: 104.0,
-        };
-        match (&report.body, page) {
-            (ReportBody::Load { summary, .. }, 0) => load_page_one(&mut c, report, summary),
-            (
-                ReportBody::Load {
-                    summary,
-                    config,
-                    command,
-                },
-                _,
-            ) => load_page_two(&mut c, report, summary, config, command.as_deref()),
-            (ReportBody::Scenario { .. }, 0) => scenario_page_one(&mut c, report),
-            (ReportBody::Scenario { .. }, _) => scenario_page_two(&mut c, report),
-        }
-        footer(&mut s, &f, info, page + 1);
+        header(&mut s, f, report);
+        let mut c = Canvas { s: &mut s, f, y: 104.0 };
+        body(&mut c);
+        footer(&mut s, f, info, number, total);
         s.finish();
         p.finish();
+        Ok(())
+    };
+    match &report.body {
+        ReportBody::Load {
+            summary,
+            config,
+            command,
+        } => {
+            page(&mut doc, &mut |c| load_page_one(c, report, summary))?;
+            let rows = command.as_deref().map(|cmd| command_rows(f, cmd)).unwrap_or_default();
+            let mut done = 0;
+            page(&mut doc, &mut |c| {
+                load_page_two(c, report, summary, config);
+                if !rows.is_empty() {
+                    done = c.command(&rows, false);
+                }
+            })?;
+            // "Command to repeat this test (continued)" on as many pages as it needs.
+            while done < rows.len() {
+                // "(continued)" only once part of it is on an earlier page.
+                let continued = done > 0;
+                page(&mut doc, &mut |c| done += c.command(&rows[done..], continued))?;
+            }
+        }
+        ReportBody::Scenario { .. } => {
+            page(&mut doc, &mut |c| scenario_page_one(c, report))?;
+            page(&mut doc, &mut |c| scenario_page_two(c, report))?;
+        }
     }
-    doc.finish().map_err(|e| format!("The PDF couldn't be written: {e:?}"))
+    let bytes = doc
+        .finish()
+        .map_err(|e| format!("The PDF couldn't be written: {e:?}"))?;
+    Ok((bytes, number))
 }
+
+/// The command's lines numbered, long ones wrapped (never cut): `(number
+/// on its first row, text)`.
+fn command_rows(f: &Fonts, command: &str) -> Vec<(Option<usize>, String)> {
+    let char_w = f.mono.width("M", CMD_SIZE).max(1.0);
+    let per_row = ((CONTENT_W - CMD_GUTTER - 20.0) / char_w).floor().max(20.0) as usize;
+    let mut rows = Vec::new();
+    for (i, line) in command.lines().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            rows.push((Some(i + 1), String::new()));
+            continue;
+        }
+        for (j, chunk) in chars.chunks(per_row).enumerate() {
+            rows.push(((j == 0).then_some(i + 1), chunk.iter().collect()));
+        }
+    }
+    rows
+}
+
+const CMD_SIZE: f32 = 7.5;
+const CMD_ROW: f32 = 11.0;
+const CMD_GUTTER: f32 = 24.0;
 
 // ---------------------------------------------------------------- fonts
 
@@ -435,19 +483,20 @@ fn svg_path(d: &str, transform: impl Fn(f32, f32) -> (f32, f32)) -> Option<krill
     pb.finish()
 }
 
-/// Many small FXD marks, rotated −30°, at 5% opacity, behind the content
-/// and over the whole page: hard to crop or remove, easy to read through.
+/// FXD marks repeated over the whole page, 64 px wide, rotated −24°, at
+/// 3.5% opacity, behind the content: hard to crop or remove, easy to read
+/// through.
 fn watermark(s: &mut Surface) {
-    const SIZE: f32 = 26.0;
-    const STEP: f32 = 84.0;
+    const SIZE: f32 = 64.0;
+    const STEP: f32 = 150.0;
     let scale = SIZE / FXD_WIDTH;
-    s.push_opacity(NormalizedF32::new(0.05).expect("in range"));
+    s.push_opacity(NormalizedF32::new(0.035).expect("in range"));
     let mut row = 0;
     let mut y = -STEP;
     while y < H + STEP {
         let mut x = -STEP + if row % 2 == 1 { STEP / 2.0 } else { 0.0 };
         while x < W + STEP {
-            s.push_transform(&Transform::from_rotate_at(-30.0, x, y));
+            s.push_transform(&Transform::from_rotate_at(-24.0, x, y));
             for d in FXD_PATHS {
                 let path = svg_path(d, |px, py| {
                     (x + (px - FXD_CENTER.0) * scale, y + (py - FXD_CENTER.1) * scale)
@@ -471,13 +520,24 @@ fn watermark(s: &mut Surface) {
 
 fn header(s: &mut Surface, f: &Fonts, r: &Report) {
     funnel_mark(s, M, 44.0, 20.0);
-    text(s, &f.bold, 17.0, ink(), M + 28.0, 56.0, &r.title());
+    // One line, always: shortened before it reaches the date.
+    let when = r.when();
+    let room = W - M - f.sans.width(&when, 8.0) - 16.0 - (M + 28.0);
+    text(
+        s,
+        &f.bold,
+        17.0,
+        ink(),
+        M + 28.0,
+        56.0,
+        &fit(&f.bold, 17.0, &r.title(), room),
+    );
     text(s, &f.sans, 8.5, dim(), M + 28.0, 69.0, &r.subtitle());
-    text_right(s, &f.sans, 8.0, dim(), W - M, 56.0, &r.when());
+    text_right(s, &f.sans, 8.0, dim(), W - M, 56.0, &when);
     hline(s, M, W - M, 82.0, ink(), 0.8);
 }
 
-fn footer(s: &mut Surface, f: &Fonts, info: &PdfInfo, page: usize) {
+fn footer(s: &mut Surface, f: &Fonts, info: &PdfInfo, page: usize, total: usize) {
     hline(s, M, W - M, H - 50.0, line(), 0.6);
     let left = format!("Generated by Funnel {} · FUNXD · {}", info.version, info.hostname);
     text(s, &f.sans, 7.5, dim(), M, H - 36.0, &left);
@@ -488,7 +548,7 @@ fn footer(s: &mut Surface, f: &Fonts, info: &PdfInfo, page: usize) {
         dim(),
         W - M,
         H - 36.0,
-        &format!("Page {page} of {PAGES}"),
+        &format!("Page {page} of {}", total.max(page)),
     );
 }
 
@@ -715,34 +775,61 @@ impl Canvas<'_, '_> {
         self.y += 8.0;
     }
 
-    /// A dashed box with a monospace line (Equivalent command).
-    fn command(&mut self, label: &str, command: &str) {
-        let line = fit(
-            &self.f.mono,
-            7.5,
-            command,
-            CONTENT_W - 24.0 - self.f.sans.width(label, 7.5),
+    /// "Command to repeat this test": numbered rows in a box, as many as
+    /// fit above the footer. Returns how many were drawn; on a fresh page
+    /// the heading says "(continued)". Too little room for three rows:
+    /// nothing is drawn here and the whole command starts on the next page.
+    fn command(&mut self, rows: &[(Option<usize>, String)], continued: bool) -> usize {
+        let bottom = H - 66.0;
+        let head = if continued { 15.0 } else { 23.0 };
+        let fits = ((bottom - self.y - head - 14.0) / CMD_ROW).floor().max(0.0) as usize;
+        if !continued && fits < 3 {
+            return 0;
+        }
+        let n = fits.min(rows.len());
+        if n == 0 {
+            return 0;
+        }
+        if !continued {
+            self.gap(8.0);
+        }
+        self.caption(if continued {
+            "Command to repeat this test (continued)"
+        } else {
+            "Command to repeat this test"
+        });
+        let h = n as f32 * CMD_ROW + 12.0;
+        box_path(
+            self.s,
+            rounded(M, self.y, CONTENT_W, h, 3.0),
+            Some(rgb::Color::new(0xf5, 0xf6, 0xf7)),
+            Some(line()),
         );
-        let mut pb = PathBuilder::new();
-        if let Some(r) = Rect::from_xywh(M, self.y, CONTENT_W, 26.0) {
-            pb.push_rect(r);
+        for (i, (number, text_row)) in rows.iter().take(n).enumerate() {
+            let base = self.y + 6.0 + (i as f32 + 1.0) * CMD_ROW - 2.5;
+            if let Some(num) = number {
+                text_right(
+                    self.s,
+                    &self.f.mono,
+                    CMD_SIZE,
+                    dim(),
+                    M + CMD_GUTTER - 4.0,
+                    base,
+                    &num.to_string(),
+                );
+            }
+            text(
+                self.s,
+                &self.f.mono,
+                CMD_SIZE,
+                ink(),
+                M + CMD_GUTTER + 6.0,
+                base,
+                text_row,
+            );
         }
-        if let Some(p) = pb.finish() {
-            self.s.set_fill(None);
-            self.s.set_stroke(Some(Stroke {
-                dash: Some(StrokeDash {
-                    array: vec![2.5, 2.0],
-                    offset: 0.0,
-                }),
-                ..stroke(dim(), 0.6)
-            }));
-            self.s.draw_path(&p);
-            self.s.set_stroke(None);
-        }
-        text(self.s, &self.f.sans, 7.5, dim(), M + 10.0, self.y + 16.5, label);
-        let x = M + 14.0 + self.f.sans.width(label, 7.5);
-        text(self.s, &self.f.mono, 7.5, ink(), x, self.y + 16.5, &line);
-        self.y += 36.0;
+        self.y += h + 10.0;
+        n
     }
 }
 
@@ -784,7 +871,7 @@ fn load_page_one(c: &mut Canvas, r: &Report, s: &LoadSummary) {
     }
 }
 
-fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String, String)], command: Option<&str>) {
+fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String, String)]) {
     let secs = s.timeline.len();
     let end = format!("{}:{:02}", secs / 60, secs % 60);
     if !s.timeline.is_empty() {
@@ -822,10 +909,6 @@ fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String,
     c.caption("Test config");
     for (k, v) in config {
         c.row(k, v);
-    }
-    if let Some(cmd) = command {
-        c.gap(8.0);
-        c.command("Equivalent command:", cmd);
     }
 }
 
@@ -1019,6 +1102,7 @@ mod tests {
             target: "POST /v1/sessions".into(),
             host: "staging.api.example.com".into(),
             scheme: "https".into(),
+            command: String::new(),
             config,
             summary: LoadSummary {
                 count: 10_000,
@@ -1145,6 +1229,60 @@ mod tests {
             std::fs::write(format!("{dir}/scenario.pdf"), &pdf).unwrap();
         }
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    fn long_command() -> String {
+        let body: String = (0..400)
+            .map(|i| format!("\"field_{i}\":\"value number {i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "oha \\\n-n 10000 -c 50 -t 20s \\\n-m POST \\\n-H 'Authorization: ••••' \\\n-H 'Cookie: ••••' \\\n-d '{{{body}}}' \\\n'https://api.example.com/v1/sessions'"
+        )
+    }
+
+    #[test]
+    fn command_rows_wrap_but_never_cut() {
+        let f = Fonts::load(FONTS).unwrap();
+        let cmd = long_command();
+        let rows = command_rows(&f, &cmd);
+        let numbered: Vec<usize> = rows.iter().filter_map(|r| r.0).collect();
+        assert_eq!(
+            numbered,
+            (1..=cmd.lines().count()).collect::<Vec<_>>(),
+            "one number per command line"
+        );
+        assert!(rows.len() > cmd.lines().count(), "the body wraps over several rows");
+        // Put back together, the rows are the command exactly.
+        let mut rebuilt = String::new();
+        for (i, (n, text)) in rows.iter().enumerate() {
+            if n.is_some() && i > 0 {
+                rebuilt.push('\n');
+            }
+            rebuilt.push_str(text);
+        }
+        assert_eq!(rebuilt, cmd);
+    }
+
+    #[test]
+    fn a_short_command_fits_on_page_two_and_a_long_one_continues() {
+        let f = Fonts::load(FONTS).unwrap();
+        let info = PdfInfo {
+            version: "1.2.4",
+            hostname: "imam-macbook",
+        };
+        let mut run = load_run();
+        run.command = "oha \\\n-n 10000 -c 50 \\\n'https://api.example.com/v1/sessions'".into();
+        let (_, pages) = build(&Report::from_load(&run), &f, &info, None).unwrap();
+        assert_eq!(pages, 2);
+        run.command = long_command();
+        let report = Report::from_load(&run);
+        let (_, pages) = build(&report, &f, &info, None).unwrap();
+        assert!(pages >= 3, "{pages} pages");
+        let pdf = render(&report, FONTS, &info).unwrap();
+        if let Ok(dir) = std::env::var("REPORT_PDF_OUT") {
+            std::fs::write(format!("{dir}/long.pdf"), &pdf).unwrap();
+        }
     }
 
     #[test]

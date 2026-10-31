@@ -751,6 +751,9 @@ pub struct LoadRun {
     /// `http` or `https` for REST (empty: gRPC, or a run from before).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scheme: String,
+    /// The command that repeats it, secrets masked (empty: a run from before).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
     pub config: LoadTest,
     pub summary: LoadSummary,
     pub cancelled: bool,

@@ -29,6 +29,8 @@ pub fn heading(ui: &mut Ui, text: &str) {
 
 fn row(ui: &mut Ui, label: &str, keys: &str, enabled: bool, text: egui::Color32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(236.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), label, rect);
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 3, c::INPUT);
     }

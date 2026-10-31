@@ -73,22 +73,22 @@ impl LoadService {
         runs
     }
 
-    /// Where the load goes, resolved in the active environment, for the
-    /// header line and the ghz/oha command. Secrets stay masked.
+    /// Where the load goes, resolved in the active environment. Not for
+    /// printing as is: [`Self::command`] masks it.
     pub fn describe(&self, request: &Request, ctx: &SendContext) -> Result<Resolved, RequestError> {
         match &request.kind {
             RequestKind::Http(h) => {
                 let p = prepare_http(h, &ctx.scope, &ctx.settings)?;
                 Ok(Resolved {
-                    target: ctx.scope.mask(&p.url),
+                    target: p.url.clone(),
                     host: host_of(&p.url),
-                    headers: mask(&p.headers, &ctx.scope),
+                    headers: p.headers.clone(),
                 })
             }
             RequestKind::Grpc(g) => {
                 let p = prepare_grpc(g, &ctx.scope, &ctx.settings)?;
                 Ok(Resolved {
-                    headers: mask(&p.metadata, &ctx.scope),
+                    headers: p.metadata.clone(),
                     target: p.address.clone(),
                     host: p.address,
                 })
@@ -99,6 +99,15 @@ impl LoadService {
 
     /// Run `test` against `request`. `progress` gets the numbers twice a
     /// second; the finished (or stopped) run is saved and returned.
+    /// The `oha` / `ghz` command that repeats this test, complete and with
+    /// every secret masked (the panel on screen 19, the PDF and the JSON).
+    pub fn command(&self, test: &LoadTest, request: &Request, ctx: &SendContext) -> Result<String, RequestError> {
+        let r = self.describe(request, ctx)?;
+        Ok(funnel_domain::masking::repeat_command(
+            test, request, &r.target, &r.headers, &ctx.scope,
+        ))
+    }
+
     pub async fn run(
         &self,
         test: LoadTest,
@@ -117,14 +126,23 @@ impl LoadService {
             environment: ctx.environment.clone(),
             target: target_label(&request),
             host: String::new(),
+            scheme: String::new(),
+            command: String::new(),
             config: test.clone(),
             summary: Default::default(),
             cancelled: false,
             error: None,
         };
+        run.command = self.command(&test, &request, &ctx).unwrap_or_default();
         let target = match self.connect(&test, &request, &ctx).await {
             Ok((target, host)) => {
-                run.host = host;
+                match host.split_once("://") {
+                    Some((scheme, h)) => {
+                        run.scheme = scheme.to_string();
+                        run.host = h.to_string();
+                    }
+                    None => run.host = host,
+                }
                 target
             }
             Err(e) => {
@@ -231,7 +249,14 @@ impl LoadService {
             .summary(started.elapsed().as_secs_f64() * 1000.0);
         run.cancelled = cancel.load(Ordering::Relaxed);
         let _ = self.repo.append_run(&run, KEEP_RUNS);
+        let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
+        let _ = self.repo.save_calls(run.id, &csv);
         run
+    }
+
+    /// The CSV of every call of a run, when it was kept.
+    pub fn calls_csv(&self, run: funnel_domain::loadtest::LoadRunId) -> Option<String> {
+        self.repo.load_calls(run).ok().flatten()
     }
 
     /// Resolve the request for every data row and open the connections.
@@ -268,7 +293,11 @@ impl LoadService {
         };
         let (host, target) = match variants {
             Variants::Http(v) => {
-                let host = host_of(&v[0].url);
+                // Keep the scheme with the host (`https://staging…`) for the report.
+                let host = match v[0].url.split_once("://") {
+                    Some((scheme, _)) => format!("{scheme}://{}", host_of(&v[0].url)),
+                    None => host_of(&v[0].url),
+                };
                 (host, self.transport.http(v).await)
             }
             Variants::Grpc(v) => {
@@ -324,10 +353,6 @@ pub fn target_label(request: &Request) -> String {
         RequestKind::Grpc(g) => format!("RPC {}/{}", g.service, g.method),
         RequestKind::WebSocket(w) => format!("WS {}", w.url),
     }
-}
-
-fn mask(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String, String)> {
-    pairs.iter().map(|(k, v)| (k.clone(), scope.mask(v))).collect()
 }
 
 #[cfg(test)]

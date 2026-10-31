@@ -54,6 +54,8 @@ pub struct Settings {
     /// Set just before restarting into an update; the next launch says
     /// "Updated to …" once (37.6) and clears it.
     pub update_installing: Option<String>,
+    /// Where the last report was saved (the Save dialog opens there).
+    pub report_folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +137,7 @@ impl Default for Settings {
             update_skipped: None,
             update_last_checked: None,
             update_installing: None,
+            report_folder: None,
         }
     }
 }

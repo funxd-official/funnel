@@ -30,6 +30,8 @@ pub struct Services {
     pub load: Arc<LoadService>,
     pub git: Arc<GitService>,
     pub accounts: Arc<AccountService>,
+    /// Writes test reports as PDF.
+    pub reports: Arc<dyn funnel_application::ports::ReportPdf>,
     /// Locks exported environment values with a password.
     pub sealer: Arc<dyn funnel_application::ports::Sealer>,
     /// Where app updates come from and how they are installed.

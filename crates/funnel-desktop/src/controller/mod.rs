@@ -8,6 +8,7 @@ mod env_files;
 mod git;
 mod git_message;
 mod load;
+mod report;
 mod requests;
 mod tests;
 mod update;
@@ -15,6 +16,7 @@ mod workspace;
 
 pub use data::variable_users;
 pub use git_message::suggest as suggest_message;
+pub use report::ReportSaved;
 pub use update::update_jobs;
 
 use crate::actions::Action;
@@ -28,6 +30,9 @@ pub struct Controller {
     pub runtime: Runtime,
     /// Set to stop the browser sign-in that is waiting for approval.
     device_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Report files being written now: a second export to the same file
+    /// waits instead of writing over it at the same time.
+    reports_saving: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Controller {
@@ -36,6 +41,7 @@ impl Controller {
             services,
             runtime,
             device_cancel: Default::default(),
+            reports_saving: Default::default(),
         }
     }
 
@@ -329,6 +335,10 @@ impl Controller {
             Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
             Action::UnlockFile => self.unlock_file(state),
             Action::RevealPath(path) => crate::platform::reveal(&path),
+            Action::OpenPath(path) => crate::platform::open_file(&path),
+            Action::ExportReport(run, format) => self.export_report(state, run, format),
+            Action::ExportReportTo(run, format, path) => self.write_report(state, run, format, path),
+            Action::DismissToast(at) => state.toasts.retain(|t| t.created != at),
             Action::CheckForUpdates => self.check_for_updates(state, true),
             Action::PauseUpdate => self.pause_update(state),
             Action::ResumeUpdate => self.start_download(state),
@@ -434,15 +444,25 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: true,
+            links: Vec::new(),
         });
         false
     }
 
     /// Leaving: a Git operation that is changing the workspace finishes
-    /// first (up to 20 s), so edits made meanwhile are saved on top of it.
+    /// first (up to 20 s), so edits made meanwhile are saved on top of it;
+    /// a report being written finishes too (up to 10 s).
     pub fn before_exit(&mut self, state: &mut AppState) {
         let until = Instant::now() + Duration::from_secs(20);
         while state.git.busy.as_ref().is_some_and(crate::state::GitOp::changes_files) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            for event in self.runtime.drain() {
+                self.apply_event(state, event);
+            }
+        }
+        // A report being written finishes too, so its file isn't left half done.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !self.reports_saving.is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
             for event in self.runtime.drain() {
                 self.apply_event(state, event);
@@ -494,6 +514,7 @@ impl Controller {
                 created: Instant::now(),
                 ttl: Duration::from_secs(10),
                 error: true,
+                links: Vec::new(),
             });
         }
     }
@@ -637,6 +658,7 @@ impl Controller {
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
+            AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),

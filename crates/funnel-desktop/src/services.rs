@@ -30,6 +30,8 @@ pub struct Services {
     pub load: Arc<LoadService>,
     pub git: Arc<GitService>,
     pub accounts: Arc<AccountService>,
+    /// Where app updates come from and how they are installed.
+    pub updates: Arc<dyn funnel_application::ports::Updates>,
     pub paths: AppPaths,
     pub open_workspace: WorkspaceFactory,
 }

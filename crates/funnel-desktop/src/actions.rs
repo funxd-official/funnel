@@ -255,6 +255,22 @@ pub enum Action {
     /// ⌘P: the sidebar's search box (Collections when the page has none).
     FocusSearch,
     OpenUrl(String),
+    // App updates (37.x)
+    CheckForUpdates,
+    PauseUpdate,
+    /// Resume a paused download, or Try again after a failed one.
+    ResumeUpdate,
+    SkipUpdate,
+    RestartToUpdate,
+    /// "Restart when the test finishes".
+    RestartWhenIdle,
+    UpdateLater,
+    SetUpdateChannel(funnel_domain::update::Channel),
+    SetUpdateAutoCheck(bool),
+    SetUpdateAutoDownload(bool),
+    CopyVersionInfo,
+    /// Open the running load test (or the Tests section when several jobs run).
+    OpenRunningJob,
     OpenShortcuts,
     CloseDialog,
     Copy(String),

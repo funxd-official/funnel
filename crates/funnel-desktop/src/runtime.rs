@@ -72,11 +72,29 @@ pub enum AppEvent {
         run: Box<funnel_domain::loadtest::LoadRun>,
         done: bool,
     },
+    Update(UpdateEvent),
     /// Descriptors read from a server through reflection.
     Reflected {
         address: String,
         tls: bool,
         result: Result<Vec<u8>, RequestError>,
+    },
+}
+
+/// App updates (37.x).
+pub enum UpdateEvent {
+    Checked {
+        job: u64,
+        result: Result<funnel_domain::update::Manifest, funnel_application::ports::UpdateCheckError>,
+    },
+    Progress {
+        job: u64,
+        done: u64,
+        total: u64,
+    },
+    Downloaded {
+        job: u64,
+        result: Result<funnel_application::ports::StagedUpdate, funnel_application::ports::UpdateDownloadError>,
     },
 }
 

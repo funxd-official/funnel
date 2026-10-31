@@ -12,6 +12,7 @@ pub mod proto;
 pub mod reflection;
 pub mod secrets;
 pub mod storage;
+pub mod updater;
 pub mod ws;
 
 pub use git::{stop_quiet_git_on_exit, GitCli};
@@ -26,4 +27,5 @@ pub use storage::{
     FileLoadRepository, FileTestRepository, JsonAccountRepository, JsonEnvironmentRepository, JsonSettingsRepository,
     JsonlHistoryRepository, YamlCollectionRepository, YamlFormat,
 };
+pub use updater::HttpUpdates;
 pub use ws::TungsteniteWsTransport;

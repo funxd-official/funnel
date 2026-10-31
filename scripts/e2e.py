@@ -17,6 +17,7 @@ Opens real windows for a few seconds each; leave the machine alone while it runs
 
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -48,6 +49,8 @@ def run_app(home, script, wait=800, timeout=120, env=None):
         FUNNEL_WAIT=str(wait),
     )
     env.pop("FUNNEL_WORKSPACE", None)
+    # The automatic update check goes nowhere unless a case serves updates.
+    env["FUNNEL_UPDATE_URL"] = "http://127.0.0.1:9/"
     env.update(extra)
     try:
         subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
@@ -907,6 +910,298 @@ def layout_cases(tmp):
     return results
 
 
+def update_server(root):
+    """Serve `root` for app updates. Installers support Range requests.
+    /slow/… sends slowly (a download to watch or pause), /drop/… stops
+    halfway on its first request only. Requests with Range are recorded."""
+    import http.server
+    import threading
+    import time
+    import urllib.parse
+    seen = {"ranges": [], "first": set()}
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            mode = ""
+            for m in ("/slow/", "/drop/"):
+                if path.startswith(m):
+                    mode, path = m.strip("/"), path[len(m) - 1:]
+            full = os.path.join(root, path.lstrip("/"))
+            if not os.path.isfile(full):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = open(full, "rb").read()
+            start = 0
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                with lock:
+                    seen["ranges"].append(rng)
+                start = int(rng[6:].split("-")[0] or 0)
+                if start >= len(data):
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+            else:
+                self.send_response(200)
+            body = data[start:]
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with lock:
+                first = mode == "drop" and path not in seen["first"]
+                if mode == "drop":
+                    seen["first"].add(path)
+            try:
+                if first:
+                    self.wfile.write(body[: len(body) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                step = 64 * 1024
+                for i in range(0, len(body), step):
+                    self.wfile.write(body[i:i + step])
+                    if mode == "slow":
+                        time.sleep(0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], seen
+
+
+def update_cases(tmp):
+    """App updates (37.x) against a local update server: up to date, offline,
+    a manifest signed with another key, download (pause, resume, a dropped
+    connection resumed with Range, damaged), skip, channels, the automatic
+    check at launch, restarting into the update (the app is swapped, tabs
+    come back, "Updated to …" once) and waiting for a load test."""
+    import hashlib
+    import random
+    import subprocess as sp
+    import time
+    import zipfile
+    results = []
+    d = os.path.join(tmp, "updates")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    release = os.path.join(ROOT, "target", "debug", "funnel-release" + (".exe" if os.name == "nt" else ""))
+    if not os.path.exists(release):
+        return [("U0 funnel-release is built (cargo build -p funnel-infrastructure --bin funnel-release)",
+                 False, "", d)]
+    key = os.path.join(d, "test.key")
+    other_key = os.path.join(d, "other.key")
+    if not os.path.exists(key):
+        public = sp.run([release, "keygen", key], capture_output=True, text=True).stdout.strip()
+        sp.run([release, "keygen", other_key], capture_output=True, text=True)
+        open(os.path.join(d, "test.pub"), "w").write(public)
+    public = open(os.path.join(d, "test.pub")).read().strip()
+    base, seen = update_server(served)
+
+    # The installer: a zip like the release one, with a marker to find later.
+    def installer(name, version):
+        path = os.path.join(served, name)
+        rnd = random.Random(7)
+        filler = bytes(rnd.getrandbits(8) for _ in range(1536 * 1024))  # doesn't compress
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+            if sys.platform == "darwin":
+                z.writestr("Funnel/Funnel.app/Contents/marker.txt", "new-" + version)
+                z.writestr("Funnel/Funnel.app/Contents/filler.bin", filler)
+            else:
+                exe = "funnel.exe" if os.name == "nt" else "funnel"
+                z.writestr("Funnel/" + exe, "new-" + version + filler.hex()[:64])
+                z.writestr("Funnel/filler.bin", filler)
+            z.writestr("Funnel/Read me first.txt", "hello")
+        return path
+
+    def manifest(file, version, asset_url, channel="stable", signer=key, sha=None, notes="- Faster import\n- Fixed a freeze"):
+        zip_path = os.path.join(served, asset_url.rsplit("/", 1)[-1])
+        data = open(zip_path, "rb").read()
+        platform_key = {"darwin": "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"}.get(
+            sys.platform, "windows-x64" if os.name == "nt" else "linux-x64")
+        m = {"version": version, "channel": channel, "date": time.strftime("%Y-%m-%d"), "notes": notes,
+             "platforms": {platform_key: {"url": asset_url, "sha256": sha or hashlib.sha256(data).hexdigest(),
+                                          "size": len(data)}}}
+        folder = os.path.join(served, os.path.dirname(file))
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(served, file)
+        with open(out, "w") as f:
+            json.dump(m, f)
+        sp.run([release, "sign", out, signer], check=True)
+
+    installer("funnel-9.9.9.zip", "9.9.9")
+    installer("funnel-9.9.9-beta.1.zip", "9.9.9-beta.1")
+    manifest("old/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
+    manifest("new/latest.json", "9.9.9", base + "/funnel-9.9.9.zip")
+    manifest("m-slow/latest.json", "9.9.9", base + "/slow/funnel-9.9.9.zip")
+    manifest("m-drop/latest.json", "9.9.9", base + "/drop/funnel-9.9.9.zip")
+    manifest("damaged/latest.json", "9.9.9", base + "/funnel-9.9.9.zip", sha="00" * 32)
+    manifest("forged/latest.json", "9.9.9", base + "/funnel-9.9.9.zip", signer=other_key)
+    manifest("beta/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
+    manifest("beta/latest-beta.json", "9.9.9-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
+
+    def env(folder, **extra):
+        e = {"FUNNEL_UPDATE_URL": base + "/" + folder + "/", "FUNNEL_UPDATE_PUBKEY": public,
+             "FUNNEL_UPDATE_NO_RELAUNCH": "1"}
+        e.update(extra)
+        return e
+
+    def app(home, script, folder="new", **extra):
+        return run_app(os.path.join(d, home), script, env=env(folder, **extra), timeout=90)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def state(s):
+        return field(s, "update_state")
+
+    s = app("u1", "about,checkupdate,updatewait,x,dump", folder="old")
+    add("U1 Up to date: the card says so and the check time is kept",
+        state(s).startswith("UpToDate") and "checked:true" in field(s, "update_settings"), s, "u1")
+
+    s = run_app(os.path.join(d, "u2"), "about,checkupdate,updatewait,x,dump",
+                env={"FUNNEL_UPDATE_URL": "http://127.0.0.1:9/", "FUNNEL_UPDATE_PUBKEY": public})
+    add("U2 Offline is silent: no error toast, the card offers Try again",
+        state(s).startswith("Offline") and field(s, "toasts") in ("", "[]"), s, "u2")
+
+    s = app("u3", "about,checkupdate,updatewait,x,dump", folder="forged")
+    add("U3 A manifest signed with another key is ignored",
+        not state(s).startswith(("Ready", "Downloading", "Available")) and field(s, "update_release") == "None",
+        s, "u3")
+
+    s = app("u4", "about,checkupdate,updatewait,x,dump")
+    staged = os.path.join(d, "u4", "updates", "staged.json")
+    add("U4 A newer version downloads in the background, is checked and staged",
+        state(s) == 'Ready { version: "9.9.9" }' and os.path.exists(staged), s, "u4")
+    s = run_app(os.path.join(d, "u4"), "x,dump", env={"FUNNEL_UPDATE_URL": "http://127.0.0.1:9/",
+                                                       "FUNNEL_UPDATE_PUBKEY": public})
+    add("U5 Edge: started offline, a staged update is still ready", state(s) == 'Ready { version: "9.9.9" }',
+        s, "u4")
+
+    seen["ranges"].clear()
+    s = app("u6", "about,checkupdate,x,x,dump:dl,pauseupdate,x,dump:paused,resumeupdate,updatewait,x,dump", folder="m-slow")
+    dl = read(os.path.join(d, "u6", "state-dl.txt"))
+    paused = read(os.path.join(d, "u6", "state-paused.txt"))
+    add("U6 While downloading, the card shows progress", state(dl).startswith("Downloading"), dl, "u6")
+    add("U7 Pause stops the download where it is", state(paused).startswith("Paused") and "done: 0," not in paused,
+        paused, "u6")
+    add("U8 Resume continues with a Range request and finishes",
+        state(s) == 'Ready { version: "9.9.9" }' and any(r != "bytes=0-" for r in seen["ranges"]), s, "u6")
+
+    s = app("u23", "about,checkupdate,x,x,pauseupdate,resumeupdate,updatewait,x,dump", folder="m-slow")
+    add("U23 Race: Pause then Resume at once still gives a whole, checked download",
+        state(s) == 'Ready { version: "9.9.9" }', s, "u23")
+
+    seen["ranges"].clear()
+    s = app("u9", "about,checkupdate,updatewait,x,dump:failed,resumeupdate,updatewait,x,dump", folder="m-drop")
+    failed = read(os.path.join(d, "u9", "state-failed.txt"))
+    add("U9 Negative: a dropped connection fails with what was downloaded kept",
+        "Failed" in state(failed) and "Network" in state(failed) and "done: 0," not in state(failed), failed, "u9")
+    add("U10 Try again resumes from there and finishes",
+        state(s) == 'Ready { version: "9.9.9" }' and len(seen["ranges"]) >= 1, s, "u9")
+
+    s = app("u11", "about,checkupdate,updatewait,x,dump", folder="damaged")
+    leftovers = [f for f in os.listdir(os.path.join(d, "u11", "updates")) if f.endswith(".part")] \
+        if os.path.isdir(os.path.join(d, "u11", "updates")) else []
+    add("U11 Negative: a damaged download is removed and says so",
+        "Damaged" in state(s) and not leftovers, s, "u11")
+
+    s = app("u12", "about,autodownload:off,x,checkupdate,updatewait,x,dump")
+    add("U12 With background download off, the version is offered but not downloaded",
+        state(s) == 'Available { version: "9.9.9" }' and "auto_download:false" in field(s, "update_settings"), s, "u12")
+    s = app("u12", "about,checkupdate,updatewait,x,skipupdate,x,dump:skipped,checkupdate,updatewait,x,dump")
+    skipped = read(os.path.join(d, "u12", "state-skipped.txt"))
+    add("U13 Skip this version: it isn't offered again",
+        'skipped:Some("9.9.9")' in field(skipped, "update_settings") and state(s).startswith("UpToDate"), s, "u12")
+
+    s = app("u14", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta")
+    add("U14 Beta reads latest-beta.json and gets the beta",
+        state(s) == 'Ready { version: "9.9.9-beta.1" }' and "channel:Beta" in field(s, "update_settings"), s, "u14")
+
+    s = app("u15", "x,x,x,x,x,updatewait,x,dump")
+    add("U15 Checks by itself shortly after launch", state(s) == 'Ready { version: "9.9.9" }', s, "u15")
+
+    s = app("u16", "about,copyversion,x,dump")
+    add("U16 Copy version info", "Version info copied" in field(s, "toasts") and field(s, "section") == "Settings",
+        s, "u16")
+
+    # Restart into the update: a stand-in for the installed app is swapped.
+    target_dir = os.path.join(d, "installed")
+    os.makedirs(target_dir, exist_ok=True)
+    if sys.platform == "darwin":
+        target = os.path.join(target_dir, "Funnel.app")
+        os.makedirs(os.path.join(target, "Contents"), exist_ok=True)
+        open(os.path.join(target, "Contents", "marker.txt"), "w").write("old")
+        marker = os.path.join(target, "Contents", "marker.txt")
+    else:
+        target = os.path.join(target_dir, "funnel.exe" if os.name == "nt" else "funnel")
+        open(target, "w").write("old")
+        marker = target
+    app("u17", "sample,tab:1,checkupdate,updatewait,x,dump:before,restartupdate,x,x,x,dump", FUNNEL_UPDATE_TARGET=target)
+    before = read(os.path.join(d, "u17", "state-before.txt"))
+    for _ in range(50):
+        if open(marker).read().startswith("new-"):
+            break
+        time.sleep(0.2)
+    settings = json.load(open(os.path.join(d, "u17", "settings.json")))
+    add("U17 Restart now: Funnel quits and the installer swaps in the new app",
+        open(marker).read().startswith("new-9.9.9") and settings.get("update_installing") == "9.9.9"
+        and os.path.exists(os.path.join(d, "u17", "session.json")), before, "u17")
+    s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
+    add("U18 After the restart: \"Updated to\" once, tabs come back",
+        "Updated to Funnel 9.9.9" in field(s, "toasts") and field(s, "tabs") == field(before, "tabs")
+        and "installing:None" in field(s, "update_settings")
+        and not os.path.exists(os.path.join(d, "u17", "session.json")), s, "u17")
+    s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
+    add("U19 Edge: the toast shows only once", "Updated to" not in field(s, "toasts"), s, "u17")
+
+    # The swap failed (still the old version): say so instead of "Updated".
+    home = os.path.join(d, "u20")
+    run_app(home, "x,dump", env=env("old"))
+    cfg = json.load(open(os.path.join(home, "settings.json")))
+    cfg["update_installing"] = "9.9.9"
+    json.dump(cfg, open(os.path.join(home, "settings.json"), "w"))
+    s = app("u20", "x,dump", folder="old")
+    add("U20 Negative: if the update didn't finish, Funnel says the old version still works",
+        "didn't finish" in field(s, "toasts") and "Updated to" not in field(s, "toasts"), s, "u20")
+
+    # A load test is running: Restart when the test finishes waits for it.
+    load = load_server()
+    loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 8s -c 1,x," % load
+    target2 = target + "-2"
+    if sys.platform == "darwin":
+        os.makedirs(os.path.join(target2, "Contents"), exist_ok=True)
+        open(os.path.join(target2, "Contents", "marker.txt"), "w").write("old")
+        marker2 = os.path.join(target2, "Contents", "marker.txt")
+    else:
+        open(target2, "w").write("old")
+        marker2 = target2
+    s = app("u21", loadtest + "checkupdate,updatewait,runload,x,about,restartidle,x,dump:waiting,loadwait,x,x,x,x,dump",
+            FUNNEL_UPDATE_TARGET=target2)
+    waiting = read(os.path.join(d, "u21", "state-waiting.txt"))
+    for _ in range(50):
+        if open(marker2).read().startswith("new-"):
+            break
+        time.sleep(0.2)
+    add("U21 With a load test running, the restart waits for it",
+        "update_waiting=true" in waiting and "Ready" in state(waiting), waiting, "u21")
+    add("U22 When the test finishes, Funnel restarts into the update",
+        open(marker2).read().startswith("new-9.9.9"), s, "u21")
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -1460,6 +1755,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
+        results += update_cases(tmp)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += layout_cases(tmp)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):

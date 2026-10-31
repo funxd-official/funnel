@@ -79,6 +79,13 @@ impl Screenshot {
         {
             return;
         }
+        // `updatewait` holds it while an update check or download runs, up to 30 s.
+        if step == "updatewait"
+            && (state.update.checking() || state.update.downloading())
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
         if step == "gitwait" {
             let working = state
@@ -144,6 +151,21 @@ impl Screenshot {
                     }
                 }
             }
+            // App updates (37.x).
+            "checkupdate" => out.push(Action::CheckForUpdates),
+            "pauseupdate" => out.push(Action::PauseUpdate),
+            "resumeupdate" => out.push(Action::ResumeUpdate),
+            "skipupdate" => out.push(Action::SkipUpdate),
+            "restartupdate" => out.push(Action::RestartToUpdate),
+            "restartidle" => out.push(Action::RestartWhenIdle),
+            "copyversion" => out.push(Action::CopyVersionInfo),
+            s if s.starts_with("updatechannel:") => out.push(Action::SetUpdateChannel(if &s[14..] == "beta" {
+                funnel_domain::update::Channel::Beta
+            } else {
+                funnel_domain::update::Channel::Stable
+            })),
+            s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
+            s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
             // dblclick:X:Y — two quick clicks, one frame apart.
             s if s.starts_with("dblclick:") => {
                 let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
@@ -1055,6 +1077,22 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     }
     lines.push(format!("collapsed={collapsed:?}"));
     lines.push(format!("pane_split={:?}", state.settings.pane_split));
+    lines.push(format!("update_state={:?}", state.update.state));
+    lines.push(format!(
+        "update_release={:?}",
+        state.update.release.as_ref().map(|r| r.version.clone())
+    ));
+    lines.push(format!(
+        "update_settings=channel:{:?} auto_check:{} auto_download:{} skipped:{:?} installing:{:?} checked:{}",
+        state.settings.update_channel,
+        state.settings.update_auto_check,
+        state.settings.update_auto_download,
+        state.settings.update_skipped,
+        state.settings.update_installing,
+        state.settings.update_last_checked.is_some()
+    ));
+    lines.push(format!("update_waiting={}", state.update.restart_when_idle));
+    lines.push(format!("app_version={}", crate::build_info::version()));
     let auth_missing = state.active_tab().map(|t| match &t.draft.kind {
         funnel_domain::RequestKind::Http(h) => crate::ui::views::common::missing_vars(&h.auth, &state.envs.scope()),
         _ => Vec::new(),

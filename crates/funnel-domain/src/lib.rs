@@ -16,6 +16,7 @@ pub mod request;
 pub mod response;
 pub mod settings;
 pub mod testing;
+pub mod update;
 pub mod url;
 pub mod variables;
 

@@ -573,3 +573,63 @@ pub trait LoadRepository: Send + Sync {
     /// A data file, by a path relative to the workspace (or absolute).
     fn read_data_file(&self, path: &str) -> StorageResult<String>;
 }
+
+/// Why checking for an update didn't give a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckError {
+    /// No connection: silent, tried again later.
+    Offline,
+    /// The manifest's signature didn't match this build's key.
+    BadSignature,
+    /// Anything else (a server error, an unreadable file).
+    Other(String),
+}
+
+/// Why a download stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadError {
+    /// Paused by the user; resumes from `done`.
+    Stopped { done: u64 },
+    /// The connection dropped at `done`; Try again resumes.
+    Network { done: u64 },
+    /// Size or checksum didn't match: the file was removed.
+    Damaged,
+}
+
+/// A downloaded, checked and unpacked update, waiting for a restart.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedUpdate {
+    pub version: String,
+    /// The new `Funnel.app` (macOS) or executable.
+    pub payload: PathBuf,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Where updates come from and how they are installed (37.x).
+#[async_trait]
+pub trait Updates: Send + Sync {
+    /// Shown only in Copy version info.
+    fn endpoint_host(&self) -> String;
+    /// Fetch the channel's manifest and check its signature.
+    async fn check(
+        &self,
+        channel: funnel_domain::update::Channel,
+    ) -> Result<funnel_domain::update::Manifest, UpdateCheckError>;
+    /// Bytes of `manifest`'s installer already on disk (to resume).
+    fn downloaded(&self, manifest: &funnel_domain::update::Manifest) -> u64;
+    /// Download (resuming), check, then unpack it for the next restart.
+    async fn download(
+        &self,
+        manifest: &funnel_domain::update::Manifest,
+        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StagedUpdate, UpdateDownloadError>;
+    /// The update waiting for a restart, if any.
+    fn staged(&self) -> Option<StagedUpdate>;
+    /// Remove downloads and staged files.
+    fn discard(&self);
+    /// Start the helper that swaps in `staged` once this process exits,
+    /// then opens Funnel again. The caller quits right after.
+    fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String>;
+}

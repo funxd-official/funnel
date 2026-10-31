@@ -15,6 +15,11 @@ pub fn danger_item(ui: &mut Ui, label: &str, keys: &str) -> bool {
     row(ui, label, keys, true, c::ERR)
 }
 
+/// Highlighted row (Restart to update), in the accent colour.
+pub fn accent_item(ui: &mut Ui, label: &str) -> bool {
+    row(ui, label, "", true, c::ACCENT)
+}
+
 /// Small dim heading that groups the rows under it.
 pub fn heading(ui: &mut Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(236.0, 22.0), Sense::hover());
@@ -237,11 +242,38 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             }
         });
         top(ui, "Help", |ui| {
+            // 37.5a / 37.5: the update comes first while there is one.
+            use funnel_domain::update::UpdateState;
+            match &state.update.state {
+                UpdateState::Downloading { .. } => {
+                    let pct = state.update.state.percent().unwrap_or(0);
+                    item(ui, &format!("Downloading update… {pct}%"), "", false);
+                }
+                UpdateState::Ready { version } if accent_item(ui, &format!("Restart to update to {version}")) => {
+                    if crate::controller::update_jobs(state).is_empty() {
+                        out.push(Action::RestartToUpdate);
+                    } else {
+                        out.push(Action::OpenSettings(SettingsPage::About));
+                    }
+                }
+                _ => {}
+            }
+            if item(ui, "Check for updates…", "", !state.update.checking()) {
+                out.push(Action::CheckForUpdates);
+                out.push(Action::OpenSettings(SettingsPage::About));
+            }
+            sep(ui);
             if item(ui, "Keyboard shortcuts", "?", true) {
                 out.push(Action::OpenShortcuts);
             }
             if item(ui, "Open data folder", "", true) {
                 out.push(Action::OpenDataFolder);
+            }
+            if item(ui, "Documentation ↗", "", true) {
+                out.push(Action::OpenUrl(crate::ui::views::about::DOCS.into()));
+            }
+            if item(ui, "Report an issue ↗", "", true) {
+                out.push(Action::OpenUrl(crate::ui::views::about::ISSUES.into()));
             }
             sep(ui);
             if item(ui, "About Funnel", "", true) {

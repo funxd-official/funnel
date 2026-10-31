@@ -32,6 +32,15 @@ pub struct Screenshot {
     frames: std::collections::VecDeque<Vec<egui::Event>>,
 }
 
+fn mark_id(name: &str) -> egui::Id {
+    egui::Id::new(("e2e-mark", name))
+}
+
+/// Where a control was drawn, for the `clickon:` script step.
+pub fn mark(ctx: &egui::Context, name: &str, rect: egui::Rect) {
+    ctx.data_mut(|d| d.insert_temp(mark_id(name), rect));
+}
+
 impl Screenshot {
     pub fn from_env() -> Self {
         Self {
@@ -105,6 +114,14 @@ impl Screenshot {
             if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
                 return;
             }
+        }
+        // `gitidle` also waits for the quiet check the Git page starts by
+        // itself, for steps that would be refused while it runs.
+        if step == "gitidle"
+            && state.git.busy.is_some()
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
         }
         self.next_step += 1;
         self.last_step = Some(Instant::now());
@@ -898,6 +915,22 @@ impl Screenshot {
                     });
                 }
             }
+            // clickon:NAME — a real pointer click on a control the UI marked,
+            // wherever it is now. Nothing happens if it isn't on screen.
+            s if s.starts_with("clickon:") => {
+                let rect = ctx.data(|d| d.get_temp::<egui::Rect>(mark_id(&s[8..])));
+                if let Some(pos) = rect.map(|r| r.center()) {
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for pressed in [true, false] {
+                        self.frames.push_back(vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }]);
+                    }
+                }
+            }
             s if s.starts_with("hover:") || s.starts_with("rclick:") || s.starts_with("click:") => {
                 let mut parts = s.split(':').skip(1).filter_map(|v| v.parse::<f32>().ok());
                 if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
@@ -1206,7 +1239,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
     lines.push(format!(
         "load_command={}",
-        state.tests.load.preview.as_ref().map(|p| p.command.replace('\n', " ⏎ ")).unwrap_or_default()
+        state
+            .tests
+            .load
+            .preview
+            .as_ref()
+            .map(|p| p.command.replace('\n', " ⏎ "))
+            .unwrap_or_default()
     ));
     for c in &state.collections {
         lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));

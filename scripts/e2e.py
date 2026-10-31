@@ -36,9 +36,19 @@ class Case:
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
 
 
+# Sessions that panicked, exited badly or hung: (what, script, details, home).
+CRASHES = []
+
+
 def run_app(home, script, wait=800, timeout=120, env=None):
-    """Run one scripted session in `home`; return the dumped state text."""
+    """Run one scripted session in `home`; return the dumped state text. A
+    panic anywhere, a bad exit or a hang is recorded even if the state looks right."""
     os.makedirs(home, exist_ok=True)
+    # A session that dies early must not be judged on the previous one's state.
+    try:
+        os.remove(os.path.join(home, "state.txt"))
+    except FileNotFoundError:
+        pass
     extra = env or {}
     env = dict(
         os.environ,
@@ -51,11 +61,19 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     env.pop("FUNNEL_WORKSPACE", None)
     # The automatic update check goes nowhere unless a case serves updates.
     env["FUNNEL_UPDATE_URL"] = "http://127.0.0.1:9/"
+    env["RUST_BACKTRACE"] = "1"
     env.update(extra)
+    log = os.path.join(home, "stderr.txt")
     try:
-        subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        with open(log, "wb") as err:
+            code = subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=err, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
+        CRASHES.append(("HANG", script, "still running after %d s" % timeout, home))
         return ""
+    with open(log, encoding="utf-8", errors="replace") as f:
+        stderr = f.read()
+    if "panicked at" in stderr or code != 0:
+        CRASHES.append(("CRASH exit=%s" % code, script, stderr, home))
     try:
         with open(os.path.join(home, "state.txt"), encoding="utf-8") as f:
             return f.read()
@@ -503,12 +521,66 @@ def git_flow_cases(tmp, platform=None):
     results.append((name(19, "Offline: the commit is kept and the push is queued"),
                     "queued=true" in s and "Offline: the push is queued" in field(s, "toasts"), s, d))
     subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", base + "/team/locked.git"])
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,dump")
     results.append((name(20, "A remote that wants a sign-in asks for one"),
                     "dialog=push-sign-in" in s and "queued=true" in s, s, d))
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,gitpushlater,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,gitpushlater,x,dump")
     results.append((name(24, "Push later keeps the commits queued"),
                     "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    return results
+
+
+def repo_menu_cases(tmp, platform=None):
+    """Changing repository with real clicks on the repository menu: it's there
+    with no remote, a folder as the remote, and a server address."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "repomenu" + tag)
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    home = os.path.join(d, "home")
+    ws = os.path.join(home, "workspace")
+
+    def app(script):
+        return run_app(home, script, env=env)
+
+    def name(n, text):
+        return ("M%s%d " % (tag, n)) + text
+
+    def menu(item):
+        return "git,gitwait,x,x,clickon:repo-menu,x,x,clickon:%s,x,x,dump" % item
+
+    # No remote yet: a commit, so switching away has nothing to ask about.
+    app("sample,git,x,gitconnect,x,gitconfirm,gitwait,x,gitwait,x,gitwho,gitwait,x,"
+        "gitmsg:First,gitcommit,gitwait,x,dump")
+    s = app(menu("Add a remote…"))
+    results.append((name(1, "No remote yet: the menu offers Add a remote"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git(ws, "remote", "add", "origin", remote)
+    s = app(menu("Change remote URL…"))
+    results.append((name(2, "A folder as the remote: the menu offers Change remote URL"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    git(ws, "remote", "set-url", "origin", "http://127.0.0.1:9/team/shop.git")
+    s = app(menu("Change remote URL…"))
+    results.append((name(3, "A server remote: Change remote URL from the menu"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+    s = app(menu("Open from Git (clone)…"))
+    results.append((name(4, "Open from Git from the menu"), field(s, "dialog").startswith("git-connect mode=Clone"),
+                    s, d))
+
+    # A second workspace, then back to the first from the menu's list.
+    other = os.path.join(d, "projects", "other")
+    app("workspace:%s,confirmws,x,x,dump" % other)
+    # Committed: changes here would ask Commit · Stash · Cancel first.
+    git(other, "init", "-q")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "--allow-empty", "-m", "Other")
+    s = app(menu("repo-row:workspace"))
+    results.append((name(5, "Clicking another repository in the menu switches to it"),
+                    has_path(field(s, "workspace"), ws) and "projects" not in field(s, "workspace"), s, d))
     return results
 
 
@@ -597,10 +669,12 @@ def journey_cases(tmp, platform=None):
     # A password saved on this computer (like Keychain / Credential Manager).
     gitconfig = os.path.join(d, "gitconfig")
     store = os.path.join(d, "saved-passwords")
-    with open(store, "w") as f:
+    # LF as Git writes it: a CR would become part of the host name.
+    with open(store, "w", newline="\n") as f:
         f.write("http://oauth2:glpat-good@%s\n" % host)
     with open(gitconfig, "w") as f:
-        f.write("[credential]\n\thelper = store --file=%s\n" % store)
+        # Forward slashes: a backslash in a Git config file is an escape.
+        f.write("[credential]\n\thelper = store --file=%s\n" % store.replace("\\", "/"))
     env = {"GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
     if platform:
         env["FUNNEL_PLATFORM"] = platform
@@ -921,7 +995,8 @@ def branch_cases(tmp):
         return run_app(os.path.join(d, home), script)
 
     def add(name, ok, s, home):
-        results.append((name, bool(ok), s, os.path.join(d, home)))
+        # "Failed" must be the server's answer, not a Git command Funnel got wrong.
+        results.append((name, bool(ok) and "unknown option" not in s, s, os.path.join(d, home)))
 
     app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
     served = os.path.join(d, "served")
@@ -1187,8 +1262,10 @@ def update_cases(tmp):
     def manifest(file, version, asset_url, channel="stable", signer=key, sha=None, notes="- Faster import\n- Fixed a freeze"):
         zip_path = os.path.join(served, asset_url.rsplit("/", 1)[-1])
         data = open(zip_path, "rb").read()
-        platform_key = {"darwin": "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"}.get(
-            sys.platform, "windows-x64" if os.name == "nt" else "linux-x64")
+        if sys.platform == "darwin":
+            platform_key = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
+        else:
+            platform_key = "windows-x64" if os.name == "nt" else "linux-x64"
         m = {"version": version, "channel": channel, "date": time.strftime("%Y-%m-%d"), "notes": notes,
              "platforms": {platform_key: {"url": asset_url, "sha256": sha or hashlib.sha256(data).hexdigest(),
                                           "size": len(data)}}}
@@ -2006,6 +2083,9 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "repomenu"):
+        results += repo_menu_cases(tmp)
+        results += repo_menu_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
         results += hardening_cases(tmp)
         results += hardening_cases(tmp, "windows")
@@ -2021,12 +2101,14 @@ def main():
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += privacy_cases(tmp, not args.offline)
 
+    for what, script, details, home in CRASHES:
+        results.append(("!! %s: %s" % (what, script[:90]), False, details, home))
     failed = [r for r in results if not r[1]]
     for name, ok, state, home in sorted(results):
         print(("PASS  " if ok else "FAIL  ") + name)
         if not ok:
             print("      data: " + home)
-            for line in state.splitlines()[:8]:
+            for line in state.splitlines()[:30 if name.startswith("!!") else 8]:
                 print("      " + line[:140])
     print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
     if failed or args.keep:

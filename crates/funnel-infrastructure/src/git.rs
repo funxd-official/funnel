@@ -147,7 +147,10 @@ impl GitCli {
 /// from stderr afterwards.
 fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitResult<Output> {
     let mut args = args.to_vec();
-    args.insert(1, "--progress");
+    // Only these report progress; `ls-remote` refuses the option.
+    if matches!(args.first(), Some(&"push" | &"fetch")) {
+        args.insert(1, "--progress");
+    }
     let mut child = c
         .args(&args)
         .stdout(Stdio::piped())

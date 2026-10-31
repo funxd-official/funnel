@@ -31,6 +31,68 @@ pub struct Settings {
     pub proto_folders: Vec<PathBuf>,
     /// Remotes that start with `git@` use this computer's SSH keys.
     pub git_ssh: bool,
+    /// Workspaces opened before, newest first (File › Open Recent).
+    pub recent_workspaces: Vec<PathBuf>,
+    /// Workspaces disconnected from Git: `.git` is kept, Funnel doesn't
+    /// sync them, and Connect offers to reconnect to `last_remote`.
+    pub git_disconnected: Vec<DisconnectedWorkspace>,
+    /// Folders closed in the collections tree, per workspace (this
+    /// computer only), so the tree opens the way it was left.
+    pub tree_collapsed: Vec<CollapsedFolders>,
+    /// Share of the request pane next to the response, as dragged
+    /// (`None` = the default split).
+    pub pane_split: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisconnectedWorkspace {
+    pub workspace: PathBuf,
+    pub last_remote: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CollapsedFolders {
+    pub workspace: PathBuf,
+    pub folders: Vec<String>,
+}
+
+impl Settings {
+    /// Folders closed in the tree of this workspace.
+    pub fn collapsed_in(&self, workspace: &std::path::Path) -> Vec<String> {
+        self.tree_collapsed
+            .iter()
+            .find(|c| c.workspace == workspace)
+            .map(|c| c.folders.clone())
+            .unwrap_or_default()
+    }
+
+    /// Remember the closed folders of a workspace. Only workspaces in
+    /// Open Recent are kept, so the list doesn't grow forever.
+    pub fn set_collapsed(&mut self, workspace: &std::path::Path, mut folders: Vec<String>) {
+        folders.sort();
+        self.tree_collapsed.retain(|c| c.workspace != workspace);
+        if !folders.is_empty() {
+            self.tree_collapsed.push(CollapsedFolders {
+                workspace: workspace.to_path_buf(),
+                folders,
+            });
+        }
+        let recent = &self.recent_workspaces;
+        self.tree_collapsed
+            .retain(|c| c.workspace == workspace || recent.contains(&c.workspace));
+    }
+
+    /// The remote a disconnected workspace used, for "Reconnect to …?".
+    pub fn disconnected(&self, workspace: &std::path::Path) -> Option<&DisconnectedWorkspace> {
+        self.git_disconnected.iter().find(|d| d.workspace == workspace)
+    }
+
+    /// Put a workspace at the top of Open Recent (at most 8, no repeats).
+    pub fn remember_workspace(&mut self, path: &std::path::Path) {
+        self.recent_workspaces.retain(|p| p != path);
+        self.recent_workspaces.insert(0, path.to_path_buf());
+        self.recent_workspaces.truncate(8);
+    }
 }
 
 impl Default for Settings {
@@ -51,6 +113,10 @@ impl Default for Settings {
             workspace_dir: None,
             proto_folders: Vec::new(),
             git_ssh: true,
+            recent_workspaces: Vec::new(),
+            git_disconnected: Vec::new(),
+            tree_collapsed: Vec::new(),
+            pane_split: None,
         }
     }
 }
@@ -58,4 +124,40 @@ impl Default for Settings {
 impl Settings {
     /// Response bodies above this are shown truncated (screen 42).
     pub const DISPLAY_LIMIT_BYTES: usize = 5 * 1024 * 1024;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn collapsed_folders_are_kept_per_workspace() {
+        let mut s = Settings::default();
+        let (a, b, old) = (Path::new("/a"), Path::new("/b"), Path::new("/old"));
+        s.remember_workspace(a);
+        s.remember_workspace(b);
+        s.set_collapsed(a, vec!["f2".into(), "f1".into()]);
+        s.set_collapsed(b, vec!["f3".into()]);
+        assert_eq!(s.collapsed_in(a), ["f1", "f2"]);
+        assert_eq!(s.collapsed_in(b), ["f3"]);
+        // Opening everything forgets the workspace.
+        s.set_collapsed(b, Vec::new());
+        assert!(s.collapsed_in(b).is_empty());
+        assert_eq!(s.tree_collapsed.len(), 1);
+        // A workspace no longer in Open Recent is dropped.
+        s.tree_collapsed.push(CollapsedFolders {
+            workspace: old.into(),
+            folders: vec!["x".into()],
+        });
+        s.set_collapsed(a, vec!["f1".into()]);
+        assert!(s.collapsed_in(old).is_empty());
+    }
+
+    #[test]
+    fn older_settings_without_the_tree_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"timeout_secs": 5}"#).unwrap();
+        assert!(s.tree_collapsed.is_empty());
+        assert_eq!(s.timeout_secs, 5);
+    }
 }

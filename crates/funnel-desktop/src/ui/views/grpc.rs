@@ -1,6 +1,6 @@
 //! gRPC workspace (screen 03): schema check before send.
 
-use super::common::{self, auth_editor, labeled, padded, pane_header, split, timeout_row, Side};
+use super::common::{self, auth_editor, labeled, padded, pane_header, split_resizable, timeout_row, Side};
 use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{GrpcPane, Tab};
@@ -14,10 +14,13 @@ use funnel_domain::RequestKind;
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     request_bar(ui, tab, out);
     let tab_id = tab.id;
-    split(ui, 0.5, |ui, side| match side {
+    let moved = split_resizable(ui, 0.5, cx.settings.pane_split, |ui, side| match side {
         Side::Left => left_pane(ui, tab, cx, out),
         Side::Right => response::show(ui, tab, cx, out, tab_id),
     });
+    if let Some(share) = moved {
+        out.push(Action::SetPaneSplit(share));
+    }
 }
 
 fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
@@ -310,7 +313,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Auth => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 padded(ui, |ui| {
-                    auth_editor(ui, &mut req.auth, &cx.envs.scope());
+                    auth_editor(ui, &mut req.auth, None, &cx.envs.scope());
                 });
             });
         }

@@ -48,6 +48,37 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     });
                 }
                 ui.add_space(8.0);
+                if let (ConnectMode::Connect, Some(name)) = (d.mode, &d.reconnect) {
+                    Frame::new()
+                        .fill(c::PANEL)
+                        .stroke(stroke(1.0, c::LINE_STRONG))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(format!("Reconnect to {name}?"))
+                                            .font(font::strong(12.5))
+                                            .color(c::TEXT),
+                                    );
+                                    ui.label(
+                                        RichText::new("This folder still has its Git history.")
+                                            .font(font::sans(11.5))
+                                            .color(c::MUTED),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if primary_button_enabled(ui, "Reconnect", true).clicked() {
+                                        out.push(Action::GitReconnect);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
                 match d.mode {
                     ConnectMode::Connect => connect_tab(ui, d, &git.accounts, out),
                     ConnectMode::Clone => clone_tab(ui, d, &git.accounts, out),
@@ -56,6 +87,24 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
         footer(
             ui,
             |ui| match d.mode {
+                // Connect or clone running: say so where the eyes are.
+                _ if busy => {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Spinner::new().size(13.0).color(c::ACCENT));
+                    let label = git.busy.as_ref().map(|op| op.busy_label()).unwrap_or_default();
+                    ui.label(RichText::new(label).font(font::sans(font::BODY)).color(c::TEXT));
+                    if let Some(since) = git.busy_since {
+                        let secs = since.elapsed().as_secs();
+                        if secs >= 2 {
+                            ui.label(
+                                RichText::new(format!("{secs} s"))
+                                    .font(font::mono(11.5))
+                                    .color(c::MUTED),
+                            );
+                        }
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                }
                 ConnectMode::Connect => {
                     muted(ui, "Sign-in is only used for push & pull.");
                 }
@@ -98,7 +147,15 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                         }
                     }
                 }
-                if secondary_button(ui, "Cancel").clicked() {
+                // While Git works, closing only hides the dialog: the status
+                // bar keeps showing it, and the result comes as a toast.
+                let close = if busy { "Hide" } else { "Cancel" };
+                let resp = secondary_button(ui, close);
+                if busy {
+                    resp.clone()
+                        .on_hover_text("Git keeps going in the background; the status bar shows it.");
+                }
+                if resp.clicked() {
                     out.push(Action::CloseDialog);
                 }
             },
@@ -255,6 +312,11 @@ fn connect_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out:
             let url = d.url.trim().to_string();
             let help = match (&d.current_url, url.is_empty()) {
                 (Some(cur), true) => format!("Remote now: {cur}. Leave it as it is, or paste a new URL."),
+                (Some(cur), false) if *cur != url && d.unpushed > 0 => format!(
+                    "Replaces the current remote ({cur}). {} only on this computer will go to the new one with \
+                     the next push.",
+                    crate::ui::kit::plural(d.unpushed, "commit")
+                ),
                 (Some(cur), false) if *cur != url => format!("Replaces the current remote ({cur})."),
                 (_, true) => "Uses this computer's SSH keys or Git sign-in. Leave it empty to start on this \
                               computer and add one later."

@@ -61,6 +61,25 @@ fn entries(state: &AppState) -> Vec<Entry> {
     } else {
         list.push(cmd("Connect Git repository…", Action::OpenGitConnect));
     }
+    if let Some(run) = state.open_report() {
+        use crate::actions::ReportFormat;
+        list.insert(
+            0,
+            cmd("Export report (PDF)", Action::ExportReport(run, ReportFormat::Pdf)),
+        );
+        list.insert(
+            1,
+            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
+        );
+        list.insert(
+            2,
+            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+        );
+        list.insert(
+            3,
+            cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
+        );
+    }
     // The first command matches the page the user is looking at.
     let on_tests = state.section == Section::Tests;
     if let Some(suite) = state

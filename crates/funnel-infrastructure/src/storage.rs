@@ -5,7 +5,7 @@ use funnel_application::ports::{
     CollectionRepository, EnvironmentRepository, HistoryRepository, LoadRepository, SettingsRepository, StorageError,
     StorageResult, TestRepository, WorkspaceFormat,
 };
-use funnel_domain::loadtest::{LoadRun, LoadTest, LoadTestId};
+use funnel_domain::loadtest::{LoadRun, LoadRunId, LoadTest, LoadTestId};
 use funnel_domain::testing::SuiteId;
 use funnel_domain::{
     Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, Settings, TestRun, TestSuite,
@@ -581,6 +581,11 @@ impl FileLoadRepository {
         self.workspace.join("tests").join("load")
     }
 
+    /// `<data>/load_calls`: one CSV per kept run.
+    fn calls_dir(&self) -> PathBuf {
+        self.runs_file.with_file_name("load_calls")
+    }
+
     fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
         let suffix = format!(".{}.yaml", short_id(id));
         fs::read_dir(self.dir())
@@ -654,6 +659,29 @@ impl LoadRepository for FileLoadRepository {
             text.push('\n');
         }
         write_atomic(&self.runs_file, text.as_bytes())
+    }
+
+    fn save_calls(&self, run: LoadRunId, csv: &str) -> StorageResult<()> {
+        let dir = self.calls_dir();
+        fs::create_dir_all(&dir).map_err(|e| err("Can't write the call log", e))?;
+        write_atomic(&dir.join(format!("{run}.csv")), csv.as_bytes())?;
+        // Only the runs still kept keep their calls.
+        let kept: Vec<String> = self.load_runs()?.iter().map(|r| format!("{}.csv", r.id)).collect();
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".csv") && !kept.contains(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn load_calls(&self, run: LoadRunId) -> StorageResult<Option<String>> {
+        match fs::read_to_string(self.calls_dir().join(format!("{run}.csv"))) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err("Can't read the call log", e)),
+        }
     }
 
     fn read_data_file(&self, path: &str) -> StorageResult<String> {

@@ -145,8 +145,7 @@ fn tab_button(
     }
     if dirty && (active || hovered) {
         // 5 px clear of ×, 7 px clear of the name.
-        ui.painter()
-            .circle_filled(pos2(close.min.x - 8.0, y), 3.0, c::ACCENT);
+        ui.painter().circle_filled(pos2(close.min.x - 8.0, y), 3.0, c::ACCENT);
     }
 
     if resp.middle_clicked() {

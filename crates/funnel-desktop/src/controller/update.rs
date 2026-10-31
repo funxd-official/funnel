@@ -56,6 +56,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: Duration::from_secs(8),
                     error: false,
+                    links: Vec::new(),
                 });
             } else {
                 state.toasts.push(Toast {
@@ -69,6 +70,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: Duration::from_secs(10),
                     error: true,
+                    links: Vec::new(),
                 });
             }
         }

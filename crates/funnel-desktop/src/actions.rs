@@ -8,6 +8,33 @@ use funnel_domain::testing::{RunId, SuiteId};
 use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, NodeKey, RequestId};
 use std::path::PathBuf;
 
+/// A finished run a report is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportRun {
+    Load(LoadRunId),
+    Test(RunId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    Pdf,
+    Json,
+    Csv,
+    /// Plain text for chat, to the clipboard.
+    Summary,
+}
+
+impl ReportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ReportFormat::Pdf => "pdf",
+            ReportFormat::Json => "json",
+            ReportFormat::Csv => "csv",
+            ReportFormat::Summary => "txt",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     // Navigation
@@ -266,6 +293,14 @@ pub enum Action {
     UnlockFile,
     /// Show a file selected in Finder / Explorer.
     RevealPath(PathBuf),
+    /// Export a test report (screen 20.1): asks where, then writes it.
+    ExportReport(ReportRun, ReportFormat),
+    /// Write it again to the same file (Try again).
+    ExportReportTo(ReportRun, ReportFormat, PathBuf),
+    /// Open a file with its app (a saved report).
+    OpenPath(PathBuf),
+    /// Close the toast made at this moment.
+    DismissToast(std::time::Instant),
     /// List the branches of the repository Open from Git would download.
     ListCloneBranches(String),
     // App updates (37.x)

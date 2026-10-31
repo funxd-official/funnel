@@ -12,6 +12,7 @@ pub mod history;
 pub mod ids;
 pub mod loadtest;
 pub mod merge;
+pub mod report;
 pub mod request;
 pub mod response;
 pub mod settings;

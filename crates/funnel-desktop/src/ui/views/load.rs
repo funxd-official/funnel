@@ -1071,13 +1071,12 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
             target_line(ui, &run.target, &format!("· {}", rest.join(" · ")));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if exists {
-                if primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
-                    out.push(Action::RunLoadTest(run.test));
-                }
-                if secondary_button(ui, "Edit config").clicked() {
-                    out.push(Action::SelectLoadTest(run.test));
-                }
+            if exists && primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
+                out.push(Action::RunLoadTest(run.test));
+            }
+            super::report_export::export_button(ui, crate::actions::ReportRun::Load(run.id), out);
+            if exists && secondary_button(ui, "Edit config").clicked() {
+                out.push(Action::SelectLoadTest(run.test));
             }
         });
     });

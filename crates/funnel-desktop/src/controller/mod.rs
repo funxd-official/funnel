@@ -8,6 +8,7 @@ mod env_files;
 mod git;
 mod git_message;
 mod load;
+mod report;
 mod requests;
 mod tests;
 mod update;
@@ -15,6 +16,7 @@ mod workspace;
 
 pub use data::variable_users;
 pub use git_message::suggest as suggest_message;
+pub use report::ReportSaved;
 pub use update::update_jobs;
 
 use crate::actions::Action;
@@ -329,6 +331,10 @@ impl Controller {
             Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
             Action::UnlockFile => self.unlock_file(state),
             Action::RevealPath(path) => crate::platform::reveal(&path),
+            Action::OpenPath(path) => crate::platform::open_file(&path),
+            Action::ExportReport(run, format) => self.export_report(state, run, format),
+            Action::ExportReportTo(run, format, path) => self.write_report(state, run, format, path),
+            Action::DismissToast(at) => state.toasts.retain(|t| t.created != at),
             Action::CheckForUpdates => self.check_for_updates(state, true),
             Action::PauseUpdate => self.pause_update(state),
             Action::ResumeUpdate => self.start_download(state),
@@ -434,6 +440,7 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: true,
+            links: Vec::new(),
         });
         false
     }
@@ -494,6 +501,7 @@ impl Controller {
                 created: Instant::now(),
                 ttl: Duration::from_secs(10),
                 error: true,
+                links: Vec::new(),
             });
         }
     }
@@ -637,6 +645,7 @@ impl Controller {
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
+            AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),

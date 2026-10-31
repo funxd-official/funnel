@@ -378,6 +378,7 @@ impl Controller {
             created: Instant::now(),
             ttl: super::UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
     }
 }

@@ -117,6 +117,7 @@ impl LoadService {
             environment: ctx.environment.clone(),
             target: target_label(&request),
             host: String::new(),
+            scheme: String::new(),
             config: test.clone(),
             summary: Default::default(),
             cancelled: false,
@@ -124,7 +125,13 @@ impl LoadService {
         };
         let target = match self.connect(&test, &request, &ctx).await {
             Ok((target, host)) => {
-                run.host = host;
+                match host.split_once("://") {
+                    Some((scheme, h)) => {
+                        run.scheme = scheme.to_string();
+                        run.host = h.to_string();
+                    }
+                    None => run.host = host,
+                }
                 target
             }
             Err(e) => {
@@ -231,7 +238,14 @@ impl LoadService {
             .summary(started.elapsed().as_secs_f64() * 1000.0);
         run.cancelled = cancel.load(Ordering::Relaxed);
         let _ = self.repo.append_run(&run, KEEP_RUNS);
+        let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
+        let _ = self.repo.save_calls(run.id, &csv);
         run
+    }
+
+    /// The CSV of every call of a run, when it was kept.
+    pub fn calls_csv(&self, run: funnel_domain::loadtest::LoadRunId) -> Option<String> {
+        self.repo.load_calls(run).ok().flatten()
     }
 
     /// Resolve the request for every data row and open the connections.
@@ -268,7 +282,11 @@ impl LoadService {
         };
         let (host, target) = match variants {
             Variants::Http(v) => {
-                let host = host_of(&v[0].url);
+                // Keep the scheme with the host (`https://staging…`) for the report.
+                let host = match v[0].url.split_once("://") {
+                    Some((scheme, _)) => format!("{scheme}://{}", host_of(&v[0].url)),
+                    None => host_of(&v[0].url),
+                };
                 (host, self.transport.http(v).await)
             }
             Variants::Grpc(v) => {

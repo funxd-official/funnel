@@ -575,6 +575,14 @@ pub trait LoadRepository: Send + Sync {
     fn append_run(&self, run: &funnel_domain::loadtest::LoadRun, keep: usize) -> StorageResult<()>;
     /// A data file, by a path relative to the workspace (or absolute).
     fn read_data_file(&self, path: &str) -> StorageResult<String>;
+    /// Every call of a run as CSV, for the report export (kept as long as
+    /// the run is).
+    fn save_calls(&self, _run: funnel_domain::loadtest::LoadRunId, _csv: &str) -> StorageResult<()> {
+        Ok(())
+    }
+    fn load_calls(&self, _run: funnel_domain::loadtest::LoadRunId) -> StorageResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Branches on a remote, by name, and the one it opens by default.
@@ -717,4 +725,9 @@ pub trait Sealer: Send + Sync {
     /// Unlocks `ENC[…]` tokens with `password`: `None` for a wrong password
     /// or a changed token.
     fn unlock_with(&self, password: &str) -> Unlock;
+}
+
+/// Turns a test report into a PDF (screen 20.3).
+pub trait ReportPdf: Send + Sync {
+    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<Vec<u8>, String>;
 }

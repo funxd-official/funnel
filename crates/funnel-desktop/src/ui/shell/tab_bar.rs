@@ -90,7 +90,9 @@ fn tab_button(
     let badge_galley =
         ui.painter()
             .layout_no_wrap(badge.to_string(), font::mono_strong(font::CAPTION), badge_color(badge));
-    let fixed = 14.0 + badge_galley.size().x + 8.0 + 34.0;
+    // Unsaved: room for the ● between the name and ×, so it never touches the name.
+    let dot_room = if dirty { 12.0 } else { 0.0 };
+    let fixed = 14.0 + badge_galley.size().x + 8.0 + 34.0 + dot_room;
     let name_galley = elided_job(ui, name_job, 230.0 - fixed);
     let width = (fixed + name_galley.size().x).clamp(120.0, 230.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
@@ -118,7 +120,7 @@ fn tab_button(
     ui.painter()
         .galley(pos2(x, y - badge_galley.size().y / 2.0), badge_galley, c::TEXT);
     x += bw + 8.0;
-    let max_name = rect.max.x - 30.0 - x;
+    let max_name = rect.max.x - 30.0 - dot_room - x;
     let clip = Rect::from_min_max(pos2(x, rect.min.y), pos2(x + max_name, rect.max.y));
     ui.painter()
         .with_clip_rect(clip)
@@ -142,8 +144,9 @@ fn tab_button(
         ui.painter().circle_filled(close.center(), 3.0, c::ACCENT);
     }
     if dirty && (active || hovered) {
+        // 5 px clear of ×, 7 px clear of the name.
         ui.painter()
-            .circle_filled(close.center() - vec2(14.0, 0.0), 3.0, c::ACCENT);
+            .circle_filled(pos2(close.min.x - 8.0, y), 3.0, c::ACCENT);
     }
 
     if resp.middle_clicked() {

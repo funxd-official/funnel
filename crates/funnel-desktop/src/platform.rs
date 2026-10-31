@@ -141,6 +141,15 @@ pub fn open_folder_label() -> &'static str {
     }
 }
 
+/// Link that shows a saved file in the file manager.
+pub fn show_file_label() -> &'static str {
+    if is_windows() {
+        "Show in Explorer"
+    } else {
+        "Show in Finder"
+    }
+}
+
 // ---------------------------------------------------------------- files
 
 /// Show a folder in the file manager, or a file selected in its folder

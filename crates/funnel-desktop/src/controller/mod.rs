@@ -4,15 +4,18 @@
 
 mod accounts;
 mod data;
+mod env_files;
 mod git;
 mod git_message;
 mod load;
 mod requests;
 mod tests;
+mod update;
 mod workspace;
 
 pub use data::variable_users;
 pub use git_message::suggest as suggest_message;
+pub use update::update_jobs;
 
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
@@ -320,6 +323,30 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::ListCloneBranches(url) => self.list_clone_branches(state, url),
+            Action::AskExportEnv(env) => self.ask_export_env(state, env),
+            Action::ConfirmExportEnv => self.confirm_export_env(state),
+            Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
+            Action::UnlockFile => self.unlock_file(state),
+            Action::RevealPath(path) => crate::platform::reveal(&path),
+            Action::CheckForUpdates => self.check_for_updates(state, true),
+            Action::PauseUpdate => self.pause_update(state),
+            Action::ResumeUpdate => self.start_download(state),
+            Action::SkipUpdate => self.skip_update(state),
+            Action::RestartToUpdate => self.restart_to_update(state),
+            Action::RestartWhenIdle => {
+                state.update.restart_when_idle = true;
+                state.toast("Funnel restarts into the update when the test finishes.");
+            }
+            Action::UpdateLater => {
+                state.update.restart_when_idle = false;
+                state.toast("The update waits. Restart from the status bar or Help menu when you’re ready.");
+            }
+            Action::SetUpdateChannel(channel) => self.set_update_channel(state, channel),
+            Action::SetUpdateAutoCheck(on) => self.set_update_auto_check(state, on),
+            Action::SetUpdateAutoDownload(on) => self.set_update_auto_download(state, on),
+            Action::CopyVersionInfo => self.copy_version_info(state),
+            Action::OpenRunningJob => self.open_running_job(state),
             Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
             Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
             Action::ShowAuth(id) => {
@@ -361,6 +388,7 @@ impl Controller {
         }
         self.refresh_schema(state);
         self.git_tick(state);
+        self.update_tick(state);
         self.refresh_load_preview(state);
 
         let revision = self.services.history.revision();
@@ -607,6 +635,8 @@ impl Controller {
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
+            AppEvent::Update(event) => self.on_update_event(state, event),
+            AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),

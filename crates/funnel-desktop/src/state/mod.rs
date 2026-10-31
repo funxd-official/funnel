@@ -5,12 +5,14 @@ mod dialogs;
 mod git;
 mod tabs;
 mod tests;
+mod update;
 mod ws;
 
 pub use dialogs::*;
 pub use git::*;
 pub use tabs::*;
 pub use tests::*;
+pub use update::*;
 pub use ws::*;
 
 use funnel_domain::{Collection, CollectionId, EnvironmentSet, HistoryEntry, HistoryId, Protocol, Settings};
@@ -57,7 +59,7 @@ impl SettingsPage {
             SettingsPage::Requests => "Requests",
             SettingsPage::DataPrivacy => "Data & privacy",
             SettingsPage::Shortcuts => "Keyboard shortcuts",
-            SettingsPage::About => "About Funnel",
+            SettingsPage::About => "About & updates",
         }
     }
 }
@@ -187,6 +189,8 @@ pub struct AppState {
     pub welcome_paste: String,
     /// Quit was refused once (unsaved edits during a merge).
     pub quit_asked: Option<Instant>,
+    /// App updates (37.x).
+    pub update: UpdateUi,
     next_tab: u64,
     next_job: u64,
 }
@@ -217,6 +221,7 @@ impl AppState {
             dirty: Dirty::default(),
             welcome_paste: String::new(),
             quit_asked: None,
+            update: UpdateUi::default(),
             next_tab: 1,
             next_job: 1,
         }

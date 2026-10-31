@@ -108,7 +108,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         },
     );
     ui.add_space(26.0);
-    const LINKS: [&str; 3] = ["Try a sample collection", "Import from Postman", "View shortcuts ?"];
+    const LINKS: [&str; 3] = ["Try a sample collection", "Import a collection", "View shortcuts ?"];
     let gap = 24.0;
     let links_w: f32 = LINKS
         .iter()

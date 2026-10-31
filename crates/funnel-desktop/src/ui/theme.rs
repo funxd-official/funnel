@@ -186,7 +186,6 @@ fn install_fonts(ctx: &egui::Context) {
         include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
     );
 
-    // OS symbol fonts cover ⌘ ⎇ ✦ and friends that Plex and the egui defaults lack.
     let mut fallbacks: Vec<String> = Vec::new();
     for (name, path) in [
         ("sys-symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
@@ -234,5 +233,4 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-// Shortcut and key labels follow the platform (see `crate::platform`).
 pub use crate::platform::{delete_key, shortcut};

@@ -15,6 +15,57 @@ pub fn danger_item(ui: &mut Ui, label: &str, keys: &str) -> bool {
     row(ui, label, keys, true, c::ERR)
 }
 
+/// An environment's menu (Env columns, the sidebar list, their ⋯ buttons).
+pub fn env_menu(ui: &mut Ui, id: funnel_domain::EnvironmentId, active: bool, out: &mut Vec<Action>) {
+    use crate::state::{DeleteTarget, RenameTarget};
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if item(ui, "Set active", "", !active) {
+        out.push(Action::SetActiveEnv(Some(id)));
+    }
+    if item(ui, "Rename", "", true) {
+        out.push(Action::AskRename(RenameTarget::Environment(id)));
+    }
+    if item(ui, "Import .env file…", "", true) {
+        out.push(Action::ImportDotEnv(id));
+    }
+    if item(ui, "Export…", "", true) {
+        out.push(Action::AskExportEnv(id));
+    }
+    sep(ui);
+    if danger_item(ui, "Delete environment…", "") {
+        out.push(Action::AskDelete(DeleteTarget::Environment(id)));
+    }
+}
+
+/// A `⋯` button at `rect` that opens `menu` below it. `always`: shown even
+/// when the pointer is elsewhere (otherwise only on hover of `row`).
+pub fn more_button(
+    ui: &mut Ui,
+    row: egui::Rect,
+    rect: egui::Rect,
+    always: bool,
+    id: egui::Id,
+    menu: impl FnOnce(&mut Ui),
+) {
+    let open = ui.memory(|m| m.is_popup_open(id));
+    if !always && !open && !ui.rect_contains_pointer(row) {
+        return;
+    }
+    let resp = ui
+        .interact(rect, id.with("btn"), Sense::click())
+        .on_hover_text("More actions (or right-click)")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() || open {
+        ui.painter().rect_filled(rect, 3, c::LINE);
+    }
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, "⋯", font::sans(13.0), c::SOFT);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_below_widget(ui, id, &resp, egui::PopupCloseBehavior::CloseOnClick, menu);
+}
+
 /// Highlighted row (Restart to update), in the accent colour.
 pub fn accent_item(ui: &mut Ui, label: &str) -> bool {
     row(ui, label, "", true, c::ACCENT)

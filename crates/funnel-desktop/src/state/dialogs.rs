@@ -37,6 +37,75 @@ pub enum Dialog {
     SwitchRepo(PathBuf),
     /// Disconnect the workspace from its remote.
     Disconnect,
+    /// Export one environment to a file.
+    ExportEnv(ExportEnvDialog),
+    /// A file's values are locked with a password: ask for it.
+    Unlock(UnlockDialog),
+}
+
+/// Export an environment: format, secrets, an optional password.
+pub struct ExportEnvDialog {
+    pub env: EnvironmentId,
+    pub format: funnel_domain::environment::ExportFormat,
+    pub with_secrets: bool,
+    pub protect: bool,
+    pub password: String,
+    pub repeat: String,
+    /// Where to write without asking (scripted runs).
+    pub path: Option<PathBuf>,
+}
+
+impl ExportEnvDialog {
+    pub const MIN_PASSWORD: usize = 8;
+
+    pub fn new(env: EnvironmentId) -> Self {
+        Self {
+            env,
+            format: Default::default(),
+            with_secrets: true,
+            protect: false,
+            password: String::new(),
+            repeat: String::new(),
+            path: None,
+        }
+    }
+
+    /// Postman can't open locked values, so a password applies to `.env` only.
+    pub fn locks(&self) -> bool {
+        self.protect && self.format == funnel_domain::environment::ExportFormat::DotEnv
+    }
+
+    /// Why Export is off, if it is.
+    pub fn problem(&self) -> Option<&'static str> {
+        if !self.locks() {
+            return None;
+        }
+        if self.password.chars().count() < Self::MIN_PASSWORD {
+            Some("Use at least 8 characters.")
+        } else if self.password != self.repeat {
+            Some("Passwords don’t match.")
+        } else {
+            None
+        }
+    }
+}
+
+/// What a password unlocks.
+pub enum UnlockTarget {
+    /// Env › Import .env file… into this environment.
+    Env(EnvironmentId),
+    /// Import…: the dialog waits here and continues once unlocked.
+    Import(Box<ImportDialog>),
+}
+
+pub struct UnlockDialog {
+    pub target: UnlockTarget,
+    /// The file's name, for the title.
+    pub file: String,
+    /// The locked `.env` text (Env target).
+    pub text: String,
+    pub password: String,
+    pub error: Option<String>,
 }
 
 /// What happens after signing in.

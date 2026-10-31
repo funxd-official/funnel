@@ -1,5 +1,6 @@
 //! Dialogs and overlays. Every one has a × at the top right (rule 7).
 
+mod env_files;
 mod git_connect;
 mod git_flow;
 pub mod import;
@@ -252,6 +253,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             if submit {
                 out.push(Action::ConfirmRename);
             }
+        }
+        Some(Dialog::ExportEnv(d)) => {
+            close = env_files::export(ctx, d, &state.envs, out);
+        }
+        Some(Dialog::Unlock(d)) => {
+            close = env_files::unlock(ctx, d, out);
         }
         Some(Dialog::Palette(_)) => {
             close = palette::show(ctx, state, out);

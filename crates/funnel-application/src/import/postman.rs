@@ -266,6 +266,30 @@ fn value_to_string(v: Option<&Value>) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_environment_exported_by_funnel_imports_back() {
+        let mut set = funnel_domain::EnvironmentSet::default();
+        let env = set.add_environment("Staging");
+        let mut host = funnel_domain::Variable::new("host");
+        host.values.insert(env, "api.example.com".into());
+        let mut token = funnel_domain::Variable::new("token");
+        token.secret = true;
+        token.values.insert(env, "s3cret".into());
+        set.variables.extend([host, token]);
+        let json = set.to_postman(env, true);
+        assert!(is_environment(&json));
+        let back = parse_environment(&json);
+        assert_eq!(back.name, "Staging");
+        assert_eq!(
+            back.values,
+            [
+                ("host".to_string(), "api.example.com".to_string(), false),
+                ("token".to_string(), "s3cret".to_string(), true)
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

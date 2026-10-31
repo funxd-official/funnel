@@ -705,3 +705,16 @@ pub trait Updates: Send + Sync {
     /// then opens Funnel again. The caller quits right after.
     fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String>;
 }
+
+/// Unlocks one `ENC[…]` token: `None` for a wrong password or a changed token.
+pub type Unlock = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// Locks and unlocks exported environment values with a password
+/// (`ENC[v1:…]` tokens). The password is never stored.
+pub trait Sealer: Send + Sync {
+    /// Locks values with `password`; the key is made once per call.
+    fn lock_with(&self, password: &str) -> Box<dyn Fn(&str) -> String>;
+    /// Unlocks `ENC[…]` tokens with `password`: `None` for a wrong password
+    /// or a changed token.
+    fn unlock_with(&self, password: &str) -> Unlock;
+}

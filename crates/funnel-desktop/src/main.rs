@@ -113,6 +113,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             Arc::new(YamlFormat),
         )),
         accounts,
+        sealer: Arc::new(funnel_infrastructure::PasswordSealer),
         updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,
         open_workspace,

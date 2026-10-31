@@ -171,7 +171,7 @@ CASES = [
          "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
          lambda h, s: field(s, "auth_missing") == "[]"),
     Case("65 Delete an environment from its column header",
-         "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
+         "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
@@ -981,6 +981,90 @@ def branch_cases(tmp):
     s = run_app(os.path.join(d, "p2"), open_clone % (pbase + "/team/shop.git") + "dump", env=penv)
     add("P2 Negative: signed out, the private repository falls back to typing a branch",
         "Failed" in dialog(s) and "Loaded" not in dialog(s), s, "p2")
+    return results
+
+
+def env_file_cases(tmp):
+    """Export an environment (.env or Postman, secrets in or out, locked with
+    a password) and import it back, also a locked file that asks for its
+    password: wrong (nothing imported) and right (values back)."""
+    results = []
+    d = os.path.join(tmp, "envfiles")
+    os.makedirs(d, exist_ok=True)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def text(path):
+        try:
+            return read(path)
+        except FileNotFoundError:
+            return ""
+
+    plain = os.path.join(d, "staging.env")
+    s = app("x1", "sample,env,x,askexport,exportto:%s,x,dump" % plain)
+    t = text(plain)
+    values = field(s, "variables_values")
+    add("X1 Export .env keeps the values, secrets included",
+        "host=grpcb.in:9001" in t and re.search(r"^token=.+$", t, re.M) and "Exported Staging" in field(s, "toasts"),
+        s + t, "x1")
+
+    nosec = os.path.join(d, "nosecrets.env")
+    s = app("x2", "sample,env,x,askexport,exportsecrets:off,exportto:%s,x,dump" % nosec)
+    t = text(nosec)
+    add("X2 Without secrets: they are left empty with a note",
+        re.search(r"^token=$", t, re.M) and "Secrets are left empty" in t and "host=grpcb.in:9001" in t, s + t, "x2")
+
+    pm = os.path.join(d, "staging.postman_environment.json")
+    s = app("x3", "sample,env,x,askexport,exportformat:postman,exportto:%s,x,dump" % pm)
+    try:
+        j = json.loads(text(pm))
+        kinds = {v["key"]: v["type"] for v in j["values"]}
+        ok = j["name"] == "Staging" and kinds.get("token") == "secret" and kinds.get("host") == "default"
+    except (ValueError, KeyError):
+        ok = False
+    add("X3 Postman export: named, secrets typed as secret", ok, s + text(pm), "x3")
+
+    # Local (host=localhost:50051) exported locked, imported into Staging
+    # (host=grpcb.in:9001): the host shows whether anything came in.
+    locked = os.path.join(d, "locked.env")
+    to_local = "sample,env,x,key:cmd+E,x,key:cmd+E,x,"
+    s = app("x4", to_local + "askexport,exportpassword:correct-horse,exportto:%s,x,dump" % locked)
+    t = text(locked)
+    add("X4 Protected export: every value is locked, none readable",
+        "ENC[v1:" in t and "localhost" not in t and "locked with a password" in t and 'env=Some("Local")' in s,
+        s + t, "x4")
+
+    s = app("x5", "sample,env,x,importdotenv:%s,x,dump:asked,unlockpw:wrong-pass,x,dump" % locked)
+    asked = read(os.path.join(d, "x5", "state-asked.txt"))
+    add("X5 Importing a protected file asks for its password", field(asked, "dialog").startswith("unlock"),
+        asked, "x5")
+    add("X6 Negative: a wrong password says so and imports nothing",
+        "Wrong password" in field(s, "dialog") and "host=grpcb.in:9001" in field(s, "variables_values"), s, "x5")
+
+    s = app("x7", "sample,env,x,importdotenv:%s,x,unlockpw:correct-horse,x,dump" % locked)
+    add("X7 The right password brings every value back",
+        "host=localhost:50051" in field(s, "variables_values") and field(s, "dialog") == "none", s, "x7")
+
+    s = app("x8", "sample,env,x,askexport,exportpassword:longenough1,exportrepeat:different1,x,dump")
+    add("X8 Negative: passwords that don't match keep Export off",
+        "match" in field(s, "dialog") and "export-env" in field(s, "dialog"), s, "x8")
+    s = app("x9", "sample,env,x,askexport,exportpassword:short,x,dump")
+    add("X9 Edge: a password under 8 characters keeps Export off", "8 characters" in field(s, "dialog"), s, "x9")
+
+    pm2 = os.path.join(d, "postman-no-lock.json")
+    s = app("x10", "sample,env,x,askexport,exportformat:postman,exportpassword:correct-horse,exportto:%s,x,dump" % pm2)
+    add("X10 Edge: Postman can't be locked, so it exports plain", "ENC[" not in text(pm2) and "grpcb.in" in text(pm2),
+        s + text(pm2), "x10")
+
+    s = app("x11", "importfile:%s,x,apply,x,dump:asked,unlockpw:correct-horse,x,dump" % locked)
+    asked = read(os.path.join(d, "x11", "state-asked.txt"))
+    add("X11 Import…: a protected .env asks for the password, then imports it as an environment",
+        field(asked, "dialog").startswith("unlock") and "Locked" not in field(asked, "envs")
+        and field(s, "dialog") == "none" and "Locked" in field(s, "envs"), s, "x11")
     return results
 
 
@@ -1829,6 +1913,8 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
+    if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
+        results += env_file_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):

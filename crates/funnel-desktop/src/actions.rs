@@ -255,6 +255,17 @@ pub enum Action {
     /// ⌘P: the sidebar's search box (Collections when the page has none).
     FocusSearch,
     OpenUrl(String),
+    /// Env column ⋯ › Export…
+    AskExportEnv(EnvironmentId),
+    ConfirmExportEnv,
+    /// Import a `.env` file into an environment (asks for a password if
+    /// locked). The menu goes through the file picker; scripted runs use this.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    ImportDotEnvFrom(EnvironmentId, PathBuf),
+    /// Try the password typed in the Unlock dialog.
+    UnlockFile,
+    /// Show a file selected in Finder / Explorer.
+    RevealPath(PathBuf),
     /// List the branches of the repository Open from Git would download.
     ListCloneBranches(String),
     // App updates (37.x)

@@ -4,6 +4,7 @@
 
 mod accounts;
 mod data;
+mod env_files;
 mod git;
 mod git_message;
 mod load;
@@ -323,6 +324,11 @@ impl Controller {
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Action::ListCloneBranches(url) => self.list_clone_branches(state, url),
+            Action::AskExportEnv(env) => self.ask_export_env(state, env),
+            Action::ConfirmExportEnv => self.confirm_export_env(state),
+            Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
+            Action::UnlockFile => self.unlock_file(state),
+            Action::RevealPath(path) => crate::platform::reveal(&path),
             Action::CheckForUpdates => self.check_for_updates(state, true),
             Action::PauseUpdate => self.pause_update(state),
             Action::ResumeUpdate => self.start_download(state),

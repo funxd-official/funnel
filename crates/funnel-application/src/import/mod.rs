@@ -60,6 +60,29 @@ enum Payload {
     Nothing,
 }
 
+/// Unlock every locked `.env` among `sources` with one password. All of
+/// them open, or none is changed (`false`: a wrong password).
+pub fn unlock_sources(sources: &mut [ImportSource], open: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+    let mut plain = Vec::new();
+    for (i, s) in sources.iter().enumerate() {
+        if let Payload::DotEnv { text, .. } = &s.payload {
+            if funnel_domain::environment::is_locked(text) {
+                match funnel_domain::environment::unlock_dotenv(text, open) {
+                    Some(p) => plain.push((i, p)),
+                    None => return false,
+                }
+            }
+        }
+    }
+    for (i, p) in plain {
+        if let Payload::DotEnv { text, .. } = &mut sources[i].payload {
+            *text = p;
+            sources[i].warning = None;
+        }
+    }
+    true
+}
+
 /// One detected row in the Import dialog.
 pub struct ImportSource {
     pub kind: SourceKind,
@@ -73,6 +96,11 @@ pub struct ImportSource {
 }
 
 impl ImportSource {
+    /// A `.env` whose values are locked with a password.
+    pub fn is_locked(&self) -> bool {
+        matches!(&self.payload, Payload::DotEnv { text, .. } if funnel_domain::environment::is_locked(text))
+    }
+
     pub fn is_importable(&self) -> bool {
         self.error.is_none() && !matches!(self.payload, Payload::Nothing)
     }
@@ -342,7 +370,8 @@ fn detect_file(file: ImportFile) -> ImportSource {
             kind: SourceKind::DotEnv,
             title: name.clone(),
             detail: format!("Environment · {count} variables"),
-            warning: None,
+            warning: funnel_domain::environment::is_locked(&text)
+                .then(|| "Protected with a password: Funnel asks for it when you import.".to_string()),
             error: None,
             payload: Payload::DotEnv {
                 name: if env_name.is_empty() {

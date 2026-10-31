@@ -159,6 +159,55 @@ impl Screenshot {
                     }
                 }
             }
+            // Export / import environments.
+            "askexport" => out.extend(state.envs.active.map(Action::AskExportEnv)),
+            s if s.starts_with("exportformat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.format = if &s[13..] == "postman" {
+                        funnel_domain::environment::ExportFormat::Postman
+                    } else {
+                        funnel_domain::environment::ExportFormat::DotEnv
+                    };
+                }
+            }
+            s if s.starts_with("exportsecrets:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.with_secrets = &s[14..] == "on";
+                }
+            }
+            // exportpassword:PW (and repeated), exportrepeat:PW to make them differ.
+            s if s.starts_with("exportpassword:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.protect = true;
+                    d.password = s[15..].to_string();
+                    d.repeat = s[15..].to_string();
+                }
+            }
+            s if s.starts_with("exportrepeat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.repeat = s[13..].to_string();
+                }
+            }
+            s if s.starts_with("exportto:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.path = Some(PathBuf::from(&s[9..]));
+                }
+                out.push(Action::ConfirmExportEnv);
+            }
+            s if s.starts_with("importdotenv:") => {
+                out.extend(
+                    state
+                        .envs
+                        .active
+                        .map(|e| Action::ImportDotEnvFrom(e, PathBuf::from(&s[13..]))),
+                );
+            }
+            s if s.starts_with("unlockpw:") => {
+                if let Some(crate::state::Dialog::Unlock(d)) = &mut state.dialog {
+                    d.password = s[9..].to_string();
+                }
+                out.push(Action::UnlockFile);
+            }
             // App updates (37.x).
             "checkupdate" => out.push(Action::CheckForUpdates),
             "pauseupdate" => out.push(Action::PauseUpdate),
@@ -931,6 +980,14 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::ExportEnv(d)) => format!(
+            "export-env format={:?} secrets={} protect={} problem={:?}",
+            d.format,
+            d.with_secrets,
+            d.locks(),
+            d.problem()
+        ),
+        Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
         Some(Dialog::SwitchWorkspace(d)) => format!(
             "switch-workspace existing={:?} current={:?} copy={} git={:?}",
             d.existing, d.current, d.copy, d.git_branch

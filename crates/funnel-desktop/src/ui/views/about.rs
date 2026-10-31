@@ -12,7 +12,7 @@ use funnel_domain::update::{mb, mb_progress, Channel, FailReason, UpdateState};
 
 pub const AUTHOR: &str = "Imam Hidayat";
 pub const AUTHOR_EMAIL: &str = "imamhidayat1998@gmail.com";
-pub const WEBSITE: &str = "https://funnel.app";
+pub const AUTHOR_PROFILE: &str = "https://www.linkedin.com/in/imamhida1998";
 pub const DOCS: &str = "https://funnel.app/docs";
 pub const ISSUES: &str = "https://funnel.app/issues";
 pub const RELEASE_NOTES: &str = "https://funnel.app/releases";
@@ -67,14 +67,10 @@ pub fn header(ui: &mut Ui, out: &mut Vec<Action>) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         muted(ui, "gRPC, REST and WebSocket client · by");
                         if small_link(ui, AUTHOR, c::ACCENT)
-                            .on_hover_text(format!("Email {AUTHOR}"))
+                            .on_hover_text(format!("{AUTHOR} on LinkedIn"))
                             .clicked()
                         {
-                            out.push(Action::OpenUrl(format!("mailto:{AUTHOR_EMAIL}")));
-                        }
-                        muted(ui, "·");
-                        if small_link(ui, "funnel.app ↗", c::ACCENT).clicked() {
-                            out.push(Action::OpenUrl(WEBSITE.into()));
+                            out.push(Action::OpenUrl(AUTHOR_PROFILE.into()));
                         }
                     });
                 });
@@ -476,7 +472,7 @@ fn about(ui: &mut Ui, out: &mut Vec<Action>) {
             out.push(Action::OpenUrl(ISSUES.into()));
         }
         if small_link(ui, "Email the author", c::ACCENT).clicked() {
-            out.push(Action::OpenUrl(format!("mailto:{AUTHOR_EMAIL}")));
+            out.push(Action::OpenUrl(email_link()));
         }
     });
     ui.add_space(14.0);
@@ -486,6 +482,30 @@ fn about(ui: &mut Ui, out: &mut Vec<Action>) {
             .font(font::sans(font::SMALL))
             .color(c::DIM),
     );
+}
+
+/// A `mailto:` with a subject and the version details filled in, so a
+/// message says which build it is about.
+pub fn email_link() -> String {
+    let version = crate::build_info::version();
+    let subject = format!("Funnel {version} feedback");
+    let body = format!("\n\n—\nFunnel {}", crate::build_info::details());
+    format!(
+        "mailto:{AUTHOR_EMAIL}?subject={}&body={}",
+        encode(&subject),
+        encode(&body)
+    )
+}
+
+/// Percent-encoding for a `mailto:` query (RFC 6068): everything but
+/// unreserved characters.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// A check (or a dash when there's no news), title and a detail line, with
@@ -618,6 +638,15 @@ pub fn when_label(at: chrono::DateTime<chrono::Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_email_carries_a_subject_and_the_version() {
+        let link = email_link();
+        assert!(link.starts_with(&format!("mailto:{AUTHOR_EMAIL}?subject=Funnel%20")));
+        assert!(link.contains("%20feedback&body=%0A%0A"));
+        assert!(!link.contains(' ') && !link.contains('\n'));
+        assert_eq!(encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
 
     #[test]
     fn times_read_like_the_design() {

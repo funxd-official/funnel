@@ -73,6 +73,8 @@ pub enum AppEvent {
         done: bool,
     },
     Update(UpdateEvent),
+    /// A report export finished (or failed).
+    ReportSaved(Box<crate::controller::ReportSaved>),
     /// Branches of a repository to open (Open from Git).
     CloneBranches {
         url: String,

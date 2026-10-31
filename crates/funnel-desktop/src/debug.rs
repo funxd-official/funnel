@@ -223,6 +223,32 @@ impl Screenshot {
             })),
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
+            // exportreport:pdf|json|csv|summary — the open report.
+            s if s.starts_with("exportreport:") => {
+                use crate::actions::ReportFormat;
+                let format = match &s[13..] {
+                    "json" => ReportFormat::Json,
+                    "csv" => ReportFormat::Csv,
+                    "summary" => ReportFormat::Summary,
+                    _ => ReportFormat::Pdf,
+                };
+                out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));
+            }
+            // scroll:X:Y:DY — the wheel over a point (negative DY scrolls down).
+            s if s.starts_with("scroll:") => {
+                let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                if let [x, y, dy] = v[..] {
+                    let pos = egui::pos2(x, y);
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for _ in 0..4 {
+                        self.frames.push_back(vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, dy / 4.0),
+                            modifiers: Default::default(),
+                        }]);
+                    }
+                }
+            }
             // dblclick:X:Y — two quick clicks, one frame apart.
             s if s.starts_with("dblclick:") => {
                 let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
@@ -1177,6 +1203,11 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     ));
     let divider = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split").with("x")));
     lines.push(format!("divider_x={divider:?}"));
+    lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
+    lines.push(format!(
+        "load_command={}",
+        state.tests.load.preview.as_ref().map(|p| p.command.replace('\n', " ⏎ ")).unwrap_or_default()
+    ));
     for c in &state.collections {
         lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));
     }

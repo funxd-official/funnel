@@ -113,6 +113,21 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             Arc::new(YamlFormat),
         )),
         accounts,
+        reports: Arc::new(funnel_infrastructure::report_pdf::PdfReports {
+            fonts: funnel_infrastructure::report_pdf::ReportFonts {
+                sans: ui::theme::PLEX,
+                sans_bold: ui::theme::PLEX_SEMIBOLD,
+                mono: ui::theme::MONO,
+                mono_bold: ui::theme::MONO_SEMIBOLD,
+            },
+            version: build_info::version().to_string(),
+            // The computer's name only, never the user's.
+            hostname: platform::user_at_host()
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        }),
         sealer: Arc::new(funnel_infrastructure::PasswordSealer),
         updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,

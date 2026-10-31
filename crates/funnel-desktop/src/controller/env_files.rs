@@ -72,6 +72,7 @@ impl Controller {
             created: Instant::now(),
             ttl: Duration::from_secs(8),
             error: false,
+            links: Vec::new(),
         });
     }
 

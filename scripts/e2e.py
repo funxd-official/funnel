@@ -1858,6 +1858,69 @@ def load_server():
     return "http://127.0.0.1:%d" % server.server_address[1]
 
 
+def report_cases(tmp):
+    """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
+    test against a local server, the chat summary, a functional run's
+    report, and secrets masked in the saved command and the panel."""
+    results = []
+    base = load_server()
+    d = os.path.join(tmp, "reports")
+    out = os.path.join(d, "out")
+    os.makedirs(out, exist_ok=True)
+    env = {"FUNNEL_REPORT_DIR": out}
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def saved(ext):
+        files = sorted(glob.glob(os.path.join(out, "*." + ext)), key=os.path.getmtime)
+        return files[-1] if files else ""
+
+    # A load test of a request with Basic auth and a saved Authorization header.
+    load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
+            "runload,loadwait,x," % base)
+    s = app("r1", load + "exportreport:pdf,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
+    panel = read(os.path.join(d, "r1", "state-panel.txt"))
+    pdf, js, csv = saved("pdf"), saved("json"), saved("csv")
+    stamp = re.compile(r"Funnel Report - Load Test - Get user · load - \d{4}-\d{2}-\d{2} \d{4}\.pdf$")
+    add("R1 Export PDF writes an A4 report with the documented file name",
+        pdf and stamp.search(os.path.basename(pdf)) and open(pdf, "rb").read(5) == b"%PDF-"
+        and "Report saved" in field(s, "toasts"), s, "r1")
+    try:
+        j = json.loads(read(js)) if js else {}
+    except ValueError:
+        j = {}
+    add("R2 JSON has the verdict, the numbers and the limits",
+        j.get("kind") == "load_test" and j.get("verdict") == "failed" and j.get("summary", {}).get("requests") == 300
+        and j.get("status_codes", {}).get("503 Service Unavailable") == 12 and len(j.get("limits", [])) == 2, s, "r1")
+    cmd = j.get("command") or ""
+    add("R3 The command to repeat the test is complete and its secrets are masked",
+        cmd.startswith("oha") and "Authorization: ••••" in cmd and "b2xkOm9sZA" not in cmd and "nds" not in cmd
+        and "/users/1" in cmd, s, "r1")
+    rows = read(csv).splitlines() if csv else []
+    add("R4 CSV has one row per request",
+        rows[:1] == ["time_ms,step,status,latency_ms,bytes,error"] and len(rows) == 301
+        and sum(",503 Service Unavailable," in r for r in rows) == 12, s, "r1")
+    add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
+    add("R6 The command panel on the load test page masks the same way",
+        "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
+        panel, "r1")
+
+    # A functional run's report.
+    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
+    try:
+        j = json.loads(read(saved("json")))
+    except (ValueError, OSError):
+        j = {}
+    add("R7 A functional run exports as a Scenario Test report",
+        j.get("kind") == "scenario_test" and j.get("title") == "Funnel Report - Scenario Test" and j.get("steps"),
+        s, "r7")
+    return results
+
+
 def load_cases(tmp, online):
     """Load tests (screens 19–20) against a server on this machine."""
     results = []
@@ -1933,6 +1996,8 @@ def main():
         results += deep_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("proto", "imports"):
         results += proto_import_cases(tmp)
+    if not args.k or args.k.lower() in ("report", "reports", "load"):
+        results += report_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):

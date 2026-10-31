@@ -762,6 +762,7 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
         self.flush(state);
     }
@@ -828,6 +829,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: UNDO_WINDOW,
                     error: false,
+                    links: Vec::new(),
                 });
                 return;
             }
@@ -1077,6 +1079,7 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
     }
 }

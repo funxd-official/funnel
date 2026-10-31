@@ -10,6 +10,7 @@ pub mod oauth_apps;
 pub mod paths;
 pub mod proto;
 pub mod reflection;
+pub mod report_pdf;
 pub mod sealer;
 pub mod secrets;
 pub mod storage;

@@ -55,7 +55,7 @@ pub fn export(ctx: &egui::Context, d: &mut ExportEnvDialog, envs: &EnvironmentSe
                 segmented(
                     ui,
                     &mut d.format,
-                    &[(ExportFormat::DotEnv, ".env"), (ExportFormat::Postman, "Postman")],
+                    &[(ExportFormat::DotEnv, ".env"), (ExportFormat::Json, "JSON")],
                 );
             });
             ui.horizontal(|ui| {
@@ -64,7 +64,7 @@ pub fn export(ctx: &egui::Context, d: &mut ExportEnvDialog, envs: &EnvironmentSe
                     ui,
                     match d.format {
                         ExportFormat::DotEnv => "For scripts, Docker and other tools.",
-                        ExportFormat::Postman => "Opens in Postman (Import › Environment).",
+                        ExportFormat::Json => "A JSON file that other API tools can import.",
                     },
                 );
             });
@@ -103,25 +103,22 @@ pub fn export(ctx: &egui::Context, d: &mut ExportEnvDialog, envs: &EnvironmentSe
             }
 
             // Password
-            let postman = d.format == ExportFormat::Postman;
+            let json = d.format == ExportFormat::Json;
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!postman, |ui| {
+                ui.add_enabled_ui(!json, |ui| {
                     checkbox(ui, &mut d.protect);
                 });
-                let color = if postman { c::DIM } else { c::TEXT };
+                let color = if json { c::DIM } else { c::TEXT };
                 ui.label(
                     RichText::new("Protect with a password")
                         .font(font::sans(13.0))
                         .color(color),
                 );
             });
-            if postman {
+            if json {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    muted(
-                        ui,
-                        "Postman can’t open protected values. Choose .env to use a password.",
-                    );
+                    muted(ui, "Password protection works with .env files.");
                 });
             } else if d.protect {
                 ui.horizontal(|ui| {
@@ -207,7 +204,7 @@ fn preview(d: &ExportEnvDialog, envs: &EnvironmentSet) -> Vec<String> {
     };
     let mut lines: Vec<String> = match d.format {
         ExportFormat::DotEnv => values.iter().map(|(k, v, s)| format!("{k}={}", shown(v, *s))).collect(),
-        ExportFormat::Postman => values
+        ExportFormat::Json => values
             .iter()
             .map(|(k, v, s)| {
                 let kind = if *s { "secret" } else { "default" };

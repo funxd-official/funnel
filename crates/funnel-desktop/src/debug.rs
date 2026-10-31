@@ -163,8 +163,8 @@ impl Screenshot {
             "askexport" => out.extend(state.envs.active.map(Action::AskExportEnv)),
             s if s.starts_with("exportformat:") => {
                 if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
-                    d.format = if &s[13..] == "postman" {
-                        funnel_domain::environment::ExportFormat::Postman
+                    d.format = if &s[13..] == "json" {
+                        funnel_domain::environment::ExportFormat::Json
                     } else {
                         funnel_domain::environment::ExportFormat::DotEnv
                     };

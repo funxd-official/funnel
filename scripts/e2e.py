@@ -985,7 +985,7 @@ def branch_cases(tmp):
 
 
 def env_file_cases(tmp):
-    """Export an environment (.env or Postman, secrets in or out, locked with
+    """Export an environment (.env or JSON, secrets in or out, locked with
     a password) and import it back, also a locked file that asks for its
     password: wrong (nothing imported) and right (values back)."""
     results = []
@@ -1018,15 +1018,15 @@ def env_file_cases(tmp):
     add("X2 Without secrets: they are left empty with a note",
         re.search(r"^token=$", t, re.M) and "Secrets are left empty" in t and "host=grpcb.in:9001" in t, s + t, "x2")
 
-    pm = os.path.join(d, "staging.postman_environment.json")
-    s = app("x3", "sample,env,x,askexport,exportformat:postman,exportto:%s,x,dump" % pm)
+    pm = os.path.join(d, "staging.json")
+    s = app("x3", "sample,env,x,askexport,exportformat:json,exportto:%s,x,dump" % pm)
     try:
         j = json.loads(text(pm))
         kinds = {v["key"]: v["type"] for v in j["values"]}
         ok = j["name"] == "Staging" and kinds.get("token") == "secret" and kinds.get("host") == "default"
     except (ValueError, KeyError):
         ok = False
-    add("X3 Postman export: named, secrets typed as secret", ok, s + text(pm), "x3")
+    add("X3 JSON export: named, secrets typed as secret, no Postman keys", ok and "_postman" not in text(pm), s + text(pm), "x3")
 
     # Local (host=localhost:50051) exported locked, imported into Staging
     # (host=grpcb.in:9001): the host shows whether anything came in.
@@ -1055,9 +1055,9 @@ def env_file_cases(tmp):
     s = app("x9", "sample,env,x,askexport,exportpassword:short,x,dump")
     add("X9 Edge: a password under 8 characters keeps Export off", "8 characters" in field(s, "dialog"), s, "x9")
 
-    pm2 = os.path.join(d, "postman-no-lock.json")
-    s = app("x10", "sample,env,x,askexport,exportformat:postman,exportpassword:correct-horse,exportto:%s,x,dump" % pm2)
-    add("X10 Edge: Postman can't be locked, so it exports plain", "ENC[" not in text(pm2) and "grpcb.in" in text(pm2),
+    pm2 = os.path.join(d, "json-no-lock.json")
+    s = app("x10", "sample,env,x,askexport,exportformat:json,exportpassword:correct-horse,exportto:%s,x,dump" % pm2)
+    add("X10 Edge: JSON can't be locked, so it exports plain", "ENC[" not in text(pm2) and "grpcb.in" in text(pm2),
         s + text(pm2), "x10")
 
     s = app("x11", "importfile:%s,x,apply,x,dump:asked,unlockpw:correct-horse,x,dump" % locked)

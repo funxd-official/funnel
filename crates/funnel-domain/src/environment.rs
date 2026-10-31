@@ -568,15 +568,15 @@ pub enum ExportFormat {
     /// `KEY=value` lines.
     #[default]
     DotEnv,
-    /// A Postman environment (`.postman_environment.json`).
-    Postman,
+    /// A JSON environment (`name` + `values`), which API tools import.
+    Json,
 }
 
 impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::DotEnv => "env",
-            ExportFormat::Postman => "postman_environment.json",
+            ExportFormat::Json => "json",
         }
     }
 }
@@ -639,9 +639,10 @@ impl EnvironmentSet {
         (text, skipped)
     }
 
-    /// The environment as a Postman environment (imports into Postman and
+    /// The environment as JSON (`name` + `values`, the layout API tools
+    /// import, and Funnel's Import… too).
     /// back into Funnel).
-    pub fn to_postman(&self, env: EnvironmentId, with_secrets: bool) -> serde_json::Value {
+    pub fn to_json(&self, env: EnvironmentId, with_secrets: bool) -> serde_json::Value {
         let name = self.get(env).map_or("Environment", |e| e.name.as_str());
         let values: Vec<serde_json::Value> = self
             .export_values(env, with_secrets)
@@ -659,8 +660,6 @@ impl EnvironmentSet {
             "id": uuid::Uuid::new_v4().to_string(),
             "name": name,
             "values": values,
-            "_postman_variable_scope": "environment",
-            "_postman_exported_using": "Funnel",
         })
     }
 }
@@ -786,11 +785,11 @@ mod tests {
         assert!(text.contains("host=shared.example"), "the shared value is used");
         assert!(set.to_dotenv(prod, true).0.contains("token=s3cret-value"));
 
-        let pm = set.to_postman(prod, false);
+        let pm = set.to_json(prod, false);
         assert_eq!(pm["name"], "Production");
         assert_eq!(pm["values"][0]["type"], "secret");
         assert_eq!(pm["values"][0]["value"], "");
-        assert_eq!(set.to_postman(prod, true)["values"][0]["value"], "s3cret-value");
+        assert_eq!(set.to_json(prod, true)["values"][0]["value"], "s3cret-value");
     }
 
     #[test]

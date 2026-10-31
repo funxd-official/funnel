@@ -277,7 +277,7 @@ mod tests {
         token.secret = true;
         token.values.insert(env, "s3cret".into());
         set.variables.extend([host, token]);
-        let json = set.to_postman(env, true);
+        let json = set.to_json(env, true);
         assert!(is_environment(&json));
         let back = parse_environment(&json);
         assert_eq!(back.name, "Staging");

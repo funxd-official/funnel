@@ -70,7 +70,7 @@ impl ExportEnvDialog {
         }
     }
 
-    /// Postman can't open locked values, so a password applies to `.env` only.
+    /// A password locks `.env` files only (JSON is for other tools).
     pub fn locks(&self) -> bool {
         self.protect && self.format == funnel_domain::environment::ExportFormat::DotEnv
     }

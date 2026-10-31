@@ -1,4 +1,4 @@
-//! Environments to and from files: Export (.env or Postman, secrets in or
+//! Environments to and from files: Export (.env or JSON, secrets in or
 //! out, values optionally locked with a password) and importing a locked
 //! `.env`, which asks for its password first.
 
@@ -34,8 +34,8 @@ impl Controller {
                 let lock = d.locks().then(|| self.services.sealer.lock_with(&d.password));
                 state.envs.to_dotenv_locked(d.env, d.with_secrets, lock.as_deref())
             }
-            ExportFormat::Postman => (
-                serde_json::to_string_pretty(&state.envs.to_postman(d.env, d.with_secrets)).unwrap_or_default(),
+            ExportFormat::Json => (
+                serde_json::to_string_pretty(&state.envs.to_json(d.env, d.with_secrets)).unwrap_or_default(),
                 Vec::new(),
             ),
         };

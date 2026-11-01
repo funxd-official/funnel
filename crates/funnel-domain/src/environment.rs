@@ -657,7 +657,7 @@ impl EnvironmentSet {
             })
             .collect();
         serde_json::json!({
-            "id": uuid::Uuid::new_v4().to_string(),
+            "id": uuid::Uuid::now_v7().to_string(),
             "name": name,
             "values": values,
         })

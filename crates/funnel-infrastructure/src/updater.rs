@@ -103,8 +103,14 @@ impl HttpUpdates {
                 .arg(&dest)
                 .status()
         } else if cfg!(windows) {
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command"])
+            let mut c = std::process::Command::new("powershell");
+            // No console window flashing up behind the app.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            c.args(["-NoProfile", "-NonInteractive", "-Command"])
                 .arg(format!(
                     "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
                     archive.display().to_string().replace('\'', "''"),
@@ -339,6 +345,9 @@ fn find_payload(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Write and start the script that waits for `pid` to exit, swaps
 /// `payload` into `target` (putting the old one back if that fails), and
 /// opens Funnel again.
@@ -346,10 +355,18 @@ fn spawn_installer(dir: &Path, pid: u32, payload: &Path, target: &Path, relaunch
     if cfg!(windows) {
         let script = dir.join("install-update.cmd");
         let q = |p: &Path| p.display().to_string().replace('%', "%%");
+        // UTF-8 from the second line on: a Windows code page would garble a
+        // name like C:\Users\Müller, and the swap would fail unnoticed.
+        // System32 by full path: Git's `find` and `timeout` can come first in
+        // the PATH, and they are different programs. `timeout` also refuses
+        // to run without a console, so `ping` is the one-second wait.
         let text = format!(
             "@echo off\r\n\
+             \"%SystemRoot%\\System32\\chcp.com\" 65001 >nul\r\n\
              :wait\r\n\
-             tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n\
+             \"%SystemRoot%\\System32\\tasklist.exe\" /FI \"PID eq {pid}\" /NH 2>nul | \
+             \"%SystemRoot%\\System32\\find.exe\" \"{pid}\" >nul && \
+             (\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul & goto wait)\r\n\
              if exist \"{t}.old\" del /f /q \"{t}.old\"\r\n\
              move /y \"{t}\" \"{t}.old\" >nul || goto end\r\n\
              move /y \"{p}\" \"{t}\" >nul || move /y \"{t}.old\" \"{t}\" >nul\r\n\
@@ -366,13 +383,17 @@ fn spawn_installer(dir: &Path, pid: u32, payload: &Path, target: &Path, relaunch
         );
         std::fs::write(&script, text).map_err(|e| e.to_string())?;
         let mut cmd = std::process::Command::new("cmd");
-        cmd.arg("/C").arg(&script);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // One hidden console for the script and all it runs (DETACHED_PROCESS
+        // would give each of them a window of its own), and the name always
+        // quoted: `&` in a user folder would otherwise end the command.
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .raw_arg(format!("/C \"\"{}\"\"", script.display()));
         }
         cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     } else {
@@ -486,6 +507,40 @@ pub fn describe_file(path: &Path) -> Result<(String, u64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real script in a folder with everything Windows names can throw
+    /// at it: it waits for the app to exit, then swaps the file.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_install_script_survives_odd_folder_names() {
+        let dir = std::env::temp_dir().join(format!("funnel-Müller & Söhne 100% 東京 {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, payload) = (dir.join("Funnel.exe"), dir.join("new.exe"));
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&payload, "new").unwrap();
+        // Stands in for the running app for about two seconds.
+        let mut app = std::process::Command::new("ping")
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        spawn_installer(&dir, app.id(), &payload, &target, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "old",
+            "swapped while the app ran"
+        );
+        app.wait().unwrap();
+        let start = std::time::Instant::now();
+        while std::fs::read_to_string(&target).ok().as_deref() != Some("new") {
+            assert!(start.elapsed().as_secs() < 15, "the update was never swapped in");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!payload.exists());
+        assert!(!dir.join("Funnel.exe.old").exists(), "the old copy stayed behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn updates_with(dir: &Path, base: &str, public: &str) -> HttpUpdates {
         let mut u = HttpUpdates::new(dir);

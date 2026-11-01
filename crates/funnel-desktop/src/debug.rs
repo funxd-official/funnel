@@ -115,6 +115,14 @@ impl Screenshot {
                 return;
             }
         }
+        // `gitidle` also waits for the quiet check the Git page starts by
+        // itself, for steps that would be refused while it runs.
+        if step == "gitidle"
+            && state.git.busy.is_some()
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         self.next_step += 1;
         self.last_step = Some(Instant::now());
         let tab = state.active_tab().map(|t| t.id);
@@ -1231,7 +1239,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
     lines.push(format!(
         "load_command={}",
-        state.tests.load.preview.as_ref().map(|p| p.command.replace('\n', " ⏎ ")).unwrap_or_default()
+        state
+            .tests
+            .load
+            .preview
+            .as_ref()
+            .map(|p| p.command.replace('\n', " ⏎ "))
+            .unwrap_or_default()
     ));
     for c in &state.collections {
         lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));

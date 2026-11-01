@@ -156,13 +156,35 @@ pub fn show_file_label() -> &'static str {
 pub fn open_file(path: &std::path::Path) {
     use std::process::Command;
     let result = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn()
+        explorer(path, false)
     } else if cfg!(target_os = "macos") {
         Command::new("open").arg(path).spawn()
     } else {
         Command::new("xdg-open").arg(path).spawn()
     };
     drop(result);
+}
+
+/// Explorer opens a file with its usual app or shows a folder, and, unlike
+/// `cmd /C start`, doesn't read `&` in a name as a second command. It wants
+/// backslashes, and with `/select,` only the path in quotes: Rust would quote
+/// the whole argument, and a path with a space would open Documents instead.
+#[cfg(windows)]
+fn explorer(path: &std::path::Path, select: bool) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    let path = path.display().to_string().replace('/', "\\");
+    let mut c = std::process::Command::new("explorer");
+    if select {
+        c.raw_arg(format!("/select,\"{path}\""));
+    } else {
+        c.arg(path);
+    }
+    c.spawn()
+}
+
+#[cfg(not(windows))]
+fn explorer(_: &std::path::Path, _: bool) -> std::io::Result<std::process::Child> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Show a folder in the file manager, or a file selected in its folder
@@ -174,13 +196,7 @@ pub fn reveal(path: &std::path::Path) {
     }
     let is_file = path.is_file();
     let result = if cfg!(target_os = "windows") {
-        let mut c = Command::new("explorer");
-        if is_file {
-            c.arg(format!("/select,{}", path.display()));
-        } else {
-            c.arg(path);
-        }
-        c.spawn()
+        explorer(path, is_file)
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
         if is_file {

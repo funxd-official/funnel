@@ -36,9 +36,19 @@ class Case:
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
 
 
+# Sessions that panicked, exited badly or hung: (what, script, details, home).
+CRASHES = []
+
+
 def run_app(home, script, wait=800, timeout=120, env=None):
-    """Run one scripted session in `home`; return the dumped state text."""
+    """Run one scripted session in `home`; return the dumped state text. A
+    panic anywhere, a bad exit or a hang is recorded even if the state looks right."""
     os.makedirs(home, exist_ok=True)
+    # A session that dies early must not be judged on the previous one's state.
+    try:
+        os.remove(os.path.join(home, "state.txt"))
+    except FileNotFoundError:
+        pass
     extra = env or {}
     env = dict(
         os.environ,
@@ -51,11 +61,19 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     env.pop("FUNNEL_WORKSPACE", None)
     # The automatic update check goes nowhere unless a case serves updates.
     env["FUNNEL_UPDATE_URL"] = "http://127.0.0.1:9/"
+    env["RUST_BACKTRACE"] = "1"
     env.update(extra)
+    log = os.path.join(home, "stderr.txt")
     try:
-        subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        with open(log, "wb") as err:
+            code = subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=err, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
+        CRASHES.append(("HANG", script, "still running after %d s" % timeout, home))
         return ""
+    with open(log, encoding="utf-8", errors="replace") as f:
+        stderr = f.read()
+    if "panicked at" in stderr or code != 0:
+        CRASHES.append(("CRASH exit=%s" % code, script, stderr, home))
     try:
         with open(os.path.join(home, "state.txt"), encoding="utf-8") as f:
             return f.read()
@@ -503,10 +521,10 @@ def git_flow_cases(tmp, platform=None):
     results.append((name(19, "Offline: the commit is kept and the push is queued"),
                     "queued=true" in s and "Offline: the push is queued" in field(s, "toasts"), s, d))
     subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", base + "/team/locked.git"])
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,dump")
     results.append((name(20, "A remote that wants a sign-in asks for one"),
                     "dialog=push-sign-in" in s and "queued=true" in s, s, d))
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,gitpushlater,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,gitpushlater,x,dump")
     results.append((name(24, "Push later keeps the commits queued"),
                     "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
     return results
@@ -977,7 +995,8 @@ def branch_cases(tmp):
         return run_app(os.path.join(d, home), script)
 
     def add(name, ok, s, home):
-        results.append((name, bool(ok), s, os.path.join(d, home)))
+        # "Failed" must be the server's answer, not a Git command Funnel got wrong.
+        results.append((name, bool(ok) and "unknown option" not in s, s, os.path.join(d, home)))
 
     app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
     served = os.path.join(d, "served")
@@ -1243,8 +1262,10 @@ def update_cases(tmp):
     def manifest(file, version, asset_url, channel="stable", signer=key, sha=None, notes="- Faster import\n- Fixed a freeze"):
         zip_path = os.path.join(served, asset_url.rsplit("/", 1)[-1])
         data = open(zip_path, "rb").read()
-        platform_key = {"darwin": "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"}.get(
-            sys.platform, "windows-x64" if os.name == "nt" else "linux-x64")
+        if sys.platform == "darwin":
+            platform_key = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
+        else:
+            platform_key = "windows-x64" if os.name == "nt" else "linux-x64"
         m = {"version": version, "channel": channel, "date": time.strftime("%Y-%m-%d"), "notes": notes,
              "platforms": {platform_key: {"url": asset_url, "sha256": sha or hashlib.sha256(data).hexdigest(),
                                           "size": len(data)}}}
@@ -2080,12 +2101,14 @@ def main():
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += privacy_cases(tmp, not args.offline)
 
+    for what, script, details, home in CRASHES:
+        results.append(("!! %s: %s" % (what, script[:90]), False, details, home))
     failed = [r for r in results if not r[1]]
     for name, ok, state, home in sorted(results):
         print(("PASS  " if ok else "FAIL  ") + name)
         if not ok:
             print("      data: " + home)
-            for line in state.splitlines()[:8]:
+            for line in state.splitlines()[:30 if name.startswith("!!") else 8]:
                 print("      " + line[:140])
     print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
     if failed or args.keep:

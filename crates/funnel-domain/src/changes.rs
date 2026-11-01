@@ -216,6 +216,23 @@ fn timeout(t: Option<u32>) -> String {
 }
 
 fn request_fields(r: &Request) -> Vec<Field> {
+    let mut fields = kind_fields(r);
+    let saves: Vec<String> = r
+        .captures
+        .iter()
+        .filter(|s| !s.is_blank())
+        .map(|s| {
+            let off = if s.enabled { "" } else { "  (off)" };
+            format!("{} ← {}{off}", s.variable.trim(), s.source())
+        })
+        .collect();
+    if !saves.is_empty() {
+        fields.push(field("save", "Capture", saves.join("\n")));
+    }
+    fields
+}
+
+fn kind_fields(r: &Request) -> Vec<Field> {
     match &r.kind {
         RequestKind::Http(h) => {
             let body = match h.body.kind {

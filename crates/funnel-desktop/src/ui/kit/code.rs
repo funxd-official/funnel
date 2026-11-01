@@ -257,6 +257,22 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
 const WRAP_LIMIT: usize = 4000;
 
 pub fn code_view(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &str, lang: Lang) {
+    code_view_menu(ui, id_salt, text, lang, None);
+}
+
+/// What a right-clicked line of [`code_view_menu`] shows, given its index.
+pub type LineMenu<'a> = dyn FnMut(&mut Ui, usize) + 'a;
+
+/// [`code_view`] whose lines open `menu` on a right-click, with the line's
+/// index (0-based).
+pub fn code_view_menu(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    text: &str,
+    lang: Lang,
+    mut menu: Option<&mut LineMenu<'_>>,
+) {
+    let sense = if menu.is_some() { Sense::click() } else { Sense::hover() };
     let font = font::mono(font::BODY);
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.len() <= WRAP_LIMIT {
@@ -267,12 +283,13 @@ pub fn code_view(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &str, lang: L
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
-                for line in &lines {
+                for (index, line) in lines.iter().enumerate() {
                     let mut job = highlight(line, lang, &font);
                     job.wrap.max_width = width;
                     let galley = ui.fonts(|f| f.layout_job(job));
                     let height = galley.size().y.max(LINE_HEIGHT);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+                    line_menu(ui, &resp, rect, index, &mut menu);
                     let y = rect.min.y + (LINE_HEIGHT - galley.rows.first().map_or(LINE_HEIGHT, |r| r.height())) / 2.0;
                     ui.painter()
                         .galley(egui::pos2(rect.min.x, y.max(rect.min.y)), galley, c::TEXT);
@@ -285,12 +302,25 @@ pub fn code_view(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &str, lang: L
         .auto_shrink([false, false])
         .show_rows(ui, LINE_HEIGHT, lines.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for line in &lines[range] {
+            let first = range.start;
+            for (offset, line) in lines[range].iter().enumerate() {
                 let galley = ui.fonts(|f| f.layout_job(highlight(line, lang, &font)));
                 let width = galley.size().x.max(ui.available_width());
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE_HEIGHT), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, LINE_HEIGHT), sense);
+                line_menu(ui, &resp, rect, first + offset, &mut menu);
                 let y = rect.center().y - galley.size().y / 2.0;
                 ui.painter().galley(egui::pos2(rect.min.x, y), galley, c::TEXT);
             }
         });
+}
+
+/// A right-clicked line stays marked while its menu is open.
+fn line_menu(ui: &Ui, resp: &egui::Response, rect: egui::Rect, index: usize, menu: &mut Option<&mut LineMenu<'_>>) {
+    let Some(menu) = menu.as_mut() else {
+        return;
+    };
+    let inner = resp.context_menu(|ui| menu(ui, index));
+    if inner.is_some() {
+        ui.painter().rect_filled(rect, 0, c::INPUT);
+    }
 }

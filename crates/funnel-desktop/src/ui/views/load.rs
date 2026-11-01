@@ -605,7 +605,8 @@ fn start_row(
     ui.painter().galley(at, g, color);
     if cut {
         let r = Rect::from_min_size(at, size);
-        ui.interact(r, ui.id().with("start_hint"), Sense::hover()).on_hover_text(text);
+        ui.interact(r, ui.id().with("start_hint"), Sense::hover())
+            .on_hover_text(text);
     }
 }
 

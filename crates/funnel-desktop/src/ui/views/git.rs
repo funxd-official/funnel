@@ -867,7 +867,7 @@ fn everything_pushed(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(job);
         ui.add_space(6.0);
         if let Some(h) = head {
-            let w = 470.0_f32.min(ui.available_width() - 40.0);
+            let w = 470.0_f32.min(ui.available_width() - 40.0).max(0.0);
             Frame::new()
                 .fill(c::PANEL)
                 .stroke(stroke(1.0, c::LINE))

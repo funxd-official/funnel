@@ -13,13 +13,10 @@ pub struct HistoryService {
 
 impl HistoryService {
     pub fn new(repo: Arc<dyn HistoryRepository>, keep_days: u32) -> Self {
-        let mut entries = repo.load().unwrap_or_default();
         let cutoff = Utc::now() - Duration::days(keep_days as i64);
-        let before = entries.len();
+        let _ = repo.prune(cutoff);
+        let mut entries = repo.load().unwrap_or_default();
         entries.retain(|e| e.at >= cutoff);
-        if entries.len() != before {
-            let _ = repo.replace_all(&entries);
-        }
         entries.sort_by_key(|e| std::cmp::Reverse(e.at));
         Self {
             repo,

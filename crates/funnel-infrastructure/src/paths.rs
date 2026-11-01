@@ -131,19 +131,7 @@ pub fn remote_url(dir: &Path) -> Option<String> {
 
 pub fn git_info(dir: &Path) -> Option<(PathBuf, String)> {
     let root = dir.ancestors().find(|d| d.join(".git").exists())?.to_path_buf();
-    let git = root.join(".git");
-    // A worktree or submodule has a `.git` file pointing at the real git dir.
-    let git_dir = if git.is_file() {
-        let text = std::fs::read_to_string(&git).ok()?;
-        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-        if target.is_absolute() {
-            target
-        } else {
-            root.join(target)
-        }
-    } else {
-        git
-    };
+    let git_dir = git_dir(&root)?;
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     let branch = match head.strip_prefix("ref: refs/heads/") {
@@ -151,6 +139,29 @@ pub fn git_info(dir: &Path) -> Option<(PathBuf, String)> {
         None => head.chars().take(7).collect(),
     };
     Some((root, branch))
+}
+
+/// A worktree or submodule has a `.git` file pointing at the real git dir.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let git = root.join(".git");
+    if !git.is_file() {
+        return Some(git);
+    }
+    let text = std::fs::read_to_string(&git).ok()?;
+    let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(if target.is_absolute() {
+        target
+    } else {
+        root.join(target)
+    })
+}
+
+/// A merge is waiting to be finished in the repository `dir` is in.
+pub fn merge_in_progress(dir: &Path) -> bool {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .and_then(git_dir)
+        .is_some_and(|git| git.join("MERGE_HEAD").exists())
 }
 
 /// The user's Downloads folder (where reports go by default).

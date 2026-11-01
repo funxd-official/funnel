@@ -7,6 +7,7 @@ use funnel_application::import::curl;
 use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
 use funnel_application::services::prepare::prepare_http;
 use funnel_application::SendContext;
+use funnel_domain::env_save::{self, SaveOutcome};
 use funnel_domain::{RequestError, RequestKind, Response};
 use std::sync::Arc;
 use std::time::Instant;
@@ -48,6 +49,7 @@ impl Controller {
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
+        let env = state.envs.active_env().map(|e| e.id);
         let job = state.next_job_id();
         let service = self.services.requests.clone();
         let emitter = self.runtime.emitter();
@@ -75,6 +77,7 @@ impl Controller {
             tab.view.run = RunState::Sending {
                 job,
                 started: Instant::now(),
+                env,
                 phases: Vec::new(),
                 handle,
             };
@@ -352,12 +355,17 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    if !matches!(&t.view.run, RunState::Sending { job: j, .. } if *j == job) {
-        return;
-    }
+    let env = match &t.view.run {
+        RunState::Sending { job: j, env, .. } if *j == job => *env,
+        _ => return,
+    };
     let failed = match &result {
         Ok(r) => !r.status.is_success(),
         Err(_) => true,
+    };
+    let saves = match &result {
+        Ok(r) => env_save::run(&t.draft.captures, r),
+        Err(_) => Vec::new(),
     };
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
@@ -368,6 +376,54 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         state.set_status("Last request failed", StatusKind::Error);
     } else {
         state.set_status("Ready", StatusKind::Normal);
+    }
+    apply_captures(state, saves, env);
+}
+
+/// Write what the request's Capture rules found into `env`, and say so.
+pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env: Option<funnel_domain::EnvironmentId>) {
+    if saves.is_empty() {
+        return;
+    }
+    let Some(id) = env else {
+        state.toast_error("No environment is active, so nothing was saved. Choose one in Env.");
+        return;
+    };
+    let Some(env) = state
+        .envs
+        .environments
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| (e.id, e.name.clone()))
+    else {
+        state.toast_error("The environment this request was sent with is gone, so nothing was saved.");
+        return;
+    };
+    let mut saved = Vec::new();
+    let mut missing = Vec::new();
+    for outcome in saves {
+        match outcome {
+            SaveOutcome::Saved { variable, value } => {
+                if !env_save::valid_variable(&variable) {
+                    missing.push(format!("\"{variable}\" isn't a valid variable name"));
+                    continue;
+                }
+                state.envs.set_value(env.0, &variable, &value);
+                if !saved.contains(&variable) {
+                    saved.push(variable);
+                }
+            }
+            SaveOutcome::Missing { variable, source } => {
+                missing.push(format!("{variable}: no {source} in the response"));
+            }
+        }
+    }
+    if !saved.is_empty() {
+        state.mark_envs_dirty();
+        state.toast(format!("Saved {} to {}", saved.join(", "), env.1));
+    }
+    if !missing.is_empty() {
+        state.toast_error(format!("Not saved, kept the old value · {}", missing.join(" · ")));
     }
 }
 

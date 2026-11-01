@@ -165,8 +165,8 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
             let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
-            let (collections, load_error) = match services.workspace.load_all() {
-                Ok(c) => (c, None),
+            let (collections, load_error) = match services.workspace.load_readable() {
+                Ok((c, problems)) => (c, Some(problems.join(" · ")).filter(|p| !p.is_empty())),
                 Err(e) => (Vec::new(), Some(e.to_string())),
             };
             let envs = services.environments.load();

@@ -171,6 +171,11 @@ pub trait WsTransport: Send + Sync {
 /// Collections as YAML files in the workspace folder (Git-friendly).
 pub trait CollectionRepository: Send + Sync {
     fn load_all(&self) -> StorageResult<Vec<Collection>>;
+    /// For opening the app: every collection that can be read, and what's
+    /// wrong with the others, so one bad file doesn't hide the rest.
+    fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
+        self.load_all().map(|c| (c, Vec::new()))
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
@@ -215,6 +220,18 @@ pub trait HistoryRepository: Send + Sync {
     fn load(&self) -> StorageResult<Vec<HistoryEntry>>;
     fn append(&self, entry: &HistoryEntry) -> StorageResult<()>;
     fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()>;
+    /// Drop entries older than `cutoff`. Lines that can't be read (from
+    /// another version) are kept, never thrown away with the old ones.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+        let entries = self.load()?;
+        let kept: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
+        if kept.len() != entries.len() {
+            let mut newest_first = kept;
+            newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+            self.replace_all(&newest_first)?;
+        }
+        Ok(())
+    }
 }
 
 pub trait SettingsRepository: Send + Sync {

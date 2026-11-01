@@ -110,6 +110,7 @@ impl Screenshot {
                 .busy
                 .as_ref()
                 .is_some_and(|op| !matches!(op, crate::state::GitOp::Fetch { quiet: true }))
+                || state.git.after_check.is_some()
                 || state.git.refreshing.is_some();
             if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
                 return;
@@ -119,7 +120,7 @@ impl Screenshot {
         // itself, for steps that would be refused while it runs.
         if step == "gitidle"
             && state.git.busy.is_some()
-            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+            && started.elapsed() < Duration::from_secs(70 + self.next_step as u64)
         {
             return;
         }
@@ -482,6 +483,8 @@ impl Screenshot {
                 );
                 let _ = &s[11..];
             }
+            "minimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            "unminimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {

@@ -19,6 +19,10 @@ impl WorkspaceService {
         self.repo.load_all()
     }
 
+    pub fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
+        self.repo.load_readable()
+    }
+
     pub fn save(&self, collection: &Collection) -> StorageResult<()> {
         self.repo.save(collection)
     }

@@ -59,15 +59,20 @@ impl eframe::App for FunnelApp {
         shortcuts(ctx, &self.state, &mut out);
         dropped_files(ctx, &mut out);
 
-        shell::title_bar::show(ctx, &self.state, &mut out);
-        shell::status_bar::show(ctx, &self.state, &mut out);
-        shell::rail::show(ctx, &self.state, &mut out);
-        shell::sidebar::show(ctx, &mut self.state, &mut out);
-        views::central(ctx, &mut self.state, &mut out);
-        dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
-        dialogs::toasts::show(ctx, &self.state, &mut out);
-        if crate::platform::draws_window_controls() {
-            shell::window_frame::frame(ctx);
+        // Minimized on Windows the window is 0 × 0: the views can't be laid
+        // out in that (egui panics on a negative width). The work above and
+        // below goes on, only the drawing waits.
+        if ctx.screen_rect().size().min_elem() > 64.0 {
+            shell::title_bar::show(ctx, &self.state, &mut out);
+            shell::status_bar::show(ctx, &self.state, &mut out);
+            shell::rail::show(ctx, &self.state, &mut out);
+            shell::sidebar::show(ctx, &mut self.state, &mut out);
+            views::central(ctx, &mut self.state, &mut out);
+            dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
+            dialogs::toasts::show(ctx, &self.state, &mut out);
+            if crate::platform::draws_window_controls() {
+                shell::window_frame::frame(ctx);
+            }
         }
 
         for action in out {

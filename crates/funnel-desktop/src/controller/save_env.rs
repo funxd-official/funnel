@@ -28,7 +28,8 @@ pub(super) fn confirm_save_variable(state: &mut AppState) {
     if d.every_send {
         add_rule(state, d.tab, &name, &d.path);
     }
-    apply_captures(state, vec![SaveOutcome::Saved { variable: name, value }]);
+    let env = state.envs.active_env().map(|e| e.id);
+    apply_captures(state, vec![SaveOutcome::Saved { variable: name, value }], env);
 }
 
 /// Add `name ← body path` (the last key as the name) and save it now too.
@@ -52,7 +53,8 @@ pub(super) fn add_save_rule(state: &mut AppState, tab: TabId, path: &str) {
     };
     add_rule(state, tab, &name, path);
     if let Some(value) = current_value(state, tab, path) {
-        apply_captures(state, vec![SaveOutcome::Saved { variable: name, value }]);
+        let env = state.envs.active_env().map(|e| e.id);
+        apply_captures(state, vec![SaveOutcome::Saved { variable: name, value }], env);
     }
 }
 

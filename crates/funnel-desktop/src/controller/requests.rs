@@ -49,6 +49,7 @@ impl Controller {
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
+        let env = state.envs.active_env().map(|e| e.id);
         let job = state.next_job_id();
         let service = self.services.requests.clone();
         let emitter = self.runtime.emitter();
@@ -76,6 +77,7 @@ impl Controller {
             tab.view.run = RunState::Sending {
                 job,
                 started: Instant::now(),
+                env,
                 phases: Vec::new(),
                 handle,
             };
@@ -353,9 +355,10 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    if !matches!(&t.view.run, RunState::Sending { job: j, .. } if *j == job) {
-        return;
-    }
+    let env = match &t.view.run {
+        RunState::Sending { job: j, env, .. } if *j == job => *env,
+        _ => return,
+    };
     let failed = match &result {
         Ok(r) => !r.status.is_success(),
         Err(_) => true,
@@ -374,17 +377,26 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     } else {
         state.set_status("Ready", StatusKind::Normal);
     }
-    apply_captures(state, saves);
+    apply_captures(state, saves, env);
 }
 
-/// Write what the request's Capture rules found into the active
-/// environment, and say so.
-pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>) {
+/// Write what the request's Capture rules found into `env`, and say so.
+pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env: Option<funnel_domain::EnvironmentId>) {
     if saves.is_empty() {
         return;
     }
-    let Some(env) = state.envs.active_env().map(|e| (e.id, e.name.clone())) else {
+    let Some(id) = env else {
         state.toast_error("No environment is active, so nothing was saved. Choose one in Env.");
+        return;
+    };
+    let Some(env) = state
+        .envs
+        .environments
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| (e.id, e.name.clone()))
+    else {
+        state.toast_error("The environment this request was sent with is gone, so nothing was saved.");
         return;
     };
     let mut saved = Vec::new();

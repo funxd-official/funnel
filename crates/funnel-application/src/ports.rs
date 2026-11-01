@@ -171,6 +171,11 @@ pub trait WsTransport: Send + Sync {
 /// Collections as YAML files in the workspace folder (Git-friendly).
 pub trait CollectionRepository: Send + Sync {
     fn load_all(&self) -> StorageResult<Vec<Collection>>;
+    /// For opening the app: every collection that can be read, and what's
+    /// wrong with the others, so one bad file doesn't hide the rest.
+    fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
+        self.load_all().map(|c| (c, Vec::new()))
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.

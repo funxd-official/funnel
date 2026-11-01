@@ -17,6 +17,7 @@ Opens real windows for a few seconds each; leave the machine alone while it runs
 
 import argparse
 import glob
+import http.server
 import json
 import os
 import re
@@ -29,6 +30,12 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "debug", "funnel" + (".exe" if os.name == "nt" else ""))
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
+
+
+class LocalServer(http.server.ThreadingHTTPServer):
+    # On Windows this option lets two processes share a port, and requests
+    # reach the server of whichever e2e run got there: not what it means here.
+    allow_reuse_address = os.name != "nt"
 
 
 class Case:
@@ -527,6 +534,9 @@ def git_flow_cases(tmp, platform=None):
     s = app("a", "git,x,gitidle,gitpush,gitwait,x,gitpushlater,x,dump")
     results.append((name(24, "Push later keeps the commits queued"),
                     "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,gitpush,x,gitidle,gitwait,x,dump")
+    results.append((name(26, "Race: Push during the background check runs right after it"),
+                    "dialog=push-sign-in" in s and "Wait a moment" not in field(s, "toasts"), s, d))
     return results
 
 
@@ -853,7 +863,7 @@ def slow_git_server(root, delay):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -927,6 +937,27 @@ def hardening_cases(tmp, platform=None):
     s = app("pct", "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % url)
     results.append((name(6, "A URL with % before a non-ASCII letter doesn't crash"),
                     "search?q=%1é&r=50%" in s and "toasts=[]" in s, s, d))
+    return results
+
+
+def minimize_cases(tmp):
+    """Minimized, the window has no size on Windows: the app must not draw
+    into that. A panic fails the run by itself (see CRASHES)."""
+    d = os.path.join(tmp, "minimize")
+    os.makedirs(d, exist_ok=True)
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    home = os.path.join(d, "home")
+    run_app(home, "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,"
+                  "gitcommitpush,gitwait,x,gitwait,x" % remote)
+    cycle = "minimize,x,x,x,unminimize,x,x,dump"
+    results = []
+    s = run_app(home, "git,gitwait,x," + cycle)
+    results.append(("W1 Minimized on Everything is pushed, and back", "Everything" in s or "git_changes=[]" in s, s, home))
+    s = run_app(home, "tab:0,x," + cycle)
+    results.append(("W2 Minimized on a gRPC request, and back", 'tabs=["SayHello"' in s, s, home))
+    s = run_app(home, "tab:1,x,minimize,x,x,seturl:{{api}}/while-minimized,x,x,x,unminimize,x,dump")
+    results.append(("W3 Work goes on while minimized: an edit is saved", "/while-minimized" in yaml_in(home), s, home))
     return results
 
 
@@ -1209,6 +1240,20 @@ def capture_cases(tmp):
     env_file = read(os.path.join(ws, "environments.yaml"))
     add("S9 Only the rule is saved with the request; the token never reaches the workspace",
         "captures" in text and "data.token" in text and "t-1" not in text and "t-1" not in env_file, s, "s9")
+
+    # The answer comes after another environment was chosen.
+    s = app("s10", "sample,envname:Staging,tab:1,seturl:%s/slowtoken,saverule:token:data.token,send,x,envname:Local,"
+                   "x,x,x,x,dump:local,envname:Staging,x,dump" % base)
+    local = read(os.path.join(d, "s10", "state-local.txt"))
+    add("S10 Race: the value goes to the environment the request was sent with",
+        "Saved token to Staging" in field(local, "toasts") and "token=t-1" not in values(local)
+        and "token=t-1" in values(s), s + local, "s10")
+
+    # Made within the same minute: their ids start alike.
+    s = app("s11", "sample,newcol,x,newcol,x,x,x,dump")
+    files = glob.glob(os.path.join(d, "s11", "workspace", "collections", "*.yaml"))
+    add("S11 Collections made one after another each keep their own file", len(files) == 3,
+        s + "\n".join(files), "s11")
     return results
 
 
@@ -1278,7 +1323,7 @@ def update_server(root):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1], seen
@@ -1787,6 +1832,9 @@ def edge_server(git_root=None):
                 self.reply(204, b"")
             elif path == "/token":
                 self.reply(200, b'{"data":{"token":"t-1"}}')
+            elif path == "/slowtoken":
+                time.sleep(3)
+                self.reply(200, b'{"data":{"token":"t-1"}}')
             elif path == "/me":
                 ok = self.headers.get("Authorization") == "Bearer t-1"
                 self.reply(200 if ok else 401, b'{"me":true}' if ok else b'{"error":"no token"}')
@@ -1844,7 +1892,7 @@ def edge_server(git_root=None):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -1998,7 +2046,7 @@ def load_server():
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -2102,6 +2150,7 @@ def main():
     ap.add_argument("-k", default="", help="only cases whose name contains this text")
     ap.add_argument("-j", type=int, default=3, help="parallel app instances (default 3)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary folders")
+    ap.add_argument("--verbose", action="store_true", help="print all of a failed case's state")
     args = ap.parse_args()
 
     if not os.path.exists(BIN):
@@ -2132,6 +2181,7 @@ def main():
         results += update_cases(tmp)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += layout_cases(tmp)
+        results += minimize_cases(tmp)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):
@@ -2179,7 +2229,7 @@ def main():
         print(("PASS  " if ok else "FAIL  ") + name)
         if not ok:
             print("      data: " + home)
-            for line in state.splitlines()[:30 if name.startswith("!!") else 8]:
+            for line in state.splitlines()[:None if args.verbose else 30 if name.startswith("!!") else 8]:
                 print("      " + line[:140])
     print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
     if failed or args.keep:

@@ -120,6 +120,9 @@ pub struct GitState {
     pub push_rejected: bool,
     /// A push waits for the remote (offline) or a sign-in (22.2).
     pub push_queued: bool,
+    /// What was asked for during the background check, and in which
+    /// repository: it runs when the check ends.
+    pub after_check: Option<(std::path::PathBuf, GitOp)>,
     /// Push once the pull (or the merge it started) is done.
     pub push_after_pull: bool,
     /// What was just pushed, for "Everything is pushed" (22.3).

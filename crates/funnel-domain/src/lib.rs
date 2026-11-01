@@ -9,6 +9,7 @@ pub mod changes;
 pub mod collection;
 pub mod env_save;
 pub mod environment;
+pub mod file_names;
 pub mod history;
 pub mod ids;
 pub mod loadtest;

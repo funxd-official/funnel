@@ -777,6 +777,32 @@ impl HistoryRepository for JsonlHistoryRepository {
         }
         write_atomic(&self.path, text.as_bytes())
     }
+    /// Line by line: an old entry goes, a line this version can't read
+    /// (written by another version) stays.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(err("Can't read history", e)),
+        };
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter(|l| match serde_json::from_str::<HistoryEntry>(l) {
+                Ok(e) => e.at >= cutoff,
+                Err(_) => true,
+            })
+            .collect();
+        if kept.len() == text.lines().filter(|l| !l.trim().is_empty()).count() {
+            return Ok(());
+        }
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        write_atomic(&self.path, out.as_bytes())
+    }
 }
 
 // ------------------------------------------------------------ settings
@@ -822,6 +848,39 @@ impl funnel_application::ports::AccountRepository for JsonAccountRepository {
 
     fn save(&self, accounts: &[funnel_domain::accounts::Account]) -> StorageResult<()> {
         write_json(&self.path, &accounts)
+    }
+}
+
+#[cfg(test)]
+mod history_prune_tests {
+    use super::*;
+    use funnel_application::ports::HistoryRepository;
+
+    #[test]
+    fn pruning_keeps_lines_it_cannot_read() {
+        let dir = std::env::temp_dir().join(format!("funnel-hist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let repo = JsonlHistoryRepository::new(path.clone());
+        let mut old: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "id": funnel_domain::HistoryId::new(), "at": "2020-01-01T00:00:00Z", "name": "old", "protocol": "Http",
+            "badge": "GET", "sent": {"target": "https://x", "headers": [], "body": ""}, "outcome": {"Failed": "Cancelled"}, "duration_ms": 1.0
+        }))
+        .unwrap();
+        repo.append(&old).unwrap();
+        old.at = chrono::Utc::now();
+        old.name = "new".into();
+        repo.append(&old).unwrap();
+        // A line from a version this one can't read.
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{{\"from\":\"a newer version\"}}").unwrap();
+        repo.prune(chrono::Utc::now() - chrono::Duration::days(30)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"old\""), "the old entry goes");
+        assert!(text.contains("\"new\""), "the recent one stays");
+        assert!(text.contains("a newer version"), "an unreadable line stays");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

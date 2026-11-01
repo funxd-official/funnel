@@ -110,8 +110,16 @@ impl TestService {
                             scope: scope.clone(),
                             ..ctx.clone()
                         };
+                        // The request's own Capture rules feed later steps
+                        // too, like captures (the environment itself is left alone).
+                        let saves = r.captures.clone();
                         let result = self.requests.send_quietly(r, step_ctx).await;
                         if let Ok(response) = &result {
+                            for saved in funnel_domain::env_save::run(&saves, response) {
+                                if let funnel_domain::env_save::SaveOutcome::Saved { variable, value } = saved {
+                                    scope.insert(&variable, value, false);
+                                }
+                            }
                             for capture in &step.captures {
                                 if let Some(value) = capture.value(response) {
                                     scope.insert(capture.variable.trim(), value, false);
@@ -328,5 +336,42 @@ mod runner_tests {
         assert_eq!(run.cases[2].status, "401");
         assert_eq!(*progress_calls.lock().unwrap(), 8);
         assert!(history.0.lock().unwrap().is_empty(), "test runs stay out of History");
+    }
+
+    #[tokio::test]
+    async fn a_requests_captures_rules_feed_later_steps() {
+        let requests = Arc::new(RequestService::new(
+            Arc::new(FakeHttp),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(HistoryService::new(Arc::new(MemoryHistory::default()), 30)),
+        ));
+        let service = TestService::new(Arc::new(NoRepo), requests);
+        let c = CollectionId::new();
+        let mut login = get("Login", "http://api/login");
+        login
+            .captures
+            .push(funnel_domain::env_save::EnvSave::new("token", "token"));
+        let me = get("Me", "http://api/me?t={{token}}");
+        let mut suite = TestSuite::new("Saved");
+        suite.steps = vec![TestStep::new(c, login.id), TestStep::new(c, me.id)];
+        let ctx = SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: None,
+        };
+        let run = service
+            .run(
+                suite,
+                vec![Some(login), Some(me)],
+                ctx,
+                1,
+                |_| {},
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        let statuses: Vec<_> = run.cases.iter().map(|c| c.status.as_str()).collect();
+        assert_eq!(statuses, ["200", "200"], "{:#?}", run.cases);
     }
 }

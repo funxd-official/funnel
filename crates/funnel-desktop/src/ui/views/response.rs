@@ -7,11 +7,12 @@ use crate::actions::Action;
 use crate::controller::elapsed_label;
 use crate::state::{ResponsePane, RunState, Tab, TabId};
 use crate::ui::kit::{
-    banner, caption, code_view, input, link, muted, primary_button, secondary_button, small_link, tab_strip,
-    BannerKind, Lang, TabItem,
+    banner, caption, code_view, code_view_menu, input, link, muted, primary_button, secondary_button, small_link,
+    tab_strip, BannerKind, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, shortcut, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
+use funnel_domain::env_save;
 use funnel_domain::response::{format_bytes, format_ms};
 use funnel_domain::Auth;
 use funnel_domain::{RequestError, RequestKind, Response, ResponseStatus, Settings};
@@ -280,12 +281,16 @@ fn done(
     }
     match pane {
         // Keyed by the response too, so a new response starts at the top-left.
-        ResponsePane::Body => code_view(
-            ui,
-            ("resp", tab_id.0, resp.size_bytes, resp.timing.total_ms.to_bits()),
-            &resp.body,
-            Lang::guess(&resp.body),
-        ),
+        ResponsePane::Body => {
+            let key = ("resp", tab_id.0, resp.size_bytes, resp.timing.total_ms.to_bits());
+            let lang = Lang::guess(&resp.body);
+            if lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_)) {
+                let mut menu = |ui: &mut Ui, line: usize| line_menu(ui, resp, key, line, tab_id, out);
+                code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
+            } else {
+                code_view(ui, key, &resp.body, lang);
+            }
+        }
         ResponsePane::Headers => {
             let list = if resp.headers.is_empty() {
                 &resp.trailers
@@ -313,6 +318,59 @@ fn done(
             });
         }
         ResponsePane::Timing => timing(ui, &resp.timing),
+    }
+}
+
+/// Right-click on a line of a JSON body: copy its value, or save it to a
+/// variable (once, or on every send).
+fn line_menu(
+    ui: &mut Ui,
+    resp: &Response,
+    key: impl std::hash::Hash,
+    line: usize,
+    tab_id: TabId,
+    out: &mut Vec<Action>,
+) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    // Worked out once per opened menu, not every frame.
+    let id = egui::Id::new(("line_path", key, line));
+    let path = match ui.data(|d| d.get_temp::<Option<String>>(id)) {
+        Some(p) => p,
+        None => {
+            let p = env_save::path_at_line(&resp.body, line);
+            ui.data_mut(|d| d.insert_temp(id, p.clone()));
+            p
+        }
+    };
+    let Some(path) = path else {
+        crate::ui::shell::menu::item(ui, "No value on this line", "", false);
+        return;
+    };
+    // The heading fits the menu: a long path keeps its end.
+    let shown: String = if path.chars().count() > 38 {
+        let tail: String = path
+            .chars()
+            .rev()
+            .take(37)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        path.clone()
+    };
+    crate::ui::shell::menu::heading(ui, &shown);
+    if crate::ui::shell::menu::item(ui, "Copy value", "", true) {
+        if let Some(v) = env_save::value_of(env_save::SaveFrom::Body, &path, resp) {
+            ui.ctx().copy_text(v);
+        }
+    }
+    if crate::ui::shell::menu::item(ui, "Capture to variable…", "", true) {
+        out.push(Action::AskSaveVariable(tab_id, path.clone()));
+    }
+    if crate::ui::shell::menu::item(ui, "Capture on every send", "", true) {
+        out.push(Action::AddSaveRule(tab_id, path));
     }
 }
 

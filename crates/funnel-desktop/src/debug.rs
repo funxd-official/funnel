@@ -110,6 +110,7 @@ impl Screenshot {
                 .busy
                 .as_ref()
                 .is_some_and(|op| !matches!(op, crate::state::GitOp::Fetch { quiet: true }))
+                || state.git.after_check.is_some()
                 || state.git.refreshing.is_some();
             if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
                 return;
@@ -119,7 +120,7 @@ impl Screenshot {
         // itself, for steps that would be refused while it runs.
         if step == "gitidle"
             && state.git.busy.is_some()
-            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+            && started.elapsed() < Duration::from_secs(70 + self.next_step as u64)
         {
             return;
         }
@@ -482,6 +483,8 @@ impl Screenshot {
                 );
                 let _ = &s[11..];
             }
+            "minimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            "unminimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {
@@ -773,6 +776,61 @@ impl Screenshot {
                 }
             }
             "fillenvsave" => out.push(Action::SaveEnvValues),
+            // Capture: `saverule:VAR:PATH` (body), `saveheader:VAR:NAME`,
+            // `bearer:TEXT` (Auth › Bearer), `saveline:N` (right-click › Save
+            // to variable… on line N), `saveevery:N` (› Capture on every send),
+            // `savevarname:NAME`, `saveeverycheck`, `savevar` (dialog › Save).
+            s if s.starts_with("saverule:") || s.starts_with("saveheader:") => {
+                let header = s.starts_with("saveheader:");
+                let rest = &s[if header { 11 } else { 9 }..];
+                if let (Some(tab), Some((var, path))) = (state.active_tab_mut(), rest.split_once(':')) {
+                    let mut rule = funnel_domain::env_save::EnvSave::new(var, path);
+                    if header {
+                        rule.from = funnel_domain::env_save::SaveFrom::Header;
+                    }
+                    tab.draft.captures.push(rule);
+                    tab.view.http_pane = crate::state::HttpPane::Capture;
+                    tab.view.grpc_pane = crate::state::GrpcPane::Capture;
+                }
+            }
+            s if s.starts_with("bearer:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.auth = funnel_domain::Auth::Bearer {
+                            token: s[7..].to_string(),
+                            prefix: "Bearer".into(),
+                        };
+                    }
+                }
+            }
+            s if s.starts_with("saveline:") || s.starts_with("saveevery:") => {
+                let every = s.starts_with("saveevery:");
+                let line = s[if every { 10 } else { 9 }..].parse::<usize>().unwrap_or(0);
+                let found = state.active_tab().and_then(|t| match &t.view.run {
+                    crate::state::RunState::Done(r) => {
+                        funnel_domain::env_save::path_at_line(&r.body, line).map(|p| (t.id, p))
+                    }
+                    _ => None,
+                });
+                if let Some((tab, path)) = found {
+                    out.push(if every {
+                        Action::AddSaveRule(tab, path)
+                    } else {
+                        Action::AskSaveVariable(tab, path)
+                    });
+                }
+            }
+            s if s.starts_with("savevarname:") => {
+                if let Some(crate::state::Dialog::SaveVariable(d)) = &mut state.dialog {
+                    d.name = s[12..].to_string();
+                }
+            }
+            "saveeverycheck" => {
+                if let Some(crate::state::Dialog::SaveVariable(d)) = &mut state.dialog {
+                    d.every_send = true;
+                }
+            }
+            "savevar" => out.push(Action::ConfirmSaveVariable),
             // seturl:URL — edit the active HTTP request like typing would.
             s if s.starts_with("seturl:") => {
                 if let Some(tab) = state.active_tab_mut() {
@@ -1047,6 +1105,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.problem()
         ),
         Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
+        Some(Dialog::SaveVariable(d)) => format!(
+            "save-variable path={} name={} every={}",
+            d.path, d.name, d.every_send
+        ),
         Some(Dialog::SwitchWorkspace(d)) => format!(
             "switch-workspace existing={:?} current={:?} copy={} git={:?}",
             d.existing, d.current, d.copy, d.git_branch
@@ -1320,6 +1382,15 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .cases
             .iter()
             .map(|c| format!("{}#{} {:?} {}", c.step, c.iteration, c.outcome, c.status))
+            .collect::<Vec<_>>())
+    ));
+    lines.push(format!(
+        "save_rules={:?}",
+        state.active_tab().map(|t| t
+            .draft
+            .captures
+            .iter()
+            .map(|r| format!("{}{}<-{}", if r.enabled { "" } else { "off:" }, r.variable, r.source()))
             .collect::<Vec<_>>())
     ));
     lines.push(format!(

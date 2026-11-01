@@ -144,8 +144,8 @@ impl Controller {
                 let mut shown = Vec::new();
                 for f in &files {
                     if let Some(c) = self.services.git.merge_ours_collection(f) {
+                        shown.push(c.name.clone());
                         if state.collection(c.id).is_none() {
-                            shown.push(c.name.clone());
                             state.collections.push(c);
                         }
                         state.toasts.retain(|t| !t.title.contains(&f.path));
@@ -198,6 +198,13 @@ impl Controller {
     pub(super) fn git_start_op(&mut self, state: &mut AppState, op: GitOp) {
         if let Some(busy) = &state.git.busy {
             if !matches!(op, GitOp::Fetch { quiet: true }) {
+                // The background check starts by itself, so nobody knows to
+                // wait for it: what was asked for runs right after it.
+                if let (GitOp::Fetch { quiet: true }, Some(root)) = (busy, self.git_root(state)) {
+                    state.git.after_check = Some((root, op));
+                    state.set_status("Checking the remote first…", StatusKind::Busy);
+                    return;
+                }
                 state.toast(format!("Wait a moment: {}", busy.busy_label().to_lowercase()));
             }
             return;
@@ -355,6 +362,15 @@ impl Controller {
                     match &state.git.fetch_error {
                         Some(e) => state.toast_error(e.clone()),
                         None => state.toast("Checked the remote"),
+                    }
+                }
+                if let Some((root, next)) = state.git.after_check.take() {
+                    state.set_status("Ready", StatusKind::Normal);
+                    // Another workspace by now: not the repository it was for.
+                    if self.git_root(state).as_ref() == Some(&root) {
+                        self.git_refresh(state);
+                        self.git_start_op(state, next);
+                        return;
                     }
                 }
                 // The remote is back: run the push that waited (state 41).

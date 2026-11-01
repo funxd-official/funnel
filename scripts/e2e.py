@@ -1143,6 +1143,75 @@ def env_file_cases(tmp):
     return results
 
 
+def capture_cases(tmp):
+    """Capture: values from a response land in the active environment
+    (a login's token), a failed or incomplete response keeps the old value,
+    right-click on a JSON line saves it, and only the rules reach the file."""
+    results = []
+    d = os.path.join(tmp, "capture")
+    os.makedirs(d, exist_ok=True)
+    base = edge_server()
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def values(s):
+        return field(s, "variables_values")
+
+    login = "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x," % base
+    s = app("s1", login + "tab:2,seturl:%s/me,bearer:{{token}},send,x,x,dump" % base)
+    add("S1 A login saves its token and the next request uses it",
+        "token=t-1" in values(s) and field(s, "response").startswith("200"), s, "s1")
+
+    s = app("s2", "sample,x,dump:before,tab:1,seturl:%s/status/500,saverule:token:data.token,send,x,x,dump" % base)
+    before = read(os.path.join(d, "s2", "state-before.txt"))
+    add("S2 Negative: a failed response keeps the old value",
+        field(s, "response").startswith("500") and values(s) == field(before, "variables_values")
+        and "Saved" not in field(s, "toasts"), s, "s2")
+
+    s = app("s3", "sample,x,dump:before,tab:1,seturl:%s/token,saverule:token:data.missing,send,x,x,dump" % base)
+    before = read(os.path.join(d, "s3", "state-before.txt"))
+    add("S3 Negative: a path the response doesn't have says so, value kept",
+        "Not saved" in field(s, "toasts") and "data.missing" in field(s, "toasts")
+        and values(s) == field(before, "variables_values"), s, "s3")
+
+    s = app("s4", "sample,tab:1,seturl:%s/token,saveheader:ctype:content-type,send,x,dump" % base)
+    add("S4 A header is saved, a new variable is made for it, and the toast says where",
+        "ctype=application/json" in values(s) and "Saved ctype to Staging" in field(s, "toasts"), s, "s4")
+
+    s = app("s5", "sample,tab:1,seturl:%s/token,send,x,x,saveline:2,x,dump:asked,savevarname:access,savevar,x,dump" % base)
+    asked = read(os.path.join(d, "s5", "state-asked.txt"))
+    add("S5 Right-click > Capture to variable... saves once, no rule added",
+        field(asked, "dialog").startswith("save-variable path=data.token name=token")
+        and "access=t-1" in values(s) and field(s, "save_rules") == "Some([])", s, "s5")
+
+    s = app("s6", "sample,tab:1,seturl:%s/token,send,x,x,saveline:2,x,savevarname:access,saveeverycheck,savevar,x,dump" % base)
+    add("S6 Update it on every send adds the rule too",
+        "access=t-1" in values(s) and "access<-body data.token" in field(s, "save_rules"), s, "s6")
+
+    s = app("s7", "sample,tab:1,seturl:%s/token,send,x,x,saveevery:2,x,saveevery:2,x,dump" % base)
+    add("S7 Capture on every send: rule named after the key, saved now, not twice",
+        "token=t-1" in values(s) and field(s, "save_rules") == "Some([\"token<-body data.token\"])"
+        and "Already captured as token" in field(s, "toasts"), s, "s7")
+
+    s = app("s8", "sample,saveline:0,x,saveline:1,x,dump")
+    add("S8 Edge: no response or the root line opens nothing", field(s, "dialog") == "none", s, "s8")
+
+    s = app("s9", login + "key:cmd+S,x,x,dump")
+    ws = os.path.join(d, "s9", "workspace")
+    text = ""
+    for root, _, files in os.walk(os.path.join(ws, "collections")):
+        for f in files:
+            text += read(os.path.join(root, f))
+    env_file = read(os.path.join(ws, "environments.yaml"))
+    add("S9 Only the rule is saved with the request; the token never reaches the workspace",
+        "captures" in text and "data.token" in text and "t-1" not in text and "t-1" not in env_file, s, "s9")
+    return results
+
+
 def update_server(root):
     """Serve `root` for app updates. Installers support Range requests.
     /slow/… sends slowly (a download to watch or pause), /drop/… stops
@@ -2055,6 +2124,8 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
+        results += capture_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):

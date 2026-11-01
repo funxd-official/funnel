@@ -188,7 +188,8 @@ pub fn kv_table(
     changed
 }
 
-fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Color32, hint: &str) -> bool {
+/// One editable cell of a table, monospace with `{{variables}}` highlighted.
+pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Color32, hint: &str) -> bool {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
     let mut layouter = |ui: &Ui, s: &str, _w: f32| {
         let job = highlight_inline(s, font::mono(font::BODY), color);

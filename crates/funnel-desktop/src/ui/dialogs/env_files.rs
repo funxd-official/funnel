@@ -27,15 +27,57 @@ fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// A hidden field with "Show" / "Hide" inside its right edge.
 fn password_field(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(text)
-            .password(true)
-            .font(font::mono(font::BODY))
-            .desired_width(width)
-            .margin(Margin::symmetric(10, 6))
-            .hint_text(RichText::new(hint).color(c::DIM)),
-    )
+    const TOGGLE_W: f32 = 44.0;
+    let shown_id = ui.id().with(("password_shown", hint));
+    let shown = ui.data(|d| d.get_temp::<bool>(shown_id).unwrap_or(false));
+    // One box behind the field and the toggle, drawn once both are laid out.
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let (resp, field, toggle) = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let framed = Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .password(!shown)
+                        .frame(false)
+                        .font(font::mono(font::BODY))
+                        .desired_width(width - TOGGLE_W - 20.0)
+                        .hint_text(RichText::new(hint).color(c::DIM)),
+                )
+            });
+            let field = framed.response.rect;
+            let (toggle, _) = ui.allocate_exact_size(egui::vec2(TOGGLE_W, field.height()), egui::Sense::hover());
+            (framed.inner, field, toggle)
+        })
+        .inner;
+    let t = ui
+        .interact(toggle, shown_id.with("btn"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let border = if resp.has_focus() {
+        c::ACCENT
+    } else if resp.hovered() || t.hovered() {
+        c::LINE_STRONG
+    } else {
+        c::INPUT
+    };
+    ui.painter()
+        .set(bg, egui::Shape::rect_filled(field.union(toggle), 3, c::INPUT));
+    ui.painter()
+        .rect_stroke(field.union(toggle), 3, stroke(1.0, border), egui::StrokeKind::Inside);
+    ui.painter().text(
+        toggle.center(),
+        egui::Align2::CENTER_CENTER,
+        if shown { "Hide" } else { "Show" },
+        font::sans(font::SMALL),
+        if t.hovered() { c::TEXT } else { c::MUTED },
+    );
+    if t.clicked() {
+        ui.data_mut(|d| d.insert_temp(shown_id, !shown));
+        resp.request_focus();
+    }
+    resp
 }
 
 /// Returns true when the dialog should close.

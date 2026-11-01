@@ -80,6 +80,55 @@ fn os_dirs() -> (PathBuf, PathBuf, PathBuf) {
 
 /// The Git repository a folder belongs to, if any: `(repo root, branch)`.
 /// Reads `.git/HEAD` directly; a detached HEAD shows its short commit.
+/// The `origin` URL of the repository a folder is in (or its first
+/// remote), read from `.git/config` without running Git.
+pub fn remote_url(dir: &Path) -> Option<String> {
+    let root = dir.ancestors().find(|d| d.join(".git").exists())?;
+    let git = root.join(".git");
+    let config = if git.is_file() {
+        let text = std::fs::read_to_string(&git).ok()?;
+        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        let gitdir = if target.is_absolute() {
+            target
+        } else {
+            root.join(target)
+        };
+        // A worktree's config is the main repository's.
+        let common = std::fs::read_to_string(gitdir.join("commondir"))
+            .map(|c| gitdir.join(c.trim()))
+            .unwrap_or(gitdir);
+        common.join("config")
+    } else {
+        git.join("config")
+    };
+    let text = std::fs::read_to_string(config).ok()?;
+    let mut section = String::new();
+    let mut first = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.to_string();
+            continue;
+        }
+        let Some(url) = line
+            .strip_prefix("url")
+            .map(str::trim_start)
+            .and_then(|l| l.strip_prefix('='))
+        else {
+            continue;
+        };
+        if !section.starts_with("[remote ") {
+            continue;
+        }
+        let url = url.trim().to_string();
+        if section == "[remote \"origin\"]" {
+            return Some(url);
+        }
+        first.get_or_insert(url);
+    }
+    first
+}
+
 pub fn git_info(dir: &Path) -> Option<(PathBuf, String)> {
     let root = dir.ancestors().find(|d| d.join(".git").exists())?.to_path_buf();
     let git = root.join(".git");
@@ -102,4 +151,30 @@ pub fn git_info(dir: &Path) -> Option<(PathBuf, String)> {
         None => head.chars().take(7).collect(),
     };
     Some((root, branch))
+}
+
+/// The user's Downloads folder (where reports go by default).
+pub fn downloads_dir() -> Option<PathBuf> {
+    directories::UserDirs::new().and_then(|u| u.download_dir().map(Path::to_path_buf))
+}
+
+#[cfg(test)]
+mod remote_url_tests {
+    use super::*;
+
+    #[test]
+    fn origin_is_read_from_the_config() {
+        let dir = std::env::temp_dir().join(format!("funnel-remote-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://x/up.git\n[remote \"origin\"]\n\turl = https://bitbucket.company.id/scm/psw/1-0old.git\n",
+        )
+        .unwrap();
+        assert_eq!(
+            remote_url(&dir).as_deref(),
+            Some("https://bitbucket.company.id/scm/psw/1-0old.git")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

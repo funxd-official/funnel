@@ -8,11 +8,40 @@ use funnel_domain::testing::{RunId, SuiteId};
 use funnel_domain::{CollectionId, EnvironmentId, FolderId, HistoryId, NodeKey, RequestId};
 use std::path::PathBuf;
 
+/// A finished run a report is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportRun {
+    Load(LoadRunId),
+    Test(RunId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    Pdf,
+    Json,
+    Csv,
+    /// Plain text for chat, to the clipboard.
+    Summary,
+}
+
+impl ReportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ReportFormat::Pdf => "pdf",
+            ReportFormat::Json => "json",
+            ReportFormat::Csv => "csv",
+            ReportFormat::Summary => "txt",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     // Navigation
     Section(Section),
     OpenSettings(SettingsPage),
+    /// The request/response divider was dragged (`None` = back to default).
+    SetPaneSplit(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,
@@ -149,6 +178,8 @@ pub enum Action {
     GitPush,
     GitPull,
     GitFetch,
+    /// Copy the file a change is about, as it is on disk (Raw file view).
+    GitCopyFile(String),
     /// Pull, then push (after a rejected push, 22.1).
     GitPullPush,
     /// Close the banner above the Git view (rejected / not published / pull paused).
@@ -194,6 +225,19 @@ pub enum Action {
     GitCreateBranch(String),
     GitSaveIdentity,
     OpenGitConnect,
+    /// Repository menu › Switch repository: another workspace on this computer.
+    SwitchRepository(PathBuf),
+    /// Switch repository with uncommitted changes: commit them first (or stash).
+    SwitchRepoCommit,
+    SwitchRepoStash,
+    /// Repository menu › Open from Git (clone)… (⇧⌘O).
+    OpenFromGit,
+    /// Repository menu › Change remote URL….
+    ChangeRemoteUrl,
+    AskDisconnect,
+    ConfirmDisconnect,
+    /// Connect again to the remote the workspace was disconnected from.
+    GitReconnect,
     GitChooseConnectFolder,
     ConfirmGitConnect,
     /// Load an account's repositories (connect / clone).
@@ -226,11 +270,55 @@ pub enum Action {
     AskRemoveAccount(String),
     ConfirmAccount,
 
+    /// Show a request's Auth tab (from the 401 banner).
+    ShowAuth(TabId),
+    /// A cURL command was pasted into the URL field and filled the request.
+    FilledFromCurl,
+    /// Open a workspace cloned while a test ran: `(folder, owner/repo)`.
+    OpenCloned(std::path::PathBuf, String),
+
     // App
     OpenPalette,
     /// ⌘P: the sidebar's search box (Collections when the page has none).
     FocusSearch,
     OpenUrl(String),
+    /// Env column ⋯ › Export…
+    AskExportEnv(EnvironmentId),
+    ConfirmExportEnv,
+    /// Import a `.env` file into an environment (asks for a password if
+    /// locked). The menu goes through the file picker; scripted runs use this.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    ImportDotEnvFrom(EnvironmentId, PathBuf),
+    /// Try the password typed in the Unlock dialog.
+    UnlockFile,
+    /// Show a file selected in Finder / Explorer.
+    RevealPath(PathBuf),
+    /// Export a test report (screen 20.1): asks where, then writes it.
+    ExportReport(ReportRun, ReportFormat),
+    /// Write it again to the same file (Try again).
+    ExportReportTo(ReportRun, ReportFormat, PathBuf),
+    /// Open a file with its app (a saved report).
+    OpenPath(PathBuf),
+    /// Close the toast made at this moment.
+    DismissToast(std::time::Instant),
+    /// List the branches of the repository Open from Git would download.
+    ListCloneBranches(String),
+    // App updates (37.x)
+    CheckForUpdates,
+    PauseUpdate,
+    /// Resume a paused download, or Try again after a failed one.
+    ResumeUpdate,
+    SkipUpdate,
+    RestartToUpdate,
+    /// "Restart when the test finishes".
+    RestartWhenIdle,
+    UpdateLater,
+    SetUpdateChannel(funnel_domain::update::Channel),
+    SetUpdateAutoCheck(bool),
+    SetUpdateAutoDownload(bool),
+    CopyVersionInfo,
+    /// Open the running load test (or the Tests section when several jobs run).
+    OpenRunningJob,
     OpenShortcuts,
     CloseDialog,
     Copy(String),

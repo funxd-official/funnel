@@ -32,6 +32,15 @@ pub struct Screenshot {
     frames: std::collections::VecDeque<Vec<egui::Event>>,
 }
 
+fn mark_id(name: &str) -> egui::Id {
+    egui::Id::new(("e2e-mark", name))
+}
+
+/// Where a control was drawn, for the `clickon:` script step.
+pub fn mark(ctx: &egui::Context, name: &str, rect: egui::Rect) {
+    ctx.data_mut(|d| d.insert_temp(mark_id(name), rect));
+}
+
 impl Screenshot {
     pub fn from_env() -> Self {
         Self {
@@ -79,6 +88,21 @@ impl Screenshot {
         {
             return;
         }
+        // `branchwait` holds it while Open from Git lists branches, up to 20 s.
+        if step == "branchwait"
+            && matches!(&state.dialog, Some(crate::state::Dialog::GitConnect(d))
+                if matches!(d.clone_branches, crate::state::BranchList::Loading { .. }) || d.clone_url_edited.is_some_and(|t| t.elapsed() < Duration::from_millis(700)))
+            && started.elapsed() < Duration::from_secs(20 + self.next_step as u64)
+        {
+            return;
+        }
+        // `updatewait` holds it while an update check or download runs, up to 30 s.
+        if step == "updatewait"
+            && (state.update.checking() || state.update.downloading())
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitwait` holds it while Git works (commit, push, pull…) or re-reads the repo.
         if step == "gitwait" {
             let working = state
@@ -90,6 +114,14 @@ impl Screenshot {
             if working && started.elapsed() < Duration::from_secs(30 + self.next_step as u64) {
                 return;
             }
+        }
+        // `gitidle` also waits for the quiet check the Git page starts by
+        // itself, for steps that would be refused while it runs.
+        if step == "gitidle"
+            && state.git.busy.is_some()
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
         }
         self.next_step += 1;
         self.last_step = Some(Instant::now());
@@ -141,6 +173,114 @@ impl Screenshot {
                     self.frames.push_back(vec![egui::Event::PointerMoved(b)]);
                     if !hold {
                         self.frames.push_back(vec![button(b, false)]);
+                    }
+                }
+            }
+            // Export / import environments.
+            "askexport" => out.extend(state.envs.active.map(Action::AskExportEnv)),
+            s if s.starts_with("exportformat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.format = if &s[13..] == "json" {
+                        funnel_domain::environment::ExportFormat::Json
+                    } else {
+                        funnel_domain::environment::ExportFormat::DotEnv
+                    };
+                }
+            }
+            s if s.starts_with("exportsecrets:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.with_secrets = &s[14..] == "on";
+                }
+            }
+            // exportpassword:PW (and repeated), exportrepeat:PW to make them differ.
+            s if s.starts_with("exportpassword:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.protect = true;
+                    d.password = s[15..].to_string();
+                    d.repeat = s[15..].to_string();
+                }
+            }
+            s if s.starts_with("exportrepeat:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.repeat = s[13..].to_string();
+                }
+            }
+            s if s.starts_with("exportto:") => {
+                if let Some(crate::state::Dialog::ExportEnv(d)) = &mut state.dialog {
+                    d.path = Some(PathBuf::from(&s[9..]));
+                }
+                out.push(Action::ConfirmExportEnv);
+            }
+            s if s.starts_with("importdotenv:") => {
+                out.extend(
+                    state
+                        .envs
+                        .active
+                        .map(|e| Action::ImportDotEnvFrom(e, PathBuf::from(&s[13..]))),
+                );
+            }
+            s if s.starts_with("unlockpw:") => {
+                if let Some(crate::state::Dialog::Unlock(d)) = &mut state.dialog {
+                    d.password = s[9..].to_string();
+                }
+                out.push(Action::UnlockFile);
+            }
+            // App updates (37.x).
+            "checkupdate" => out.push(Action::CheckForUpdates),
+            "pauseupdate" => out.push(Action::PauseUpdate),
+            "resumeupdate" => out.push(Action::ResumeUpdate),
+            "skipupdate" => out.push(Action::SkipUpdate),
+            "restartupdate" => out.push(Action::RestartToUpdate),
+            "restartidle" => out.push(Action::RestartWhenIdle),
+            "copyversion" => out.push(Action::CopyVersionInfo),
+            s if s.starts_with("updatechannel:") => out.push(Action::SetUpdateChannel(if &s[14..] == "beta" {
+                funnel_domain::update::Channel::Beta
+            } else {
+                funnel_domain::update::Channel::Stable
+            })),
+            s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
+            s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
+            // exportreport:pdf|json|csv|summary — the open report.
+            s if s.starts_with("exportreport:") => {
+                use crate::actions::ReportFormat;
+                let format = match &s[13..] {
+                    "json" => ReportFormat::Json,
+                    "csv" => ReportFormat::Csv,
+                    "summary" => ReportFormat::Summary,
+                    _ => ReportFormat::Pdf,
+                };
+                out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));
+            }
+            // scroll:X:Y:DY — the wheel over a point (negative DY scrolls down).
+            s if s.starts_with("scroll:") => {
+                let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                if let [x, y, dy] = v[..] {
+                    let pos = egui::pos2(x, y);
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for _ in 0..4 {
+                        self.frames.push_back(vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, dy / 4.0),
+                            modifiers: Default::default(),
+                        }]);
+                    }
+                }
+            }
+            // dblclick:X:Y — two quick clicks, one frame apart.
+            s if s.starts_with("dblclick:") => {
+                let v: Vec<f32> = s.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                if let [x, y] = v[..] {
+                    let pos = egui::pos2(x, y);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for _ in 0..2 {
+                        self.frames.push_back(vec![button(true)]);
+                        self.frames.push_back(vec![button(false)]);
                     }
                 }
             }
@@ -349,6 +489,32 @@ impl Screenshot {
                 self.pending.push(egui::Event::Paste(text));
             }
             // Headers / metadata as JSON: `kvjson:on|off`, `kvjsonfile:PATH` (types the file in).
+            // authpass:TEXT — Basic in Auth with this password.
+            s if s.starts_with("authpass:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.auth = funnel_domain::Auth::Basic {
+                            username: "nds".into(),
+                            password: s[9..].to_string(),
+                        };
+                    }
+                    tab.view.http_pane = crate::state::HttpPane::Auth;
+                }
+            }
+            // authclash — Basic in Auth and a saved Authorization header (Postman).
+            "authclash" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Http(h) = &mut tab.draft.kind {
+                        h.auth = funnel_domain::Auth::Basic {
+                            username: "nds".into(),
+                            password: "pw".into(),
+                        };
+                        h.headers
+                            .push(funnel_domain::KeyValue::new("Authorization", "Basic b2xkOm9sZA=="));
+                    }
+                    tab.view.http_pane = crate::state::HttpPane::Auth;
+                }
+            }
             s if s.starts_with("kvjson:") => {
                 if let Some(tab) = state.active_tab_mut() {
                     tab.view.http_pane = crate::state::HttpPane::Headers;
@@ -577,6 +743,12 @@ impl Screenshot {
                 }
             }
             "gitclone" => out.push(Action::ConfirmClone),
+            // gitclonebranch:NAME — pick a branch in the dropdown (or type it).
+            s if s.starts_with("gitclonebranch:") => {
+                if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
+                    d.clone_branch = s[15..].to_string();
+                }
+            }
             // gitremote:PROVIDER:owner/repo — the Connect dialog's provider card.
             s if s.starts_with("gitremote:") => {
                 if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
@@ -613,8 +785,46 @@ impl Screenshot {
             }
             "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
+            // dump:NAME — also keep a copy as state-NAME.txt (several checks in one session).
+            s if s.starts_with("dump:") => {
+                dump(state, ctx);
+                if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+                    let home = PathBuf::from(home);
+                    let _ = std::fs::copy(home.join("state.txt"), home.join(format!("state-{}.txt", &s[5..])));
+                }
+            }
+            // switchrepo:N — the Nth workspace of Switch repository (not the current one).
+            s if s.starts_with("switchrepo:") => {
+                let n = s[11..].parse::<usize>().unwrap_or(0);
+                let path = state
+                    .git
+                    .recent
+                    .iter()
+                    .filter(|r| r.path != state.workspace.path)
+                    .nth(n)
+                    .map(|r| r.path.clone());
+                out.extend(path.map(Action::SwitchRepository));
+            }
+            "switchcommit" => out.push(Action::SwitchRepoCommit),
+            "switchstash" => out.push(Action::SwitchRepoStash),
+            "openfromgit" => out.push(Action::OpenFromGit),
+            "changeremote" => out.push(Action::ChangeRemoteUrl),
+            "reconnect" => out.push(Action::GitReconnect),
+            "disconnect" => out.push(Action::AskDisconnect),
+            "disconnectok" => out.push(Action::ConfirmDisconnect),
+            s if s.starts_with("openrecent:") => {
+                let n = s[11..].parse::<usize>().unwrap_or(0);
+                let path = state
+                    .settings
+                    .recent_workspaces
+                    .iter()
+                    .filter(|p| **p != state.workspace.path)
+                    .nth(n)
+                    .cloned();
+                out.extend(path.map(Action::SwitchWorkspaceTo));
+            }
             "dump" => {
-                dump(state, ctx.memory(|m| m.area_rect(egui::Id::new("toasts"))));
+                dump(state, ctx);
                 // The colour text fields get now (white would mean the OS theme leaked in).
                 if let Some(home) = std::env::var_os("FUNNEL_HOME") {
                     let path = PathBuf::from(home).join("state.txt");
@@ -705,6 +915,22 @@ impl Screenshot {
                     });
                 }
             }
+            // clickon:NAME — a real pointer click on a control the UI marked,
+            // wherever it is now. Nothing happens if it isn't on screen.
+            s if s.starts_with("clickon:") => {
+                let rect = ctx.data(|d| d.get_temp::<egui::Rect>(mark_id(&s[8..])));
+                if let Some(pos) = rect.map(|r| r.center()) {
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for pressed in [true, false] {
+                        self.frames.push_back(vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }]);
+                    }
+                }
+            }
             s if s.starts_with("hover:") || s.starts_with("rclick:") || s.starts_with("click:") => {
                 let mut parts = s.split(':').skip(1).filter_map(|v| v.parse::<f32>().ok());
                 if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
@@ -793,7 +1019,8 @@ impl Screenshot {
 
 /// Plain-text summary of the state for scripted checks (`dump` step),
 /// written to `$FUNNEL_HOME/state.txt`.
-fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
+fn dump(state: &AppState, ctx: &egui::Context) {
+    let toast_area = ctx.memory(|m| m.area_rect(egui::Id::new("toasts")));
     use crate::state::Dialog;
     let dialog = match &state.dialog {
         None => "none".to_string(),
@@ -812,13 +1039,22 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::ExportEnv(d)) => format!(
+            "export-env format={:?} secrets={} protect={} problem={:?}",
+            d.format,
+            d.with_secrets,
+            d.locks(),
+            d.problem()
+        ),
+        Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
         Some(Dialog::SwitchWorkspace(d)) => format!(
             "switch-workspace existing={:?} current={:?} copy={} git={:?}",
             d.existing, d.current, d.copy, d.git_branch
         ),
         Some(Dialog::GitConnect(d)) => format!(
-            "git-connect mode={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?}",
+            "git-connect mode={:?} reconnect={:?} repos={:?} clone_pick={:?} folder={} repo={:?} empty={} url={:?} remote={:?} pick={:?} branches={:?} branch={:?}",
             d.mode,
+            d.reconnect,
             d.repos.items.iter().map(|r| format!("{} {:?}", r.path, r.funnel)).collect::<Vec<_>>(),
             d.clone_pick.as_ref().map(|p| p.0.clone()),
             d.folder.display(),
@@ -826,7 +1062,9 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             d.folder_is_empty,
             d.url,
             d.remote,
-            d.repo
+            d.repo,
+            d.clone_branches,
+            d.clone_branch
         ),
         Some(Dialog::SignIn(d)) => {
             let stage = match &d.stage {
@@ -859,6 +1097,8 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             "git-switch {} mode={:?} conflicts={:?}",
             d.branch, d.mode, d.conflicts
         ),
+        Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
+        Some(Dialog::Disconnect) => "disconnect".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -904,7 +1144,20 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
         ),
         format!(
             "toasts={:?}",
-            state.toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+            state
+                .toasts
+                .iter()
+                .map(|t| {
+                    let mut s = t.title.clone();
+                    if let Some(d) = &t.detail {
+                        s = format!("{s} — {d}");
+                    }
+                    if t.undo.is_some() {
+                        s.push_str(" [Undo]");
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
         ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
@@ -940,6 +1193,60 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             .collect::<Vec<_>>()
             .join(", ")
     }
+    fn closed(nodes: &[funnel_domain::Node], set: &std::collections::HashSet<String>, out: &mut Vec<String>) {
+        for n in nodes {
+            if let funnel_domain::Node::Folder(f) = n {
+                if set.contains(&f.id.to_string()) {
+                    out.push(f.name.clone());
+                }
+                closed(&f.children, set, out);
+            }
+        }
+    }
+    let mut collapsed = Vec::new();
+    for c in &state.collections {
+        closed(&c.nodes, &state.tree.collapsed, &mut collapsed);
+    }
+    lines.push(format!("collapsed={collapsed:?}"));
+    lines.push(format!("pane_split={:?}", state.settings.pane_split));
+    lines.push(format!("update_state={:?}", state.update.state));
+    lines.push(format!(
+        "update_release={:?}",
+        state.update.release.as_ref().map(|r| r.version.clone())
+    ));
+    lines.push(format!(
+        "update_settings=channel:{:?} auto_check:{} auto_download:{} skipped:{:?} installing:{:?} checked:{}",
+        state.settings.update_channel,
+        state.settings.update_auto_check,
+        state.settings.update_auto_download,
+        state.settings.update_skipped,
+        state.settings.update_installing,
+        state.settings.update_last_checked.is_some()
+    ));
+    lines.push(format!("update_waiting={}", state.update.restart_when_idle));
+    lines.push(format!("app_version={}", crate::build_info::version()));
+    let auth_missing = state.active_tab().map(|t| match &t.draft.kind {
+        funnel_domain::RequestKind::Http(h) => crate::ui::views::common::missing_vars(&h.auth, &state.envs.scope()),
+        _ => Vec::new(),
+    });
+    lines.push(format!("auth_missing={:?}", auth_missing.unwrap_or_default()));
+    lines.push(format!(
+        "status_shown={}",
+        state.status.kind != crate::state::StatusKind::Busy || !state.progress_in_dialog()
+    ));
+    let divider = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split").with("x")));
+    lines.push(format!("divider_x={divider:?}"));
+    lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
+    lines.push(format!(
+        "load_command={}",
+        state
+            .tests
+            .load
+            .preview
+            .as_ref()
+            .map(|p| p.command.replace('\n', " ⏎ "))
+            .unwrap_or_default()
+    ));
     for c in &state.collections {
         lines.push(format!("tree {} = {}", c.name, tree(&c.nodes)));
     }
@@ -1120,6 +1427,38 @@ fn dump(state: &AppState, toast_area: Option<egui::Rect>) {
             ))
         ));
     }
+    lines.push(format!(
+        "git_card={:?} account={:?} blocked_remote={:?}",
+        git.remote_repo()
+            .map(|r| git.provider().map_or(r.path.clone(), |p| r.display_path(p))),
+        git.remote_account().map(|a| format!("@{} {:?}", a.user, a.status)),
+        git.repo().and_then(|r| r.remote.as_ref()).map(|r| r.url.clone())
+    ));
+    lines.push(format!(
+        "git_message={:?} suggested={:?} auth={:?} can_sync={} disconnected={:?}",
+        git.message,
+        git.suggested,
+        git.auth(),
+        git.can_sync(),
+        state
+            .settings
+            .git_disconnected
+            .iter()
+            .map(|d| d.last_remote.clone())
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "recent={:?}",
+        state
+            .settings
+            .recent_workspaces
+            .iter()
+            .map(|p| p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default())
+            .collect::<Vec<_>>()
+    ));
     lines.push(format!(
         "accounts={:?}",
         git.accounts

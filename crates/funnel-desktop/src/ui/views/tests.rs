@@ -633,6 +633,7 @@ fn report(ui: &mut Ui, state: &mut AppState, run: &TestRun, live_total: Option<u
                         {
                             out.push(Action::RunSuite(run.suite));
                         }
+                        super::report_export::export_button(ui, crate::actions::ReportRun::Test(run.id), out);
                         if suite_exists && secondary_button(ui, "Edit test").clicked() {
                             out.push(Action::SelectSuite(run.suite));
                         }

@@ -16,6 +16,9 @@ use funnel_domain::RequestKind;
 
 const PAD: i8 = 24;
 const RIGHT_W: f32 = 300.0;
+/// The form needs this much; a narrower window (or a large text size)
+/// hides the side panel rather than letting the two overlap.
+const FORM_MIN_W: f32 = 620.0;
 const LABEL_W: f32 = 150.0;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
@@ -235,9 +238,13 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
     });
 
     let body = ui.available_rect_before_wrap();
-    let left = Rect::from_min_max(body.min, pos2(body.max.x - RIGHT_W, body.max.y));
-    let right = Rect::from_min_max(pos2(body.max.x - RIGHT_W, body.min.y), body.max);
-    ui.painter().vline(right.min.x, right.y_range(), stroke(1.0, c::LINE));
+    let side = body.width() - RIGHT_W >= FORM_MIN_W;
+    let right_w = if side { RIGHT_W } else { 0.0 };
+    let left = Rect::from_min_max(body.min, pos2(body.max.x - right_w, body.max.y));
+    let right = Rect::from_min_max(pos2(body.max.x - right_w, body.min.y), body.max);
+    if side {
+        ui.painter().vline(right.min.x, right.y_range(), stroke(1.0, c::LINE));
+    }
 
     // Left: the form, with the start row pinned under it.
     let footer_h = 64.0;
@@ -268,8 +275,10 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
     child.painter().hline(foot.x_range(), foot.min.y, stroke(1.0, c::LINE));
     start_row(&mut child, &test, &preview, env.as_deref(), protected, busy, foot, out);
 
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(16.0, 16.0))));
-    side_panel(&mut child, state, id, &preview, out);
+    if side {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(16.0, 16.0))));
+        side_panel(&mut child, state, id, &preview, out);
+    }
     ui.allocate_rect(body, Sense::hover());
 
     if test != before {
@@ -581,13 +590,23 @@ fn start_row(
             (s, c::ACCENT)
         }
     };
-    // Dot + sentence in the space left of the button.
+    // Dot + sentence in the space left of the button: one line, cut with
+    // "…" when narrow (the whole sentence on hover), never a letter a line.
     let space = Rect::from_min_max(inner.min, pos2(ui.cursor().max.x - 16.0, inner.max.y));
-    let g = ui.painter().layout(text, font::sans(12.0), color, space.width() - 16.0);
+    if space.width() < 60.0 {
+        return;
+    }
+    let g = crate::ui::kit::elided(&ui, &text, font::sans(12.0), color, space.width() - 16.0);
     let y = space.center().y;
     ui.painter().circle_filled(pos2(space.left() + 4.0, y), 3.5, color);
-    ui.painter()
-        .galley(pos2(space.left() + 16.0, y - g.size().y / 2.0), g, color);
+    let cut = g.elided;
+    let size = g.size();
+    let at = pos2(space.left() + 16.0, y - size.y / 2.0);
+    ui.painter().galley(at, g, color);
+    if cut {
+        let r = Rect::from_min_size(at, size);
+        ui.interact(r, ui.id().with("start_hint"), Sense::hover()).on_hover_text(text);
+    }
 }
 
 /// Paste a command to fill the form; the same settings as a ghz / oha command.
@@ -1071,13 +1090,12 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
             target_line(ui, &run.target, &format!("· {}", rest.join(" · ")));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if exists {
-                if primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
-                    out.push(Action::RunLoadTest(run.test));
-                }
-                if secondary_button(ui, "Edit config").clicked() {
-                    out.push(Action::SelectLoadTest(run.test));
-                }
+            if exists && primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
+                out.push(Action::RunLoadTest(run.test));
+            }
+            super::report_export::export_button(ui, crate::actions::ReportRun::Load(run.id), out);
+            if exists && secondary_button(ui, "Edit config").clicked() {
+                out.push(Action::SelectLoadTest(run.test));
             }
         });
     });

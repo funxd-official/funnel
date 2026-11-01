@@ -3,7 +3,7 @@
 
 use super::Controller;
 use crate::runtime::AppEvent;
-use crate::state::{AfterSignIn, AppState, Dialog, GitOp, SignInDialog, SignInStage, Toast, Undo};
+use crate::state::{AfterSignIn, AppState, Dialog, GitOp, SignInDialog, SignInStage, Toast};
 use funnel_application::ports::HostError;
 use funnel_domain::accounts::{host_of, Account, Provider, SignInMethod};
 use std::time::{Duration, Instant};
@@ -354,7 +354,7 @@ impl Controller {
         } else {
             self.services.accounts.sign_out(&key)
         };
-        let Some((account, token)) = done else {
+        let Some(account) = done else {
             return;
         };
         self.refresh_accounts(state);
@@ -373,18 +373,13 @@ impl Controller {
         state.toasts.push(Toast {
             title,
             detail: Some(detail),
-            undo: Some(Undo::Account(account, token)),
+            undo: None,
             action: None,
             created: Instant::now(),
             ttl: super::UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
-    }
-
-    /// Undo of sign out / remove: the account and its token come back.
-    pub(super) fn restore_account(&mut self, state: &mut AppState, account: Account, token: Option<String>) {
-        self.services.accounts.restore(account, token);
-        self.refresh_accounts(state);
     }
 }
 

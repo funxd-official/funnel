@@ -33,6 +33,79 @@ pub enum Dialog {
     GitSwitch(SwitchDialog),
     /// Fill in environment values after opening from Git (21.11).
     FillEnv(FillEnvDialog),
+    /// Switching repository with uncommitted changes: Commit · Stash · Cancel.
+    SwitchRepo(PathBuf),
+    /// Disconnect the workspace from its remote.
+    Disconnect,
+    /// Export one environment to a file.
+    ExportEnv(ExportEnvDialog),
+    /// A file's values are locked with a password: ask for it.
+    Unlock(UnlockDialog),
+}
+
+/// Export an environment: format, secrets, an optional password.
+pub struct ExportEnvDialog {
+    pub env: EnvironmentId,
+    pub format: funnel_domain::environment::ExportFormat,
+    pub with_secrets: bool,
+    pub protect: bool,
+    pub password: String,
+    pub repeat: String,
+    /// Where to write without asking (scripted runs).
+    pub path: Option<PathBuf>,
+}
+
+impl ExportEnvDialog {
+    pub const MIN_PASSWORD: usize = 8;
+
+    pub fn new(env: EnvironmentId) -> Self {
+        Self {
+            env,
+            format: Default::default(),
+            with_secrets: true,
+            protect: false,
+            password: String::new(),
+            repeat: String::new(),
+            path: None,
+        }
+    }
+
+    /// A password locks `.env` files only (JSON is for other tools).
+    pub fn locks(&self) -> bool {
+        self.protect && self.format == funnel_domain::environment::ExportFormat::DotEnv
+    }
+
+    /// Why Export is off, if it is.
+    pub fn problem(&self) -> Option<&'static str> {
+        if !self.locks() {
+            return None;
+        }
+        if self.password.chars().count() < Self::MIN_PASSWORD {
+            Some("Use at least 8 characters.")
+        } else if self.password != self.repeat {
+            Some("Passwords don’t match.")
+        } else {
+            None
+        }
+    }
+}
+
+/// What a password unlocks.
+pub enum UnlockTarget {
+    /// Env › Import .env file… into this environment.
+    Env(EnvironmentId),
+    /// Import…: the dialog waits here and continues once unlocked.
+    Import(Box<ImportDialog>),
+}
+
+pub struct UnlockDialog {
+    pub target: UnlockTarget,
+    /// The file's name, for the title.
+    pub file: String,
+    /// The locked `.env` text (Env target).
+    pub text: String,
+    pub password: String,
+    pub error: Option<String>,
 }
 
 /// What happens after signing in.
@@ -146,6 +219,57 @@ pub enum RemoteChoice {
     Url,
 }
 
+/// The Branch dropdown of Open from Git.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BranchList {
+    /// No repository chosen yet.
+    #[default]
+    Idle,
+    Loading {
+        url: String,
+    },
+    Loaded {
+        url: String,
+        branches: Vec<String>,
+        default: Option<String>,
+    },
+    /// Couldn't list them (offline, signed out…): the field takes a typed name.
+    Failed {
+        url: String,
+        error: String,
+    },
+}
+
+impl BranchList {
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            BranchList::Idle => None,
+            BranchList::Loading { url } | BranchList::Loaded { url, .. } | BranchList::Failed { url, .. } => Some(url),
+        }
+    }
+}
+
+/// Any `scheme://host/path` (a self-hosted `https://git.local/shop.git` has
+/// no owner) or `git@host:owner/repo`.
+pub fn looks_like_remote(url: &str) -> bool {
+    funnel_domain::accounts::RemoteRepo::parse(url).is_some()
+        || url.split_once("://").is_some_and(|(scheme, rest)| {
+            !scheme.is_empty()
+                && rest
+                    .split_once('/')
+                    .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty())
+        })
+}
+
+/// Branches matching what was typed in the dropdown's filter.
+pub fn filter_branches<'a>(branches: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim().to_lowercase();
+    branches
+        .iter()
+        .filter(|b| q.is_empty() || b.to_lowercase().contains(&q))
+        .collect()
+}
+
 /// Repositories of an account, loaded in the background.
 #[derive(Default)]
 pub struct RepoList {
@@ -180,6 +304,8 @@ pub struct GitConnectDialog {
     /// The remote the repository already has.
     pub current_url: Option<String>,
     pub mode: ConnectMode,
+    /// The folder was disconnected from this remote: offer to reconnect.
+    pub reconnect: Option<String>,
     pub remote: RemoteChoice,
     /// `acme/shop-backend-api` (or a URL) for the chosen provider.
     pub repo: String,
@@ -192,9 +318,31 @@ pub struct GitConnectDialog {
     pub clone_url: String,
     pub clone_folder: PathBuf,
     pub clone_branch: String,
+    /// Branches of the repository to open, for the Branch dropdown.
+    pub clone_branches: BranchList,
+    /// Filter typed in the Branch dropdown (long lists).
+    pub clone_branch_query: String,
+    /// When the pasted URL last changed: branches are listed once it rests.
+    pub clone_url_edited: Option<std::time::Instant>,
+    /// Commits only on this computer (a new remote won't have them).
+    pub unpushed: usize,
 }
 
 impl GitConnectDialog {
+    /// The repository Open from Git would download: the chosen one, or a
+    /// pasted URL that looks like a remote.
+    pub fn clone_source(&self) -> Option<String> {
+        match (&self.clone_from, &self.clone_pick) {
+            (Some(_), Some((_, url, _))) => Some(url.clone()),
+            (Some(_), None) => None,
+            (None, _) => {
+                let url = self.clone_url.trim();
+                let remote = looks_like_remote(url);
+                (remote || (!url.is_empty() && std::path::Path::new(url).is_dir())).then(|| url.to_string())
+            }
+        }
+    }
+
     /// The URL Connect sets as the remote: the pasted one, or the chosen
     /// provider's `owner/repository` over HTTPS.
     pub fn remote_url(&self, accounts: &[funnel_domain::accounts::Account]) -> String {
@@ -283,4 +431,35 @@ pub enum RenameTarget {
 pub struct RenameDialog {
     pub target: RenameTarget,
     pub name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_that_can_list_branches() {
+        for (url, ok) in [
+            ("https://github.com/acme/api.git", true),
+            ("http://127.0.0.1:8080/shop.git", true),
+            ("git@github.com:acme/api.git", true),
+            ("https://", false),
+            ("not a url", false),
+            ("", false),
+        ] {
+            assert_eq!(looks_like_remote(url), ok, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_branch_filter_matches_any_part_ignoring_case() {
+        let branches: Vec<String> = ["main", "stagging", "feature/Login", "release/1.3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(filter_branches(&branches, "").len(), 4);
+        assert_eq!(filter_branches(&branches, "login"), [&branches[2]]);
+        assert_eq!(filter_branches(&branches, " 1.3 "), [&branches[3]]);
+        assert!(filter_branches(&branches, "nope").is_empty());
+    }
 }

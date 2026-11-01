@@ -120,11 +120,20 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::P)) {
             out.push(Action::FocusSearch);
         }
+        // ⇧⌘E before ⌘E, which would also take it.
+        if let Some(run) = state.open_report() {
+            if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
+                out.push(Action::ExportReport(run, crate::actions::ReportFormat::Pdf));
+            }
+        }
         if i.consume_shortcut(&cmd(Key::E)) {
             out.push(Action::CycleEnv);
         }
         if i.consume_shortcut(&cmd(Key::N)) {
             out.push(Action::NewHttp);
+        }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+            out.push(Action::OpenFromGit);
         }
         if i.consume_shortcut(&cmd(Key::I)) {
             out.push(Action::OpenImport(Vec::new()));

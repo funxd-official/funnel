@@ -17,6 +17,7 @@ Opens real windows for a few seconds each; leave the machine alone while it runs
 
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -35,9 +36,19 @@ class Case:
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
 
 
+# Sessions that panicked, exited badly or hung: (what, script, details, home).
+CRASHES = []
+
+
 def run_app(home, script, wait=800, timeout=120, env=None):
-    """Run one scripted session in `home`; return the dumped state text."""
+    """Run one scripted session in `home`; return the dumped state text. A
+    panic anywhere, a bad exit or a hang is recorded even if the state looks right."""
     os.makedirs(home, exist_ok=True)
+    # A session that dies early must not be judged on the previous one's state.
+    try:
+        os.remove(os.path.join(home, "state.txt"))
+    except FileNotFoundError:
+        pass
     extra = env or {}
     env = dict(
         os.environ,
@@ -48,11 +59,21 @@ def run_app(home, script, wait=800, timeout=120, env=None):
         FUNNEL_WAIT=str(wait),
     )
     env.pop("FUNNEL_WORKSPACE", None)
+    # The automatic update check goes nowhere unless a case serves updates.
+    env["FUNNEL_UPDATE_URL"] = "http://127.0.0.1:9/"
+    env["RUST_BACKTRACE"] = "1"
     env.update(extra)
+    log = os.path.join(home, "stderr.txt")
     try:
-        subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        with open(log, "wb") as err:
+            code = subprocess.run([BIN], env=env, stdout=subprocess.DEVNULL, stderr=err, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
+        CRASHES.append(("HANG", script, "still running after %d s" % timeout, home))
         return ""
+    with open(log, encoding="utf-8", errors="replace") as f:
+        stderr = f.read()
+    if "panicked at" in stderr or code != 0:
+        CRASHES.append(("CRASH exit=%s" % code, script, stderr, home))
     try:
         with open(os.path.join(home, "state.txt"), encoding="utf-8") as f:
             return f.read()
@@ -161,8 +182,14 @@ CASES = [
     Case("72 Cmd+P searches the sidebar from any page",
          "sample,git,x,key:cmd+P,x,pastetext:%s,x,dump" % fx("search.txt"),
          lambda h, s: field(s, "section") == "Collections" and field(s, "search") == '"logout" tests_search=""'),
+    Case("73 A {{variable}} in the Basic password with no value is named",
+         "sample,tab:1,authpass:{{ data}},x,dump",
+         lambda h, s: field(s, "auth_missing") == '["data"]'),
+    Case("74 Once Env has it, the Basic password variable is found",
+         "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
+         lambda h, s: field(s, "auth_missing") == "[]"),
     Case("65 Delete an environment from its column header",
-         "sample,env,x,rclick:1062:225,x,hover:1107:337,click:1107:337,x,confirm,x,dump",
+         "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
@@ -270,7 +297,7 @@ def workspace_cases(tmp, online):
     subprocess.run(["git", "clone", "-q", repo, clone], check=True)
     template = read(os.path.join(repo, "environments.yaml"))
     results.append(("36 Environment names shared, values never",
-                    "name: Staging" in template and "name: token" in template and "secret: true" in template
+                    "name: Staging" in template and "token: API token (secret)" in template
                     and "grpcb.in" not in template and "httpbin" not in template and "token-3f1a" not in template,
                     template, a))
 
@@ -386,9 +413,10 @@ def git_flow_cases(tmp, platform=None):
                     field(s, "accounts") == "[]" and "Removed @imam.h" in field(s, "toasts"), s, d))
     # Tokens live in memory during e2e, so these run in one session each.
     s = app("acc2", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
-                    "signout:0,x,acctok,x,undo,x,x,dump" % base)
-    results.append((name(5, "Undo after sign out signs back in"),
-                    "Connected" in field(s, "accounts") and "Restored" in field(s, "toasts"), s, d))
+                    "signout:0,x,acctok,x,dump" % base)
+    results.append((name(5, "Sign out asks first, then offers no Undo: the token is gone"),
+                    "Signed out of GitLab" in field(s, "toasts") and "[Undo]" not in field(s, "toasts")
+                    and "Connected" not in field(s, "accounts"), s, d))
     s = app("acc3", "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,x,signindone,"
                     "git,x,gitconnect,x,gitclonefrom:gitlab,x,x,x,x,dump" % base)
     results.append((name(21, "Open from Git lists the account's repositories, Funnel ones first"),
@@ -493,12 +521,66 @@ def git_flow_cases(tmp, platform=None):
     results.append((name(19, "Offline: the commit is kept and the push is queued"),
                     "queued=true" in s and "Offline: the push is queued" in field(s, "toasts"), s, d))
     subprocess.run(["git", "-C", ws_a, "remote", "set-url", "origin", base + "/team/locked.git"])
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,dump")
     results.append((name(20, "A remote that wants a sign-in asks for one"),
                     "dialog=push-sign-in" in s and "queued=true" in s, s, d))
-    s = app("a", "git,gitwait,x,gitpush,gitwait,x,gitpushlater,x,dump")
+    s = app("a", "git,x,gitidle,gitpush,gitwait,x,gitpushlater,x,dump")
     results.append((name(24, "Push later keeps the commits queued"),
                     "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    return results
+
+
+def repo_menu_cases(tmp, platform=None):
+    """Changing repository with real clicks on the repository menu: it's there
+    with no remote, a folder as the remote, and a server address."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "repomenu" + tag)
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    home = os.path.join(d, "home")
+    ws = os.path.join(home, "workspace")
+
+    def app(script):
+        return run_app(home, script, env=env)
+
+    def name(n, text):
+        return ("M%s%d " % (tag, n)) + text
+
+    def menu(item):
+        return "git,gitwait,x,x,clickon:repo-menu,x,x,clickon:%s,x,x,dump" % item
+
+    # No remote yet: a commit, so switching away has nothing to ask about.
+    app("sample,git,x,gitconnect,x,gitconfirm,gitwait,x,gitwait,x,gitwho,gitwait,x,"
+        "gitmsg:First,gitcommit,gitwait,x,dump")
+    s = app(menu("Add a remote…"))
+    results.append((name(1, "No remote yet: the menu offers Add a remote"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git(ws, "remote", "add", "origin", remote)
+    s = app(menu("Change remote URL…"))
+    results.append((name(2, "A folder as the remote: the menu offers Change remote URL"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+
+    git(ws, "remote", "set-url", "origin", "http://127.0.0.1:9/team/shop.git")
+    s = app(menu("Change remote URL…"))
+    results.append((name(3, "A server remote: Change remote URL from the menu"),
+                    field(s, "dialog").startswith("git-connect"), s, d))
+    s = app(menu("Open from Git (clone)…"))
+    results.append((name(4, "Open from Git from the menu"), field(s, "dialog").startswith("git-connect mode=Clone"),
+                    s, d))
+
+    # A second workspace, then back to the first from the menu's list.
+    other = os.path.join(d, "projects", "other")
+    app("workspace:%s,confirmws,x,x,dump" % other)
+    # Committed: changes here would ask Commit · Stash · Cancel first.
+    git(other, "init", "-q")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "--allow-empty", "-m", "Other")
+    s = app(menu("repo-row:workspace"))
+    results.append((name(5, "Clicking another repository in the menu switches to it"),
+                    has_path(field(s, "workspace"), ws) and "projects" not in field(s, "workspace"), s, d))
     return results
 
 
@@ -571,6 +653,790 @@ def race_cases(tmp, platform=None):
     return results
 
 
+def journey_cases(tmp, platform=None):
+    """One user from sign-in to sign-out, against a real Git server over HTTP
+    that wants the GitLab token: connect, commit & push, sign out (push asks
+    to sign in, even with a password saved on the computer), sign in again,
+    point to another remote, open another project, Open Recent, disconnect."""
+    results = []
+    tag = "W" if platform else ""
+    d = os.path.join(tmp, "journey" + tag)
+    srv = os.path.join(d, "srv")
+    for repo in ("team/shop.git", "team/other.git"):
+        subprocess.run(["git", "init", "-q", "--bare", os.path.join(srv, repo)], check=True)
+    base = edge_server(srv)
+    host = base.split("//")[1]
+    # A password saved on this computer (like Keychain / Credential Manager).
+    gitconfig = os.path.join(d, "gitconfig")
+    store = os.path.join(d, "saved-passwords")
+    # LF as Git writes it: a CR would become part of the host name.
+    with open(store, "w", newline="\n") as f:
+        f.write("http://oauth2:glpat-good@%s\n" % host)
+    with open(gitconfig, "w") as f:
+        # Forward slashes: a backslash in a Git config file is an escape.
+        f.write("[credential]\n\thelper = store --file=%s\n" % store.replace("\\", "/"))
+    env = {"GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
+    if platform:
+        env["FUNNEL_PLATFORM"] = platform
+    home = os.path.join(d, "home")
+    project2 = os.path.join(d, "projects", "shop-copy")
+
+    def remote_log(repo):
+        return subprocess.run(["git", "--git-dir", os.path.join(srv, repo), "log", "--format=%s", "--all"],
+                              capture_output=True, text=True).stdout
+
+    script = ",".join([
+        # Sign in (21.1–21.3).
+        "signin:gitlab:%s" % base, "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "signindone",
+        "dump:login",
+        # Connect with the GitLab card, commit & push (21, 22.3).
+        "sample", "git", "x", "gitconnect", "x", "gitremote:gitlab:team/shop", "gitconfirm", "gitwait", "gitwho",
+        "gitwait", "x", "gitmsg:First collection", "gitcommitpush", "gitwait", "x", "gitwait", "dump:pushed",
+        # Sign out (21.6–21.7): the next push asks to sign in (22.2).
+        "accounts", "x", "signout:0", "x", "acctok", "x", "git", "tab:2", "seturl:{{api}}/second", "x", "x", "git",
+        "gitwait", "gitmsg:Second", "gitcommitpush", "gitwait", "x", "dump:signedout",
+        # Sign in & push.
+        "gitsigninpush", "x", "signintoken:glpat-good", "signinstart", "x", "x", "x", "gitwait", "x", "gitwait",
+        "dump:again",
+        # Change repository › another remote.
+        "close", "changeremote", "x", "giturl:%s/team/other.git" % base,
+        "gitconfirm", "gitwait", "x", "gitpush", "gitwait", "x", "gitwait", "dump:moved",
+        # Change repository › another project (clone, Funnel repositories first).
+        "openfromgit", "x", "gitclonefrom:gitlab", "x", "x", "x",
+        "gitclonefolder:%s" % project2, "gitclone", "gitwait", "x", "gitwait", "x", "dump:opened",
+        # Open Recent back to the first one.
+        "close", "openrecent:0", "x", "confirmws", "x", "gitwait", "x", "dump:recent",
+        # Disconnect, then sign out.
+        "git", "x", "disconnect", "x", "dump:askdisconnect", "disconnectok", "gitwait", "x", "dump:disconnected",
+        "gitconnect", "x", "dump:offer", "reconnect", "gitwait", "x", "gitwait", "dump:reconnected",
+        "accounts", "x", "signout:0", "x", "acctok", "x", "dump:end",
+    ])
+    run_app(home, script, wait=800, timeout=420, env=env)
+
+    def state(name):
+        try:
+            return read(os.path.join(home, "state-%s.txt" % name))
+        except OSError:
+            return ""
+
+    def name(n, text):
+        return ("J%s%d " % (tag, n)) + text
+
+    s = state("login")
+    results.append((name(1, "Sign in with a token: the account is connected"),
+                    "Connected Imam Hidayat" in field(s, "accounts"), s, d))
+    s = state("pushed")
+    results.append((name(2, "Connect with the GitLab card, commit & push with the token"),
+                    "First collection" in remote_log("team/shop.git") and '@imam.h Connected' in field(s, "git_card")
+                    and 'Some("team/shop")' in field(s, "git_card"), s + remote_log("team/shop.git"), d))
+    s = state("signedout")
+    results.append((name(3, "After sign out, push asks to sign in — the saved password isn't used"),
+                    "dialog=push-sign-in" in s and '("Second", false)' in s
+                    and "auth=SignedOut can_sync=false" in s
+                    and "SignedOut" in field(s, "git_card") and "queued=true" in s, s, d))
+    s = state("again")
+    results.append((name(4, "Sign in & push sends the waiting commit"),
+                    "Second" in remote_log("team/shop.git") and "@imam.h Connected" in field(s, "git_card"),
+                    s + remote_log("team/shop.git"), d))
+    s = state("moved")
+    results.append((name(5, "Change repository › another remote: history goes to the new one"),
+                    "First collection" in remote_log("team/other.git") and "team/other" in field(s, "git_card"),
+                    s + remote_log("team/other.git"), d))
+    s = state("opened")
+    results.append((name(6, "Change repository › another project: cloned into its own folder"),
+                    project2 in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+    s = state("recent")
+    results.append((name(7, "Open Recent goes back to the first workspace"),
+                    os.path.join(home, "workspace") in field(s, "workspace") and "team/other" in field(s, "git_card")
+                    and "shop-copy" in field(s, "recent"), s, d))
+    s = state("askdisconnect")
+    results.append((name(8, "Disconnect asks first"), "dialog=disconnect" in s, s, d))
+    s = state("disconnected")
+    config = read(os.path.join(home, "workspace", ".git", "config"))
+    results.append((name(9, "Disconnect stops syncing; .git and the remote stay on disk"),
+                    "git_repo=false" in s and "tree Shop Backend" in s and "team/other.git" in config
+                    and "Disconnected from Git" in field(s, "toasts") and "team/other.git" in field(s, "git_message"),
+                    s + config, d))
+    s = state("offer")
+    results.append((name(12, "Connect offers Reconnect to the last repository"),
+                    'reconnect=Some("team/other")' in field(s, "dialog"), s, d))
+    s = state("reconnected")
+    results.append((name(13, "Reconnect: synced again with the same remote"),
+                    "git_repo=true" in s and "team/other" in field(s, "git_card")
+                    and "disconnected=[]" in s, s, d))
+    s = state("end")
+    results.append((name(10, "Sign out at the end keeps the account in the list"),
+                    "SignedOut" in field(s, "accounts"), s, d))
+
+    # Without an account in Funnel, the computer's saved sign-in still works.
+    other = os.path.join(d, "no-account")
+    s = run_app(other, "sample,git,x,gitconnect,giturl:%s/team/shop.git,x,gitconfirm,gitwait,gitwho,gitwait,x,"
+                       "gitfetch,gitwait,x,dump" % base, env=env)
+    results.append((name(11, "No account in Funnel: the computer's saved sign-in is used"),
+                    "git_fetch_error=None" in s and "Checked the remote" in field(s, "toasts")
+                    and "account=None" in s, s, d))
+    return results
+
+
+def design_cases(tmp, platform=None):
+    """Screens 22.5–22.9: a new environment in readable form, the commit
+    message Funnel suggests, the nested environments.yaml, and switching
+    repository with uncommitted changes (Stash · Commit)."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    d = os.path.join(tmp, "design" + tag)
+    a, b = os.path.join(d, "a"), os.path.join(d, "b-ws")
+    os.makedirs(b, exist_ok=True)
+
+    def name(n, text):
+        return ("D22%s.%d " % (tag, n)) + text
+
+    s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
+    results.append((name(5, "A new environment reads as one change with its variables (names only)"),
+                    "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
+                    s, d))
+    results.append((name(51, "The commit message is suggested"),
+                    'git_message="Add New environment" suggested=Some("Add New environment")' in s, s, d))
+    y = read(os.path.join(a, "workspace", "environments.yaml"))
+    results.append((name(6, "environments.yaml lists the variables under each environment"),
+                    "\n\n  - name: New environment\n    variables:\n      host: gRPC server\n" in y
+                    and "      token: API token (secret)\n" in y
+                    and y.startswith("# Funnel environments: names only.\n# Values and secrets stay on each computer.\n"),
+                    y, d))
+    s = run_app(a, "git,gitwait,x,gitmsg:,x,gitcommit,x,dump", env=env)
+    results.append((name(7, "An empty message can't be committed"),
+                    "commit message first" in field(s, "toasts") and '("First"' in field(s, "git_remote"), s, d))
+
+    # 22.8 Switch repository with uncommitted changes.
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,dump", env=env)
+    results.append((name(8, "Switching repository with changes asks Commit · Stash · Cancel"),
+                    "dialog=switch-repo " in s and b in field(s, "dialog"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchstash,x,x,dump", env=env)
+    results.append((name(81, "Stash sets the changes aside and switches"),
+                    b in field(s, "workspace"), s, d))
+    s = run_app(a, "git,x,switchrepo:0,x,gitwait,x,dump", env=env)
+    results.append((name(82, "Back in the first workspace the changes come back"),
+                    "A ENV New environment" in field(s, "git_changes") and "are back" in field(s, "toasts"), s, d))
+    s = run_app(a, "git,gitwait,x,switchrepo:0,x,switchcommit,gitwait,x,x,dump", env=env)
+    log = subprocess.run(["git", "-C", os.path.join(a, "workspace"), "log", "--format=%s", "-1"],
+                         capture_output=True, text=True).stdout
+    results.append((name(83, "Commit commits with the suggested message, then switches"),
+                    "Add New environment" in log and b in field(s, "workspace"), s + log, d))
+    return results
+
+
+def slow_git_server(root, delay):
+    """Serve `root` over Git's dumb HTTP; the first answer per path waits
+    `delay` seconds (a slow network). Paths under /stuck/ never answer."""
+    import http.server
+    import threading
+    import time
+    import urllib.parse
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=root, **kw)
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith("/stuck/"):
+                time.sleep(120)
+                return
+            if path.endswith("/info/refs"):
+                time.sleep(delay)
+            self.path = path
+            super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def hardening_cases(tmp, platform=None):
+    """Long Git work and odd input: a clone shows that it's working, can be
+    hidden, gives up on a server that never answers, and doesn't take over
+    a dialog or a running test when it ends; a URL with `%` before a
+    non-ASCII letter doesn't crash."""
+    results = []
+    tag = "W" if platform else ""
+    env = {"FUNNEL_PLATFORM": platform} if platform else {}
+    env["FUNNEL_GIT_STALL_SECS"] = "6"
+    d = os.path.join(tmp, "hard" + tag)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def name(n, text):
+        return ("H%s%d " % (tag, n)) + text
+
+    # A team repository with Funnel files, served slowly.
+    app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    bare = os.path.join(served, "shop.git")
+    if not os.path.isdir(bare):
+        git(served, "clone", "-q", "--bare", os.path.join(d, "team", "workspace"), bare)
+        git(bare, "update-server-info")
+    base = slow_git_server(served, 4)
+    clone = "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitclonefolder:%s,x,gitclone,x"
+
+    s = app("c1", "sample," + clone % (base + "/shop.git", os.path.join(d, "c1", "shop")) + ",dump:loading,gitwait,x,dump")
+    loading = read(os.path.join(d, "c1", "state-loading.txt"))
+    results.append((name(1, "While a clone runs, its dialog says so (and only there, not in the status bar)"),
+                    "dialog=git-connect" in loading and "busy=Some(Clone" in loading
+                    and "status_shown=false" in loading, loading, d))
+    results.append((name(2, "The clone then opens the new workspace"),
+                    os.path.join(d, "c1", "shop") in field(s, "workspace") and "tree Shop Backend" in s, s, d))
+
+    s = app("c2", "sample," + clone % (base + "/shop.git", os.path.join(d, "c2", "shop")) + ",close,x,dump:hidden,palette,gitwait,x,dump")
+    hidden = read(os.path.join(d, "c2", "state-hidden.txt"))
+    results.append((name(3, "Hide, open something else: the clone ends without closing it"),
+                    "dialog=palette" in s and os.path.join(d, "c2", "shop") in field(s, "workspace"), s, d))
+    results.append((name(8, "Hidden, the clone's progress moves to the status bar"),
+                    "busy=Some(Clone" in hidden and "status_shown=true" in hidden, hidden, d))
+
+    s = app("c3", "sample," + clone % (base + "/stuck/shop.git", os.path.join(d, "c3", "shop"))
+            + ",gitwait,x,dump")
+    results.append((name(4, "A server that never answers: Git gives up and says why"),
+                    "sent nothing for 6 seconds" in field(s, "toasts") and "busy=None" in s
+                    and os.path.join(d, "c3", "shop") not in field(s, "workspace"), s, d))
+
+    load = load_server()
+    loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 60s -c 2,x," % load
+    s = app("c4", loadtest + "runload,x," + clone % (base + "/shop.git", os.path.join(d, "c4", "shop"))
+            + ",dump,stopload,loadwait,x")
+    results.append((name(5, "Open from Git while a load test runs is refused"),
+                    "Stop the running test" in field(s, "toasts") and "busy=None" in s, s, d))
+    s = app("c5", loadtest + clone % (base + "/shop.git", os.path.join(d, "c5", "shop"))
+            + ",close,x,tests,x,runload,gitwait,x,dump,stopload,loadwait,x")
+    results.append((name(7, "A load test started during a clone keeps its workspace; Open is offered"),
+                    "A test is running" in field(s, "toasts") and "running=true" in s
+                    and os.path.join(d, "c5", "shop") not in field(s, "workspace"),
+                    s, d))
+
+    url = os.path.join(d, "pct-url.txt")
+    with open(url, "w", encoding="utf-8") as f:
+        f.write("https://example.com/search?q=%1é&r=50%")
+    s = app("pct", "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % url)
+    results.append((name(6, "A URL with % before a non-ASCII letter doesn't crash"),
+                    "search?q=%1é&r=50%" in s and "toasts=[]" in s, s, d))
+    return results
+
+
+def layout_cases(tmp):
+    """The window opens the way it was left: closed folders in the tree stay
+    closed, and the request/response divider stays where it was dragged."""
+    results = []
+    d = os.path.join(tmp, "layout")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def divider(s):
+        m = re.search(r"^divider_x=Some\(([\d.]+)\)", s, re.M)
+        return float(m.group(1)) if m else None
+
+    # Tree: close a folder, quit, open again.
+    s = app("tree", "sample,x,click:150:131,x,dump")
+    closed = field(s, "collapsed")
+    add("L1 Closing a folder hides its rows", closed not in ("", "[]"), s, "tree")
+    s = app("tree", "x,dump")
+    add("L2 After a restart the folder is still closed", field(s, "collapsed") == closed, s, "tree")
+    s = app("tree", "x,click:150:131,x,dump")
+    s2 = app("tree", "x,dump")
+    add("L3 Opened again, it stays open after a restart",
+        field(s, "collapsed") == "[]" and field(s2, "collapsed") == "[]", s + s2, "tree")
+    s = app("tree2", "sample,x,dump")
+    add("L4 Another data folder starts with everything open", field(s, "collapsed") == "[]", s, "tree2")
+
+    # Divider: where it starts, dragged, kept, clamped, reset.
+    s = app("split", "sample,new,x,dump")
+    x0 = divider(s)
+    add("L5 The divider starts at the default split", x0 is not None and field(s, "pane_split") == "None", s, "split")
+    if x0 is None:
+        return results
+    s = app("split", "new,x,drag:%d:500:%d:500,x,dump" % (x0, x0 - 150))
+    x1 = divider(s)
+    add("L6 Dragging the divider moves it",
+        x1 is not None and abs(x1 - (x0 - 150)) <= 2 and field(s, "pane_split").startswith("Some("), s, "split")
+    if x1 is None:
+        return results
+    s = app("split", "new,x,dump")
+    add("L7 After a restart the divider is where it was left",
+        divider(s) is not None and abs(divider(s) - x1) <= 2, s, "split")
+    s = app("split", "new,x,drag:%d:500:1275:500,x,dump" % x1)
+    add("L8 Edge: the response pane keeps at least 320 px",
+        divider(s) is not None and 1280 - divider(s) >= 319, s, "split")
+    x2 = divider(s) or x1
+    s = app("split", "new,x,dblclick:%d:500,x,dump" % x2)
+    add("L9 Double-click puts the divider back",
+        field(s, "pane_split") == "None" and divider(s) is not None and abs(divider(s) - x0) <= 2, s, "split")
+    return results
+
+
+def branch_cases(tmp):
+    """Open from Git lists the repository's branches: the default one is
+    marked and chosen, another can be picked, a local folder works too, an
+    unreachable address falls back to typing, and a newer address wins."""
+    results = []
+    d = os.path.join(tmp, "branches")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        # "Failed" must be the server's answer, not a Git command Funnel got wrong.
+        results.append((name, bool(ok) and "unknown option" not in s, s, os.path.join(d, home)))
+
+    app("team", "sample,git,x,gitconnect,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    bare = os.path.join(served, "shop.git")
+    if not os.path.isdir(bare):
+        git(served, "clone", "-q", "--bare", os.path.join(d, "team", "workspace"), bare)
+        for b in ("stagging", "feature/login"):
+            git(bare, "branch", b, "HEAD")
+        git(bare, "update-server-info")
+    base = slow_git_server(served, 0)
+    url = base + "/shop.git"
+    dialog = lambda s: field(s, "dialog")
+    open_clone = "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,x,branchwait,x,"
+
+    s = app("b1", open_clone % url + "dump")
+    add("B1 A pasted address lists its branches, the default first and chosen",
+        'Loaded' in dialog(s) and '"feature/login"' in dialog(s) and '"stagging"' in dialog(s)
+        and ('branch="main"' in dialog(s) or 'branch="master"' in dialog(s)), s, "b1")
+
+    folder = os.path.join(d, "b2", "shop")
+    s = app("b2", open_clone % url + "gitclonebranch:stagging,gitclonefolder:%s,x,gitclone,gitwait,x,dump" % folder)
+    add("B2 Picking another branch opens that branch, and the toast says so",
+        '"stagging")' in field(s, "workspace") and "branch stagging" in field(s, "toasts"), s, "b2")
+
+    folder = os.path.join(d, "b3", "shop")
+    s = app("b3", open_clone % url + "gitclonefolder:%s,x,gitclone,gitwait,x,dump" % folder)
+    add("B3 Leaving the default opens it, and the toast names it",
+        "branch main" in field(s, "toasts") or "branch master" in field(s, "toasts"), s, "b3")
+
+    s = app("b4", open_clone % bare + "dump")
+    add("B4 A repository folder on this computer lists its branches too",
+        "Loaded" in dialog(s) and '"stagging"' in dialog(s), s, "b4")
+
+    s = app("b5", open_clone % "http://127.0.0.1:9/nothing.git" + "dump")
+    add("B5 Negative: an address that can't be reached falls back to typing a branch",
+        "Failed" in dialog(s) and "Loaded" not in dialog(s), s, "b5")
+
+    s = app("b6", "git,x,gitconnect,x,gitclonetab,gitcloneurl:%s,gitcloneurl:http://127.0.0.1:9/other.git,x,branchwait,x,dump" % url)
+    add("B6 Race: changing the address while branches load keeps the newer answer",
+        "Failed" in dialog(s) and "other.git" in dialog(s) and "stagging" not in dialog(s), s, "b6")
+
+    # A private repository: the server wants the GitLab token.
+    srv = os.path.join(d, "srv")
+    private = os.path.join(srv, "team", "shop.git")
+    if not os.path.isdir(private):
+        os.makedirs(os.path.dirname(private), exist_ok=True)
+        git(served, "clone", "-q", "--bare", bare, private)
+    pbase = edge_server(srv)
+    empty_config = os.path.join(d, "gitconfig")
+    open(empty_config, "w").close()
+    penv = {"GIT_CONFIG_GLOBAL": empty_config, "GIT_CONFIG_NOSYSTEM": "1"}
+    signin = "signin:gitlab:%s,x,signintoken:glpat-good,signinstart,x,x,x,signindone," % pbase
+    s = run_app(os.path.join(d, "p1"), signin + open_clone % (pbase + "/team/shop.git") + "dump", env=penv)
+    add("P1 A private repository lists its branches with the signed-in account",
+        "Loaded" in dialog(s) and '"stagging"' in dialog(s), s, "p1")
+    s = run_app(os.path.join(d, "p2"), open_clone % (pbase + "/team/shop.git") + "dump", env=penv)
+    add("P2 Negative: signed out, the private repository falls back to typing a branch",
+        "Failed" in dialog(s) and "Loaded" not in dialog(s), s, "p2")
+    return results
+
+
+def env_file_cases(tmp):
+    """Export an environment (.env or JSON, secrets in or out, locked with
+    a password) and import it back, also a locked file that asks for its
+    password: wrong (nothing imported) and right (values back)."""
+    results = []
+    d = os.path.join(tmp, "envfiles")
+    os.makedirs(d, exist_ok=True)
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def text(path):
+        try:
+            return read(path)
+        except FileNotFoundError:
+            return ""
+
+    plain = os.path.join(d, "staging.env")
+    s = app("x1", "sample,env,x,askexport,exportto:%s,x,dump" % plain)
+    t = text(plain)
+    values = field(s, "variables_values")
+    add("X1 Export .env keeps the values, secrets included",
+        "host=grpcb.in:9001" in t and re.search(r"^token=.+$", t, re.M) and "Exported Staging" in field(s, "toasts"),
+        s + t, "x1")
+
+    nosec = os.path.join(d, "nosecrets.env")
+    s = app("x2", "sample,env,x,askexport,exportsecrets:off,exportto:%s,x,dump" % nosec)
+    t = text(nosec)
+    add("X2 Without secrets: they are left empty with a note",
+        re.search(r"^token=$", t, re.M) and "Secrets are left empty" in t and "host=grpcb.in:9001" in t, s + t, "x2")
+
+    pm = os.path.join(d, "staging.json")
+    s = app("x3", "sample,env,x,askexport,exportformat:json,exportto:%s,x,dump" % pm)
+    try:
+        j = json.loads(text(pm))
+        kinds = {v["key"]: v["type"] for v in j["values"]}
+        ok = j["name"] == "Staging" and kinds.get("token") == "secret" and kinds.get("host") == "default"
+    except (ValueError, KeyError):
+        ok = False
+    add("X3 JSON export: named, secrets typed as secret, no Postman keys", ok and "_postman" not in text(pm), s + text(pm), "x3")
+
+    # Local (host=localhost:50051) exported locked, imported into Staging
+    # (host=grpcb.in:9001): the host shows whether anything came in.
+    locked = os.path.join(d, "locked.env")
+    to_local = "sample,env,x,key:cmd+E,x,key:cmd+E,x,"
+    s = app("x4", to_local + "askexport,exportpassword:correct-horse,exportto:%s,x,dump" % locked)
+    t = text(locked)
+    add("X4 Protected export: every value is locked, none readable",
+        "ENC[v1:" in t and "localhost" not in t and "locked with a password" in t and 'env=Some("Local")' in s,
+        s + t, "x4")
+
+    s = app("x5", "sample,env,x,importdotenv:%s,x,dump:asked,unlockpw:wrong-pass,x,dump" % locked)
+    asked = read(os.path.join(d, "x5", "state-asked.txt"))
+    add("X5 Importing a protected file asks for its password", field(asked, "dialog").startswith("unlock"),
+        asked, "x5")
+    add("X6 Negative: a wrong password says so and imports nothing",
+        "Wrong password" in field(s, "dialog") and "host=grpcb.in:9001" in field(s, "variables_values"), s, "x5")
+
+    s = app("x7", "sample,env,x,importdotenv:%s,x,unlockpw:correct-horse,x,dump" % locked)
+    add("X7 The right password brings every value back",
+        "host=localhost:50051" in field(s, "variables_values") and field(s, "dialog") == "none", s, "x7")
+
+    s = app("x8", "sample,env,x,askexport,exportpassword:longenough1,exportrepeat:different1,x,dump")
+    add("X8 Negative: passwords that don't match keep Export off",
+        "match" in field(s, "dialog") and "export-env" in field(s, "dialog"), s, "x8")
+    s = app("x9", "sample,env,x,askexport,exportpassword:short,x,dump")
+    add("X9 Edge: a password under 8 characters keeps Export off", "8 characters" in field(s, "dialog"), s, "x9")
+
+    pm2 = os.path.join(d, "json-no-lock.json")
+    s = app("x10", "sample,env,x,askexport,exportformat:json,exportpassword:correct-horse,exportto:%s,x,dump" % pm2)
+    add("X10 Edge: JSON can't be locked, so it exports plain", "ENC[" not in text(pm2) and "grpcb.in" in text(pm2),
+        s + text(pm2), "x10")
+
+    s = app("x11", "importfile:%s,x,apply,x,dump:asked,unlockpw:correct-horse,x,dump" % locked)
+    asked = read(os.path.join(d, "x11", "state-asked.txt"))
+    add("X11 Import…: a protected .env asks for the password, then imports it as an environment",
+        field(asked, "dialog").startswith("unlock") and "Locked" not in field(asked, "envs")
+        and field(s, "dialog") == "none" and "Locked" in field(s, "envs"), s, "x11")
+    return results
+
+
+def update_server(root):
+    """Serve `root` for app updates. Installers support Range requests.
+    /slow/… sends slowly (a download to watch or pause), /drop/… stops
+    halfway on its first request only. Requests with Range are recorded."""
+    import http.server
+    import threading
+    import time
+    import urllib.parse
+    seen = {"ranges": [], "first": set()}
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            mode = ""
+            for m in ("/slow/", "/drop/"):
+                if path.startswith(m):
+                    mode, path = m.strip("/"), path[len(m) - 1:]
+            full = os.path.join(root, path.lstrip("/"))
+            if not os.path.isfile(full):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = open(full, "rb").read()
+            start = 0
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                with lock:
+                    seen["ranges"].append(rng)
+                start = int(rng[6:].split("-")[0] or 0)
+                if start >= len(data):
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+            else:
+                self.send_response(200)
+            body = data[start:]
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with lock:
+                first = mode == "drop" and path not in seen["first"]
+                if mode == "drop":
+                    seen["first"].add(path)
+            try:
+                if first:
+                    self.wfile.write(body[: len(body) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                step = 64 * 1024
+                for i in range(0, len(body), step):
+                    self.wfile.write(body[i:i + step])
+                    if mode == "slow":
+                        time.sleep(0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], seen
+
+
+def update_cases(tmp):
+    """App updates (37.x) against a local update server: up to date, offline,
+    a manifest signed with another key, download (pause, resume, a dropped
+    connection resumed with Range, damaged), skip, channels, the automatic
+    check at launch, restarting into the update (the app is swapped, tabs
+    come back, "Updated to …" once) and waiting for a load test."""
+    import hashlib
+    import random
+    import subprocess as sp
+    import time
+    import zipfile
+    results = []
+    d = os.path.join(tmp, "updates")
+    served = os.path.join(d, "served")
+    os.makedirs(served, exist_ok=True)
+    release = os.path.join(ROOT, "target", "debug", "funnel-release" + (".exe" if os.name == "nt" else ""))
+    if not os.path.exists(release):
+        return [("U0 funnel-release is built (cargo build -p funnel-infrastructure --bin funnel-release)",
+                 False, "", d)]
+    key = os.path.join(d, "test.key")
+    other_key = os.path.join(d, "other.key")
+    if not os.path.exists(key):
+        public = sp.run([release, "keygen", key], capture_output=True, text=True).stdout.strip()
+        sp.run([release, "keygen", other_key], capture_output=True, text=True)
+        open(os.path.join(d, "test.pub"), "w").write(public)
+    public = open(os.path.join(d, "test.pub")).read().strip()
+    base, seen = update_server(served)
+
+    # The installer: a zip like the release one, with a marker to find later.
+    def installer(name, version):
+        path = os.path.join(served, name)
+        rnd = random.Random(7)
+        filler = bytes(rnd.getrandbits(8) for _ in range(1536 * 1024))  # doesn't compress
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+            if sys.platform == "darwin":
+                z.writestr("Funnel/Funnel.app/Contents/marker.txt", "new-" + version)
+                z.writestr("Funnel/Funnel.app/Contents/filler.bin", filler)
+            else:
+                exe = "funnel.exe" if os.name == "nt" else "funnel"
+                z.writestr("Funnel/" + exe, "new-" + version + filler.hex()[:64])
+                z.writestr("Funnel/filler.bin", filler)
+            z.writestr("Funnel/Read me first.txt", "hello")
+        return path
+
+    def manifest(file, version, asset_url, channel="stable", signer=key, sha=None, notes="- Faster import\n- Fixed a freeze"):
+        zip_path = os.path.join(served, asset_url.rsplit("/", 1)[-1])
+        data = open(zip_path, "rb").read()
+        if sys.platform == "darwin":
+            platform_key = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
+        else:
+            platform_key = "windows-x64" if os.name == "nt" else "linux-x64"
+        m = {"version": version, "channel": channel, "date": time.strftime("%Y-%m-%d"), "notes": notes,
+             "platforms": {platform_key: {"url": asset_url, "sha256": sha or hashlib.sha256(data).hexdigest(),
+                                          "size": len(data)}}}
+        folder = os.path.join(served, os.path.dirname(file))
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(served, file)
+        with open(out, "w") as f:
+            json.dump(m, f)
+        sp.run([release, "sign", out, signer], check=True)
+
+    installer("funnel-9.9.9.zip", "9.9.9")
+    installer("funnel-9.9.9-beta.1.zip", "9.9.9-beta.1")
+    manifest("old/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
+    manifest("new/latest.json", "9.9.9", base + "/funnel-9.9.9.zip")
+    manifest("m-slow/latest.json", "9.9.9", base + "/slow/funnel-9.9.9.zip")
+    manifest("m-drop/latest.json", "9.9.9", base + "/drop/funnel-9.9.9.zip")
+    manifest("damaged/latest.json", "9.9.9", base + "/funnel-9.9.9.zip", sha="00" * 32)
+    manifest("forged/latest.json", "9.9.9", base + "/funnel-9.9.9.zip", signer=other_key)
+    manifest("beta/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
+    manifest("beta/latest-beta.json", "9.9.9-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
+
+    def env(folder, **extra):
+        e = {"FUNNEL_UPDATE_URL": base + "/" + folder + "/", "FUNNEL_UPDATE_PUBKEY": public,
+             "FUNNEL_UPDATE_NO_RELAUNCH": "1"}
+        e.update(extra)
+        return e
+
+    def app(home, script, folder="new", **extra):
+        return run_app(os.path.join(d, home), script, env=env(folder, **extra), timeout=90)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def state(s):
+        return field(s, "update_state")
+
+    s = app("u1", "about,checkupdate,updatewait,x,dump", folder="old")
+    add("U1 Up to date: the card says so and the check time is kept",
+        state(s).startswith("UpToDate") and "checked:true" in field(s, "update_settings"), s, "u1")
+
+    s = run_app(os.path.join(d, "u2"), "about,checkupdate,updatewait,x,dump",
+                env={"FUNNEL_UPDATE_URL": "http://127.0.0.1:9/", "FUNNEL_UPDATE_PUBKEY": public})
+    add("U2 Offline is silent: no error toast, the card offers Try again",
+        state(s).startswith("Offline") and field(s, "toasts") in ("", "[]"), s, "u2")
+
+    s = app("u3", "about,checkupdate,updatewait,x,dump", folder="forged")
+    add("U3 A manifest signed with another key is ignored",
+        not state(s).startswith(("Ready", "Downloading", "Available")) and field(s, "update_release") == "None",
+        s, "u3")
+
+    s = app("u4", "about,checkupdate,updatewait,x,dump")
+    staged = os.path.join(d, "u4", "updates", "staged.json")
+    add("U4 A newer version downloads in the background, is checked and staged",
+        state(s) == 'Ready { version: "9.9.9" }' and os.path.exists(staged), s, "u4")
+    s = run_app(os.path.join(d, "u4"), "x,dump", env={"FUNNEL_UPDATE_URL": "http://127.0.0.1:9/",
+                                                       "FUNNEL_UPDATE_PUBKEY": public})
+    add("U5 Edge: started offline, a staged update is still ready", state(s) == 'Ready { version: "9.9.9" }',
+        s, "u4")
+
+    seen["ranges"].clear()
+    s = app("u6", "about,checkupdate,x,x,dump:dl,pauseupdate,x,dump:paused,resumeupdate,updatewait,x,dump", folder="m-slow")
+    dl = read(os.path.join(d, "u6", "state-dl.txt"))
+    paused = read(os.path.join(d, "u6", "state-paused.txt"))
+    add("U6 While downloading, the card shows progress", state(dl).startswith("Downloading"), dl, "u6")
+    add("U7 Pause stops the download where it is", state(paused).startswith("Paused") and "done: 0," not in paused,
+        paused, "u6")
+    add("U8 Resume continues with a Range request and finishes",
+        state(s) == 'Ready { version: "9.9.9" }' and any(r != "bytes=0-" for r in seen["ranges"]), s, "u6")
+
+    s = app("u23", "about,checkupdate,x,x,pauseupdate,resumeupdate,updatewait,x,dump", folder="m-slow")
+    add("U23 Race: Pause then Resume at once still gives a whole, checked download",
+        state(s) == 'Ready { version: "9.9.9" }', s, "u23")
+
+    seen["ranges"].clear()
+    s = app("u9", "about,checkupdate,updatewait,x,dump:failed,resumeupdate,updatewait,x,dump", folder="m-drop")
+    failed = read(os.path.join(d, "u9", "state-failed.txt"))
+    add("U9 Negative: a dropped connection fails with what was downloaded kept",
+        "Failed" in state(failed) and "Network" in state(failed) and "done: 0," not in state(failed), failed, "u9")
+    add("U10 Try again resumes from there and finishes",
+        state(s) == 'Ready { version: "9.9.9" }' and len(seen["ranges"]) >= 1, s, "u9")
+
+    s = app("u11", "about,checkupdate,updatewait,x,dump", folder="damaged")
+    leftovers = [f for f in os.listdir(os.path.join(d, "u11", "updates")) if f.endswith(".part")] \
+        if os.path.isdir(os.path.join(d, "u11", "updates")) else []
+    add("U11 Negative: a damaged download is removed and says so",
+        "Damaged" in state(s) and not leftovers, s, "u11")
+
+    s = app("u12", "about,autodownload:off,x,checkupdate,updatewait,x,dump")
+    add("U12 With background download off, the version is offered but not downloaded",
+        state(s) == 'Available { version: "9.9.9" }' and "auto_download:false" in field(s, "update_settings"), s, "u12")
+    s = app("u12", "about,checkupdate,updatewait,x,skipupdate,x,dump:skipped,checkupdate,updatewait,x,dump")
+    skipped = read(os.path.join(d, "u12", "state-skipped.txt"))
+    add("U13 Skip this version: it isn't offered again",
+        'skipped:Some("9.9.9")' in field(skipped, "update_settings") and state(s).startswith("UpToDate"), s, "u12")
+
+    s = app("u14", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta")
+    add("U14 Beta reads latest-beta.json and gets the beta",
+        state(s) == 'Ready { version: "9.9.9-beta.1" }' and "channel:Beta" in field(s, "update_settings"), s, "u14")
+
+    s = app("u15", "x,x,x,x,x,updatewait,x,dump")
+    add("U15 Checks by itself shortly after launch", state(s) == 'Ready { version: "9.9.9" }', s, "u15")
+
+    s = app("u16", "about,copyversion,x,dump")
+    add("U16 Copy version info", "Version info copied" in field(s, "toasts") and field(s, "section") == "Settings",
+        s, "u16")
+
+    # Restart into the update: a stand-in for the installed app is swapped.
+    target_dir = os.path.join(d, "installed")
+    os.makedirs(target_dir, exist_ok=True)
+    if sys.platform == "darwin":
+        target = os.path.join(target_dir, "Funnel.app")
+        os.makedirs(os.path.join(target, "Contents"), exist_ok=True)
+        open(os.path.join(target, "Contents", "marker.txt"), "w").write("old")
+        marker = os.path.join(target, "Contents", "marker.txt")
+    else:
+        target = os.path.join(target_dir, "funnel.exe" if os.name == "nt" else "funnel")
+        open(target, "w").write("old")
+        marker = target
+    app("u17", "sample,tab:1,checkupdate,updatewait,x,dump:before,restartupdate,x,x,x,dump", FUNNEL_UPDATE_TARGET=target)
+    before = read(os.path.join(d, "u17", "state-before.txt"))
+    for _ in range(50):
+        if open(marker).read().startswith("new-"):
+            break
+        time.sleep(0.2)
+    settings = json.load(open(os.path.join(d, "u17", "settings.json")))
+    add("U17 Restart now: Funnel quits and the installer swaps in the new app",
+        open(marker).read().startswith("new-9.9.9") and settings.get("update_installing") == "9.9.9"
+        and os.path.exists(os.path.join(d, "u17", "session.json")), before, "u17")
+    s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
+    add("U18 After the restart: \"Updated to\" once, tabs come back",
+        "Updated to Funnel 9.9.9" in field(s, "toasts") and field(s, "tabs") == field(before, "tabs")
+        and "installing:None" in field(s, "update_settings")
+        and not os.path.exists(os.path.join(d, "u17", "session.json")), s, "u17")
+    s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
+    add("U19 Edge: the toast shows only once", "Updated to" not in field(s, "toasts"), s, "u17")
+
+    # The swap failed (still the old version): say so instead of "Updated".
+    home = os.path.join(d, "u20")
+    run_app(home, "x,dump", env=env("old"))
+    cfg = json.load(open(os.path.join(home, "settings.json")))
+    cfg["update_installing"] = "9.9.9"
+    json.dump(cfg, open(os.path.join(home, "settings.json"), "w"))
+    s = app("u20", "x,dump", folder="old")
+    add("U20 Negative: if the update didn't finish, Funnel says the old version still works",
+        "didn't finish" in field(s, "toasts") and "Updated to" not in field(s, "toasts"), s, "u20")
+
+    # A load test is running: Restart when the test finishes waits for it.
+    load = load_server()
+    loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 8s -c 1,x," % load
+    target2 = target + "-2"
+    if sys.platform == "darwin":
+        os.makedirs(os.path.join(target2, "Contents"), exist_ok=True)
+        open(os.path.join(target2, "Contents", "marker.txt"), "w").write("old")
+        marker2 = os.path.join(target2, "Contents", "marker.txt")
+    else:
+        open(target2, "w").write("old")
+        marker2 = target2
+    s = app("u21", loadtest + "checkupdate,updatewait,runload,x,about,restartidle,x,dump:waiting,loadwait,x,x,x,x,dump",
+            FUNNEL_UPDATE_TARGET=target2)
+    waiting = read(os.path.join(d, "u21", "state-waiting.txt"))
+    for _ in range(50):
+        if open(marker2).read().startswith("new-"):
+            break
+        time.sleep(0.2)
+    add("U21 With a load test running, the restart waits for it",
+        "update_waiting=true" in waiting and "Ready" in state(waiting), waiting, "u21")
+    add("U22 When the test finishes, Funnel restarts into the update",
+        open(marker2).read().startswith("new-9.9.9"), s, "u21")
+    return results
+
+
 def pointer_cases(tmp):
     """Cases that need the pointer to rest on something for a few seconds:
     run one at a time, so no other app window takes the mouse meanwhile."""
@@ -586,6 +1452,13 @@ def pointer_cases(tmp):
                 % fx("metadata.json"))
     results.append(("70 Paste a JSON object into the metadata table",
                     field(s, "kv_rows").count("=") == 4, s, home))
+    # A cURL command (Postman's code snippet) pasted into the URL fills the request.
+    home = os.path.join(tmp, "71")
+    s = run_app(home, "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % fx("postman-curl.txt"))
+    results.append(("71 Paste a cURL command into the URL: method, headers, body",
+                    "req=POST https://api.example.com:5556/gateway/apiBRIFAST/1.0/report/transactions | "
+                    "H: Authorization=; Cookie=session=abc; X-Teller-Id=0000001; X-Channel-Id=TEST | body: Json" in s
+                    and "Filled in from the cURL command" in field(s, "toasts"), s, home))
     return results
 
 
@@ -776,7 +1649,10 @@ def deep_cases(tmp, platform=None):
     return results
 
 
-def edge_server():
+GOOD_TOKEN_BASIC = "Basic " + __import__("base64").b64encode(b"oauth2:glpat-good").decode()
+
+
+def edge_server(git_root=None):
     """Local HTTP server for negative and edge cases (no network needed)."""
     import http.server
     import threading
@@ -794,8 +1670,39 @@ def edge_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def git_backend(self):
+            """Git over HTTP (`git http-backend`), signed in with the GitLab token."""
+            if self.headers.get("Authorization") != GOOD_TOKEN_BASIC:
+                self.reply(401, b"sign in", "text/plain", (("WWW-Authenticate", 'Basic realm="git"'),))
+                return
+            path, _, query = self.path.partition("?")
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            env = dict(os.environ, GIT_PROJECT_ROOT=git_root, GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path,
+                       QUERY_STRING=query, REQUEST_METHOD=self.command, REMOTE_USER="oauth2",
+                       REMOTE_ADDR="127.0.0.1", CONTENT_TYPE=self.headers.get("Content-Type") or "",
+                       CONTENT_LENGTH=str(len(body)))
+            if self.headers.get("Content-Encoding"):
+                env["HTTP_CONTENT_ENCODING"] = self.headers.get("Content-Encoding")
+            if self.headers.get("Git-Protocol"):
+                env["GIT_PROTOCOL"] = self.headers.get("Git-Protocol")
+            out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+            sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+            head, _, payload = out.partition(sep)
+            code, headers = 200, []
+            for line in head.decode("latin-1").splitlines():
+                k, _, v = line.partition(":")
+                if k.lower() == "status":
+                    code = int(v.strip().split()[0])
+                elif k:
+                    headers.append((k, v.strip()))
+            ctype = dict((k.lower(), v) for k, v in headers).get("content-type", "application/octet-stream")
+            self.reply(code, payload, ctype, [h for h in headers if h[0].lower() != "content-type"])
+
         def do_GET(self):
             path = self.path.split("?")[0]
+            if git_root and path.startswith("/team/") and ".git/" in path and "locked" not in path:
+                self.git_backend()
+                return
             if path == "/status/500":
                 self.reply(500, b'{"error":"boom"}')
             elif path == "/html":
@@ -1028,6 +1935,69 @@ def load_server():
     return "http://127.0.0.1:%d" % server.server_address[1]
 
 
+def report_cases(tmp):
+    """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
+    test against a local server, the chat summary, a functional run's
+    report, and secrets masked in the saved command and the panel."""
+    results = []
+    base = load_server()
+    d = os.path.join(tmp, "reports")
+    out = os.path.join(d, "out")
+    os.makedirs(out, exist_ok=True)
+    env = {"FUNNEL_REPORT_DIR": out}
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def saved(ext):
+        files = sorted(glob.glob(os.path.join(out, "*." + ext)), key=os.path.getmtime)
+        return files[-1] if files else ""
+
+    # A load test of a request with Basic auth and a saved Authorization header.
+    load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
+            "runload,loadwait,x," % base)
+    s = app("r1", load + "exportreport:pdf,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
+    panel = read(os.path.join(d, "r1", "state-panel.txt"))
+    pdf, js, csv = saved("pdf"), saved("json"), saved("csv")
+    stamp = re.compile(r"Funnel Report - Load Test - Get user · load - \d{4}-\d{2}-\d{2} \d{4}\.pdf$")
+    add("R1 Export PDF writes an A4 report with the documented file name",
+        pdf and stamp.search(os.path.basename(pdf)) and open(pdf, "rb").read(5) == b"%PDF-"
+        and "Report saved" in field(s, "toasts"), s, "r1")
+    try:
+        j = json.loads(read(js)) if js else {}
+    except ValueError:
+        j = {}
+    add("R2 JSON has the verdict, the numbers and the limits",
+        j.get("kind") == "load_test" and j.get("verdict") == "failed" and j.get("summary", {}).get("requests") == 300
+        and j.get("status_codes", {}).get("503 Service Unavailable") == 12 and len(j.get("limits", [])) == 2, s, "r1")
+    cmd = j.get("command") or ""
+    add("R3 The command to repeat the test is complete and its secrets are masked",
+        cmd.startswith("oha") and "Authorization: ••••" in cmd and "b2xkOm9sZA" not in cmd and "nds" not in cmd
+        and "/users/1" in cmd, s, "r1")
+    rows = read(csv).splitlines() if csv else []
+    add("R4 CSV has one row per request",
+        rows[:1] == ["time_ms,step,status,latency_ms,bytes,error"] and len(rows) == 301
+        and sum(",503 Service Unavailable," in r for r in rows) == 12, s, "r1")
+    add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
+    add("R6 The command panel on the load test page masks the same way",
+        "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
+        panel, "r1")
+
+    # A functional run's report.
+    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
+    try:
+        j = json.loads(read(saved("json")))
+    except (ValueError, OSError):
+        j = {}
+    add("R7 A functional run exports as a Scenario Test report",
+        j.get("kind") == "scenario_test" and j.get("title") == "Funnel Report - Scenario Test" and j.get("steps"),
+        s, "r7")
+    return results
+
+
 def load_cases(tmp, online):
     """Load tests (screens 19–20) against a server on this machine."""
     results = []
@@ -1037,7 +2007,7 @@ def load_cases(tmp, online):
     yaml = "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", "tests", "load", "*.yaml")))
     results.append(("60 Load test from a request, filled from an oha command",
                     "Get user · load stop=Requests(300) c=10" in field(s, "load_tests")
-                    and "127.0.0.1" in field(s, "load_preview") and "stop: !requests 300" in yaml, s, home))
+                    and "127.0.0.1" in field(s, "load_preview") and "stop:\n  requests: 300" in yaml, s, home))
 
     s = run_app(home, "tests,x,runload,loadwait,x,dump")
     runs = field(s, "load_runs")
@@ -1083,7 +2053,15 @@ def main():
         results = list(pool.map(check, cases))
     if not args.k or args.k.lower() in ("workspace", "git"):
         results += workspace_cases(tmp, not args.offline)
-    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k == "70":
+    if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
+        results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
+        results += branch_cases(tmp)
+    if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
+        results += update_cases(tmp)
+    if not args.k or args.k in ("layout", "tree", "divider", "edge"):
+        results += layout_cases(tmp)
+    if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):
         results += edge_cases(tmp)
@@ -1095,6 +2073,8 @@ def main():
         results += deep_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("proto", "imports"):
         results += proto_import_cases(tmp)
+    if not args.k or args.k.lower() in ("report", "reports", "load"):
+        results += report_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):
         results += load_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("git", "gitpanel"):
@@ -1103,18 +2083,32 @@ def main():
         results += git_flow_cases(tmp)
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
         results += git_flow_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "repomenu"):
+        results += repo_menu_cases(tmp)
+        results += repo_menu_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
+        results += hardening_cases(tmp)
+        results += hardening_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "design", "flow"):
+        results += design_cases(tmp)
+        results += design_cases(tmp, "windows")
+    if not args.k or args.k.lower() in ("git", "journey", "flow"):
+        results += journey_cases(tmp)
+        results += journey_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("git", "race"):
         results += race_cases(tmp)
         results += race_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += privacy_cases(tmp, not args.offline)
 
+    for what, script, details, home in CRASHES:
+        results.append(("!! %s: %s" % (what, script[:90]), False, details, home))
     failed = [r for r in results if not r[1]]
     for name, ok, state, home in sorted(results):
         print(("PASS  " if ok else "FAIL  ") + name)
         if not ok:
             print("      data: " + home)
-            for line in state.splitlines()[:8]:
+            for line in state.splitlines()[:30 if name.startswith("!!") else 8]:
                 print("      " + line[:140])
     print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
     if failed or args.keep:

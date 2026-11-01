@@ -38,12 +38,66 @@ macro_rules! uuid_id {
 uuid_id!(LoadTestId);
 uuid_id!(LoadRunId);
 
-/// When a run ends: after N calls, or after N seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// When a run ends: after N calls, or after N seconds. Written as
+/// `stop: { requests: 1000 }` (plain YAML); the older `stop: !requests 1000`
+/// is still read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopWhen {
     Requests(u64),
     Seconds(u64),
+}
+
+impl Serialize for StopWhen {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(1))?;
+        match self {
+            StopWhen::Requests(n) => map.serialize_entry("requests", n)?,
+            StopWhen::Seconds(n) => map.serialize_entry("seconds", n)?,
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StopWhen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = StopWhen;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("{ requests: N } or { seconds: N }")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<StopWhen, A::Error> {
+                let Some((key, n)) = map.next_entry::<String, u64>()? else {
+                    return Err(serde::de::Error::custom("say requests: N or seconds: N"));
+                };
+                StopWhen::from_key(&key, n)
+                    .ok_or_else(|| serde::de::Error::unknown_field(&key, &["requests", "seconds"]))
+            }
+
+            // `!requests 1000` (YAML tag) and `{"requests": 1000}` (JSON) from before.
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<StopWhen, A::Error> {
+                use serde::de::VariantAccess;
+                let (key, variant): (String, _) = data.variant()?;
+                let n: u64 = variant.newtype_variant()?;
+                StopWhen::from_key(&key, n)
+                    .ok_or_else(|| serde::de::Error::unknown_variant(&key, &["requests", "seconds"]))
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
+impl StopWhen {
+    fn from_key(key: &str, n: u64) -> Option<StopWhen> {
+        match key {
+            "requests" => Some(StopWhen::Requests(n)),
+            "seconds" => Some(StopWhen::Seconds(n)),
+            _ => None,
+        }
+    }
 }
 
 /// Pass limits; empty means "no limit".
@@ -62,6 +116,9 @@ pub struct LoadTest {
     pub name: String,
     pub collection: CollectionId,
     pub request: RequestId,
+    /// `RPC SayHello`: for people reading the file; Funnel goes by `request`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_name: String,
     pub stop: StopWhen,
     /// Calls in flight at once (virtual users), after the ramp-up.
     pub concurrency: u32,
@@ -71,21 +128,29 @@ pub struct LoadTest {
     /// Start with this many workers and add the rest over `ramp_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_from: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub ramp_secs: u32,
     /// gRPC: connections shared by the workers. REST uses keep-alive.
-    #[serde(default = "one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub connections: u32,
     pub timeout_secs: u32,
     /// CSV whose columns become `{{variables}}`, one row per call (round-robin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_file: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::request::is_default")]
     pub limits: Limits,
 }
 
 fn one() -> u32 {
     1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl LoadTest {
@@ -95,6 +160,7 @@ impl LoadTest {
             name: name.into(),
             collection,
             request,
+            request_name: String::new(),
             stop: StopWhen::Requests(1000),
             concurrency: 10,
             rate: None,
@@ -411,7 +477,20 @@ pub struct LoadStats {
     errors: BTreeMap<String, u64>,
     /// Per second since the start: (calls, failed, latencies).
     seconds: Vec<(u64, u64, Vec<f32>)>,
+    /// Every call for the CSV export, up to `MAX_CALL_ROWS`:
+    /// (ms since the start, latency, index into `outcomes`, ok).
+    calls: Vec<(f32, f32, u32, bool)>,
+    /// Statuses and error messages the calls point at.
+    outcomes: Vec<String>,
 }
+
+/// Calls kept for the CSV export; a longer run keeps its first ones.
+pub const MAX_CALL_ROWS: usize = 200_000;
+
+/// Different statuses / messages kept for the CSV; more (a server that puts
+/// an id in every error) share one "(other)" entry, so recording stays fast.
+const MAX_OUTCOMES: usize = 500;
+const OTHER_OUTCOME: &str = "(other)";
 
 impl LoadStats {
     pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
@@ -423,6 +502,30 @@ impl LoadStats {
         let bucket = &mut self.seconds[sec];
         bucket.0 += 1;
         bucket.2.push(latency_ms as f32);
+        if self.calls.len() < MAX_CALL_ROWS {
+            let (text, ok) = match &result {
+                CallResult::Answered { status, ok } => (status.as_str(), *ok),
+                CallResult::Failed(reason) => (reason.as_str(), false),
+            };
+            let idx = match self.outcomes.iter().position(|o| o == text) {
+                Some(i) => i,
+                None if self.outcomes.len() < MAX_OUTCOMES => {
+                    self.outcomes.push(text.to_string());
+                    self.outcomes.len() - 1
+                }
+                None => match self.outcomes.iter().position(|o| o == OTHER_OUTCOME) {
+                    Some(i) => i,
+                    None => {
+                        self.outcomes.push(OTHER_OUTCOME.to_string());
+                        self.outcomes.len() - 1
+                    }
+                },
+            };
+            let answered = matches!(result, CallResult::Answered { .. });
+            // Answered: the status column; no answer: the error column.
+            let idx = if answered { idx as u32 } else { idx as u32 | 1 << 31 };
+            self.calls.push(((at_secs * 1000.0) as f32, latency_ms as f32, idx, ok));
+        }
         match result {
             CallResult::Answered { status, ok } => {
                 let e = self.statuses.entry(status.clone()).or_insert((ok, 0));
@@ -443,6 +546,39 @@ impl LoadStats {
 
     pub fn count(&self) -> u64 {
         self.latencies.len() as u64
+    }
+
+    /// One CSV row per call, in the order they finished.
+    pub fn csv_rows(&self, step: &str) -> Vec<crate::report::CsvRow> {
+        let mut rows: Vec<crate::report::CsvRow> = self
+            .calls
+            .iter()
+            .map(|(at, latency, idx, ok)| {
+                let failed_to_answer = idx & (1 << 31) != 0;
+                let text = self
+                    .outcomes
+                    .get((idx & !(1 << 31)) as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let (status, error) = if failed_to_answer {
+                    (String::new(), text)
+                } else if *ok {
+                    (text, String::new())
+                } else {
+                    (text.clone(), text)
+                };
+                crate::report::CsvRow {
+                    time_ms: *at as f64,
+                    step: step.to_string(),
+                    status,
+                    latency_ms: *latency as f64,
+                    bytes: None,
+                    error,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
+        rows
     }
 
     /// The numbers so far. `elapsed_ms` is the wall time of the run.
@@ -624,6 +760,12 @@ pub struct LoadRun {
     /// `POST /v1/sessions`, `RPC orders.v1.OrderService/CreateOrder`.
     pub target: String,
     pub host: String,
+    /// `http` or `https` for REST (empty: gRPC, or a run from before).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scheme: String,
+    /// The command that repeats it, secrets masked (empty: a run from before).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
     pub config: LoadTest,
     pub summary: LoadSummary,
     pub cancelled: bool,
@@ -669,6 +811,57 @@ impl LoadRun {
 mod tests {
     use super::*;
     use crate::request::{GrpcRequest, HttpMethod, HttpRequest};
+
+    #[test]
+    fn many_different_errors_share_one_entry_in_the_call_log() {
+        let mut s = LoadStats::default();
+        for i in 0..2000 {
+            s.record(
+                i as f64 / 1000.0,
+                1.0,
+                CallResult::Failed(format!("request {i} failed")),
+            );
+        }
+        assert!(s.outcomes.len() <= MAX_OUTCOMES + 1);
+        let rows = s.csv_rows("x");
+        assert_eq!(rows.len(), 2000);
+        assert_eq!(rows[0].error, "request 0 failed");
+        assert_eq!(rows[1999].error, "(other)");
+    }
+
+    #[test]
+    fn every_call_becomes_a_csv_row_in_time_order() {
+        let mut s = LoadStats::default();
+        s.record(
+            0.020,
+            31.0,
+            CallResult::Answered {
+                status: "200 OK".into(),
+                ok: true,
+            },
+        );
+        s.record(0.010, 12.5, CallResult::Failed("Timed out after 20 s".into()));
+        s.record(
+            0.030,
+            40.0,
+            CallResult::Answered {
+                status: "503 Service Unavailable".into(),
+                ok: false,
+            },
+        );
+        let rows = s.csv_rows("Create session");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].time_ms.round(), rows[0].status.as_str(), rows[0].error.as_str()),
+            (10.0, "", "Timed out after 20 s")
+        );
+        assert_eq!((rows[1].status.as_str(), rows[1].error.as_str()), ("200 OK", ""));
+        assert_eq!(
+            (rows[2].status.as_str(), rows[2].error.as_str()),
+            ("503 Service Unavailable", "503 Service Unavailable")
+        );
+        assert!(rows.iter().all(|r| r.step == "Create session"));
+    }
 
     #[test]
     fn stats_give_percentiles_statuses_and_errors() {

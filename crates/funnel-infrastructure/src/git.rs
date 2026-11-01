@@ -78,7 +78,8 @@ impl GitCli {
         if !configured {
             c.env(
                 "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 \
+                 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
             );
         }
         let parsed = url.and_then(RemoteRepo::parse);
@@ -89,7 +90,14 @@ impl GitCli {
         }
         let repo = parsed.filter(RemoteRepo::is_https);
         if let (Some(repo), Some(creds)) = (repo, &self.credentials) {
-            if let Some((user, token)) = creds.for_host(&repo.host) {
+            if creds.blocked(&repo.host) {
+                // Signed out in Funnel: no password saved on this computer
+                // (Keychain, Credential Manager) may push or pull instead.
+                c.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "credential.helper")
+                    .env("GIT_CONFIG_VALUE_0", "")
+                    .env("GCM_INTERACTIVE", "never");
+            } else if let Some((user, token)) = creds.for_host(&repo.host) {
                 // Through the environment, so the token never shows in a process list.
                 let scheme = repo.scheme.as_deref().unwrap_or("https");
                 c.env("GIT_CONFIG_COUNT", "1")
@@ -107,6 +115,10 @@ impl GitCli {
                     );
             }
         }
+        // A server that stops answering (or never does) makes Git give up
+        // instead of waiting forever; a slow but moving transfer goes on.
+        c.args(["-c", "http.lowSpeedLimit=1", "-c"])
+            .arg(format!("http.lowSpeedTime={}", http_stall_secs()));
         let out = match self.stall_limit() {
             Some(limit) => output_unless_stalled(c, args, limit)?,
             None => c
@@ -135,7 +147,10 @@ impl GitCli {
 /// from stderr afterwards.
 fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitResult<Output> {
     let mut args = args.to_vec();
-    args.insert(1, "--progress");
+    // Only these report progress; `ls-remote` refuses the option.
+    if matches!(args.first(), Some(&"push" | &"fetch")) {
+        args.insert(1, "--progress");
+    }
     let mut child = c
         .args(&args)
         .stdout(Stdio::piped())
@@ -308,6 +323,14 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Written by "Connect" when it starts a new repository.
+const GIT_ATTRIBUTES: &str = "# Written by Funnel: the workspace files use LF on every computer.\n\
+*.yaml text eol=lf\n\
+*.yml text eol=lf\n\
+*.proto text eol=lf\n\
+*.csv text eol=lf\n\
+*.binpb binary\n";
+
 /// Fields and records in `--format` output.
 const FS: char = '\u{1f}';
 const RS: char = '\u{1e}';
@@ -387,10 +410,26 @@ fn is_line_ending_note(line: &str) -> bool {
 }
 
 /// Git's message in plain words where we know it; its own words otherwise.
+/// Seconds without a byte from an HTTPS server before Git gives up
+/// (`FUNNEL_GIT_STALL_SECS` makes it shorter in tests).
+fn http_stall_secs() -> u32 {
+    std::env::var("FUNNEL_GIT_STALL_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(60)
+}
+
 fn explain(stderr: &str, stdout: &str) -> GitError {
     let all = format!("{stderr}\n{stdout}");
     let has = |s: &str| all.contains(s);
-    let msg = if has("Permission denied (publickey")
+    let msg = if has("Operation too slow") {
+        format!(
+            "The server sent nothing for {} seconds, so Git gave up. Check the internet or your VPN, \
+             then try again.",
+            http_stall_secs()
+        )
+    } else if has("Permission denied (publickey")
         || has("Authentication failed")
         || has("could not read Username")
         || has("could not read Password")
@@ -557,7 +596,24 @@ impl GitPort for GitCli {
         run(dir, &["init", "--quiet"])?;
         // `git init -b` needs Git 2.28; this works everywhere.
         run(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
+        // Same line endings on every computer: a teammate on Windows with
+        // core.autocrlf doesn't turn every line of the YAML into a change.
+        let attributes = dir.join(".gitattributes");
+        if !attributes.exists() {
+            std::fs::write(&attributes, GIT_ATTRIBUTES)
+                .map_err(|e| GitError(format!("Can't write .gitattributes: {e}")))?;
+        }
         Ok(())
+    }
+
+    fn remote_branches(&self, url: &str) -> GitResult<funnel_application::ports::RemoteBranches> {
+        // ls-remote needs no repository; it runs from the temp folder.
+        let out = self.run_remote(
+            &std::env::temp_dir(),
+            Some(url),
+            &["ls-remote", "--symref", url, "HEAD", "refs/heads/*"],
+        )?;
+        Ok(funnel_application::ports::RemoteBranches::parse(&out))
     }
 
     fn clone_repo(&self, url: &str, dir: &Path, wanted: Option<&str>) -> GitResult<()> {
@@ -1220,6 +1276,13 @@ mod tests {
         assert_eq!(e.0, "The remote has commits you don't have yet. Pull first, then push.");
         let e = explain("fatal: something odd\nhint: try this", "");
         assert_eq!(e.0, "something odd");
+        // http.lowSpeedTime: a server that stopped answering.
+        let e = explain(
+            "fatal: unable to access 'https://git.company.id/team/shop.git/': Operation too slow. \
+             Less than 1 bytes/sec transferred the last 60 seconds",
+            "",
+        );
+        assert!(e.0.starts_with("The server sent nothing for 60 seconds"), "{}", e.0);
         // core.autocrlf=true warns about every file first (old and new wording).
         let e = explain(
             "warning: LF will be replaced by CRLF in collections/a.yaml.\n\

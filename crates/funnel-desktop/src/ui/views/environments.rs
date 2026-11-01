@@ -229,25 +229,16 @@ fn matrix(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         if resp.clicked() {
             out.push(Action::SetActiveEnv(Some(e.id)));
         }
-        // Same menu as the environment in the sidebar.
+        // Same menu as the environment in the sidebar; ⋯ always shows, so
+        // Export and Delete are easy to find.
         let id = e.id;
-        resp.on_hover_text("Click to make active · right-click for more")
-            .context_menu(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if menu::item(ui, "Set active", "", state.envs.active != Some(id)) {
-                    out.push(Action::SetActiveEnv(Some(id)));
-                }
-                if menu::item(ui, "Rename", "", true) {
-                    out.push(Action::AskRename(crate::state::RenameTarget::Environment(id)));
-                }
-                if menu::item(ui, "Import .env file…", "", true) {
-                    out.push(Action::ImportDotEnv(id));
-                }
-                menu::sep(ui);
-                if menu::danger_item(ui, "Delete environment…", "") {
-                    out.push(Action::AskDelete(DeleteTarget::Environment(id)));
-                }
-            });
+        let active = state.envs.active == Some(id);
+        resp.on_hover_text("Click to make active · ⋯ or right-click for more")
+            .context_menu(|ui| menu::env_menu(ui, id, active, out));
+        let btn = Rect::from_center_size(header_rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 20.0));
+        menu::more_button(ui, header_rect, btn, true, ui.id().with(("env_more", i)), |ui| {
+            menu::env_menu(ui, id, active, out)
+        });
     }
     p.hline(outer.x_range(), outer.min.y + 34.0, stroke(1.0, c::LINE));
 

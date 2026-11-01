@@ -1,0 +1,414 @@
+//! What reports and copied commands may show of a request: credentials,
+//! cookies, API keys, secret-looking JSON fields and environment secrets
+//! become "••••". One function, used by the load test command panel
+//! (screen 19), the PDF and the JSON export.
+
+use crate::loadtest::{command_for, LoadTest};
+use crate::request::{ApiKeyLocation, Auth, KeyValue, Request, RequestKind};
+use crate::variables::VariableScope;
+
+/// What a hidden value is printed as.
+pub const MASK: &str = "••••";
+
+/// `Authorization`, `Cookie`, `X-Api-Key` (any case) and their kin.
+pub fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" | "x-auth-token"
+    )
+}
+
+/// JSON and form keys whose values are hidden: anything with password,
+/// secret, token or api_key in its name, and `code` itself.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    let squashed: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    k == "code"
+        || ["password", "passwd", "secret", "token", "apikey"]
+            .iter()
+            .any(|w| squashed.contains(w))
+}
+
+/// A copy of `request` that is safe to print: header values, auth,
+/// secret-looking JSON / form fields, sensitive query parameters and every
+/// environment secret in `env` read "••••".
+pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
+    let mut r = request.clone();
+    match &mut r.kind {
+        RequestKind::Http(h) => {
+            let extra = api_key_name(&h.auth);
+            mask_pairs(&mut h.headers, |k| {
+                is_sensitive_header(k) || extra.header == Some(k.to_ascii_lowercase())
+            });
+            mask_pairs(&mut h.params, |k| {
+                is_sensitive_key(k) || extra.query == Some(k.to_ascii_lowercase())
+            });
+            h.url = mask_url(&h.url, extra.query.as_deref());
+            mask_auth(&mut h.auth);
+            h.body.json = mask_json(&h.body.json);
+            mask_pairs(&mut h.body.form, is_sensitive_key);
+            for f in &mut h.body.multipart {
+                if !f.is_file && is_sensitive_key(&f.key) {
+                    f.value = MASK.into();
+                }
+            }
+        }
+        RequestKind::Grpc(g) => {
+            let extra = api_key_name(&g.auth);
+            mask_pairs(&mut g.metadata, |k| {
+                is_sensitive_header(k) || extra.header == Some(k.to_ascii_lowercase())
+            });
+            mask_auth(&mut g.auth);
+            g.message = mask_json(&g.message);
+        }
+        RequestKind::WebSocket(w) => {
+            mask_pairs(&mut w.headers, is_sensitive_header);
+            w.url = mask_url(&w.url, None);
+            w.compose = mask_json(&w.compose);
+        }
+    }
+    // Environment secrets wherever they were typed in literally.
+    let secrets: Vec<&String> = env.secret_values().iter().filter(|s| s.chars().count() >= 3).collect();
+    if secrets.is_empty() {
+        return r;
+    }
+    match serde_json::to_string(&r) {
+        Ok(mut text) => {
+            for s in secrets {
+                let escaped = serde_json::to_string(s).unwrap_or_default();
+                let inner = escaped.trim_matches('"');
+                if !inner.is_empty() {
+                    text = text.replace(inner, MASK);
+                }
+            }
+            serde_json::from_str(&text).unwrap_or(r)
+        }
+        Err(_) => r,
+    }
+}
+
+/// The resolved headers a request sends (auth included), safe to print.
+pub fn mask_headers(headers: &[(String, String)], request: &Request, env: &VariableScope) -> Vec<(String, String)> {
+    let extra = match &request.kind {
+        RequestKind::Http(h) => api_key_name(&h.auth).header,
+        RequestKind::Grpc(g) => api_key_name(&g.auth).header,
+        RequestKind::WebSocket(_) => None,
+    };
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let hide = is_sensitive_header(k) || extra.as_deref() == Some(k.to_ascii_lowercase().as_str());
+            (k.clone(), if hide { MASK.to_string() } else { mask_text(v, env) })
+        })
+        .collect()
+}
+
+/// The command that repeats a load test (`oha` for REST, `ghz` for gRPC),
+/// complete with headers and the body inline, every secret masked.
+/// `target` and `headers` are the request as resolved for sending.
+pub fn repeat_command(
+    test: &LoadTest,
+    request: &Request,
+    target: &str,
+    headers: &[(String, String)],
+    env: &VariableScope,
+) -> String {
+    let masked = mask_secrets(request, env);
+    let query_key = match &request.kind {
+        RequestKind::Http(h) => api_key_name(&h.auth).query,
+        _ => None,
+    };
+    let target = mask_text(&mask_url(target, query_key.as_deref()), env);
+    command_for(test, &masked, &target, &mask_headers(headers, request, env))
+}
+
+/// Every environment secret in `text` becomes "••••".
+pub fn mask_text(text: &str, env: &VariableScope) -> String {
+    let mut out = text.to_string();
+    for s in env.secret_values() {
+        if s.chars().count() >= 3 {
+            out = out.replace(s.as_str(), MASK);
+        }
+    }
+    out
+}
+
+/// Query parameters with a sensitive name (or the API key's) hidden:
+/// `…?token=abc&page=2` → `…?token=••••&page=2`.
+pub fn mask_url(url: &str, api_key_param: Option<&str>) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match query.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query, None),
+    };
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_sensitive_key(k) || api_key_param.is_some_and(|p| p.eq_ignore_ascii_case(k)) => {
+                format!("{k}={MASK}")
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    let mut out = format!("{base}?{}", parts.join("&"));
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Sensitive fields of a JSON body hidden, the rest kept as written.
+/// Text that isn't JSON (a body with `{{variables}}` in number places)
+/// has `"key": "value"` pairs with sensitive keys hidden.
+pub fn mask_json(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(mut v) => {
+            if !mask_value(&mut v) {
+                return text.to_string(); // nothing to hide: keep the formatting
+            }
+            if text.contains('\n') {
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string())
+            } else {
+                v.to_string()
+            }
+        }
+        Err(_) => mask_json_like(text),
+    }
+}
+
+/// Returns whether anything was hidden.
+fn mask_value(v: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if is_sensitive_key(k) && !val.is_null() {
+                    *val = serde_json::Value::String(MASK.into());
+                    changed = true;
+                } else {
+                    changed |= mask_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                changed |= mask_value(item);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// `"password": "x"` → `"password": "••••"` in text that isn't valid JSON.
+fn mask_json_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else { break };
+        let key = &after[..end];
+        let tail = &after[end + 1..];
+        let colon = tail.trim_start();
+        out.push_str(&rest[..start + 1 + end + 1]);
+        if is_sensitive_key(key) && colon.starts_with(':') {
+            let ws = tail.len() - colon.len();
+            let value = colon[1..].trim_start();
+            let gap = colon.len() - 1 - value.len();
+            out.push_str(&tail[..ws + 1 + gap]);
+            if let Some(v) = value.strip_prefix('"') {
+                if let Some(close) = v.find('"') {
+                    out.push('"');
+                    out.push_str(MASK);
+                    out.push('"');
+                    rest = &v[close + 1..];
+                    continue;
+                }
+            }
+            rest = value;
+            continue;
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_pairs(pairs: &mut [KeyValue], hide: impl Fn(&str) -> bool) {
+    for p in pairs {
+        if hide(&p.key) && !p.value.is_empty() {
+            p.value = MASK.into();
+        }
+    }
+}
+
+fn mask_auth(auth: &mut Auth) {
+    match auth {
+        Auth::None => {}
+        Auth::Bearer { token, .. } => *token = MASK.into(),
+        Auth::Basic { username, password } => {
+            *username = MASK.into();
+            *password = MASK.into();
+        }
+        Auth::ApiKey { value, .. } => *value = MASK.into(),
+    }
+}
+
+/// Where an API key from the Auth tab goes, lower-cased.
+struct ApiKeyName {
+    header: Option<String>,
+    query: Option<String>,
+}
+
+fn api_key_name(auth: &Auth) -> ApiKeyName {
+    match auth {
+        Auth::ApiKey { key, location, .. } => {
+            let k = Some(key.trim().to_ascii_lowercase());
+            match location {
+                ApiKeyLocation::Header => ApiKeyName { header: k, query: None },
+                ApiKeyLocation::Query => ApiKeyName { header: None, query: k },
+            }
+        }
+        _ => ApiKeyName {
+            header: None,
+            query: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{BodyKind, HttpMethod, HttpRequest};
+
+    fn http(url: &str) -> HttpRequest {
+        HttpRequest {
+            method: HttpMethod::Post,
+            url: url.into(),
+            ..Default::default()
+        }
+    }
+
+    fn env() -> VariableScope {
+        let mut s = VariableScope::new();
+        s.insert("host", "api.example.com", false);
+        s.insert("token", "tok-123456", true);
+        s
+    }
+
+    #[test]
+    fn headers_auth_and_cookies_are_hidden() {
+        let mut h = http("https://api.example.com/v1/sessions?token=abc&page=2");
+        h.headers = vec![
+            KeyValue::new("Authorization", "Basic bmRzOnB3"),
+            KeyValue::new("Cookie", "sid=42"),
+            KeyValue::new("X-Api-Key", "k-1"),
+            KeyValue::new("X-Teller-Id", "0229006"),
+        ];
+        h.auth = Auth::Basic {
+            username: "nds".into(),
+            password: "pw".into(),
+        };
+        let m = mask_secrets(&Request::new("r", RequestKind::Http(h)), &env());
+        let RequestKind::Http(h) = &m.kind else { panic!() };
+        let values: Vec<&str> = h.headers.iter().map(|k| k.value.as_str()).collect();
+        assert_eq!(values, [MASK, MASK, MASK, "0229006"]);
+        assert_eq!(h.url, "https://api.example.com/v1/sessions?token=••••&page=2");
+        assert_eq!(
+            h.auth,
+            Auth::Basic {
+                username: MASK.into(),
+                password: MASK.into()
+            }
+        );
+    }
+
+    #[test]
+    fn secret_json_fields_and_env_secrets_are_hidden() {
+        let mut h = http("https://{{host}}/login");
+        h.body.kind = BodyKind::Json;
+        h.body.json = r#"{"user":"imam","password":"hunter2","client_secret":"cs","code":"9921","country_code":"ID","nested":{"accessToken":"t"},"note":"tok-123456"}"#.into();
+        let m = mask_secrets(&Request::new("r", RequestKind::Http(h)), &env());
+        let RequestKind::Http(h) = &m.kind else { panic!() };
+        let v: serde_json::Value = serde_json::from_str(&h.body.json).unwrap();
+        assert_eq!(v["user"], "imam");
+        assert_eq!(v["password"], MASK);
+        assert_eq!(v["client_secret"], MASK);
+        assert_eq!(v["code"], MASK);
+        assert_eq!(v["country_code"], "ID", "only `code` itself, not every *_code");
+        assert_eq!(v["nested"]["accessToken"], MASK);
+        assert_eq!(v["note"], MASK, "an env secret typed in literally");
+        assert_eq!(h.url, "https://{{host}}/login", "variable names stay");
+    }
+
+    #[test]
+    fn a_body_that_isnt_json_still_hides_fields() {
+        assert_eq!(
+            mask_json(r#"{"pin": {{pin}}, "password": "x y", "n": 1}"#),
+            r#"{"pin": {{pin}}, "password": "••••", "n": 1}"#
+        );
+        assert_eq!(mask_json(r#"{"a":1}"#), r#"{"a":1}"#, "nothing to hide: unchanged");
+        assert_eq!(mask_json(""), "");
+    }
+
+    #[test]
+    fn the_api_key_from_the_auth_tab_is_hidden_where_it_goes() {
+        let mut h = http("https://x/y?api_key=1&k=2");
+        h.auth = Auth::ApiKey {
+            key: "k".into(),
+            value: "secret-value".into(),
+            location: ApiKeyLocation::Query,
+        };
+        let req = Request::new("r", RequestKind::Http(h));
+        let m = mask_secrets(&req, &VariableScope::new());
+        let RequestKind::Http(h) = &m.kind else { panic!() };
+        assert_eq!(h.url, "https://x/y?api_key=••••&k=••••");
+        let headers = mask_headers(
+            &[
+                ("Content-Type".into(), "application/json".into()),
+                ("authorization".into(), "Bearer x".into()),
+            ],
+            &req,
+            &env(),
+        );
+        assert_eq!(headers[0].1, "application/json");
+        assert_eq!(headers[1].1, MASK);
+    }
+
+    #[test]
+    fn the_repeat_command_is_complete_and_masked() {
+        let test: LoadTest = serde_json::from_value(serde_json::json!({
+            "id": crate::loadtest::LoadTestId::new(), "name": "Post BRIFAST", "collection": crate::CollectionId::new(),
+            "request": crate::RequestId::new(), "stop": {"requests": 1000}, "concurrency": 10, "timeout_secs": 20
+        }))
+        .unwrap();
+        let mut h = http("https://api.example.com/report");
+        h.body.kind = BodyKind::Json;
+        h.body.json = r#"{"date":{"endDate":"0000-00-00"},"password":"p","items":[1,2,3]}"#.into();
+        let req = Request::new("r", RequestKind::Http(h));
+        let cmd = repeat_command(
+            &test,
+            &req,
+            "https://api.example.com/report?token=tok-123456",
+            &[
+                ("Authorization".into(), "Basic bmRzOnB3".into()),
+                ("Cookie".into(), "54e4579e306a480af5f0119dfe".into()),
+                ("X-Channel-Id".into(), "INDS".into()),
+            ],
+            &env(),
+        );
+        assert_eq!(
+            cmd,
+            "oha \\\n-n 1000 -c 10 -t 20s \\\n-m POST \\\n-H 'Authorization: ••••' \\\n-H 'Cookie: ••••' \\\n\
+             -H 'X-Channel-Id: INDS' \\\n-d '{\"date\":{\"endDate\":\"0000-00-00\"},\"items\":[1,2,3],\"password\":\"••••\"}' \\\n\
+             'https://api.example.com/report?token=••••'"
+        );
+        assert!(!cmd.contains("bmRz") && !cmd.contains("tok-123456") && !cmd.contains("54e4579e"));
+    }
+}

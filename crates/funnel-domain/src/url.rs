@@ -90,18 +90,24 @@ fn decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(b) => {
-                    out.push(b);
+            // Two hex digits, read as bytes: slicing the str could cut a
+            // letter like `é` in half.
+            b'%' => match (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi << 4 | lo);
                     i += 2;
                 }
-                Err(_) => out.push(b'%'),
+                _ => out.push(b'%'),
             },
             b => out.push(b),
         }
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(b: Option<&u8>) -> Option<u8> {
+    (*b? as char).to_digit(16).map(|d| d as u8)
 }
 
 #[cfg(test)]
@@ -114,6 +120,15 @@ mod tests {
         assert_eq!(base, "{{api}}/search");
         assert_eq!(pairs[0], ("q".into(), "a b".into()));
         assert_eq!(join_query(base, &pairs), "{{api}}/search?q=a%20b&x={{token}}");
+    }
+
+    #[test]
+    fn a_percent_before_a_non_ascii_letter_doesnt_crash() {
+        let (_, pairs) = split_query("https://x.dev/?q=%1é&r=%é&s=50%&t=%41");
+        assert_eq!(pairs[0].1, "%1é");
+        assert_eq!(pairs[1].1, "%é");
+        assert_eq!(pairs[2].1, "50%");
+        assert_eq!(pairs[3].1, "A");
     }
 
     #[test]

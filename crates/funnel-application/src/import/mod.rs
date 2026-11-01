@@ -34,8 +34,8 @@ impl SourceKind {
         match self {
             SourceKind::Proto => ".proto",
             SourceKind::Server => "gRPC server",
-            SourceKind::Postman => "Postman",
-            SourceKind::PostmanEnv => "Postman env",
+            SourceKind::Postman => "Collection",
+            SourceKind::PostmanEnv => "Environment",
             SourceKind::Curl => "cURL",
             SourceKind::DotEnv => ".env",
             SourceKind::Unknown => "Unknown",
@@ -60,6 +60,29 @@ enum Payload {
     Nothing,
 }
 
+/// Unlock every locked `.env` among `sources` with one password. All of
+/// them open, or none is changed (`false`: a wrong password).
+pub fn unlock_sources(sources: &mut [ImportSource], open: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+    let mut plain = Vec::new();
+    for (i, s) in sources.iter().enumerate() {
+        if let Payload::DotEnv { text, .. } = &s.payload {
+            if funnel_domain::environment::is_locked(text) {
+                match funnel_domain::environment::unlock_dotenv(text, open) {
+                    Some(p) => plain.push((i, p)),
+                    None => return false,
+                }
+            }
+        }
+    }
+    for (i, p) in plain {
+        if let Payload::DotEnv { text, .. } = &mut sources[i].payload {
+            *text = p;
+            sources[i].warning = None;
+        }
+    }
+    true
+}
+
 /// One detected row in the Import dialog.
 pub struct ImportSource {
     pub kind: SourceKind,
@@ -73,6 +96,11 @@ pub struct ImportSource {
 }
 
 impl ImportSource {
+    /// A `.env` whose values are locked with a password.
+    pub fn is_locked(&self) -> bool {
+        matches!(&self.payload, Payload::DotEnv { text, .. } if funnel_domain::environment::is_locked(text))
+    }
+
     pub fn is_importable(&self) -> bool {
         self.error.is_none() && !matches!(self.payload, Payload::Nothing)
     }
@@ -342,7 +370,8 @@ fn detect_file(file: ImportFile) -> ImportSource {
             kind: SourceKind::DotEnv,
             title: name.clone(),
             detail: format!("Environment · {count} variables"),
-            warning: None,
+            warning: funnel_domain::environment::is_locked(&text)
+                .then(|| "Protected with a password: Funnel asks for it when you import.".to_string()),
             error: None,
             payload: Payload::DotEnv {
                 name: if env_name.is_empty() {
@@ -373,7 +402,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
             return ImportSource::failed(
                 SourceKind::Unknown,
                 name,
-                "Not a format Funnel knows: .proto, Postman .json, .env or a cURL command.".into(),
+                "Not a format Funnel knows: .proto, collection .json, .env or a cURL command.".into(),
             )
         }
     };
@@ -382,10 +411,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
         ImportSource {
             kind: SourceKind::Postman,
             title: name,
-            detail: format!(
-                "Postman collection · {} requests · {} folders",
-                c.request_count, c.folder_count
-            ),
+            detail: format!("Collection · {} requests · {} folders", c.request_count, c.folder_count),
             warning: (c.script_count > 0)
                 .then(|| format!("{} scripts can't be imported and are skipped", c.script_count)),
             error: None,
@@ -405,7 +431,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
         ImportSource::failed(
             SourceKind::Unknown,
             name,
-            "This JSON is not a Postman collection or environment.".into(),
+            "This JSON isn’t a collection or an environment Funnel can read.".into(),
         )
     }
 }

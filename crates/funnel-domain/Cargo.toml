@@ -11,3 +11,4 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+semver = { version = "1", features = ["serde"] }

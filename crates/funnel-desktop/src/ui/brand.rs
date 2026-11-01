@@ -1,12 +1,11 @@
 //! The Funnel mark, "F-corong" (brand 2a): an F whose arms widen at the top
 //! and narrow like a funnel, with the amber result dropping out underneath.
-//! Also the 2b lockup, where the mark is the F of "Funnel".
 //!
 //! The shape is defined once here, in units of the stem width, and used to
 //! paint the UI and to rasterise the app icons (`rasterize`).
 
-use crate::ui::theme::{c, font};
-use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Ui};
+use crate::ui::theme::c;
+use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape};
 
 /// Size of the mark in stem widths.
 pub const W: f32 = 4.46;
@@ -54,24 +53,6 @@ pub fn mark_width(height: f32) -> f32 {
     height / H * W
 }
 
-/// Lockup 2b: the mark stands in for the F of "Funnel". `size` is the font
-/// size of "unnel"; the mark spans from the ascender to the baseline.
-pub fn lockup(ui: &mut Ui, size: f32) {
-    let text = ui.painter().layout_no_wrap("unnel".into(), font::strong(size), c::TEXT);
-    let mark_h = size * 0.74;
-    let mark_w = mark_width(mark_h);
-    let gap = size * 0.26;
-    let (rect, _) = ui.allocate_exact_size(vec2(mark_w + gap + text.size().x, text.size().y), egui::Sense::hover());
-    // Baseline sits at about 80% of the row height for Plex Sans.
-    let baseline = rect.top() + text.size().y * 0.80;
-    paint_mark(ui.painter(), pos2(rect.left(), baseline - mark_h), mark_h, ON_DARK);
-    ui.painter()
-        .galley(pos2(rect.left() + mark_w + gap, rect.top()), text, c::TEXT);
-}
-
-/// RGBA pixels of the app icon (dark rounded tile with a hairline border),
-/// `size` × `size`, 4× supersampled. `inset` leaves transparent margin
-/// around the tile (macOS icons use ~10%).
 pub fn rasterize(size: u32, inset: f32) -> Vec<u8> {
     let s = size as f32;
     let tile_rect = Rect::from_min_max(pos2(s * inset, s * inset), pos2(s * (1.0 - inset), s * (1.0 - inset)));

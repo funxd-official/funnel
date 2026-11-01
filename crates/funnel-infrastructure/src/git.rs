@@ -147,7 +147,10 @@ impl GitCli {
 /// from stderr afterwards.
 fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitResult<Output> {
     let mut args = args.to_vec();
-    args.insert(1, "--progress");
+    // Only these report progress; `ls-remote` refuses the option.
+    if matches!(args.first(), Some(&"push" | &"fetch")) {
+        args.insert(1, "--progress");
+    }
     let mut child = c
         .args(&args)
         .stdout(Stdio::piped())
@@ -601,6 +604,16 @@ impl GitPort for GitCli {
                 .map_err(|e| GitError(format!("Can't write .gitattributes: {e}")))?;
         }
         Ok(())
+    }
+
+    fn remote_branches(&self, url: &str) -> GitResult<funnel_application::ports::RemoteBranches> {
+        // ls-remote needs no repository; it runs from the temp folder.
+        let out = self.run_remote(
+            &std::env::temp_dir(),
+            Some(url),
+            &["ls-remote", "--symref", url, "HEAD", "refs/heads/*"],
+        )?;
+        Ok(funnel_application::ports::RemoteBranches::parse(&out))
     }
 
     fn clone_repo(&self, url: &str, dir: &Path, wanted: Option<&str>) -> GitResult<()> {

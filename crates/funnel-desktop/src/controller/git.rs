@@ -445,6 +445,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: Duration::from_secs(10),
                     error: true,
+                    links: Vec::new(),
                 });
             }
         }
@@ -498,6 +499,7 @@ impl Controller {
             created: Instant::now(),
             ttl: Duration::from_secs(10),
             error: false,
+            links: Vec::new(),
         });
         self.refresh_accounts(state);
     }
@@ -533,6 +535,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: Duration::from_secs(10),
                     error: true,
+                    links: Vec::new(),
                 });
             }
             _ => state.toast_error(e.0),
@@ -798,6 +801,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: super::UNDO_WINDOW,
                     error: false,
+                    links: Vec::new(),
                 });
                 state.git.tab = GitTab::Changes;
             }
@@ -1107,6 +1111,7 @@ impl Controller {
             created: Instant::now(),
             ttl: super::UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
         self.git_refresh(state);
     }
@@ -1310,6 +1315,51 @@ impl Controller {
         self.load_repos(key, String::new());
     }
 
+    /// The Branch dropdown: list what the repository has, in the background.
+    pub(super) fn list_clone_branches(&mut self, state: &mut AppState, url: String) {
+        let Some(Dialog::GitConnect(d)) = &mut state.dialog else {
+            return;
+        };
+        d.clone_branches = crate::state::BranchList::Loading { url: url.clone() };
+        let git = self.services.git.clone();
+        let emit = self.runtime.emitter();
+        self.runtime.spawn_blocking(move || {
+            let result = git.remote_branches(&url).map_err(|e| e.0);
+            emit.emit(AppEvent::CloneBranches { url, result });
+        });
+    }
+
+    pub(super) fn on_clone_branches(
+        &mut self,
+        state: &mut AppState,
+        url: String,
+        result: Result<funnel_application::ports::RemoteBranches, String>,
+    ) {
+        use crate::state::BranchList;
+        let Some(Dialog::GitConnect(d)) = &mut state.dialog else {
+            return;
+        };
+        // Another repository was chosen meanwhile: this answer is old.
+        if !matches!(&d.clone_branches, BranchList::Loading { url: u } if *u == url) {
+            return;
+        }
+        d.clone_branches = match result {
+            Ok(list) => {
+                // Keep what was picked if it exists; otherwise the default.
+                if !list.branches.contains(&d.clone_branch) {
+                    d.clone_branch = list.default.clone().unwrap_or_default();
+                }
+                d.clone_branch_query.clear();
+                BranchList::Loaded {
+                    url,
+                    branches: list.branches,
+                    default: list.default,
+                }
+            }
+            Err(error) => BranchList::Failed { url, error },
+        };
+    }
+
     /// "Open from Git": download the team's repository into a new folder.
     pub(super) fn confirm_clone(&mut self, state: &mut AppState) {
         let Some(Dialog::GitConnect(d)) = &state.dialog else {
@@ -1381,6 +1431,7 @@ impl Controller {
                 created: Instant::now(),
                 ttl: Duration::from_secs(60),
                 error: false,
+                links: Vec::new(),
             });
             return;
         }
@@ -1400,8 +1451,15 @@ impl Controller {
         state.git.fetched_at = None;
         state.git.snapshot = None;
         self.git_refresh(state);
+        // Say which branch came down, so "default" is never a guess.
+        let branch = state
+            .workspace
+            .git
+            .as_ref()
+            .map(|(_, b)| format!(" · branch {b}"))
+            .unwrap_or_default();
         state.toast(format!(
-            "Opened {repo}: {}, {}",
+            "Opened {repo}{branch}: {}, {}",
             plural(state.collections.len(), "collection"),
             plural(state.tests.suites.len(), "test")
         ));
@@ -1517,6 +1575,9 @@ fn connect_dialog_for(folder: PathBuf, url: String) -> GitConnectDialog {
         clone_url: String::new(),
         clone_folder: parent.join("team-workspace"),
         clone_branch: String::new(),
+        clone_branches: Default::default(),
+        clone_branch_query: String::new(),
+        clone_url_edited: None,
         unpushed: 0,
         folder,
     }

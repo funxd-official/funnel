@@ -42,6 +42,20 @@ pub struct Settings {
     /// Share of the request pane next to the response, as dragged
     /// (`None` = the default split).
     pub pane_split: Option<f32>,
+    // Updates (37.1)
+    pub update_channel: crate::update::Channel,
+    /// Check at launch and every 6 hours.
+    pub update_auto_check: bool,
+    /// Download a new version in the background (restarting is still a choice).
+    pub update_auto_download: bool,
+    /// "Skip this version".
+    pub update_skipped: Option<String>,
+    pub update_last_checked: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set just before restarting into an update; the next launch says
+    /// "Updated to …" once (37.6) and clears it.
+    pub update_installing: Option<String>,
+    /// Where the last report was saved (the Save dialog opens there).
+    pub report_folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -117,6 +131,13 @@ impl Default for Settings {
             git_disconnected: Vec::new(),
             tree_collapsed: Vec::new(),
             pane_split: None,
+            update_channel: crate::update::Channel::Stable,
+            update_auto_check: true,
+            update_auto_download: true,
+            update_skipped: None,
+            update_last_checked: None,
+            update_installing: None,
+            report_folder: None,
         }
     }
 }

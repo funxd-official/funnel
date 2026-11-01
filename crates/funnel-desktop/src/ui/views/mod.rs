@@ -1,5 +1,6 @@
 //! Work-area views, one per screen family.
 
+pub mod about;
 pub mod accounts;
 pub mod common;
 pub mod environments;
@@ -9,6 +10,7 @@ pub mod history;
 pub mod http;
 pub mod load;
 pub mod merge;
+pub mod report_export;
 pub mod response;
 pub mod settings;
 pub mod tests;

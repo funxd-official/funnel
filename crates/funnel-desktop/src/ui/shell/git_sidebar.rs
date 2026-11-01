@@ -168,11 +168,16 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.spacing_mut().item_spacing.y = 8.0;
             let w = ui.available_width();
             // Bitbucket  psw/1-0old ▾                 ↗
-            if let Some(remote) = state.git.remote_repo() {
-                let provider = state.git.provider();
-                let page = provider.map_or_else(|| remote.web_url(), |p| remote.page_url(p));
-                ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    repo_menu(ui, state, &remote, provider, &page, w - 30.0, out);
+            // There without a host too (no remote yet, a folder as the
+            // remote): this menu is the way to another repository.
+            let remote = state.git.remote_repo();
+            let provider = state.git.provider();
+            let page = remote
+                .as_ref()
+                .map(|r| provider.map_or_else(|| r.web_url(), |p| r.page_url(p)));
+            ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                repo_menu(ui, state, remote.as_ref(), provider, page.as_deref(), w - 30.0, out);
+                if let Some(page) = &page {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let name = provider.map_or("the remote", |p| p.name());
                         if small_link(ui, "↗", c::MUTED)
@@ -182,10 +187,10 @@ fn repo_card(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                             out.push(Action::OpenUrl(page.clone()));
                         }
                     });
-                });
-                ui.add_space(-2.0);
-                crate::ui::kit::hline(ui);
-            }
+                }
+            });
+            ui.add_space(-2.0);
+            crate::ui::kit::hline(ui);
             ui.allocate_ui_with_layout(vec2(w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let label = format!("⎇ {} ▾", state.git.branch_label().unwrap_or_default());
                 let g = elided(ui, &label, font::mono_strong(12.5), c::TEXT, w - 40.0);
@@ -425,14 +430,26 @@ fn signed_out_banner(ui: &mut Ui, state: &AppState, auth: &RepoAuth, provider: &
 fn repo_menu(
     ui: &mut Ui,
     state: &AppState,
-    remote: &funnel_domain::accounts::RemoteRepo,
+    remote: Option<&funnel_domain::accounts::RemoteRepo>,
     provider: Option<funnel_domain::accounts::Provider>,
-    page: &str,
+    page: Option<&str>,
     max_w: f32,
     out: &mut Vec<Action>,
 ) {
-    let who = provider.map_or(remote.host.clone(), |p| p.name().to_string());
-    let path = provider.map_or_else(|| remote.path.clone(), |p| remote.display_path(p));
+    let url = state
+        .git
+        .repo()
+        .and_then(|r| r.remote.as_ref())
+        .map(|r| r.url.clone())
+        .unwrap_or_default();
+    let (who, path) = match remote {
+        Some(remote) => (
+            provider.map_or(remote.host.clone(), |p| p.name().to_string()),
+            provider.map_or_else(|| remote.path.clone(), |p| remote.display_path(p)),
+        ),
+        None if url.is_empty() => ("No remote yet".to_string(), String::new()),
+        None => ("Remote".to_string(), url.clone()),
+    };
     let mut job = egui::text::LayoutJob::default();
     let mut add = |t: &str, font: egui::FontId, color| {
         job.append(
@@ -451,6 +468,8 @@ fn repo_menu(
     add("  ▾", font::sans(11.0), c::MUTED);
     let g = crate::ui::kit::elided_job(ui, job, max_w);
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 8.0, 20.0), Sense::click());
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "repo-menu", rect);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 3, c::INPUT);
     }
@@ -464,12 +483,6 @@ fn repo_menu(
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
     let busy = state.git.working();
-    let url = state
-        .git
-        .repo()
-        .and_then(|r| r.remote.as_ref())
-        .map(|r| r.url.clone())
-        .unwrap_or_default();
     egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         const W: f32 = 320.0;
         ui.set_width(W);
@@ -484,6 +497,12 @@ fn repo_menu(
             let current = r.path == state.workspace.path;
             let (title, sub) = r.describe(current, &state.git.accounts);
             let (row, resp) = ui.allocate_exact_size(vec2(W, 44.0), Sense::click());
+            #[cfg(feature = "screenshot")]
+            crate::debug::mark(
+                ui.ctx(),
+                &format!("repo-row:{}", r.path.file_name().unwrap_or_default().to_string_lossy()),
+                row,
+            );
             if resp.hovered() && !current {
                 ui.painter().rect_filled(row, 3, c::INPUT);
             }
@@ -510,28 +529,37 @@ fn repo_menu(
         if menu::item(ui, "Open from Git (clone)…", &crate::ui::theme::shortcut("⇧O"), !busy) {
             out.push(Action::OpenFromGit);
         }
-        if menu::item(ui, "Change remote URL…", "", !busy) {
+        let change = if url.is_empty() {
+            "Add a remote…"
+        } else {
+            "Change remote URL…"
+        };
+        if menu::item(ui, change, "", !busy) {
             out.push(Action::ChangeRemoteUrl);
         }
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Same repo, new address (renamed or moved)")
-                    .font(font::sans(11.0))
-                    .color(c::DIM),
-            );
-        });
+        if !url.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Same repo, new address (renamed or moved)")
+                        .font(font::sans(11.0))
+                        .color(c::DIM),
+                );
+            });
+        }
         ui.add_space(4.0);
         if menu::item(ui, "Copy remote URL", "", !url.is_empty()) {
             out.push(Action::Copy(url.clone()));
         }
-        let open = format!("Open on {} ↗", provider.map_or("the web", |p| p.name()));
-        if menu::item(ui, &open, "", true) {
-            out.push(Action::OpenUrl(page.to_string()));
-        }
-        menu::sep(ui);
-        if menu::danger_item(ui, "Disconnect from this folder…", "") {
-            out.push(Action::AskDisconnect);
+        if let Some(page) = page {
+            let open = format!("Open on {} ↗", provider.map_or("the web", |p| p.name()));
+            if menu::item(ui, &open, "", true) {
+                out.push(Action::OpenUrl(page.to_string()));
+            }
+            menu::sep(ui);
+            if menu::danger_item(ui, "Disconnect from this folder…", "") {
+                out.push(Action::AskDisconnect);
+            }
         }
         ui.add_space(4.0);
     });

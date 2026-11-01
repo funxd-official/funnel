@@ -607,6 +607,10 @@ pub struct Request {
     pub name: String,
     #[serde(flatten)]
     pub kind: RequestKind,
+    /// Values copied into the active environment after a successful
+    /// response (Capture tab).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<crate::env_save::EnvSave>,
 }
 
 impl Request {
@@ -615,6 +619,7 @@ impl Request {
             id: RequestId::new(),
             name: name.into(),
             kind,
+            captures: Vec::new(),
         }
     }
 

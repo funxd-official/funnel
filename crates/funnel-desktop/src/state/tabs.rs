@@ -14,6 +14,7 @@ pub enum HttpPane {
     Body,
     Auth,
     Options,
+    Capture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub enum GrpcPane {
     Metadata,
     Auth,
     Options,
+    Capture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

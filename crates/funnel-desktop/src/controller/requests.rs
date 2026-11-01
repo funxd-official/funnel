@@ -7,6 +7,7 @@ use funnel_application::import::curl;
 use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
 use funnel_application::services::prepare::prepare_http;
 use funnel_application::SendContext;
+use funnel_domain::env_save::{self, SaveOutcome};
 use funnel_domain::{RequestError, RequestKind, Response};
 use std::sync::Arc;
 use std::time::Instant;
@@ -359,6 +360,10 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         Ok(r) => !r.status.is_success(),
         Err(_) => true,
     };
+    let saves = match &result {
+        Ok(r) => env_save::run(&t.draft.captures, r),
+        Err(_) => Vec::new(),
+    };
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
@@ -368,6 +373,45 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         state.set_status("Last request failed", StatusKind::Error);
     } else {
         state.set_status("Ready", StatusKind::Normal);
+    }
+    apply_captures(state, saves);
+}
+
+/// Write what the request's Capture rules found into the active
+/// environment, and say so.
+pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>) {
+    if saves.is_empty() {
+        return;
+    }
+    let Some(env) = state.envs.active_env().map(|e| (e.id, e.name.clone())) else {
+        state.toast_error("No environment is active, so nothing was saved. Choose one in Env.");
+        return;
+    };
+    let mut saved = Vec::new();
+    let mut missing = Vec::new();
+    for outcome in saves {
+        match outcome {
+            SaveOutcome::Saved { variable, value } => {
+                if !env_save::valid_variable(&variable) {
+                    missing.push(format!("\"{variable}\" isn't a valid variable name"));
+                    continue;
+                }
+                state.envs.set_value(env.0, &variable, &value);
+                if !saved.contains(&variable) {
+                    saved.push(variable);
+                }
+            }
+            SaveOutcome::Missing { variable, source } => {
+                missing.push(format!("{variable}: no {source} in the response"));
+            }
+        }
+    }
+    if !saved.is_empty() {
+        state.mark_envs_dirty();
+        state.toast(format!("Saved {} to {}", saved.join(", "), env.1));
+    }
+    if !missing.is_empty() {
+        state.toast_error(format!("Not saved, kept the old value · {}", missing.join(" · ")));
     }
 }
 

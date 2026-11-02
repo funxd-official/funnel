@@ -1231,6 +1231,19 @@ def capture_cases(tmp):
     s = app("s8", "sample,saveline:0,x,saveline:1,x,dump")
     add("S8 Edge: no response or the root line opens nothing", field(s, "dialog") == "none", s, "s8")
 
+    # Dragging over the "token" line of the response body selects it, read-only.
+    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:993:295,x,x," % base
+    s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
+    picked = read(os.path.join(d, "s12", "state-picked.txt"))
+    add("S12 Text in the response can be selected, and stays selected on a right-click",
+        '\\"token\\": \\"t-1\\"' in field(picked, "view_selected")
+        and field(s, "view_selected") == field(picked, "view_selected"), s, "s12")
+
+    s = app("s13", "sample,tab:1,seturl:%s/token,send,x,x,click:940:295,x,key:cmd+A,x,x,dump" % base)
+    add("S13 Cmd+A selects the whole response, which stays unchanged",
+        "t-1" in field(s, "view_selected") and "data" in field(s, "view_selected")
+        and "t-1" in field(s, "response"), s, "s13")
+
     s = app("s9", login + "key:cmd+S,x,x,dump")
     ws = os.path.join(d, "s9", "workspace")
     text = ""

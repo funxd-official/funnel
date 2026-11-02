@@ -831,6 +831,8 @@ impl Screenshot {
                 }
             }
             "savevar" => out.push(Action::ConfirmSaveVariable),
+            // copyevent — what ⌘C sends.
+            "copyevent" => self.pending.push(egui::Event::Copy),
             // seturl:URL — edit the active HTTP request like typing would.
             s if s.starts_with("seturl:") => {
                 if let Some(tab) = state.active_tab_mut() {
@@ -1373,6 +1375,11 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "view_selected={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("view_selected")))
+            .unwrap_or_default()
+    ));
     lines.push(format!(
         "header_gap={:?}",
         ctx.data(|d| d.get_temp::<f32>(egui::Id::new("header_gap")))

@@ -3,8 +3,9 @@
 
 use crate::ui::theme::{c, font};
 use egui::text::{LayoutJob, TextFormat};
-use egui::{pos2, Align2, Color32, FontId, Id, ScrollArea, Sense, TextEdit, Ui, Vec2};
+use egui::{pos2, Align2, Color32, FontId, Galley, Id, ScrollArea, Sense, TextEdit, Ui, Vec2};
 use funnel_domain::variables::{segments, Segment};
+use std::sync::Arc;
 
 pub const LINE_HEIGHT: f32 = 22.0;
 
@@ -256,6 +257,10 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
 /// instead (one fixed-height row per line, horizontal scroll).
 const WRAP_LIMIT: usize = 4000;
 
+/// Up to this size text can be selected with the mouse. Selecting needs the
+/// whole text laid out and painted as one, too slow for very large bodies.
+const SELECT_LIMIT: usize = 256 * 1024;
+
 pub fn code_view(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &str, lang: Lang) {
     code_view_menu(ui, id_salt, text, lang, None);
 }
@@ -272,6 +277,10 @@ pub fn code_view_menu(
     lang: Lang,
     mut menu: Option<&mut LineMenu<'_>>,
 ) {
+    if text.len() <= SELECT_LIMIT && text.split('\n').count() <= WRAP_LIMIT {
+        selectable_view(ui, Id::new(("view", id_salt)), text, lang, menu);
+        return;
+    }
     let sense = if menu.is_some() { Sense::click() } else { Sense::hover() };
     let font = font::mono(font::BODY);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -323,4 +332,81 @@ fn line_menu(ui: &Ui, resp: &egui::Response, rect: egui::Rect, index: usize, men
     if inner.is_some() {
         ui.painter().rect_filled(rect, 0, c::INPUT);
     }
+}
+
+/// The chars between the selection's two ends.
+fn selected_text(state: &egui::text_edit::TextEditState, text: &str) -> Option<String> {
+    let range = state.cursor.char_range()?;
+    let (a, b) = (range.primary.index, range.secondary.index);
+    (a != b).then(|| text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect())
+}
+
+/// Read-only text that wraps and can be selected and copied (⌘C, ⌘A).
+fn selectable_view(ui: &mut Ui, id: Id, text: &str, lang: Lang, mut menu: Option<&mut LineMenu<'_>>) {
+    let font = font::mono(font::BODY);
+    let edit = id.with("text");
+    let laid_out = id.with("galley");
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Colouring is kept: the layouter is asked every frame.
+            let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
+                let key = (egui::util::hash(s), wrap.to_bits());
+                let kept = ui.data(|d| d.get_temp::<((u64, u32), Arc<Galley>)>(laid_out));
+                match kept {
+                    Some((k, galley)) if k == key => galley,
+                    _ => {
+                        let mut job = highlight(s, lang, &font);
+                        job.wrap.max_width = wrap;
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        ui.data_mut(|d| d.insert_temp(laid_out, (key, galley.clone())));
+                        galley
+                    }
+                }
+            };
+            let before = TextEdit::load_state(ui.ctx(), edit);
+            // A `&str` is a text buffer that can be selected but not changed.
+            let mut shown = text;
+            let out = TextEdit::multiline(&mut shown)
+                .id(edit)
+                .font(font.clone())
+                .frame(false)
+                .margin(egui::Margin::ZERO)
+                .desired_width(f32::INFINITY)
+                .desired_rows(1)
+                .layouter(&mut layouter)
+                .show(ui);
+            let right_press = out.response.hovered() && ui.input(|i| i.pointer.secondary_pressed());
+            if right_press {
+                // A press moves the cursor: keep the selection for the menu.
+                if let Some(state) = before.filter(|b| selected_text(b, text).is_some()) {
+                    state.store(ui.ctx(), edit);
+                }
+                if let Some(pos) = out.response.hover_pos() {
+                    let line = out.galley.cursor_from_pos(pos - out.galley_pos).pcursor.paragraph;
+                    ui.data_mut(|d| d.insert_temp(edit.with("line"), line));
+                }
+            }
+            #[cfg(feature = "screenshot")]
+            {
+                let selected = TextEdit::load_state(ui.ctx(), edit).and_then(|s| selected_text(&s, text));
+                ui.data_mut(|d| d.insert_temp(Id::new("view_selected"), selected.unwrap_or_default()));
+            }
+            let Some(menu) = menu.as_mut() else {
+                return;
+            };
+            out.response.context_menu(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let selection = TextEdit::load_state(ui.ctx(), edit).and_then(|s| selected_text(&s, text));
+                if let Some(selection) = selection {
+                    if crate::ui::shell::menu::item(ui, "Copy selection", "", true) {
+                        ui.ctx().copy_text(selection);
+                    }
+                    crate::ui::shell::menu::sep(ui);
+                }
+                let line = ui.data(|d| d.get_temp::<usize>(edit.with("line"))).unwrap_or(0);
+                menu(ui, line);
+            });
+        });
 }

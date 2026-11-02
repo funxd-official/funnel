@@ -47,6 +47,17 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             );
         },
         |ui| {
+            // Right to left: the layout buttons sit in the corner, Copy before them.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let below = cx.settings.response_below;
+                if layout_button(ui, true, below, "Response below").clicked() {
+                    out.push(Action::SetResponseBelow(true));
+                }
+                if layout_button(ui, false, !below, "Response on the right").clicked() {
+                    out.push(Action::SetResponseBelow(false));
+                }
+            });
             if let Some(b) = &body {
                 if small_link(ui, "Copy", c::SOFT).clicked() {
                     out.push(Action::Copy(b.clone()));
@@ -123,6 +134,34 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
     }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A window with its response half filled: on the right, or `below`.
+fn layout_button(ui: &mut Ui, below: bool, on: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 3, c::INPUT);
+    }
+    let color = if on {
+        c::ACCENT
+    } else if resp.hovered() {
+        c::SOFT
+    } else {
+        c::DIM
+    };
+    let frame = Rect::from_center_size(rect.center(), vec2(14.0, 11.0));
+    let half = if below {
+        Rect::from_min_max(pos2(frame.min.x, frame.center().y), frame.max)
+    } else {
+        Rect::from_min_max(pos2(frame.center().x, frame.min.y), frame.max)
+    };
+    ui.painter().rect_filled(half, 1, color.gamma_multiply(0.55));
+    ui.painter()
+        .rect_stroke(frame, 2, stroke(1.2, color), egui::StrokeKind::Inside);
+    #[cfg(feature = "screenshot")]
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(("layout_button", below)), rect.center()));
+    resp
 }
 
 fn target_host(tab: &Tab) -> String {

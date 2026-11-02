@@ -1373,6 +1373,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     }
     lines.push(format!("toast_area={:?}", toast_area));
     lines.push(format!(
+        "header_gap={:?}",
+        ctx.data(|d| d.get_temp::<f32>(egui::Id::new("header_gap")))
+    ));
+    lines.push(format!(
         "history_sent={:?}",
         state.history.entries.first().map(|e| e.sent.headers.clone())
     ));

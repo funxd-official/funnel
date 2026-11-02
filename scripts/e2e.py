@@ -144,6 +144,10 @@ CASES = [
          lambda h, s: "Sum" in s and field(s, "response").startswith("OK"), online=True),
     Case("14 Import from a server that is down", "import,server:localhost:1,x,x,apply,x,dump",
          lambda h, s: field(s, "dialog").startswith("import") and "collection Imported" not in s),
+    Case("14b Race: closing Import before the server answers writes nothing",
+         "import,servertls,server:grpcb.in:9001,close,x,x,x,x,x,x,dump",
+         lambda h, s: field(s, "dialog") == "none"
+         and not glob.glob(os.path.join(h, "workspace", "protos", "*.binpb")), online=True),
     # ---- collections
     Case("15 New request in a folder", "sample,newin:http,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
     Case("16 New folder asks for a name", "sample,newin:folder,x,dump", lambda h, s: field(s, "dialog") == 'rename "New folder"'),

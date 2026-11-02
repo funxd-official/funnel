@@ -62,7 +62,15 @@ impl Controller {
                 state.settings_page = page;
             }
             Action::SetPaneSplit(share) => {
-                state.settings.pane_split = share;
+                if state.settings.response_below {
+                    state.settings.pane_split_below = share;
+                } else {
+                    state.settings.pane_split = share;
+                }
+                state.mark_settings_dirty();
+            }
+            Action::SetResponseBelow(below) => {
+                state.settings.response_below = below;
                 state.mark_settings_dirty();
             }
             Action::OpenRequest {

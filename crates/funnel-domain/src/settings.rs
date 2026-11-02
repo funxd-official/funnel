@@ -42,6 +42,10 @@ pub struct Settings {
     /// Share of the request pane next to the response, as dragged
     /// (`None` = the default split).
     pub pane_split: Option<f32>,
+    /// The response under the request instead of next to it (REST, gRPC).
+    pub response_below: bool,
+    /// Share of the request pane above the response, as dragged.
+    pub pane_split_below: Option<f32>,
     // Updates (37.1)
     pub update_channel: crate::update::Channel,
     /// Check at launch and every 6 hours.
@@ -131,6 +135,8 @@ impl Default for Settings {
             git_disconnected: Vec::new(),
             tree_collapsed: Vec::new(),
             pane_split: None,
+            response_below: false,
+            pane_split_below: None,
             update_channel: crate::update::Channel::Stable,
             update_auto_check: true,
             update_auto_download: true,

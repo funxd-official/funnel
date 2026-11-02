@@ -263,6 +263,15 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "Command palette", &shortcut("K"), true) {
                 out.push(Action::OpenPalette);
             }
+            let below = state.settings.response_below;
+            let label = if below {
+                "Response on the right"
+            } else {
+                "Response below"
+            };
+            if item(ui, label, "", true) {
+                out.push(Action::SetResponseBelow(!below));
+            }
             if item(ui, "Appearance…", "", true) {
                 out.push(Action::OpenSettings(SettingsPage::Appearance));
             }

@@ -23,16 +23,26 @@ pub fn active_saves(saves: &[EnvSave]) -> usize {
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     request_bar(ui, tab, out);
     let tab_id = tab.id;
-    let moved = split_resizable(ui, 0.54, cx.settings.pane_split, |ui, side| match side {
-        Side::Left => {
-            let Tab { draft, view, .. } = &mut *tab;
-            let Request { kind, captures, .. } = draft;
-            if let RequestKind::Http(req) = kind {
-                left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
+    let moved = split_resizable(
+        ui,
+        if cx.settings.response_below { 0.45 } else { 0.54 },
+        if cx.settings.response_below {
+            cx.settings.pane_split_below
+        } else {
+            cx.settings.pane_split
+        },
+        cx.settings.response_below,
+        |ui, side| match side {
+            Side::Left => {
+                let Tab { draft, view, .. } = &mut *tab;
+                let Request { kind, captures, .. } = draft;
+                if let RequestKind::Http(req) = kind {
+                    left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
+                }
             }
-        }
-        Side::Right => response::show(ui, tab, cx, out, tab_id),
-    });
+            Side::Right => response::show(ui, tab, cx, out, tab_id),
+        },
+    );
     if let Some(share) = moved {
         out.push(Action::SetPaneSplit(share));
     }

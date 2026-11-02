@@ -42,6 +42,8 @@ pub enum Action {
     OpenSettings(SettingsPage),
     /// The request/response divider was dragged (`None` = back to default).
     SetPaneSplit(Option<f32>),
+    /// The response under the request (true) or next to it.
+    SetResponseBelow(bool),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

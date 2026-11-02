@@ -1012,6 +1012,32 @@ def layout_cases(tmp):
     s = app("split", "new,x,dblclick:%d:500,x,dump" % x2)
     add("L9 Double-click puts the divider back",
         field(s, "pane_split") == "None" and divider(s) is not None and abs(divider(s) - x0) <= 2, s, "split")
+
+    # The response below the request: its own divider, dragged up and down, kept.
+    def divider_y(s):
+        m = re.search(r"^divider_y=Some\(([\d.]+)\)", s, re.M)
+        return float(m.group(1)) if m else None
+
+    s = app("below", "new,x,drag:%d:500:%d:500,x,responsebelow:on,x,dump" % (x0, x0 - 120))
+    y0 = divider_y(s)
+    add("L10 View > Response below puts the response under the request",
+        "response_below=true" in s and y0 is not None, s, "below")
+    if y0 is None:
+        return results
+    s = app("below", "new,x,drag:700:%d:700:%d,x,dump" % (y0, y0 - 100))
+    y1 = divider_y(s)
+    add("L11 Its divider drags up and down and is kept on its own",
+        y1 is not None and abs(y1 - (y0 - 100)) <= 3 and "pane_split_below=Some(" in s
+        and field(s, "pane_split") != "None", s, "below")
+    s = app("below", "new,x,dump")
+    add("L12 After a restart it is still below, where it was left",
+        "response_below=true" in s and divider_y(s) is not None and abs(divider_y(s) - (y1 or 0)) <= 2, s, "below")
+    s = app("below", "new,x,drag:700:%d:700:795,x,dump" % (y1 or y0))
+    add("L13 Edge: the response keeps at least 160 px of height",
+        divider_y(s) is not None and divider_y(s) <= 800 - 160, s, "below")
+    s = app("below", "new,x,responsebelow:off,x,dump")
+    add("L14 Back on the right, the side-by-side divider is where it was",
+        "response_below=false" in s and divider(s) is not None and abs(divider(s) - (x0 - 120)) <= 3, s, "below")
     return results
 
 

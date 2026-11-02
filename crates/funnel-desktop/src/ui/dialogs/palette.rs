@@ -38,6 +38,11 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Go to Git", Action::Section(Section::Git)),
         cmd("Settings", Action::OpenSettings(SettingsPage::Requests)),
         cmd("Keyboard shortcuts", Action::OpenShortcuts),
+        if state.settings.response_below {
+            cmd("Show the response on the right", Action::SetResponseBelow(false))
+        } else {
+            cmd("Show the response below", Action::SetResponseBelow(true))
+        },
         cmd("Clear history", Action::ClearHistory),
         cmd("Open data folder", Action::OpenDataFolder),
         cmd("Open workspace folder", Action::OpenWorkspaceFolder),

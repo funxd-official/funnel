@@ -1526,6 +1526,15 @@ def update_cases(tmp):
     add("U20 Negative: if the update didn't finish, Funnel says the old version still works",
         "didn't finish" in field(s, "toasts") and "Updated to" not in field(s, "toasts"), s, "u20")
 
+    if sys.platform == "darwin":
+        # An unmoved download runs from a read-only copy: asks to move it, doesn't quit.
+        copy = os.path.join(d, "AppTranslocation", "x", "d", "Funnel.app")
+        os.makedirs(os.path.join(copy, "Contents"), exist_ok=True)
+        s = app("u24", "about,checkupdate,updatewait,x,restartupdate,x,dump", FUNNEL_UPDATE_TARGET=copy)
+        add("U24 Negative: a read-only copy asks to move Funnel instead of restarting",
+            "update_blocked=true" in s and "Move it to Applications" in field(s, "toasts")
+            and "Ready" in field(s, "update_state") and "installing:None" in field(s, "update_settings"), s, "u24")
+
     # A load test is running: Restart when the test finishes waits for it.
     load = load_server()
     loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 8s -c 1,x," % load

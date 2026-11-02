@@ -314,6 +314,11 @@ impl Controller {
         tls: bool,
         result: Result<Vec<u8>, RequestError>,
     ) {
+        // The Import dialog was closed (or opened again) meanwhile: nothing is
+        // written to the workspace for an answer nobody waits for.
+        if !matches!(&state.dialog, Some(Dialog::Import(d)) if d.server.loading) {
+            return;
+        }
         let source = match result {
             Ok(bytes) => {
                 let file = format!("{}.binpb", file_safe(&address));

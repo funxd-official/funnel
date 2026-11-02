@@ -144,6 +144,10 @@ CASES = [
          lambda h, s: "Sum" in s and field(s, "response").startswith("OK"), online=True),
     Case("14 Import from a server that is down", "import,server:localhost:1,x,x,apply,x,dump",
          lambda h, s: field(s, "dialog").startswith("import") and "collection Imported" not in s),
+    Case("14b Race: closing Import before the server answers writes nothing",
+         "import,servertls,server:grpcb.in:9001,close,x,x,x,x,x,x,dump",
+         lambda h, s: field(s, "dialog") == "none"
+         and not glob.glob(os.path.join(h, "workspace", "protos", "*.binpb")), online=True),
     # ---- collections
     Case("15 New request in a folder", "sample,newin:http,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
     Case("16 New folder asks for a name", "sample,newin:folder,x,dump", lambda h, s: field(s, "dialog") == 'rename "New folder"'),
@@ -1035,6 +1039,19 @@ def layout_cases(tmp):
     s = app("below", "new,x,drag:700:%d:700:795,x,dump" % (y1 or y0))
     add("L13 Edge: the response keeps at least 160 px of height",
         divider_y(s) is not None and divider_y(s) <= 800 - 160, s, "below")
+    # The two buttons in the response header's corner do the same.
+    def button(s, which):
+        m = re.search(which + r':Some\("(\d+):(\d+)"\)', field(s, "layout_buttons"))
+        return "%s:%s" % m.groups() if m else None
+
+    s = app("icons", "new,x,dump")
+    below_at = button(s, "below")
+    s = app("icons", "new,x,click:%s,x,x,dump" % below_at) if below_at else s
+    right_at = button(s, "right")
+    after = app("icons", "new,x,click:%s,x,x,dump" % right_at) if right_at else s
+    add("L15 The response header's corner buttons put the response below and back on the right",
+        below_at and "response_below=true" in s and right_at and "response_below=false" in after, after, "icons")
+
     s = app("below", "new,x,responsebelow:off,x,dump")
     add("L14 Back on the right, the side-by-side divider is where it was",
         "response_below=false" in s and divider(s) is not None and abs(divider(s) - (x0 - 120)) <= 3, s, "below")
@@ -1258,7 +1275,9 @@ def capture_cases(tmp):
     add("S8 Edge: no response or the root line opens nothing", field(s, "dialog") == "none", s, "s8")
 
     # Dragging over the "token" line of the response body selects it, read-only.
-    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:993:295,x,x," % base
+    # Past the end of the line: ending on its last character is a pixel away
+    # from leaving the closing quote out, depending on how the system draws text.
+    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:1200:295,x,x," % base
     s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
     picked = read(os.path.join(d, "s12", "state-picked.txt"))
     add("S12 Text in the response can be selected, and stays selected on a right-click",

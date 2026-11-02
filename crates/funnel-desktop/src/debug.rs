@@ -1272,6 +1272,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("collapsed={collapsed:?}"));
     lines.push(format!("pane_split={:?}", state.settings.pane_split));
     lines.push(format!("update_state={:?}", state.update.state));
+    lines.push(format!("update_blocked={}", state.update.blocked.is_some()));
     lines.push(format!(
         "update_release={:?}",
         state.update.release.as_ref().map(|r| r.version.clone())

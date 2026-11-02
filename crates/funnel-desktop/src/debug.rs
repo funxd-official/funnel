@@ -1305,6 +1305,15 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    let button = |below: bool| {
+        ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("layout_button", below))))
+            .map(|p| format!("{:.0}:{:.0}", p.x, p.y))
+    };
+    lines.push(format!(
+        "layout_buttons=right:{:?} below:{:?}",
+        button(false),
+        button(true)
+    ));
     lines.push(format!(
         "response_below={} pane_split_below={:?}",
         state.settings.response_below, state.settings.pane_split_below

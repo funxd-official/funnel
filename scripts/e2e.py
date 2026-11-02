@@ -1035,6 +1035,19 @@ def layout_cases(tmp):
     s = app("below", "new,x,drag:700:%d:700:795,x,dump" % (y1 or y0))
     add("L13 Edge: the response keeps at least 160 px of height",
         divider_y(s) is not None and divider_y(s) <= 800 - 160, s, "below")
+    # The two buttons in the response header's corner do the same.
+    def button(s, which):
+        m = re.search(which + r':Some\("(\d+):(\d+)"\)', field(s, "layout_buttons"))
+        return "%s:%s" % m.groups() if m else None
+
+    s = app("icons", "new,x,dump")
+    below_at = button(s, "below")
+    s = app("icons", "new,x,click:%s,x,x,dump" % below_at) if below_at else s
+    right_at = button(s, "right")
+    after = app("icons", "new,x,click:%s,x,x,dump" % right_at) if right_at else s
+    add("L15 The response header's corner buttons put the response below and back on the right",
+        below_at and "response_below=true" in s and right_at and "response_below=false" in after, after, "icons")
+
     s = app("below", "new,x,responsebelow:off,x,dump")
     add("L14 Back on the right, the side-by-side divider is where it was",
         "response_below=false" in s and divider(s) is not None and abs(divider(s) - (x0 - 120)) <= 3, s, "below")

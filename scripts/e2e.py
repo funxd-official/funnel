@@ -2073,6 +2073,13 @@ def report_cases(tmp):
         files = sorted(glob.glob(os.path.join(out, "*." + ext)), key=os.path.getmtime)
         return files[-1] if files else ""
 
+    # A long URL stops before the header's buttons, with the whole report and a functional one.
+    long_path = "/gateway/apiBRIFAST/1.0/report/transactions" + "/and/much/more" * 12
+    s = app("r0", "sample,tab:1,seturl:%s%s,x,newload:1,close,loadcmd:oha -n 50 -c 5 -t 5s,x,runload,loadwait,x,x,dump"
+            % (base, long_path))
+    gap = re.search(r"header_gap=Some\((-?[\d.]+)\)", s)
+    add("R0 Edge: a long URL is cut before the report's buttons", gap and float(gap.group(1)) > 0, s, "r0")
+
     # A load test of a request with Basic auth and a saved Authorization header.
     load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
             "runload,loadwait,x," % base)

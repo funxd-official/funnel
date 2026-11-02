@@ -293,6 +293,10 @@ impl Updates for HttpUpdates {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
+    fn install_blocked(&self) -> Option<String> {
+        blocked_at(&install_target()?)
+    }
+
     fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String> {
         let target = install_target().ok_or("Funnel can't find where it is installed.")?;
         let relaunch = std::env::var_os("FUNNEL_UPDATE_NO_RELAUNCH").is_none();
@@ -313,6 +317,31 @@ pub fn install_target() -> Option<PathBuf> {
         return Some(bundle.to_path_buf());
     }
     Some(exe)
+}
+
+/// Places the swap would fail in, or vanish from, after the restart: macOS
+/// runs an unmoved download from a read-only copy (App Translocation), a disk
+/// image and Program Files can't be written, and Windows opens a program
+/// inside a zip from a temporary folder named after it.
+fn blocked_at(target: &Path) -> Option<String> {
+    let temporary = target.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name == "apptranslocation" || name.ends_with(".zip")
+    });
+    let writable = || {
+        let probe = target
+            .parent()
+            .map(|p| p.join(format!(".funnel-update-check-{}", std::process::id())));
+        probe.is_some_and(|p| std::fs::write(&p, b"").is_ok() && std::fs::remove_file(&p).is_ok())
+    };
+    (temporary || !writable()).then(|| {
+        if cfg!(target_os = "macos") {
+            "Funnel can't replace itself where it's running. Move it to Applications and open it from there.".into()
+        } else {
+            "Funnel can't replace itself where it's running. Extract it to a folder you can write to, like Documents, and open it from there."
+                .into()
+        }
+    })
 }
 
 /// The app inside an unpacked archive: `Funnel.app` (macOS) or the
@@ -511,6 +540,22 @@ mod tests {
     /// The real script in a folder with everything Windows names can throw
     /// at it: it waits for the app to exit, then swaps the file.
     #[cfg(windows)]
+    #[test]
+    fn a_read_only_copy_cant_be_updated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(blocked_at(&dir.path().join("Funnel.app")), None);
+        let copy = dir.path().join("AppTranslocation/6535FCCD/d/Funnel.app");
+        assert!(blocked_at(&copy).is_some_and(|why| why.contains("open it from there")));
+        let in_zip = dir.path().join("Temp1_Funnel-1.0.0-windows-x64.ZIP/Funnel/funnel.exe");
+        assert!(blocked_at(&in_zip).is_some());
+        assert!(blocked_at(&dir.path().join("gone/Funnel.app")).is_some());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the probe is removed"
+        );
+    }
+
     #[test]
     fn the_windows_install_script_survives_odd_folder_names() {
         let dir = std::env::temp_dir().join(format!("funnel-Müller & Söhne 100% 東京 {}", std::process::id()));

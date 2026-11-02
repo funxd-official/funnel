@@ -274,6 +274,26 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
 /// 37.3: ready to restart; a running job turns the main button into
 /// "Restart when the test finishes".
 fn ready(ui: &mut Ui, state: &AppState, version: &str, out: &mut Vec<Action>) {
+    if let Some(why) = &state.update.blocked {
+        labelled(
+            ui,
+            ("READY", c::ACCENT),
+            &format!("Move Funnel to finish updating to {version}"),
+            why,
+        );
+        ui.add_space(10.0);
+        footer(
+            ui,
+            out,
+            |ui, out| {
+                if small_link(ui, "Later", c::MUTED).clicked() {
+                    out.push(Action::UpdateLater);
+                }
+            },
+            |_, _| {},
+        );
+        return;
+    }
     labelled(
         ui,
         ("READY", c::ACCENT),

@@ -726,6 +726,10 @@ pub trait Updates: Send + Sync {
     fn staged(&self) -> Option<StagedUpdate>;
     /// Remove downloads and staged files.
     fn discard(&self);
+    /// Why Funnel can't replace itself where it runs, in words for the user.
+    fn install_blocked(&self) -> Option<String> {
+        None
+    }
     /// Start the helper that swaps in `staged` once this process exits,
     /// then opens Funnel again. The caller quits right after.
     fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String>;

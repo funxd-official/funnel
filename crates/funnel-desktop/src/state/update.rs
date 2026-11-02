@@ -23,6 +23,8 @@ pub struct UpdateUi {
     pub restart_when_idle: bool,
     /// The last check was started from the page or the Help menu.
     pub manual: bool,
+    /// Why a restart can't install the update where Funnel runs.
+    pub blocked: Option<String>,
 }
 
 impl UpdateUi {

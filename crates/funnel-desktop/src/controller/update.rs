@@ -35,6 +35,7 @@ impl Controller {
     /// after one (37.6), restored tabs, and the first check.
     pub fn update_start(&mut self, state: &mut AppState) {
         let current = crate::build_info::version();
+        state.update.blocked = self.services.updates.install_blocked();
         if let Some(target) = state.settings.update_installing.take() {
             state.mark_settings_dirty();
             let restored = self.restore_session(state);
@@ -295,6 +296,10 @@ impl Controller {
     /// Save the session, start the installer, quit. The installer swaps the
     /// app once Funnel has exited and opens it again.
     pub(super) fn restart_to_update(&mut self, state: &mut AppState) {
+        if let Some(why) = state.update.blocked.clone() {
+            state.toast_error(why);
+            return;
+        }
         let Some(staged) = self.services.updates.staged() else {
             state.toast_error("The update isn't there any more. Check for updates again.");
             state.update.state = UpdateState::Idle;

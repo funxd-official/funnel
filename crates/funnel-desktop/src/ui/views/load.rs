@@ -3,12 +3,14 @@
 //! (screen 20, oha-style: summary, histogram, percentiles, status codes,
 //! top errors).
 
+use super::common::{elided_line, elided_title, header_row};
 use crate::actions::Action;
 use crate::state::{AppState, LoadPreview, RenameTarget};
 use crate::ui::kit::{
     caption, elided, hline, muted, plural, primary_button_enabled, secondary_button, segmented, small_link, unit_input,
 };
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
+use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
 use funnel_domain::loadtest::{pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
 use funnel_domain::response::format_ms;
@@ -76,6 +78,14 @@ fn env_chip(ui: &mut Ui, name: Option<&str>, protected: bool) {
 }
 
 /// Status chip next to a title: `Running · 0:20 / 1:00`, `Passed`, `Failed · …`.
+fn pill_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.into(), font::sans(11.5), c::TEXT)
+        .size()
+        .x
+        + 16.0
+}
+
 fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
     let g = ui.painter().layout_no_wrap(text.into(), font::sans(11.5), color);
     let (rect, _) = ui.allocate_exact_size(g.size() + vec2(16.0, 6.0), Sense::hover());
@@ -151,7 +161,12 @@ fn clock(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-fn header(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+fn header(
+    ui: &mut Ui,
+    out: &mut Vec<Action>,
+    text: impl FnOnce(&mut Ui, &mut Vec<Action>),
+    actions: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
     Frame::new()
         .inner_margin(Margin {
             left: PAD,
@@ -161,27 +176,27 @@ fn header(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(add);
+            ui.horizontal(|ui| header_row(ui, out, text, actions));
         });
     hline(ui);
 }
 
 /// Badge + target, e.g. `POST /v1/sessions`.
 fn target_line(ui: &mut Ui, target: &str, rest: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (badge, path) = target.split_once(' ').unwrap_or(("", target));
-        let shown = if badge == "DELETE" { "DEL" } else { badge };
-        ui.label(
-            RichText::new(shown)
-                .font(font::mono_strong(font::CAPTION))
-                .color(badge_color(shown)),
-        );
-        ui.label(RichText::new(path).font(font::mono(12.0)).color(c::SOFT));
-        if !rest.is_empty() {
-            ui.label(RichText::new(rest).font(font::sans(12.0)).color(c::DIM));
-        }
-    });
+    let (badge, path) = target.split_once(' ').unwrap_or(("", target));
+    let shown = if badge == "DELETE" { "DEL" } else { badge };
+    let format = |font_id, color| TextFormat {
+        font_id,
+        color,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::default();
+    job.append(shown, 0.0, format(font::mono_strong(font::CAPTION), badge_color(shown)));
+    job.append(path, 6.0, format(font::mono(12.0), c::SOFT));
+    if !rest.is_empty() {
+        job.append(rest, 6.0, format(font::sans(12.0), c::DIM));
+    }
+    elided_line(ui, job, ui.available_width());
 }
 
 fn env_of(state: &AppState) -> (Option<String>, bool) {
@@ -210,32 +225,36 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
     let busy = state.tests.load.running.is_some();
     let requests = load_requests(state);
 
-    header(ui, |ui| {
-        env_chip(ui, env.as_deref(), protected);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&test.name).font(font::strong(17.0)).color(c::TEXT));
-                if small_link(ui, "Rename", c::MUTED).clicked() {
-                    out.push(Action::AskRename(RenameTarget::LoadTest(id)));
-                }
+    header(
+        ui,
+        out,
+        |ui, out| {
+            env_chip(ui, env.as_deref(), protected);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    elided_title(ui, &test.name, 17.0, 64.0);
+                    if small_link(ui, "Rename", c::MUTED).clicked() {
+                        out.push(Action::AskRename(RenameTarget::LoadTest(id)));
+                    }
+                });
+                let kind = if preview.grpc {
+                    "options shown for gRPC"
+                } else {
+                    "options shown for REST"
+                };
+                target_line(ui, &preview.target, &format!("· {kind}"));
             });
-            let kind = if preview.grpc {
-                "options shown for gRPC"
-            } else {
-                "options shown for REST"
-            };
-            target_line(ui, &preview.target, &format!("· {kind}"));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        },
+        |ui, out| {
             if let Some((run, number)) = last {
                 if secondary_button(ui, &format!("Last report #{number}")).clicked() {
                     out.push(Action::OpenLoadRun(run));
                 }
             }
-        });
-    });
+        },
+    );
 
     let body = ui.available_rect_before_wrap();
     let side = body.width() - RIGHT_W >= FORM_MIN_W;
@@ -732,23 +751,27 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
         StopWhen::Requests(n) => format!("Running · {} / {} calls", count(summary.count), count(n)),
     };
     let target = live.map(|r| r.target.clone()).unwrap_or_default();
-    header(ui, |ui| {
-        env_chip(ui, env.as_deref(), protected);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&test.name).font(font::strong(17.0)).color(c::TEXT));
-                status_pill(ui, &progress, c::INFO);
+    header(
+        ui,
+        out,
+        |ui, _| {
+            env_chip(ui, env.as_deref(), protected);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    elided_title(ui, &test.name, 17.0, pill_width(ui, &progress) + 8.0);
+                    status_pill(ui, &progress, c::INFO);
+                });
+                target_line(ui, &target, &format!("· {} requests sent", count(summary.count)));
             });
-            target_line(ui, &target, &format!("· {} requests sent", count(summary.count)));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        },
+        |ui, out| {
             if crate::ui::kit::danger_outline_button(ui, "Stop").clicked() {
                 out.push(Action::StopLoadTest);
             }
-        });
-    });
+        },
+    );
     ScrollArea::vertical()
         .id_salt("load_live")
         .auto_shrink([false, false])
@@ -1053,44 +1076,46 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
         .is_some_and(|e| e.protected);
     let exists = state.tests.load.test(run.test).is_some();
     let busy = state.tests.load.running.is_some();
-    header(ui, |ui| {
-        env_chip(ui, run.environment.as_deref(), protected);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{} #{}", run.name, run.number))
-                        .font(font::strong(17.0))
-                        .color(c::TEXT),
-                );
-                let color = if run.passed() {
-                    c::OK
-                } else if run.cancelled {
-                    c::MUTED
+    header(
+        ui,
+        out,
+        |ui, _| {
+            env_chip(ui, run.environment.as_deref(), protected);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    let verdict = run.verdict();
+                    let title = format!("{} #{}", run.name, run.number);
+                    elided_title(ui, &title, 17.0, pill_width(ui, &verdict) + 8.0);
+                    let color = if run.passed() {
+                        c::OK
+                    } else if run.cancelled {
+                        c::MUTED
+                    } else {
+                        c::ERR
+                    };
+                    status_pill(ui, &verdict, color);
+                });
+                let mut rest = vec![
+                    format!("{} requests", count(s.count)),
+                    plural(run.config.concurrency as usize, "worker"),
+                ];
+                if run.target.starts_with("RPC") {
+                    rest.push(plural(run.config.connections as usize, "connection"));
                 } else {
-                    c::ERR
-                };
-                status_pill(ui, &run.verdict(), color);
+                    rest.push("keep-alive".into());
+                }
+                rest.push(
+                    run.started_at
+                        .with_timezone(&chrono::Local)
+                        .format("%-d %b %H:%M")
+                        .to_string(),
+                );
+                target_line(ui, &run.target, &format!("· {}", rest.join(" · ")));
             });
-            let mut rest = vec![
-                format!("{} requests", count(s.count)),
-                plural(run.config.concurrency as usize, "worker"),
-            ];
-            if run.target.starts_with("RPC") {
-                rest.push(plural(run.config.connections as usize, "connection"));
-            } else {
-                rest.push("keep-alive".into());
-            }
-            rest.push(
-                run.started_at
-                    .with_timezone(&chrono::Local)
-                    .format("%-d %b %H:%M")
-                    .to_string(),
-            );
-            target_line(ui, &run.target, &format!("· {}", rest.join(" · ")));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        },
+        |ui, out| {
             if exists && primary_button_enabled(ui, &format!("Run again {}", shortcut("↵")), !busy).clicked() {
                 out.push(Action::RunLoadTest(run.test));
             }
@@ -1098,8 +1123,8 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
             if exists && secondary_button(ui, "Edit config").clicked() {
                 out.push(Action::SelectLoadTest(run.test));
             }
-        });
-    });
+        },
+    );
     ScrollArea::vertical()
         .id_salt("load_report")
         .auto_shrink([false, false])

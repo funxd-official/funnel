@@ -1,8 +1,10 @@
 //! Pieces shared by the REST, gRPC and WebSocket workspaces.
 
+use crate::actions::Action;
 use crate::state::KvJson;
-use crate::ui::kit::{field_label, input, input_with_vars, mono, muted, toggle};
+use crate::ui::kit::{elided_job, field_label, input, input_with_vars, mono, muted, toggle};
 use crate::ui::theme::{c, font, stroke};
+use egui::text::LayoutJob;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
 use funnel_domain::variables::mask_value;
 use funnel_domain::{kv_from_json, kv_to_json, ApiKeyLocation, Auth, KeyValue, VariableScope};
@@ -98,6 +100,62 @@ fn panes(ui: &mut Ui, rect: Rect, x: f32, mut pane: impl FnMut(&mut Ui, Side)) {
     ru.set_clip_rect(r);
     pane(&mut ru, Side::Right);
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A report header: `actions` on the right keep their size, `text` on the
+/// left gets the width they leave (use [`elided_line`] for its lines).
+pub fn header_row(
+    ui: &mut Ui,
+    out: &mut Vec<Action>,
+    text: impl FnOnce(&mut Ui, &mut Vec<Action>),
+    actions: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
+    const GAP: f32 = 16.0;
+    // The actions are laid out after the text: last frame's width says how much they need.
+    let id = ui.id().with("header_actions");
+    let needed = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let text_w = (ui.available_width() - needed - GAP).max(120.0);
+    let text_right = ui
+        .allocate_ui(vec2(text_w, 0.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.set_max_width(text_w);
+                text(ui, out)
+            });
+        })
+        .response
+        .rect
+        .right();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let right = ui.cursor().right();
+        actions(ui, out);
+        let used = right - ui.cursor().right();
+        // Scripted runs check that the text stops before the actions.
+        #[cfg(feature = "screenshot")]
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("header_gap"), right - used - text_right));
+        #[cfg(not(feature = "screenshot"))]
+        let _ = text_right;
+        if (used - needed).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, used));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// One line that never runs past `max_width`: cut with "…", all of it on hover.
+pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
+    let galley = elided_job(ui, job, max_width);
+    let (cut, full) = (galley.elided, galley.job.text.clone());
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, c::TEXT);
+    if cut {
+        resp.on_hover_text(full);
+    }
+}
+
+/// [`elided_line`] for a title, leaving `reserve` px for what follows it.
+pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
+    let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
+    elided_line(ui, job, ui.available_width() - reserve);
 }
 
 /// Pane header (36 px): tabs on the left, small actions on the right.

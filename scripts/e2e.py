@@ -1275,7 +1275,9 @@ def capture_cases(tmp):
     add("S8 Edge: no response or the root line opens nothing", field(s, "dialog") == "none", s, "s8")
 
     # Dragging over the "token" line of the response body selects it, read-only.
-    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:993:295,x,x," % base
+    # Past the end of the line: ending on its last character is a pixel away
+    # from leaving the closing quote out, depending on how the system draws text.
+    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:1200:295,x,x," % base
     s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
     picked = read(os.path.join(d, "s12", "state-picked.txt"))
     add("S12 Text in the response can be selected, and stays selected on a right-click",

@@ -831,6 +831,10 @@ impl Screenshot {
                 }
             }
             "savevar" => out.push(Action::ConfirmSaveVariable),
+            // responsebelow:on|off — View › Response below / on the right.
+            s if s.starts_with("responsebelow:") => out.push(Action::SetResponseBelow(&s[14..] == "on")),
+            // copyevent — what ⌘C sends.
+            "copyevent" => self.pending.push(egui::Event::Copy),
             // seturl:URL — edit the active HTTP request like typing would.
             s if s.starts_with("seturl:") => {
                 if let Some(tab) = state.active_tab_mut() {
@@ -1299,6 +1303,12 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     ));
     let divider = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split").with("x")));
     lines.push(format!("divider_x={divider:?}"));
+    let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
+    lines.push(format!("divider_y={divider_y:?}"));
+    lines.push(format!(
+        "response_below={} pane_split_below={:?}",
+        state.settings.response_below, state.settings.pane_split_below
+    ));
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
     lines.push(format!(
         "load_command={}",
@@ -1373,6 +1383,11 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "view_selected={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("view_selected")))
+            .unwrap_or_default()
+    ));
     lines.push(format!(
         "header_gap={:?}",
         ctx.data(|d| d.get_temp::<f32>(egui::Id::new("header_gap")))

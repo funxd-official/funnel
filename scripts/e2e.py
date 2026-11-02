@@ -1535,6 +1535,17 @@ def update_cases(tmp):
             "update_blocked=true" in s and "Move it to Applications" in field(s, "toasts")
             and "Ready" in field(s, "update_state") and "installing:None" in field(s, "update_settings"), s, "u24")
 
+    if sys.platform != "darwin":
+        # Windows opens a program inside a zip from a temporary folder named after it.
+        folder = os.path.join(d, "Temp1_Funnel.zip", "Funnel")
+        os.makedirs(folder, exist_ok=True)
+        inside = os.path.join(folder, "funnel.exe" if os.name == "nt" else "funnel")
+        open(inside, "w").write("old")
+        s = app("u25", "about,checkupdate,updatewait,x,restartupdate,x,dump", FUNNEL_UPDATE_TARGET=inside)
+        add("U25 Negative: opened inside a zip, it asks to extract Funnel instead of restarting",
+            "update_blocked=true" in s and "Extract it to a folder" in field(s, "toasts")
+            and "Ready" in field(s, "update_state") and "installing:None" in field(s, "update_settings"), s, "u25")
+
     # A load test is running: Restart when the test finishes waits for it.
     load = load_server()
     loadtest = "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 8s -c 1,x," % load

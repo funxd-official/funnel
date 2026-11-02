@@ -303,6 +303,14 @@ fn appearance(ui: &mut Ui, s: &mut Settings) {
     });
     setting_row(
         ui,
+        "Response",
+        "Next to the request, or under it for a narrow window",
+        |ui| {
+            segmented(ui, &mut s.response_below, &[(false, "Right"), (true, "Below")]);
+        },
+    );
+    setting_row(
+        ui,
         "Theme",
         "Funnel uses one dark theme designed for long sessions",
         |ui| {

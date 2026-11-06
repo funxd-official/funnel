@@ -845,6 +845,13 @@ impl Screenshot {
                     }
                 }
             }
+            "reopentab" => out.push(Action::ReopenClosedTab),
+            "closeall" => out.push(Action::CloseAllTabs),
+            // reopentabs:on|off — Settings › General › Reopen tabs from last time.
+            s if s.starts_with("reopentabs:") => {
+                state.settings.reopen_tabs = &s[11..] == "on";
+                state.mark_settings_dirty();
+            }
             "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
             // dump:NAME — also keep a copy as state-NAME.txt (several checks in one session).
@@ -1305,6 +1312,15 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    lines.push(format!(
+        "banner_folded={:?}",
+        state.active_tab().map(|t| t.view.banner_closed)
+    ));
+    lines.push(format!(
+        "reopen_tabs={} closed_tabs={}",
+        state.settings.reopen_tabs,
+        state.closed_tabs.len()
+    ));
     let sidebar = ctx.data_mut(|d| {
         d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::new("sidebar"))
             .map(|p| p.rect)

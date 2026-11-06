@@ -177,6 +177,8 @@ pub struct AppState {
     pub settings: Settings,
     pub tabs: Vec<Tab>,
     pub active: Option<usize>,
+    /// Tabs closed lately, one entry per close (Close all is one), newest last.
+    pub closed_tabs: Vec<Vec<(funnel_domain::CollectionId, funnel_domain::RequestId)>>,
     pub tree: TreeState,
     pub history: HistoryState,
     pub env_view: EnvViewState,
@@ -206,6 +208,7 @@ impl AppState {
             envs,
             settings,
             tabs: Vec::new(),
+            closed_tabs: Vec::new(),
             active: None,
             tree: TreeState::default(),
             history: HistoryState::default(),

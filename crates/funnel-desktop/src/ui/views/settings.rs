@@ -280,6 +280,12 @@ fn proto_folders(ui: &mut Ui, folders: &[std::path::PathBuf], out: &mut Vec<Acti
 fn general(ui: &mut Ui, s: &mut Settings) {
     toggle_row(
         ui,
+        "Reopen tabs from last time",
+        "Tabs open when Funnel closed come back when it starts",
+        &mut s.reopen_tabs,
+    );
+    toggle_row(
+        ui,
         "Mask secrets on screen",
         "Secret variables show as ••••••3f1a",
         &mut s.mask_secrets,
@@ -367,6 +373,7 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         (shortcut("I"), "Import"),
         (shortcut("S"), "Save now"),
         (shortcut("W"), "Close tab"),
+        (crate::platform::shift_shortcut("T"), "Reopen closed tab"),
         (shortcut("D"), "Duplicate selected request"),
         ("F2".into(), "Rename selected request"),
         (crate::ui::theme::delete_key().into(), "Delete selected request"),

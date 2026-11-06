@@ -56,6 +56,8 @@ pub struct RequestView {
     pub response_pane: ResponsePane,
     pub run: RunState,
     pub banner_closed: bool,
+    /// When the status banner appeared; it folds away by itself after a while.
+    pub banner_since: Option<Instant>,
     pub schema: Option<SchemaIssue>,
     pub schema_checked: Option<String>,
     pub schema_closed: bool,
@@ -86,6 +88,7 @@ impl Default for RequestView {
             response_pane: ResponsePane::default(),
             run: RunState::Idle,
             banner_closed: false,
+            banner_since: None,
             schema: None,
             schema_checked: None,
             schema_closed: false,

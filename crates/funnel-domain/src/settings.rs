@@ -46,6 +46,8 @@ pub struct Settings {
     pub response_below: bool,
     /// Share of the request pane above the response, as dragged.
     pub pane_split_below: Option<f32>,
+    /// The tabs open when Funnel quit come back when it starts.
+    pub reopen_tabs: bool,
     /// Width of the sidebar as dragged (`None` = the default).
     pub sidebar_width: Option<f32>,
     // Updates (37.1)
@@ -139,6 +141,7 @@ impl Default for Settings {
             pane_split: None,
             response_below: false,
             pane_split_below: None,
+            reopen_tabs: true,
             sidebar_width: None,
             update_channel: crate::update::Channel::Stable,
             update_auto_check: true,

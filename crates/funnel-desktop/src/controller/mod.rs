@@ -69,6 +69,7 @@ impl Controller {
                 }
                 state.mark_settings_dirty();
             }
+            Action::ReopenClosedTab => self.reopen_closed_tab(state),
             Action::SetSidebarWidth(width) => {
                 state.settings.sidebar_width = width;
                 state.mark_settings_dirty();
@@ -485,6 +486,7 @@ impl Controller {
             }
         }
         self.flush(state);
+        self.keep_tabs_for_next_launch(state);
     }
 
     /// After Git changed the workspace (pull, switch, new branch, merge):
@@ -691,10 +693,12 @@ impl Controller {
         self.flush(state);
         let active_id = state.active_tab().map(|t| t.id);
         let mut idx = 0;
+        let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
             let remove = close(idx, t);
             idx += 1;
             if remove {
+                closed.push((t.collection, t.draft.id));
                 if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
                     handle.abort();
                 }
@@ -708,6 +712,48 @@ impl Controller {
             .and_then(|id| state.tab_index(id))
             .or_else(|| (!state.tabs.is_empty()).then(|| state.tabs.len() - 1));
         state.sync_tree_selection();
+        if !closed.is_empty() {
+            let title = match closed.len() {
+                1 => "Tab closed".to_string(),
+                n => format!("{n} tabs closed"),
+            };
+            state.closed_tabs.push(closed);
+            // The last 10 closes are enough to undo a slip.
+            if state.closed_tabs.len() > 10 {
+                state.closed_tabs.remove(0);
+            }
+            state.toasts.push(crate::state::Toast {
+                title,
+                detail: None,
+                undo: None,
+                action: Some(("Reopen".into(), Action::ReopenClosedTab)),
+                created: Instant::now(),
+                ttl: Duration::from_secs(5),
+                error: false,
+                links: Vec::new(),
+            });
+        }
+    }
+
+    /// Open again the tabs closed last; ones whose request is gone are skipped.
+    fn reopen_closed_tab(&mut self, state: &mut AppState) {
+        let Some(closed) = state.closed_tabs.pop() else {
+            return;
+        };
+        let mut opened = 0;
+        for (collection, request) in closed {
+            let exists = state
+                .collections
+                .iter()
+                .any(|c| c.id == collection && c.find_request(request).is_some());
+            if exists {
+                self.open_request(state, collection, request, false);
+                opened += 1;
+            }
+        }
+        if opened == 0 {
+            state.toast_error("That request isn't there any more.");
+        }
     }
 
     pub(super) fn open_request(

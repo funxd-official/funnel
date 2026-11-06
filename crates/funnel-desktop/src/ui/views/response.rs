@@ -8,7 +8,7 @@ use crate::controller::elapsed_label;
 use crate::state::{ResponsePane, RunState, Tab, TabId};
 use crate::ui::kit::{
     banner, caption, code_view, code_view_menu, input, link, muted, primary_button, secondary_button, small_link,
-    tab_strip, BannerKind, Lang, TabItem,
+    tab_strip, BannerKind, BannerOutcome, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, shortcut, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
@@ -16,6 +16,7 @@ use funnel_domain::env_save;
 use funnel_domain::response::{format_bytes, format_ms};
 use funnel_domain::Auth;
 use funnel_domain::{RequestError, RequestKind, Response, ResponseStatus, Settings};
+use std::time::{Duration, Instant};
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: TabId) {
     let grpc = matches!(tab.draft.kind, RequestKind::Grpc(_));
@@ -63,6 +64,10 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
                     out.push(Action::Copy(b.clone()));
                 }
             }
+            if tab.view.banner_closed && status_label(ui, &tab.view.run) {
+                tab.view.banner_closed = false;
+                tab.view.banner_since = Some(Instant::now());
+            }
         },
     );
 
@@ -85,7 +90,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             &mut child,
             resp,
             view.response_pane,
-            &mut view.banner_closed,
+            (&mut view.banner_closed, &mut view.banner_since),
             view.show_full_body,
             &tab.draft,
             cx,
@@ -97,7 +102,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             failed(
                 &mut child,
                 &err,
-                &mut view.banner_closed,
+                (&mut view.banner_closed, &mut view.banner_since),
                 &mut view.retry_timeout,
                 &tab.draft,
                 cx,
@@ -134,6 +139,71 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
     }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A status banner folds away by itself, 3 s after a success and 8 s after an
+/// error, but not while the pointer is on it; the header keeps a short label.
+fn folding(
+    ui: &mut Ui,
+    closed: &mut bool,
+    since: &mut Option<Instant>,
+    error: bool,
+    show: impl FnOnce(&mut Ui) -> BannerOutcome,
+) -> BannerOutcome {
+    let shown = ui.scope(show);
+    if let Some(at) = *since {
+        let stay = Duration::from_secs(if error { 8 } else { 3 });
+        if ui.rect_contains_pointer(shown.response.rect) {
+            *since = Some(Instant::now());
+        } else if at.elapsed() >= stay {
+            *closed = true;
+            *since = None;
+        } else {
+            ui.ctx().request_repaint_after(stay - at.elapsed());
+        }
+    }
+    shown.inner
+}
+
+/// `● 200 OK · 120 ms` in the header once the banner is folded; a click
+/// shows the banner again.
+fn status_label(ui: &mut Ui, run: &RunState) -> bool {
+    let (status, time, color) = match run {
+        RunState::Done(r) => (
+            r.status.short(),
+            format!(" · {}", format_ms(r.timing.total_ms)),
+            if r.status.is_success() { c::OK } else { c::ERR },
+        ),
+        RunState::Failed(e) => (e.label(), String::new(), c::ERR),
+        _ => return false,
+    };
+    // Only the room the tabs leave: the time goes first, then the words.
+    let room = ui.available_width() - 12.0;
+    let width = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.into(), font::mono(11.5), c::SOFT)
+            .size()
+            .x
+            + 14.0
+    };
+    let text = [format!("{status}{time}"), status, String::new()]
+        .into_iter()
+        .find(|t| t.is_empty() || width(t) <= room)
+        .unwrap_or_default();
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |color| egui::TextFormat {
+        font_id: font::mono(11.5),
+        color,
+        ..Default::default()
+    };
+    job.append("●", 0.0, fmt(color));
+    if !text.is_empty() {
+        job.append(&format!(" {text}"), 0.0, fmt(c::SOFT));
+    }
+    ui.add(egui::Label::new(job).sense(Sense::click()))
+        .on_hover_text("Show the status again")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// A window with its response half filled: on the right, or `below`.
@@ -272,7 +342,7 @@ fn done(
     ui: &mut Ui,
     resp: &Response,
     pane: ResponsePane,
-    closed: &mut bool,
+    (closed, since): (&mut bool, &mut Option<Instant>),
     full: bool,
     request: &funnel_domain::Request,
     cx: &Cx,
@@ -286,15 +356,18 @@ fn done(
     );
     if !*closed {
         let (kind, sentence, action) = status_message(resp, request, cx, tab_id);
-        let o = banner(
-            ui,
-            kind,
-            &resp.status.label(),
-            &sentence,
-            Some(&meta),
-            action.as_ref().map(|(l, _)| *l),
-            true,
-        );
+        let error = !resp.status.is_success();
+        let o = folding(ui, closed, since, error, |ui| {
+            banner(
+                ui,
+                kind,
+                &resp.status.label(),
+                &sentence,
+                Some(&meta),
+                action.as_ref().map(|(l, _)| *l),
+                true,
+            )
+        });
         if o.closed {
             *closed = true;
         }
@@ -576,7 +649,7 @@ fn status_message(
 fn failed(
     ui: &mut Ui,
     err: &RequestError,
-    closed: &mut bool,
+    (closed, since): (&mut bool, &mut Option<Instant>),
     retry_timeout: &mut String,
     draft: &funnel_domain::Request,
     cx: &Cx,
@@ -619,7 +692,9 @@ fn failed(
             }
             _ => err.sentence(),
         };
-        let o = banner(ui, kind, &err.label(), &sentence, None, action, true);
+        let o = folding(ui, closed, since, true, |ui| {
+            banner(ui, kind, &err.label(), &sentence, None, action, true)
+        });
         if o.closed {
             *closed = true;
         }

@@ -580,7 +580,7 @@ impl Controller {
             .filter(|t| t.is_dirty())
             .map(|t| (t.request_id, t.draft.clone()))
             .collect();
-        let dropped =
+        let mut dropped =
             !state.dirty.collections.is_empty() || !state.dirty.suites.is_empty() || !state.dirty.loads.is_empty();
         state.dirty.collections.clear();
         state.dirty.suites.clear();
@@ -590,7 +590,7 @@ impl Controller {
             t.draft = t.saved.clone();
         }
         self.load_from_disk(state);
-        let mut kept = 0;
+        let (total, mut kept) = (drafts.len(), 0);
         for (id, draft) in drafts {
             if let Some(tab) = state.tabs.iter_mut().find(|t| t.request_id == id) {
                 tab.draft = draft;
@@ -600,12 +600,18 @@ impl Controller {
         if kept > 0 {
             state.dirty.touch();
         }
+        // A tab whose request is gone (deleted, or its collection can't be
+        // read now) closed with its draft: say so too.
+        dropped |= kept < total;
         if dropped {
             state.toasts.push(crate::state::Toast {
                 title: "Some edits made while Git was working were left out".into(),
-                detail: Some(
-                    "They changed the version from before Git updated the files. Edits in open tabs are kept.".into(),
-                ),
+                detail: Some(if kept < total {
+                    "A request edited in a tab is gone after Git updated the files, or its collection can't be read now."
+                        .into()
+                } else {
+                    "They changed the version from before Git updated the files. Edits in open tabs are kept.".into()
+                }),
                 undo: None,
                 action: None,
                 created: Instant::now(),

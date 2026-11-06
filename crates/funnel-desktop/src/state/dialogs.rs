@@ -41,6 +41,8 @@ pub enum Dialog {
     ExportEnv(ExportEnvDialog),
     /// A file's values are locked with a password: ask for it.
     Unlock(UnlockDialog),
+    /// An example tab with edits is being closed: Save, Discard or Cancel.
+    CloseExample(TabId),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
 }
@@ -438,6 +440,7 @@ pub enum RenameTarget {
     Environment(EnvironmentId),
     TestSuite(SuiteId),
     LoadTest(funnel_domain::loadtest::LoadTestId),
+    Example { request: RequestId, id: String },
 }
 
 pub struct RenameDialog {

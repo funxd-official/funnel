@@ -532,10 +532,71 @@ fn nodes(
                     cid,
                     DropRow::Request(NodeKey::Request(rid)),
                 ));
+                if query.is_empty() {
+                    example_rows(ui, state, cid, rid, indent, out);
+                }
             }
         }
     }
     guided
+}
+
+/// Saved examples under their request: "e.g." rows (06.9 / 06.11).
+fn example_rows(
+    ui: &mut Ui,
+    state: &mut AppState,
+    collection: funnel_domain::CollectionId,
+    request: funnel_domain::RequestId,
+    indent: f32,
+    out: &mut Vec<Action>,
+) {
+    let rows: Vec<(String, String)> = crate::examples::examples_of(state, request)
+        .iter()
+        .map(|e| (e.id.clone(), e.name.clone()))
+        .collect();
+    for (id, name) in rows {
+        let selected = state
+            .tree
+            .selected_example
+            .as_ref()
+            .is_some_and(|(r, i)| *r == request && *i == id);
+        // The request's text starts at indent + 16; its examples one step in.
+        let resp = funnel_save_response::ui::example_row(ui, &name, selected, indent + 32.0);
+        if resp.double_clicked() {
+            out.push(Action::AskRename(crate::state::RenameTarget::Example {
+                request,
+                id: id.clone(),
+            }));
+        } else if resp.clicked() {
+            out.push(Action::OpenExample {
+                collection,
+                request,
+                id: id.clone(),
+            });
+        }
+        resp.context_menu(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if super::menu::item(ui, "Open", "", true) {
+                out.push(Action::OpenExample {
+                    collection,
+                    request,
+                    id: id.clone(),
+                });
+            }
+            if super::menu::item(ui, "Rename…", "F2", true) {
+                out.push(Action::AskRename(crate::state::RenameTarget::Example {
+                    request,
+                    id: id.clone(),
+                }));
+            }
+            if super::menu::danger_item(ui, "Delete", crate::ui::theme::delete_key()) {
+                out.push(Action::DeleteExample {
+                    request,
+                    id: id.clone(),
+                });
+            }
+        });
+    }
 }
 
 // ------------------------------------------------------------ history

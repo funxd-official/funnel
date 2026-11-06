@@ -1,0 +1,22 @@
+[package]
+name = "funnel-save-response"
+version = "0.1.0"
+edition = "2021"
+description = "Save Response (Save as example / Save response to file) for Funnel — gRPC and REST"
+
+[features]
+default = []
+# egui widgets + native save dialog. Off by default so the core can be tested headless.
+ui = ["dep:egui", "dep:rfd"]
+
+[dependencies]
+serde = { version = "1.0.210", features = ["derive"] }
+serde_yaml = "0.9.34"
+serde_json = "1.0.128"
+chrono = { version = "0.4.38", default-features = false, features = ["serde", "clock"] }
+thiserror = "1.0.64"
+egui = { version = "0.31.1", optional = true }
+rfd = { version = "0.15.3", optional = true }
+
+[dev-dependencies]
+tempfile = "3.13.0"

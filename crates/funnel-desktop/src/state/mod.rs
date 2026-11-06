@@ -69,6 +69,8 @@ pub struct TreeState {
     pub collapsed: HashSet<String>,
     pub search: String,
     pub selected: Option<funnel_domain::RequestId>,
+    /// An "e.g." row (request, example id) picked in the tree.
+    pub selected_example: Option<(funnel_domain::RequestId, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +182,8 @@ pub struct AppState {
     /// Tabs closed lately, one entry per close (Close all is one), newest last.
     pub closed_tabs: Vec<Vec<(funnel_domain::CollectionId, funnel_domain::RequestId)>>,
     pub tree: TreeState,
+    /// Saved examples per request, read from disk when first shown.
+    pub examples: std::collections::HashMap<funnel_domain::RequestId, Vec<funnel_save_response::model::Example>>,
     pub history: HistoryState,
     pub env_view: EnvViewState,
     pub tests: TestsState,
@@ -211,6 +215,7 @@ impl AppState {
             closed_tabs: Vec::new(),
             active: None,
             tree: TreeState::default(),
+            examples: Default::default(),
             history: HistoryState::default(),
             env_view: EnvViewState::default(),
             tests: TestsState::default(),

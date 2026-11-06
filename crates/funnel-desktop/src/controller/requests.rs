@@ -253,9 +253,10 @@ impl Controller {
         let RunState::Done(resp) = &tab.view.run else {
             return;
         };
-        let default_name = format!("{}.json", tab.draft.name.replace(['/', '\\', ' '], "-"));
-        if let Some(path) = rfd::FileDialog::new().set_file_name(default_name).save_file() {
-            match std::fs::write(&path, &resp.body) {
+        // The body as Funnel has it (JSON pretty-printed); the extension follows the content-type.
+        let live = crate::examples::live(resp);
+        if let Some(path) = funnel_save_response::ui::pick_save_path(&live) {
+            match funnel_save_response::export::save_to(&path, &live) {
                 Ok(()) => state.toast(format!("Saved to {}", path.display())),
                 Err(e) => state.toast_error(format!("Couldn't save: {e}")),
             }

@@ -59,6 +59,17 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
                     out.push(Action::SetResponseBelow(false));
                 }
             });
+            let live = match &tab.view.run {
+                RunState::Done(r) => Some(crate::examples::menu_live(r)),
+                _ => None,
+            };
+            match funnel_save_response::ui::save_response_menu(ui, live.as_ref(), &tab.draft.name) {
+                Some(funnel_save_response::ui::SaveAction::SaveAsExample) => {
+                    out.push(Action::SaveResponseAsExample(tab_id))
+                }
+                Some(funnel_save_response::ui::SaveAction::SaveToFile) => out.push(Action::SaveResponse(tab_id)),
+                None => {}
+            }
             if let Some(b) = &body {
                 if small_link(ui, "Copy", c::SOFT).clicked() {
                     out.push(Action::Copy(b.clone()));
@@ -141,6 +152,32 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     ui.allocate_rect(rect, Sense::hover());
 }
 
+/// The right side of an example's tab (06.9 / 06.11): its response, to
+/// edit. The request on the left is copied into the example each frame, so
+/// the tab shows ● for edits on either side.
+pub fn example(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
+    let tab_id = tab.id;
+    let Some(e) = tab.example.as_mut() else {
+        return;
+    };
+    if let Some(snap) = crate::examples::snapshot(&tab.draft) {
+        e.editor.draft.request = snap;
+    }
+    let mut action = None;
+    Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        action = e.editor.show(ui);
+    });
+    match action {
+        Some(funnel_save_response::ui::EditorAction::Save) => out.push(Action::SaveExampleTab(tab_id)),
+        Some(funnel_save_response::ui::EditorAction::Delete) => out.push(Action::DeleteExample {
+            request: e.request,
+            id: e.editor.draft.id.clone(),
+        }),
+        None => {}
+    }
+}
+
 /// A status banner folds away by itself, 3 s after a success and 8 s after an
 /// error, but not while the pointer is on it; the header keeps a short label.
 fn folding(
@@ -186,6 +223,10 @@ fn status_label(ui: &mut Ui, run: &RunState) -> bool {
             .x
             + 14.0
     };
+    // Not even the dot fits: show nothing rather than run into the tabs.
+    if room < width("") {
+        return false;
+    }
     let text = [format!("{status}{time}"), status, String::new()]
         .into_iter()
         .find(|t| t.is_empty() || width(t) <= room)

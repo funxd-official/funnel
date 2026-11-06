@@ -114,6 +114,43 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             let path = path.clone();
             close = git_flow::switch_repo(ctx, &path, &state.git, out);
         }
+        Some(Dialog::CloseExample(tab)) => {
+            let tab = *tab;
+            let name = state
+                .tabs
+                .iter()
+                .find(|t| t.id == tab)
+                .map(|t| t.draft.name.clone())
+                .unwrap_or_default();
+            close = modal(
+                ctx,
+                "close_example",
+                420.0,
+                &format!("Save changes to \"{name}\"?"),
+                Some("The example has edits that aren't saved yet."),
+                |ui| {
+                    let (mut cancel, mut save) = (false, None);
+                    footer(
+                        ui,
+                        |ui| cancel = secondary_button(ui, "Cancel").clicked(),
+                        |ui| {
+                            if crate::ui::kit::primary_button(ui, "Save").clicked() {
+                                save = Some(true);
+                            }
+                            if secondary_button(ui, "Discard").clicked() {
+                                save = Some(false);
+                            }
+                        },
+                    );
+                    if cancel {
+                        out.push(Action::CloseDialog);
+                    }
+                    if let Some(save) = save {
+                        out.push(Action::CloseExampleTab { tab, save });
+                    }
+                },
+            );
+        }
         Some(Dialog::Disconnect) => {
             let name = state
                 .workspace

@@ -9,6 +9,7 @@ mod build_info;
 mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
+mod examples;
 mod platform;
 mod runtime;
 mod services;

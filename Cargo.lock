@@ -1604,6 +1604,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "whoami",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 

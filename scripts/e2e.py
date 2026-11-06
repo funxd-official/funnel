@@ -1017,6 +1017,33 @@ def reopen_cases(tmp):
     results.append(("N11 Edge: with no outside change, the reopened tab and its saved edit are as left",
                     "/mine" in read(path) and "Create session" in field(s, "tabs")
                     and "left out" not in field(s, "toasts"), s, d))
+
+    # Closed by force (a crash, End task, Windows restarting for an update).
+    def killed(where, script, after=8):
+        env = dict(os.environ, FUNNEL_HOME=where, FUNNEL_SECRETS="memory", FUNNEL_SCRIPT=script, FUNNEL_WAIT="800",
+                   FUNNEL_SCREENSHOT=os.path.join(where, "killed.png"), FUNNEL_UPDATE_URL="http://127.0.0.1:9/")
+        env.pop("FUNNEL_WORKSPACE", None)
+        env.pop("FUNNEL_PLATFORM", None)
+        p = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(after)
+        p.kill()
+        p.wait()
+
+    import time
+    home = os.path.join(d, "killed")
+    run_app(home, "sample,x,dump")
+    killed(home, "tab:1,tab:2,x,x,tab:1,seturl:{{api}}/before-the-crash," + ",".join(["x"] * 40))
+    s = run_app(home, "x,x,dump")
+    results.append(("N12 After a forced close the tabs come back, with the edit made before it",
+                    # (SayHello is open from the first session too.)
+                    '"Get user", "Create session"' in field(s, "tabs") and "/before-the-crash" in yaml_in(home)
+                    and "left out" not in field(s, "toasts"), s, d))
+    home = os.path.join(d, "killed-off")
+    run_app(home, "sample,reopentabs:off,x,dump")
+    killed(home, "tab:1,x,x," + ",".join(["x"] * 40))
+    s = run_app(home, "x,x,dump")
+    results.append(("N13 Edge: with reopen tabs off, a forced close brings no tabs back either",
+                    field(s, "tabs") == "[]" and not os.path.exists(os.path.join(home, "session.json")), s, d))
     return results
 
 

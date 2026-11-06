@@ -36,6 +36,10 @@ pub struct Controller {
     /// Report files being written now: a second export to the same file
     /// waits instead of writing over it at the same time.
     reports_saving: std::collections::HashSet<std::path::PathBuf>,
+    /// What session.json holds now (`Some("")`: no file), and when the tabs
+    /// were last compared with it.
+    session_written: Option<String>,
+    session_checked: Option<Instant>,
 }
 
 impl Controller {
@@ -45,6 +49,8 @@ impl Controller {
             runtime,
             device_cancel: Default::default(),
             reports_saving: Default::default(),
+            session_written: None,
+            session_checked: None,
         }
     }
 
@@ -492,6 +498,7 @@ impl Controller {
         self.refresh_schema(state);
         self.git_tick(state);
         self.update_tick(state);
+        self.keep_tabs_meanwhile(state);
         self.refresh_load_preview(state);
 
         let revision = self.services.history.revision();

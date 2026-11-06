@@ -1138,6 +1138,33 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// A teammate on a newer Funnel saves a kind this version doesn't know:
+    /// that file is left out and named, the others still load (a reload after
+    /// a pull must not keep the old versions around to be saved back).
+    #[test]
+    fn a_file_from_a_newer_version_doesnt_hide_the_others() {
+        let root = std::env::temp_dir().join(format!("funnel-newer-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut a = Collection::new("Alpha");
+        a.nodes.push(Node::Request(Request::new(
+            "Mine",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        let b = Collection::new("Beta");
+        repo.save(&a).unwrap();
+        repo.save(&b).unwrap();
+        let file = repo.file_for(&a);
+        let text = fs::read_to_string(&file).unwrap();
+        let newer = text.replace("protocol: http", "protocol: graphql");
+        assert_ne!(text, newer);
+        fs::write(&file, newer).unwrap();
+
+        let (read, problems) = repo.load_readable().unwrap();
+        assert_eq!(read, vec![b]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn older_ids_keep_the_file_names_they_have() {
         assert_eq!(short_id("3f9a1c2e-1111-4222-8333-444455556666"), "3f9a1c2e");

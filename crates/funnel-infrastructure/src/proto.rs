@@ -136,6 +136,22 @@ impl ProtoRegistry for ProtoxRegistry {
         parse_message(m.input(), json).map(|_| ())
     }
 
+    fn source_files(&self, files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        let folders = self.search_folders.lock().expect("search folders").clone();
+        let sources: Vec<&PathBuf> = files.iter().collect();
+        let plan = imports::plan(&sources, &folders);
+        if let Some((_, import)) = plan.missing.first() {
+            return Err(imports::missing_message(import));
+        }
+        plan.files
+            .into_iter()
+            .map(|f| {
+                let bytes = std::fs::read(&f).map_err(|e| format!("Can't read {}: {e}", f.display()))?;
+                Ok((f, bytes))
+            })
+            .collect()
+    }
+
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String> {
         use prost::Message;
         let pool = self.pool(files)?;
@@ -401,6 +417,8 @@ mod imports {
         pub skip: HashSet<String>,
         /// `(file, import)` found nowhere.
         pub missing: Vec<(String, String)>,
+        /// The sources and every file they import that is on disk.
+        pub files: Vec<PathBuf>,
     }
 
     /// Follow the imports from `sources`. An import that isn't next to the
@@ -463,7 +481,14 @@ mod imports {
                 roots.push(r.clone());
             }
         }
-        Plan { roots, skip, missing }
+        let mut files: Vec<PathBuf> = seen.into_iter().filter(|f| f.is_file()).collect();
+        files.sort();
+        Plan {
+            roots,
+            skip,
+            missing,
+            files,
+        }
     }
 
     pub fn missing_message(import: &str) -> String {

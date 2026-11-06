@@ -127,6 +127,13 @@ pub trait ProtoRegistry: Send + Sync {
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String>;
     /// Extra folders where imported files are looked for (chosen by the user).
     fn set_search_folders(&self, _dirs: Vec<PathBuf>) {}
+    /// Every `.proto` file `files` needs on disk, with its contents:
+    /// themselves and what they import (not the compiler's own
+    /// `google/protobuf/…`), so they can be copied as they are. Unknown: the
+    /// caller keeps a descriptor set.
+    fn source_files(&self, _files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        Err("not supported".into())
+    }
 }
 
 // ---------------------------------------------------------------- WebSocket

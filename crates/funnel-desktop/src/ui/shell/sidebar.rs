@@ -14,28 +14,52 @@ use funnel_domain::response::format_ms;
 use funnel_domain::{Collection, Node, NodeKey, Protocol};
 
 const ROW_H: f32 = 26.0;
+/// The sidebar's width until it is dragged, and its limits.
+pub const SIDEBAR_W: f32 = 264.0;
+const SIDEBAR_RANGE: std::ops::RangeInclusive<f32> = 200.0..=480.0;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
-    let width = if state.section == Section::Settings {
-        220.0
+    let id = egui::Id::new("sidebar");
+    let resizable = state.section != Section::Settings;
+    let panel = if resizable {
+        let handle = ctx.read_response(id.with("__resize"));
+        // Double-click on the edge: back to the default width.
+        let reset = handle.is_some_and(|r| r.hovered())
+            && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        let panel = egui::SidePanel::left(id).width_range(SIDEBAR_RANGE).resizable(true);
+        if reset {
+            out.push(Action::SetSidebarWidth(None));
+            panel.exact_width(SIDEBAR_W)
+        } else {
+            panel.default_width(state.settings.sidebar_width.unwrap_or(SIDEBAR_W))
+        }
     } else {
-        264.0
+        // Its own id, so the width dragged on the other pages is kept.
+        egui::SidePanel::left("sidebar_settings")
+            .exact_width(220.0)
+            .resizable(false)
     };
-    egui::SidePanel::left("sidebar")
-        .exact_width(width)
-        .resizable(false)
-        .frame(Frame::new().fill(c::PANEL))
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            match state.section {
-                Section::Collections => collections(ui, state, out),
-                Section::History => history(ui, state, out),
-                Section::Env => environments(ui, state, out),
-                Section::Settings => settings(ui, state, out),
-                Section::Tests => super::tests_sidebar::show(ui, state, out),
-                Section::Git => super::git_sidebar::show(ui, state, out),
-            }
-        });
+    let shown = panel.frame(Frame::new().fill(c::PANEL)).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        match state.section {
+            Section::Collections => collections(ui, state, out),
+            Section::History => history(ui, state, out),
+            Section::Env => environments(ui, state, out),
+            Section::Settings => settings(ui, state, out),
+            Section::Tests => super::tests_sidebar::show(ui, state, out),
+            Section::Git => super::git_sidebar::show(ui, state, out),
+        }
+    });
+    if resizable {
+        // Saved once, when a drag of the edge ends (not when the window shrinks).
+        let dragging = ctx.read_response(id.with("__resize")).is_some_and(|r| r.dragged());
+        let was = id.with("dragging");
+        if dragging {
+            ctx.data_mut(|d| d.insert_temp(was, true));
+        } else if ctx.data_mut(|d| d.remove_temp::<bool>(was)).is_some() {
+            out.push(Action::SetSidebarWidth(Some(shown.response.rect.width().round())));
+        }
+    }
 }
 
 /// Search box + "+ New" with the grouped New menu (screen 09).

@@ -74,6 +74,10 @@ impl Controller {
                     links: Vec::new(),
                 });
             }
+        } else if state.settings.reopen_tabs {
+            self.restore_session(state);
+        } else {
+            let _ = std::fs::remove_file(self.session_file());
         }
         match self.services.updates.staged() {
             Some(staged) if offer(&staged.version, current, None) => {
@@ -367,6 +371,19 @@ impl Controller {
                 self.select_load_test(state, id);
             }
             _ => state.section = Section::Tests,
+        }
+    }
+
+    /// At quit: keep the open tabs for the next launch (Settings › General).
+    /// A restart into an update has already saved them.
+    pub(super) fn keep_tabs_for_next_launch(&self, state: &AppState) {
+        if state.settings.update_installing.is_some() {
+            return;
+        }
+        if !state.settings.reopen_tabs || state.tabs.is_empty() {
+            let _ = std::fs::remove_file(self.session_file());
+        } else if let Err(e) = self.save_session(state) {
+            eprintln!("funnel: couldn't keep the open tabs: {e}");
         }
     }
 

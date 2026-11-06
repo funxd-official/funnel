@@ -41,6 +41,18 @@ pub enum Dialog {
     ExportEnv(ExportEnvDialog),
     /// A file's values are locked with a password: ask for it.
     Unlock(UnlockDialog),
+    /// Right-click › Capture to variable… on a line of a JSON response.
+    SaveVariable(SaveVariableDialog),
+}
+
+/// Save one value of a response into a variable of the active environment.
+pub struct SaveVariableDialog {
+    pub tab: TabId,
+    /// Body path of the value, e.g. `data.access_token`.
+    pub path: String,
+    pub name: String,
+    /// Also add a Capture rule, so every later send updates it.
+    pub every_send: bool,
 }
 
 /// Export an environment: format, secrets, an optional password.

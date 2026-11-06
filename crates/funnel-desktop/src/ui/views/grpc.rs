@@ -14,10 +14,20 @@ use funnel_domain::RequestKind;
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     request_bar(ui, tab, out);
     let tab_id = tab.id;
-    let moved = split_resizable(ui, 0.5, cx.settings.pane_split, |ui, side| match side {
-        Side::Left => left_pane(ui, tab, cx, out),
-        Side::Right => response::show(ui, tab, cx, out, tab_id),
-    });
+    let moved = split_resizable(
+        ui,
+        if cx.settings.response_below { 0.45 } else { 0.5 },
+        if cx.settings.response_below {
+            cx.settings.pane_split_below
+        } else {
+            cx.settings.pane_split
+        },
+        cx.settings.response_below,
+        |ui, side| match side {
+            Side::Left => left_pane(ui, tab, cx, out),
+            Side::Right => response::show(ui, tab, cx, out, tab_id),
+        },
+    );
     if let Some(share) = moved {
         out.push(Action::SetPaneSplit(share));
     }
@@ -204,7 +214,8 @@ fn method_picker(
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     let tab_id = tab.id;
     let Tab { draft, view, .. } = tab;
-    let RequestKind::Grpc(req) = &mut draft.kind else {
+    let funnel_domain::Request { kind, captures, .. } = draft;
+    let RequestKind::Grpc(req) = kind else {
         return;
     };
     let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
@@ -223,6 +234,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     TabItem::new(GrpcPane::Metadata, "Metadata").count(metadata),
                     TabItem::new(GrpcPane::Auth, "Auth").check(req.auth.is_set()),
                     TabItem::new(GrpcPane::Options, "Options"),
+                    TabItem::new(GrpcPane::Capture, "Capture").count(super::http::active_saves(captures)),
                 ],
             );
         },
@@ -327,6 +339,13 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                 }
                 ui.add_space(6.0);
                 crate::ui::kit::muted(ui, "Funnel reloads a .proto automatically when the file changes.");
+            });
+        }
+        GrpcPane::Capture => {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                padded(ui, |ui| {
+                    super::save_env::editor(ui, captures, cx.envs, out);
+                });
             });
         }
     }

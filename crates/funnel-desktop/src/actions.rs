@@ -42,6 +42,8 @@ pub enum Action {
     OpenSettings(SettingsPage),
     /// The request/response divider was dragged (`None` = back to default).
     SetPaneSplit(Option<f32>),
+    /// The response under the request (true) or next to it.
+    SetResponseBelow(bool),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,
@@ -291,6 +293,12 @@ pub enum Action {
     ImportDotEnvFrom(EnvironmentId, PathBuf),
     /// Try the password typed in the Unlock dialog.
     UnlockFile,
+    /// Right-click › Capture to variable… on a response line (its body path).
+    AskSaveVariable(TabId, String),
+    /// Capture to variable dialog › Save.
+    ConfirmSaveVariable,
+    /// Right-click › Capture on every send: add a Capture rule for the path.
+    AddSaveRule(TabId, String),
     /// Show a file selected in Finder / Explorer.
     RevealPath(PathBuf),
     /// Export a test report (screen 20.1): asks where, then writes it.

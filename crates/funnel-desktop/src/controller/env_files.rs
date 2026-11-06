@@ -184,6 +184,8 @@ fn safe_file_name(name: &str) -> String {
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
         "environment".into()
+    } else if funnel_domain::file_names::reserved_on_windows(trimmed) {
+        format!("{trimmed} environment")
     } else {
         trimmed.to_string()
     }
@@ -198,6 +200,7 @@ mod tests {
         assert_eq!(safe_file_name("Staging"), "Staging");
         assert_eq!(safe_file_name("prod/eu: main"), "prod-eu- main");
         assert_eq!(safe_file_name("..."), "environment");
+        assert_eq!(safe_file_name("CON"), "CON environment");
         assert_eq!(safe_file_name("Ünïcode 🚀"), "Ünïcode 🚀");
     }
 }

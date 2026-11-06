@@ -10,6 +10,7 @@ mod git_message;
 mod load;
 mod report;
 mod requests;
+mod save_env;
 mod tests;
 mod update;
 mod workspace;
@@ -61,7 +62,15 @@ impl Controller {
                 state.settings_page = page;
             }
             Action::SetPaneSplit(share) => {
-                state.settings.pane_split = share;
+                if state.settings.response_below {
+                    state.settings.pane_split_below = share;
+                } else {
+                    state.settings.pane_split = share;
+                }
+                state.mark_settings_dirty();
+            }
+            Action::SetResponseBelow(below) => {
+                state.settings.response_below = below;
                 state.mark_settings_dirty();
             }
             Action::OpenRequest {
@@ -334,6 +343,9 @@ impl Controller {
             Action::ConfirmExportEnv => self.confirm_export_env(state),
             Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
             Action::UnlockFile => self.unlock_file(state),
+            Action::AskSaveVariable(tab, path) => save_env::ask_save_variable(state, tab, path),
+            Action::ConfirmSaveVariable => save_env::confirm_save_variable(state),
+            Action::AddSaveRule(tab, path) => save_env::add_save_rule(state, tab, &path),
             Action::RevealPath(path) => crate::platform::reveal(&path),
             Action::OpenPath(path) => crate::platform::open_file(&path),
             Action::ExportReport(run, format) => self.export_report(state, run, format),

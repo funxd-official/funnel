@@ -1,8 +1,10 @@
 //! Pieces shared by the REST, gRPC and WebSocket workspaces.
 
+use crate::actions::Action;
 use crate::state::KvJson;
-use crate::ui::kit::{field_label, input, input_with_vars, mono, muted, toggle};
+use crate::ui::kit::{elided_job, field_label, input, input_with_vars, mono, muted, toggle};
 use crate::ui::theme::{c, font, stroke};
+use egui::text::LayoutJob;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
 use funnel_domain::variables::mask_value;
 use funnel_domain::{kv_from_json, kv_to_json, ApiKeyLocation, Auth, KeyValue, VariableScope};
@@ -20,37 +22,57 @@ pub enum Side {
 pub fn split(ui: &mut Ui, ratio: f32, pane: impl FnMut(&mut Ui, Side)) {
     let rect = ui.available_rect_before_wrap();
     let x = (rect.min.x + rect.width() * ratio).round();
-    panes(ui, rect, x, pane);
+    panes(ui, rect, x, false, pane);
 }
 
 /// Neither pane gets narrower than this while dragging the divider.
 pub const MIN_PANE_W: f32 = 320.0;
+/// The same with the response below the request.
+pub const MIN_PANE_H: f32 = 160.0;
 
 /// Like `split`, but the divider can be dragged; double-click puts it back.
-/// `saved` is the remembered share of the left pane (`None` = `ratio`).
-/// Returns the new share when a drag ends (`Some(None)` after a reset),
-/// for the caller to remember.
+/// The response is next to the request, or `below` it. `saved` is the
+/// remembered share of the request pane (`None` = `ratio`). Returns the new
+/// share when a drag ends (`Some(None)` after a reset).
 pub fn split_resizable(
     ui: &mut Ui,
     ratio: f32,
     saved: Option<f32>,
+    below: bool,
     pane: impl FnMut(&mut Ui, Side),
 ) -> Option<Option<f32>> {
     let rect = ui.available_rect_before_wrap();
-    let id = egui::Id::new("pane_split");
+    let id = egui::Id::new(if below { "pane_split_below" } else { "pane_split" });
+    let (start, length, min) = if below {
+        (rect.min.y, rect.height(), MIN_PANE_H)
+    } else {
+        (rect.min.x, rect.width(), MIN_PANE_W)
+    };
     // While dragging, the divider follows the pointer before it's saved.
     let live = ui.data(|d| d.get_temp::<f32>(id));
-    let share = clamp_share(live.or(saved).unwrap_or(ratio), rect.width());
-    let x = (rect.min.x + rect.width() * share).round();
-    panes(ui, rect, x, pane);
-    ui.data_mut(|d| d.insert_temp(id.with("x"), x));
+    let share = clamp_share(live.or(saved).unwrap_or(ratio), length, min);
+    let at = (start + length * share).round();
+    panes(ui, rect, at, below, pane);
+    ui.data_mut(|d| d.insert_temp(id.with(if below { "y" } else { "x" }), at));
 
-    let handle = Rect::from_x_y_ranges(x - 3.0..=x + 4.0, rect.y_range());
+    let handle = if below {
+        Rect::from_x_y_ranges(rect.x_range(), at - 3.0..=at + 4.0)
+    } else {
+        Rect::from_x_y_ranges(at - 3.0..=at + 4.0, rect.y_range())
+    };
     let resp = ui.interact(handle, id, Sense::click_and_drag());
     if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        let color = if resp.dragged() { c::ACCENT } else { c::DIM };
-        ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, color));
+        ui.ctx().set_cursor_icon(if below {
+            egui::CursorIcon::ResizeVertical
+        } else {
+            egui::CursorIcon::ResizeHorizontal
+        });
+        let color = stroke(1.0, if resp.dragged() { c::ACCENT } else { c::DIM });
+        if below {
+            ui.painter().hline(rect.x_range(), at + 0.5, color);
+        } else {
+            ui.painter().vline(at + 0.5, rect.y_range(), color);
+        }
     }
     if resp.double_clicked() {
         ui.data_mut(|d| d.remove::<f32>(id));
@@ -58,7 +80,8 @@ pub fn split_resizable(
     }
     if resp.dragged() {
         if let Some(p) = resp.interact_pointer_pos() {
-            let share = clamp_share((p.x - rect.min.x) / rect.width(), rect.width());
+            let pointer = if below { p.y } else { p.x };
+            let share = clamp_share((pointer - start) / length, length, min);
             ui.data_mut(|d| d.insert_temp(id, share));
         }
     }
@@ -69,9 +92,9 @@ pub fn split_resizable(
     None
 }
 
-/// Keep both panes at least `MIN_PANE_W` wide when there's room for it.
-fn clamp_share(share: f32, width: f32) -> f32 {
-    let min = MIN_PANE_W / width;
+/// Keep both panes at least `min` long when there's room for it.
+fn clamp_share(share: f32, length: f32, min: f32) -> f32 {
+    let min = min / length;
     if min >= 0.5 {
         0.5
     } else {
@@ -79,25 +102,86 @@ fn clamp_share(share: f32, width: f32) -> f32 {
     }
 }
 
-fn panes(ui: &mut Ui, rect: Rect, x: f32, mut pane: impl FnMut(&mut Ui, Side)) {
-    let l = Rect::from_min_max(rect.min, pos2(x, rect.max.y));
-    let r = Rect::from_min_max(pos2(x + 1.0, rect.min.y), rect.max);
-    ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, c::LINE));
-    let mut lu = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(l)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    lu.set_clip_rect(l);
-    pane(&mut lu, Side::Left);
-    let mut ru = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(r)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    ru.set_clip_rect(r);
-    pane(&mut ru, Side::Right);
+fn panes(ui: &mut Ui, rect: Rect, at: f32, below: bool, mut pane: impl FnMut(&mut Ui, Side)) {
+    let (first, second) = if below {
+        ui.painter().hline(rect.x_range(), at + 0.5, stroke(1.0, c::LINE));
+        (
+            Rect::from_min_max(rect.min, pos2(rect.max.x, at)),
+            Rect::from_min_max(pos2(rect.min.x, at + 1.0), rect.max),
+        )
+    } else {
+        ui.painter().vline(at + 0.5, rect.y_range(), stroke(1.0, c::LINE));
+        (
+            Rect::from_min_max(rect.min, pos2(at, rect.max.y)),
+            Rect::from_min_max(pos2(at + 1.0, rect.min.y), rect.max),
+        )
+    };
+    for (area, side) in [(first, Side::Left), (second, Side::Right)] {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(area);
+        pane(&mut child, side);
+    }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A report header: `actions` on the right keep their size, `text` on the
+/// left gets the width they leave (use [`elided_line`] for its lines).
+pub fn header_row(
+    ui: &mut Ui,
+    out: &mut Vec<Action>,
+    text: impl FnOnce(&mut Ui, &mut Vec<Action>),
+    actions: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
+    const GAP: f32 = 16.0;
+    // The actions are laid out after the text: last frame's width says how much they need.
+    let id = ui.id().with("header_actions");
+    let needed = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let text_w = (ui.available_width() - needed - GAP).max(120.0);
+    let text_right = ui
+        .allocate_ui(vec2(text_w, 0.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.set_max_width(text_w);
+                text(ui, out)
+            });
+        })
+        .response
+        .rect
+        .right();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let right = ui.cursor().right();
+        actions(ui, out);
+        let used = right - ui.cursor().right();
+        // Scripted runs check that the text stops before the actions.
+        #[cfg(feature = "screenshot")]
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("header_gap"), right - used - text_right));
+        #[cfg(not(feature = "screenshot"))]
+        let _ = text_right;
+        if (used - needed).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, used));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// One line that never runs past `max_width`: cut with "…", all of it on hover.
+pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
+    let galley = elided_job(ui, job, max_width);
+    let (cut, full) = (galley.elided, galley.job.text.clone());
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, c::TEXT);
+    if cut {
+        resp.on_hover_text(full);
+    }
+}
+
+/// [`elided_line`] for a title, leaving `reserve` px for what follows it.
+pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
+    let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
+    elided_line(ui, job, ui.available_width() - reserve);
 }
 
 /// Pane header (36 px): tabs on the left, small actions on the right.

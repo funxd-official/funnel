@@ -11,21 +11,38 @@ use crate::ui::kit::{
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Id, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
 use funnel_application::import::curl;
+use funnel_domain::env_save::EnvSave;
 use funnel_domain::response::format_bytes;
-use funnel_domain::{BodyKind, HttpMethod, HttpRequest, MultipartField, RawType, RequestKind};
+use funnel_domain::{BodyKind, HttpMethod, HttpRequest, MultipartField, RawType, Request, RequestKind};
+
+/// Rules that will run: on, with a variable and a path.
+pub fn active_saves(saves: &[EnvSave]) -> usize {
+    saves.iter().filter(|s| s.enabled && !s.is_blank()).count()
+}
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     request_bar(ui, tab, out);
     let tab_id = tab.id;
-    let moved = split_resizable(ui, 0.54, cx.settings.pane_split, |ui, side| match side {
-        Side::Left => {
-            let Tab { draft, view, .. } = &mut *tab;
-            if let RequestKind::Http(req) = &mut draft.kind {
-                left_pane(ui, req, &mut view.http_pane, &mut view.kv_json, cx, out);
+    let moved = split_resizable(
+        ui,
+        if cx.settings.response_below { 0.45 } else { 0.54 },
+        if cx.settings.response_below {
+            cx.settings.pane_split_below
+        } else {
+            cx.settings.pane_split
+        },
+        cx.settings.response_below,
+        |ui, side| match side {
+            Side::Left => {
+                let Tab { draft, view, .. } = &mut *tab;
+                let Request { kind, captures, .. } = draft;
+                if let RequestKind::Http(req) = kind {
+                    left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
+                }
             }
-        }
-        Side::Right => response::show(ui, tab, cx, out, tab_id),
-    });
+            Side::Right => response::show(ui, tab, cx, out, tab_id),
+        },
+    );
     if let Some(share) = moved {
         out.push(Action::SetPaneSplit(share));
     }
@@ -112,6 +129,7 @@ fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
 fn left_pane(
     ui: &mut Ui,
     req: &mut HttpRequest,
+    saves: &mut Vec<EnvSave>,
     pane: &mut HttpPane,
     kv_json: &mut Option<crate::state::KvJson>,
     cx: &Cx,
@@ -135,6 +153,7 @@ fn left_pane(
                     TabItem::new(HttpPane::Body, "Body"),
                     TabItem::new(HttpPane::Auth, "Auth").check(auth_set),
                     TabItem::new(HttpPane::Options, "Options"),
+                    TabItem::new(HttpPane::Capture, "Capture").count(active_saves(saves)),
                 ],
             );
         },
@@ -187,6 +206,9 @@ fn left_pane(
                     if small_link(ui, "Open Settings › Requests", c::ACCENT).clicked() {
                         out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
                     }
+                }
+                HttpPane::Capture => {
+                    super::save_env::editor(ui, saves, cx.envs, out);
                 }
             });
         });

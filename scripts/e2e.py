@@ -17,6 +17,7 @@ Opens real windows for a few seconds each; leave the machine alone while it runs
 
 import argparse
 import glob
+import http.server
 import json
 import os
 import re
@@ -29,6 +30,12 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "debug", "funnel" + (".exe" if os.name == "nt" else ""))
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
+
+
+class LocalServer(http.server.ThreadingHTTPServer):
+    # On Windows this option lets two processes share a port, and requests
+    # reach the server of whichever e2e run got there: not what it means here.
+    allow_reuse_address = os.name != "nt"
 
 
 class Case:
@@ -137,6 +144,10 @@ CASES = [
          lambda h, s: "Sum" in s and field(s, "response").startswith("OK"), online=True),
     Case("14 Import from a server that is down", "import,server:localhost:1,x,x,apply,x,dump",
          lambda h, s: field(s, "dialog").startswith("import") and "collection Imported" not in s),
+    Case("14b Race: closing Import before the server answers writes nothing",
+         "import,servertls,server:grpcb.in:9001,close,x,x,x,x,x,x,dump",
+         lambda h, s: field(s, "dialog") == "none"
+         and not glob.glob(os.path.join(h, "workspace", "protos", "*.binpb")), online=True),
     # ---- collections
     Case("15 New request in a folder", "sample,newin:http,x,dump", lambda h, s: field(s, "active") == 'Some("New request")'),
     Case("16 New folder asks for a name", "sample,newin:folder,x,dump", lambda h, s: field(s, "dialog") == 'rename "New folder"'),
@@ -527,6 +538,9 @@ def git_flow_cases(tmp, platform=None):
     s = app("a", "git,x,gitidle,gitpush,gitwait,x,gitpushlater,x,dump")
     results.append((name(24, "Push later keeps the commits queued"),
                     "queued=true" in s and "dialog=none" in s and "The push waits" in field(s, "toasts"), s, d))
+    s = app("a", "git,gitwait,gitpush,x,gitidle,gitwait,x,dump")
+    results.append((name(26, "Race: Push during the background check runs right after it"),
+                    "dialog=push-sign-in" in s and "Wait a moment" not in field(s, "toasts"), s, d))
     return results
 
 
@@ -853,7 +867,7 @@ def slow_git_server(root, delay):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -930,6 +944,27 @@ def hardening_cases(tmp, platform=None):
     return results
 
 
+def minimize_cases(tmp):
+    """Minimized, the window has no size on Windows: the app must not draw
+    into that. A panic fails the run by itself (see CRASHES)."""
+    d = os.path.join(tmp, "minimize")
+    os.makedirs(d, exist_ok=True)
+    remote = os.path.join(d, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    home = os.path.join(d, "home")
+    run_app(home, "sample,git,x,gitconnect,giturl:%s,x,gitconfirm,gitwait,gitwho,gitwait,x,gitmsg:First,"
+                  "gitcommitpush,gitwait,x,gitwait,x" % remote)
+    cycle = "minimize,x,x,x,unminimize,x,x,dump"
+    results = []
+    s = run_app(home, "git,gitwait,x," + cycle)
+    results.append(("W1 Minimized on Everything is pushed, and back", "Everything" in s or "git_changes=[]" in s, s, home))
+    s = run_app(home, "tab:0,x," + cycle)
+    results.append(("W2 Minimized on a gRPC request, and back", 'tabs=["SayHello"' in s, s, home))
+    s = run_app(home, "tab:1,x,minimize,x,x,seturl:{{api}}/while-minimized,x,x,x,unminimize,x,dump")
+    results.append(("W3 Work goes on while minimized: an edit is saved", "/while-minimized" in yaml_in(home), s, home))
+    return results
+
+
 def layout_cases(tmp):
     """The window opens the way it was left: closed folders in the tree stay
     closed, and the request/response divider stays where it was dragged."""
@@ -981,6 +1016,45 @@ def layout_cases(tmp):
     s = app("split", "new,x,dblclick:%d:500,x,dump" % x2)
     add("L9 Double-click puts the divider back",
         field(s, "pane_split") == "None" and divider(s) is not None and abs(divider(s) - x0) <= 2, s, "split")
+
+    # The response below the request: its own divider, dragged up and down, kept.
+    def divider_y(s):
+        m = re.search(r"^divider_y=Some\(([\d.]+)\)", s, re.M)
+        return float(m.group(1)) if m else None
+
+    s = app("below", "new,x,drag:%d:500:%d:500,x,responsebelow:on,x,dump" % (x0, x0 - 120))
+    y0 = divider_y(s)
+    add("L10 View > Response below puts the response under the request",
+        "response_below=true" in s and y0 is not None, s, "below")
+    if y0 is None:
+        return results
+    s = app("below", "new,x,drag:700:%d:700:%d,x,dump" % (y0, y0 - 100))
+    y1 = divider_y(s)
+    add("L11 Its divider drags up and down and is kept on its own",
+        y1 is not None and abs(y1 - (y0 - 100)) <= 3 and "pane_split_below=Some(" in s
+        and field(s, "pane_split") != "None", s, "below")
+    s = app("below", "new,x,dump")
+    add("L12 After a restart it is still below, where it was left",
+        "response_below=true" in s and divider_y(s) is not None and abs(divider_y(s) - (y1 or 0)) <= 2, s, "below")
+    s = app("below", "new,x,drag:700:%d:700:795,x,dump" % (y1 or y0))
+    add("L13 Edge: the response keeps at least 160 px of height",
+        divider_y(s) is not None and divider_y(s) <= 800 - 160, s, "below")
+    # The two buttons in the response header's corner do the same.
+    def button(s, which):
+        m = re.search(which + r':Some\("(\d+):(\d+)"\)', field(s, "layout_buttons"))
+        return "%s:%s" % m.groups() if m else None
+
+    s = app("icons", "new,x,dump")
+    below_at = button(s, "below")
+    s = app("icons", "new,x,click:%s,x,x,dump" % below_at) if below_at else s
+    right_at = button(s, "right")
+    after = app("icons", "new,x,click:%s,x,x,dump" % right_at) if right_at else s
+    add("L15 The response header's corner buttons put the response below and back on the right",
+        below_at and "response_below=true" in s and right_at and "response_below=false" in after, after, "icons")
+
+    s = app("below", "new,x,responsebelow:off,x,dump")
+    add("L14 Back on the right, the side-by-side divider is where it was",
+        "response_below=false" in s and divider(s) is not None and abs(divider(s) - (x0 - 120)) <= 3, s, "below")
     return results
 
 
@@ -1143,6 +1217,104 @@ def env_file_cases(tmp):
     return results
 
 
+def capture_cases(tmp):
+    """Capture: values from a response land in the active environment
+    (a login's token), a failed or incomplete response keeps the old value,
+    right-click on a JSON line saves it, and only the rules reach the file."""
+    results = []
+    d = os.path.join(tmp, "capture")
+    os.makedirs(d, exist_ok=True)
+    base = edge_server()
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def values(s):
+        return field(s, "variables_values")
+
+    login = "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x," % base
+    s = app("s1", login + "tab:2,seturl:%s/me,bearer:{{token}},send,x,x,dump" % base)
+    add("S1 A login saves its token and the next request uses it",
+        "token=t-1" in values(s) and field(s, "response").startswith("200"), s, "s1")
+
+    s = app("s2", "sample,x,dump:before,tab:1,seturl:%s/status/500,saverule:token:data.token,send,x,x,dump" % base)
+    before = read(os.path.join(d, "s2", "state-before.txt"))
+    add("S2 Negative: a failed response keeps the old value",
+        field(s, "response").startswith("500") and values(s) == field(before, "variables_values")
+        and "Saved" not in field(s, "toasts"), s, "s2")
+
+    s = app("s3", "sample,x,dump:before,tab:1,seturl:%s/token,saverule:token:data.missing,send,x,x,dump" % base)
+    before = read(os.path.join(d, "s3", "state-before.txt"))
+    add("S3 Negative: a path the response doesn't have says so, value kept",
+        "Not saved" in field(s, "toasts") and "data.missing" in field(s, "toasts")
+        and values(s) == field(before, "variables_values"), s, "s3")
+
+    s = app("s4", "sample,tab:1,seturl:%s/token,saveheader:ctype:content-type,send,x,dump" % base)
+    add("S4 A header is saved, a new variable is made for it, and the toast says where",
+        "ctype=application/json" in values(s) and "Saved ctype to Staging" in field(s, "toasts"), s, "s4")
+
+    s = app("s5", "sample,tab:1,seturl:%s/token,send,x,x,saveline:2,x,dump:asked,savevarname:access,savevar,x,dump" % base)
+    asked = read(os.path.join(d, "s5", "state-asked.txt"))
+    add("S5 Right-click > Capture to variable... saves once, no rule added",
+        field(asked, "dialog").startswith("save-variable path=data.token name=token")
+        and "access=t-1" in values(s) and field(s, "save_rules") == "Some([])", s, "s5")
+
+    s = app("s6", "sample,tab:1,seturl:%s/token,send,x,x,saveline:2,x,savevarname:access,saveeverycheck,savevar,x,dump" % base)
+    add("S6 Update it on every send adds the rule too",
+        "access=t-1" in values(s) and "access<-body data.token" in field(s, "save_rules"), s, "s6")
+
+    s = app("s7", "sample,tab:1,seturl:%s/token,send,x,x,saveevery:2,x,saveevery:2,x,dump" % base)
+    add("S7 Capture on every send: rule named after the key, saved now, not twice",
+        "token=t-1" in values(s) and field(s, "save_rules") == "Some([\"token<-body data.token\"])"
+        and "Already captured as token" in field(s, "toasts"), s, "s7")
+
+    s = app("s8", "sample,saveline:0,x,saveline:1,x,dump")
+    add("S8 Edge: no response or the root line opens nothing", field(s, "dialog") == "none", s, "s8")
+
+    # Dragging over the "token" line of the response body selects it, read-only.
+    # Past the end of the line: ending on its last character is a pixel away
+    # from leaving the closing quote out, depending on how the system draws text.
+    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:1200:295,x,x," % base
+    s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
+    picked = read(os.path.join(d, "s12", "state-picked.txt"))
+    add("S12 Text in the response can be selected, and stays selected on a right-click",
+        '\\"token\\": \\"t-1\\"' in field(picked, "view_selected")
+        and field(s, "view_selected") == field(picked, "view_selected"), s, "s12")
+
+    s = app("s13", "sample,tab:1,seturl:%s/token,send,x,x,click:940:295,x,key:cmd+A,x,x,dump" % base)
+    add("S13 Cmd+A selects the whole response, which stays unchanged",
+        "t-1" in field(s, "view_selected") and "data" in field(s, "view_selected")
+        and "t-1" in field(s, "response"), s, "s13")
+
+    s = app("s9", login + "key:cmd+S,x,x,dump")
+    ws = os.path.join(d, "s9", "workspace")
+    text = ""
+    for root, _, files in os.walk(os.path.join(ws, "collections")):
+        for f in files:
+            text += read(os.path.join(root, f))
+    env_file = read(os.path.join(ws, "environments.yaml"))
+    add("S9 Only the rule is saved with the request; the token never reaches the workspace",
+        "captures" in text and "data.token" in text and "t-1" not in text and "t-1" not in env_file, s, "s9")
+
+    # The answer comes after another environment was chosen.
+    s = app("s10", "sample,envname:Staging,tab:1,seturl:%s/slowtoken,saverule:token:data.token,send,x,envname:Local,"
+                   "x,x,x,x,dump:local,envname:Staging,x,dump" % base)
+    local = read(os.path.join(d, "s10", "state-local.txt"))
+    add("S10 Race: the value goes to the environment the request was sent with",
+        "Saved token to Staging" in field(local, "toasts") and "token=t-1" not in values(local)
+        and "token=t-1" in values(s), s + local, "s10")
+
+    # Made within the same minute: their ids start alike.
+    s = app("s11", "sample,newcol,x,newcol,x,x,x,dump")
+    files = glob.glob(os.path.join(d, "s11", "workspace", "collections", "*.yaml"))
+    add("S11 Collections made one after another each keep their own file", len(files) == 3,
+        s + "\n".join(files), "s11")
+    return results
+
+
 def update_server(root):
     """Serve `root` for app updates. Installers support Range requests.
     /slow/… sends slowly (a download to watch or pause), /drop/… stops
@@ -1209,7 +1381,7 @@ def update_server(root):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1], seen
@@ -1411,6 +1583,26 @@ def update_cases(tmp):
     s = app("u20", "x,dump", folder="old")
     add("U20 Negative: if the update didn't finish, Funnel says the old version still works",
         "didn't finish" in field(s, "toasts") and "Updated to" not in field(s, "toasts"), s, "u20")
+
+    if sys.platform == "darwin":
+        # An unmoved download runs from a read-only copy: asks to move it, doesn't quit.
+        copy = os.path.join(d, "AppTranslocation", "x", "d", "Funnel.app")
+        os.makedirs(os.path.join(copy, "Contents"), exist_ok=True)
+        s = app("u24", "about,checkupdate,updatewait,x,restartupdate,x,dump", FUNNEL_UPDATE_TARGET=copy)
+        add("U24 Negative: a read-only copy asks to move Funnel instead of restarting",
+            "update_blocked=true" in s and "Move it to Applications" in field(s, "toasts")
+            and "Ready" in field(s, "update_state") and "installing:None" in field(s, "update_settings"), s, "u24")
+
+    if sys.platform != "darwin":
+        # Windows opens a program inside a zip from a temporary folder named after it.
+        folder = os.path.join(d, "Temp1_Funnel.zip", "Funnel")
+        os.makedirs(folder, exist_ok=True)
+        inside = os.path.join(folder, "funnel.exe" if os.name == "nt" else "funnel")
+        open(inside, "w").write("old")
+        s = app("u25", "about,checkupdate,updatewait,x,restartupdate,x,dump", FUNNEL_UPDATE_TARGET=inside)
+        add("U25 Negative: opened inside a zip, it asks to extract Funnel instead of restarting",
+            "update_blocked=true" in s and "Extract it to a folder" in field(s, "toasts")
+            and "Ready" in field(s, "update_state") and "installing:None" in field(s, "update_settings"), s, "u25")
 
     # A load test is running: Restart when the test finishes waits for it.
     load = load_server()
@@ -1718,6 +1910,9 @@ def edge_server(git_root=None):
                 self.reply(204, b"")
             elif path == "/token":
                 self.reply(200, b'{"data":{"token":"t-1"}}')
+            elif path == "/slowtoken":
+                time.sleep(3)
+                self.reply(200, b'{"data":{"token":"t-1"}}')
             elif path == "/me":
                 ok = self.headers.get("Authorization") == "Bearer t-1"
                 self.reply(200 if ok else 401, b'{"me":true}' if ok else b'{"error":"no token"}')
@@ -1775,7 +1970,7 @@ def edge_server(git_root=None):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -1929,7 +2124,7 @@ def load_server():
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
@@ -1955,6 +2150,13 @@ def report_cases(tmp):
     def saved(ext):
         files = sorted(glob.glob(os.path.join(out, "*." + ext)), key=os.path.getmtime)
         return files[-1] if files else ""
+
+    # A long URL stops before the header's buttons, with the whole report and a functional one.
+    long_path = "/gateway/apiBRIFAST/1.0/report/transactions" + "/and/much/more" * 12
+    s = app("r0", "sample,tab:1,seturl:%s%s,x,newload:1,close,loadcmd:oha -n 50 -c 5 -t 5s,x,runload,loadwait,x,x,dump"
+            % (base, long_path))
+    gap = re.search(r"header_gap=Some\((-?[\d.]+)\)", s)
+    add("R0 Edge: a long URL is cut before the report's buttons", gap and float(gap.group(1)) > 0, s, "r0")
 
     # A load test of a request with Basic auth and a saved Authorization header.
     load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
@@ -2033,6 +2235,7 @@ def main():
     ap.add_argument("-k", default="", help="only cases whose name contains this text")
     ap.add_argument("-j", type=int, default=3, help="parallel app instances (default 3)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary folders")
+    ap.add_argument("--verbose", action="store_true", help="print all of a failed case's state")
     args = ap.parse_args()
 
     if not os.path.exists(BIN):
@@ -2055,12 +2258,15 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
+        results += capture_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
         results += update_cases(tmp)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += layout_cases(tmp)
+        results += minimize_cases(tmp)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):
@@ -2108,7 +2314,7 @@ def main():
         print(("PASS  " if ok else "FAIL  ") + name)
         if not ok:
             print("      data: " + home)
-            for line in state.splitlines()[:30 if name.startswith("!!") else 8]:
+            for line in state.splitlines()[:None if args.verbose else 30 if name.startswith("!!") else 8]:
                 print("      " + line[:140])
     print("\n%d/%d passed%s" % (len(results) - len(failed), len(results), " (offline)" if args.offline else ""))
     if failed or args.keep:

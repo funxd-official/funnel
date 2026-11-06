@@ -427,6 +427,22 @@ impl EnvironmentSet {
         }
     }
 
+    /// Set one variable's value in one environment, adding the variable
+    /// when it doesn't exist (secret when its name says so, as for a
+    /// `.env`). True when it was added.
+    pub fn set_value(&mut self, env: EnvironmentId, name: &str, value: &str) -> bool {
+        let name = name.trim();
+        if let Some(var) = self.variables.iter_mut().find(|v| v.name == name) {
+            var.values.insert(env, value.to_string());
+            return false;
+        }
+        let mut var = Variable::new(name);
+        var.secret = looks_secret(name);
+        var.values.insert(env, value.to_string());
+        self.variables.push(var);
+        true
+    }
+
     /// Import `KEY=value` lines (a `.env` file) into one environment.
     pub fn import_dotenv(&mut self, env: EnvironmentId, text: &str) -> usize {
         let mut count = 0;
@@ -657,7 +673,7 @@ impl EnvironmentSet {
             })
             .collect();
         serde_json::json!({
-            "id": uuid::Uuid::new_v4().to_string(),
+            "id": uuid::Uuid::now_v7().to_string(),
             "name": name,
             "values": values,
         })
@@ -685,6 +701,22 @@ pub fn looks_secret(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_value_updates_one_environment_or_adds_the_variable() {
+        let mut set = EnvironmentSet::default();
+        let staging = set.add_environment("Staging");
+        let prod = set.add_environment("Production");
+        set.variables.push(Variable::new("host"));
+        set.variables[0].values.insert(prod, "prod.example.com".into());
+        assert!(!set.set_value(staging, "host", "staging.example.com"));
+        assert_eq!(set.variables[0].value_in(staging), "staging.example.com");
+        assert_eq!(set.variables[0].value_in(prod), "prod.example.com");
+        assert!(set.set_value(staging, "access_token", "eyJ"));
+        let added = set.variables.iter().find(|v| v.name == "access_token").unwrap();
+        assert!(added.secret, "a token goes to the keychain");
+        assert_eq!(added.value_in(staging), "eyJ");
+    }
 
     #[test]
     fn a_dotenv_export_reads_back_the_same() {

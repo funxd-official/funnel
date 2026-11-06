@@ -293,6 +293,10 @@ impl Updates for HttpUpdates {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
+    fn install_blocked(&self) -> Option<String> {
+        blocked_at(&install_target()?)
+    }
+
     fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String> {
         let target = install_target().ok_or("Funnel can't find where it is installed.")?;
         let relaunch = std::env::var_os("FUNNEL_UPDATE_NO_RELAUNCH").is_none();
@@ -302,7 +306,9 @@ impl Updates for HttpUpdates {
 }
 
 /// Where the running app lives: the `.app` bundle on macOS, otherwise the
-/// executable. `FUNNEL_UPDATE_TARGET` overrides it (tests).
+/// executable. `FUNNEL_UPDATE_TARGET` overrides it (tests). An unmoved
+/// download that macOS runs from a read-only copy is updated where it really
+/// is: the new app carries no quarantine, so it opens from there as it is.
 pub fn install_target() -> Option<PathBuf> {
     if let Some(t) = std::env::var_os("FUNNEL_UPDATE_TARGET") {
         return Some(PathBuf::from(t));
@@ -310,9 +316,61 @@ pub fn install_target() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     if cfg!(target_os = "macos") && bundle.extension().is_some_and(|e| e == "app") {
-        return Some(bundle.to_path_buf());
+        return Some(translocated_from(bundle).unwrap_or_else(|| bundle.to_path_buf()));
     }
     Some(exe)
+}
+
+/// The app a read-only App Translocation copy was made from: the copy is a
+/// mount whose source is the original bundle.
+#[cfg(target_os = "macos")]
+fn translocated_from(bundle: &Path) -> Option<PathBuf> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    if !bundle.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return None;
+    }
+    let path = CString::new(bundle.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a valid C string and `fs` a zeroed struct statfs fills in.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0 {
+        return None;
+    }
+    // SAFETY: statfs ends f_mntfromname with a NUL.
+    let from = unsafe { CStr::from_ptr(fs.f_mntfromname.as_ptr()) };
+    let from = PathBuf::from(OsStr::from_bytes(from.to_bytes()));
+    (from.extension().is_some_and(|e| e == "app") && from.is_dir()).then_some(from)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn translocated_from(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Places the swap would fail in, or vanish from, after the restart: a
+/// read-only copy macOS made of an app whose original can't be found, a disk
+/// image and Program Files can't be written, and Windows opens a program
+/// inside a zip from a temporary folder named after it.
+fn blocked_at(target: &Path) -> Option<String> {
+    let temporary = target.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name == "apptranslocation" || name.ends_with(".zip")
+    });
+    let writable = || {
+        let probe = target
+            .parent()
+            .map(|p| p.join(format!(".funnel-update-check-{}", std::process::id())));
+        probe.is_some_and(|p| std::fs::write(&p, b"").is_ok() && std::fs::remove_file(&p).is_ok())
+    };
+    (temporary || !writable()).then(|| {
+        if cfg!(target_os = "macos") {
+            "Funnel can't replace itself where it's running. Move it to Applications and open it from there.".into()
+        } else {
+            "Funnel can't replace itself where it's running. Extract it to a folder you can write to, like Documents, and open it from there."
+                .into()
+        }
+    })
 }
 
 /// The app inside an unpacked archive: `Funnel.app` (macOS) or the
@@ -507,6 +565,35 @@ pub fn describe_file(path: &Path) -> Result<(String, u64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_translocated_mount_points_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Funnel.app");
+        std::fs::create_dir_all(&app).unwrap();
+        // A real folder: not a copy, nothing to look up.
+        assert_eq!(translocated_from(&app), None);
+        // Named like a copy but not mounted from an app: kept as it is.
+        let fake = dir.path().join("AppTranslocation/x/d/Funnel.app");
+        std::fs::create_dir_all(&fake).unwrap();
+        assert_eq!(translocated_from(&fake), None);
+    }
+
+    #[test]
+    fn a_read_only_copy_cant_be_updated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(blocked_at(&dir.path().join("Funnel.app")), None);
+        let copy = dir.path().join("AppTranslocation/6535FCCD/d/Funnel.app");
+        assert!(blocked_at(&copy).is_some_and(|why| why.contains("open it from there")));
+        let in_zip = dir.path().join("Temp1_Funnel-1.0.0-windows-x64.ZIP/Funnel/funnel.exe");
+        assert!(blocked_at(&in_zip).is_some());
+        assert!(blocked_at(&dir.path().join("gone/Funnel.app")).is_some());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the probe is removed"
+        );
+    }
 
     /// The real script in a folder with everything Windows names can throw
     /// at it: it waits for the app to exit, then swaps the file.

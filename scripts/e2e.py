@@ -1731,6 +1731,11 @@ def pointer_cases(tmp):
                       "click:1095:416,x,confirm,x,dump")
     results = [("64 Delete a variable from its row menu",
                 field(s, "variables") == '["host", "api", "token"]', s, home)]
+    # The pointer on a request inside an open folder lines that folder up.
+    home = os.path.join(tmp, "72")
+    s = run_app(home, "sample,x,hover:200:236,x,dump")
+    results.append(("72 Hovering inside an open folder draws its indent guide",
+                    field(s, "tree_guide") == 'Some("Public API")', s, home))
     # A JSON object pasted into an empty key cell becomes rows.
     home = os.path.join(tmp, "70")
     s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:243,x,click:448:243,x,pastetext:%s,x,x,dump"

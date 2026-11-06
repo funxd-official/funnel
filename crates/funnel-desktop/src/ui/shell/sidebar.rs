@@ -384,6 +384,7 @@ fn matches(node: &Node, query: &str) -> bool {
     }
 }
 
+/// Returns true when it drew the indent guide of a hovered open folder.
 #[allow(clippy::too_many_arguments)]
 fn nodes(
     ui: &mut Ui,
@@ -395,7 +396,8 @@ fn nodes(
     open: &[(funnel_domain::RequestId, bool)],
     cx: &tree_menu::MenuCx,
     out: &mut Vec<Action>,
-) {
+) -> bool {
+    let mut guided = false;
     for node in list.iter().filter(|n| matches(n, query)) {
         let indent = 12.0 + depth as f32 * 16.0;
         match node {
@@ -448,8 +450,20 @@ fn nodes(
                 tree_menu::more_button(ui, rect, target, cx, out);
                 tree_dnd::dim_if_dragged(ui, rect, NodeKey::Folder(f.id));
                 out.extend(tree_dnd::target(ui, rect, indent, col.id, DropRow::Folder(f.id)));
-                if !collapsed {
-                    nodes(ui, state, col, &f.children, depth + 1, query, open, cx, out);
+                if !collapsed && !f.children.is_empty() {
+                    let inner = nodes(ui, state, col, &f.children, depth + 1, query, open, cx, out);
+                    // Indent guide: a line down the open folder the pointer is in
+                    // (only the innermost one, as in VS Code).
+                    let block = Rect::from_x_y_ranges(rect.x_range(), rect.min.y..=ui.cursor().top());
+                    if !inner && ui.rect_contains_pointer(block) {
+                        let x = (rect.min.x + indent + 4.0).round() + 0.5;
+                        ui.painter()
+                            .vline(x, rect.max.y + 2.0..=block.max.y - 2.0, stroke(1.0, c::LINE_STRONG));
+                        #[cfg(feature = "screenshot")]
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("tree_guide"), f.name.clone()));
+                        guided = true;
+                    }
+                    guided |= inner;
                 }
             }
             Node::Request(r) => {
@@ -524,6 +538,7 @@ fn nodes(
             }
         }
     }
+    guided
 }
 
 /// Saved examples under their request: "e.g." rows (06.9 / 06.11).

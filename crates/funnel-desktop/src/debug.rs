@@ -1330,6 +1330,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .map(|e| e.editor.draft.name.clone())
     ));
     lines.push(format!(
+        "tree_guide={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("tree_guide")))
+    ));
+    lines.push(format!(
         "banner_folded={:?}",
         state.active_tab().map(|t| t.view.banner_closed)
     ));

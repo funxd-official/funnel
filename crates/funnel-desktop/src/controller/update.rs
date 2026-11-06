@@ -27,6 +27,9 @@ struct Session {
 struct SessionTab {
     collection: funnel_domain::CollectionId,
     draft: funnel_domain::Request,
+    /// The request as saved when Funnel closed. `None` from older builds.
+    #[serde(default)]
+    saved: Option<funnel_domain::Request>,
     preview: bool,
 }
 
@@ -396,13 +399,17 @@ impl Controller {
     }
 
     fn save_session(&self, state: &AppState) -> std::io::Result<()> {
+        // Quitting during a merge said "Quit again to leave without them":
+        // those edits don't come back at the next launch either.
+        let leave_edits = state.git.merging() && state.quit_asked.is_some();
         let session = Session {
             tabs: state
                 .tabs
                 .iter()
                 .map(|t| SessionTab {
                     collection: t.collection,
-                    draft: t.draft.clone(),
+                    draft: if leave_edits { t.saved.clone() } else { t.draft.clone() },
+                    saved: Some(t.saved.clone()),
                     preview: t.preview,
                 })
                 .collect(),
@@ -423,6 +430,7 @@ impl Controller {
         let Ok(session) = serde_json::from_str::<Session>(&text) else {
             return false;
         };
+        let mut left_out = Vec::new();
         for t in session.tabs {
             let saved = state
                 .collections
@@ -433,9 +441,27 @@ impl Controller {
                 continue; // the request is gone (deleted by a pull meanwhile)
             };
             let id = state.next_tab_id();
+            let name = saved.name.clone();
             let mut tab = crate::state::Tab::new(id, t.collection, saved, t.preview);
-            tab.draft = t.draft;
+            // The file may have changed while Funnel was closed (a pull, a
+            // teammate, an editor): an old draft must not be saved over it.
+            match t.saved {
+                // No edits when it closed: open what's there now.
+                Some(then) if t.draft == then => {}
+                // Edits, and the file is as it was: they come back.
+                Some(then) if then == tab.saved => tab.draft = t.draft,
+                // Edits, but the file changed since: the file wins, and says so.
+                Some(_) => left_out.push(name),
+                // Kept by an older build: as before.
+                None => tab.draft = t.draft,
+            }
             state.tabs.push(tab);
+        }
+        if !left_out.is_empty() {
+            state.toast(format!(
+                "Edits from last time left out: {} changed while Funnel was closed.",
+                left_out.join(", ")
+            ));
         }
         if !state.tabs.is_empty() {
             state.active = Some(session.active.unwrap_or(0).min(state.tabs.len() - 1));

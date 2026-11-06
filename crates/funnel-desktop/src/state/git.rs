@@ -123,6 +123,10 @@ pub struct GitState {
     /// What was asked for during the background check, and in which
     /// repository: it runs when the check ends.
     pub after_check: Option<(std::path::PathBuf, GitOp)>,
+    /// A merge was waiting on disk when the workspace opened. Until Git's
+    /// own answer arrives, files stay as they are: a reopened tab's edits
+    /// would otherwise be saved over the conflicted file.
+    pub merge_on_disk: bool,
     /// Push once the pull (or the merge it started) is done.
     pub push_after_pull: bool,
     /// What was just pushed, for "Everything is pushed" (22.3).
@@ -284,7 +288,9 @@ impl GitState {
     /// Autosave waits: Git is changing the workspace, or a merge is open
     /// (the in-memory collections are the version from before the pull).
     pub fn files_locked(&self) -> bool {
-        self.busy.as_ref().is_some_and(GitOp::changes_files) || self.merging()
+        self.busy.as_ref().is_some_and(GitOp::changes_files)
+            || self.merging()
+            || (self.merge_on_disk && self.snapshot.is_none() && self.version.is_some())
     }
 
     /// Git is working on something other than the quiet background check.

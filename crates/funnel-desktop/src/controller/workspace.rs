@@ -179,6 +179,7 @@ impl Controller {
         {
             state.tests.load.selected = None;
         }
+        state.git.merge_on_disk = funnel_infrastructure::paths::merge_in_progress(&self.services.paths.workspace_dir);
         state.workspace = WorkspaceInfo::read(&self.services.paths);
         state.restore_tree();
         self.sync_env_template(state);

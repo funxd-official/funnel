@@ -29,6 +29,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
         let panel = egui::SidePanel::left(id).width_range(SIDEBAR_RANGE).resizable(true);
         if reset {
             out.push(Action::SetSidebarWidth(None));
+            // The second click's release also ends a "drag": not a new width.
+            ctx.data_mut(|d| d.remove_temp::<f32>(id.with("dragging")));
             panel.exact_width(SIDEBAR_W)
         } else {
             panel.default_width(state.settings.sidebar_width.unwrap_or(SIDEBAR_W))
@@ -52,12 +54,20 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
     });
     if resizable {
         // Saved once, when a drag of the edge ends (not when the window shrinks).
+        // Only a drag that changed the width: pressing the edge counts as a
+        // drag too, and would save the default right after a double-click
+        // reset it to "follow the default".
         let dragging = ctx.read_response(id.with("__resize")).is_some_and(|r| r.dragged());
         let was = id.with("dragging");
+        let width = shown.response.rect.width().round();
         if dragging {
-            ctx.data_mut(|d| d.insert_temp(was, true));
-        } else if ctx.data_mut(|d| d.remove_temp::<bool>(was)).is_some() {
-            out.push(Action::SetSidebarWidth(Some(shown.response.rect.width().round())));
+            if ctx.data(|d| d.get_temp::<f32>(was)).is_none() {
+                ctx.data_mut(|d| d.insert_temp(was, width));
+            }
+        } else if let Some(start) = ctx.data_mut(|d| d.remove_temp::<f32>(was)) {
+            if (width - start).abs() >= 1.0 {
+                out.push(Action::SetSidebarWidth(Some(width)));
+            }
         }
     }
 }

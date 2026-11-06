@@ -79,6 +79,8 @@ pub enum ScriptSaveError {
     OutsideProject,
     #[error("path is empty")]
     EmptyPath,
+    #[error("\"{0}\" can't be a file name on Windows")]
+    WindowsName(String),
     #[error("name is empty")]
     EmptyName,
     #[error("too many saves in one run (max {MAX_SAVES_PER_RUN})")]
@@ -241,7 +243,21 @@ pub fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf, ScriptSaveE
     let mut out = root.to_path_buf();
     for comp in p.components() {
         match comp {
-            Component::Normal(c) => out.push(c),
+            Component::Normal(c) => {
+                // A device name (con.json) writes nowhere, `:` writes a hidden
+                // stream of another file, a trailing dot or space is dropped.
+                #[cfg(windows)]
+                {
+                    let name = c.to_string_lossy();
+                    if funnel_domain::file_names::reserved_on_windows(&name)
+                        || name.contains(':')
+                        || name.ends_with(['.', ' '])
+                    {
+                        return Err(ScriptSaveError::WindowsName(name.into_owned()));
+                    }
+                }
+                out.push(c)
+            }
             Component::CurDir => {}
             Component::ParentDir => return Err(ScriptSaveError::OutsideProject),
             Component::RootDir | Component::Prefix(_) => return Err(ScriptSaveError::AbsolutePath),
@@ -370,6 +386,53 @@ mod tests {
             fs::read_to_string(root.join("responses/last.json")).unwrap(),
             r#"{"a":1}"#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_cant_keep_are_refused() {
+        let root = Path::new("C:\\proj");
+        // (The whole path is trimmed first, so a trailing space is tried mid-path.)
+        for bad in ["con.json", "out/NUL.txt", "a.json:hidden", "report.", "dir /x.json"] {
+            assert!(
+                matches!(resolve_in_project(root, bad), Err(ScriptSaveError::WindowsName(_))),
+                "{bad}"
+            );
+        }
+        for bad in ["C:\\other\\x.json", "C:x.json", "\\\\server\\share\\x.json", "\\x.json"] {
+            assert!(
+                matches!(resolve_in_project(root, bad), Err(ScriptSaveError::AbsolutePath)),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            resolve_in_project(root, "a\\..\\..\\x.json"),
+            Err(ScriptSaveError::OutsideProject)
+        ));
+        assert!(resolve_in_project(root, "responses\\console.json").is_ok());
+    }
+
+    /// A junction is Windows' folder link: it mustn't lead out either.
+    #[cfg(windows)]
+    #[test]
+    fn junction_out_of_project_is_blocked() {
+        let outside = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let link = proj.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let l = live(200, "{}");
+        let mut h = ScriptHost::new(proj.path(), proj.path().join("r.yaml"), req(), &l, Phase::AfterResponse);
+        assert!(matches!(
+            h.save_to_file("link/x.json"),
+            Err(ScriptSaveError::OutsideProject)
+        ));
+        assert!(!outside.path().join("x.json").exists());
     }
 
     #[cfg(unix)]

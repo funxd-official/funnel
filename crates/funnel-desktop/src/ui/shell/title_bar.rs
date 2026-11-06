@@ -39,7 +39,10 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                     crate::ui::brand::paint_mark(ui.painter(), r.min, 16.0, crate::ui::brand::ON_DARK);
                     ui.add_space(8.0 - ui.spacing().item_spacing.x);
                 } else if cfg!(target_os = "macos") {
-                    ui.add_space(62.0); // traffic lights
+                    // The traffic lights are drawn by macOS and don't follow Interface
+                    // size, so their room is fixed in screen points (84 = margin + 62 + gap).
+                    let room = 84.0 / ui.ctx().zoom_factor();
+                    ui.add_space(room - 14.0 - ui.spacing().item_spacing.x);
                 }
                 ui.label(RichText::new("Funnel").font(font::strong(13.0)).color(c::TEXT));
                 ui.add_space(if own_controls {

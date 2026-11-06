@@ -965,6 +965,43 @@ def minimize_cases(tmp):
     return results
 
 
+def tab_cases(tmp):
+    """Closed tabs come back with Shift+Cmd+T or the toast's Reopen, and the
+    tabs open at quit come back at launch unless Settings turns it off."""
+    results = []
+    d = os.path.join(tmp, "tabs")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    s = app("t1", "sample,tab:1,x,key:cmd+W,x,dump")
+    add("T1 Closing a tab offers Reopen", "Tab closed" in field(s, "toasts")
+        and "closed_tabs=1" in s and "Get user" not in field(s, "tabs"), s, "t1")
+    s = app("t2", "sample,tab:1,x,key:cmd+W,x,reopentab,x,dump")
+    add("T2 Reopen brings the closed tab back", field(s, "active") == 'Some("Get user")', s, "t2")
+    s = app("t3", "sample,tab:1,x,tab:2,x,tab:0,x,closeall,x,dump:closed,reopentab,x,dump")
+    closed = read(os.path.join(d, "t3", "state-closed.txt"))
+    add("T3 Close all, then one Reopen brings all three back",
+        field(closed, "tabs") == "[]" and "3 tabs closed" in field(closed, "toasts")
+        and field(s, "tabs").count('"') == 6, s, "t3")
+    s = app("t4", "sample,x,dump:before,reopentab,x,dump")
+    before = read(os.path.join(d, "t4", "state-before.txt"))
+    add("T4 Edge: Reopen with nothing closed changes nothing",
+        "closed_tabs=0" in s and field(s, "tabs") == field(before, "tabs"), s, "t4")
+    app("t5", "sample,tab:1,x,tab:2,x,dump")
+    s = app("t5", "x,dump")
+    add("T5 The tabs open at quit come back at launch (on by default)",
+        "reopen_tabs=true" in s and "Get user" in field(s, "tabs") and "Create session" in field(s, "tabs"), s, "t5")
+    app("t6", "sample,tab:1,x,reopentabs:off,x,dump")
+    s = app("t6", "x,dump")
+    add("T6 Turned off in Settings, Funnel starts with no tabs",
+        "reopen_tabs=false" in s and field(s, "tabs") == "[]", s, "t6")
+    return results
+
+
 def layout_cases(tmp):
     """The window opens the way it was left: closed folders in the tree stay
     closed, and the request/response divider stays where it was dragged."""
@@ -2258,6 +2295,8 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("tabs", "tab"):
+        results += tab_cases(tmp)
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
         results += capture_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):

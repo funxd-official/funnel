@@ -49,6 +49,7 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Change workspace folder…", Action::ChooseWorkspace),
         cmd("Reload workspace from disk", Action::ReloadWorkspace),
         cmd("Close all tabs", Action::CloseAllTabs),
+        cmd("Reopen closed tab", Action::ReopenClosedTab),
         cmd("Save now", Action::SaveNow),
     ];
     if state.git.snapshot.is_some() {

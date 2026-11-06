@@ -137,6 +137,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::N)) {
             out.push(Action::NewHttp);
         }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::T)) {
+            out.push(Action::ReopenClosedTab);
+        }
         if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             out.push(Action::OpenFromGit);
         }

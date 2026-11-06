@@ -62,6 +62,15 @@ pub fn shortcut(keys: &str) -> String {
     }
 }
 
+/// With Shift too: `⇧⌘E` on macOS, `Ctrl+Shift+E` elsewhere.
+pub fn shift_shortcut(key: &str) -> String {
+    if is_mac() {
+        format!("⇧⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
 /// The delete key as printed on the keyboard: `⌫` on macOS, `Del` elsewhere.
 pub fn delete_key() -> &'static str {
     if is_mac() {

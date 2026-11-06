@@ -46,6 +46,8 @@ pub struct Settings {
     pub response_below: bool,
     /// Share of the request pane above the response, as dragged.
     pub pane_split_below: Option<f32>,
+    /// The tabs open when Funnel quit come back when it starts.
+    pub reopen_tabs: bool,
     // Updates (37.1)
     pub update_channel: crate::update::Channel,
     /// Check at launch and every 6 hours.
@@ -137,6 +139,7 @@ impl Default for Settings {
             pane_split: None,
             response_below: false,
             pane_split_below: None,
+            reopen_tabs: true,
             update_channel: crate::update::Channel::Stable,
             update_auto_check: true,
             update_auto_download: true,

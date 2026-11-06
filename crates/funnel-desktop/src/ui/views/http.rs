@@ -34,10 +34,22 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         cx.settings.response_below,
         |ui, side| match side {
             Side::Left => {
-                let Tab { draft, view, .. } = &mut *tab;
+                let Tab {
+                    draft, view, example, ..
+                } = &mut *tab;
+                let read_only = example.is_some();
                 let Request { kind, captures, .. } = draft;
                 if let RequestKind::Http(req) = kind {
-                    left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
+                    left_pane(
+                        ui,
+                        req,
+                        captures,
+                        &mut view.http_pane,
+                        &mut view.kv_json,
+                        read_only,
+                        cx,
+                        out,
+                    );
                 }
             }
             Side::Right if tab.example.is_some() => response::example(ui, tab, out),
@@ -131,20 +143,23 @@ fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn left_pane(
     ui: &mut Ui,
     req: &mut HttpRequest,
     saves: &mut Vec<EnvSave>,
     pane: &mut HttpPane,
     kv_json: &mut Option<crate::state::KvJson>,
+    // An example's request: its tabs can be looked at, nothing changed.
+    read_only: bool,
     cx: &Cx,
     out: &mut Vec<Action>,
 ) {
     let params = req.params.iter().filter(|p| p.enabled && !p.key.is_empty()).count();
     let headers = req.headers.iter().filter(|h| h.enabled && !h.key.is_empty()).count() + req.derived_headers().len();
     let auth_set = req.auth.is_set();
-    let show_format = *pane == HttpPane::Body && req.body.kind == BodyKind::Json;
-    let on_headers = *pane == HttpPane::Headers;
+    let show_format = *pane == HttpPane::Body && req.body.kind == BodyKind::Json && !read_only;
+    let on_headers = *pane == HttpPane::Headers && !read_only;
     let mut format_clicked = false;
     pane_header(
         ui,
@@ -180,41 +195,43 @@ fn left_pane(
         .id_salt("http_left")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            padded(ui, |ui| match pane {
-                HttpPane::Params => params_pane(ui, req),
-                HttpPane::Headers => match kv_json.as_mut() {
-                    Some(json) => {
-                        common::kv_json_editor(ui, "http_headers_json", &mut req.headers, json);
+            ui.add_enabled_ui(!read_only, |ui| {
+                padded(ui, |ui| match pane {
+                    HttpPane::Params => params_pane(ui, req),
+                    HttpPane::Headers => match kv_json.as_mut() {
+                        Some(json) => {
+                            common::kv_json_editor(ui, "http_headers_json", &mut req.headers, json);
+                        }
+                        None => headers_pane(ui, req),
+                    },
+                    HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
+                    HttpPane::Auth => {
+                        auth_editor(ui, &mut req.auth, Some(&mut req.headers), &cx.envs.scope());
                     }
-                    None => headers_pane(ui, req),
-                },
-                HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
-                HttpPane::Auth => {
-                    auth_editor(ui, &mut req.auth, Some(&mut req.headers), &cx.envs.scope());
-                }
-                HttpPane::Options => {
-                    timeout_row(ui, &mut req.options.timeout_secs, cx.settings.timeout_secs);
-                    toggle_row(
-                        ui,
-                        "Follow redirects",
-                        "Automatically follow 3xx responses (max 5)",
-                        &mut req.options.follow_redirects,
-                    );
-                    toggle_row(
-                        ui,
-                        "Verify TLS certificate",
-                        "Turn off only for local servers with self-signed certs",
-                        &mut req.options.verify_tls,
-                    );
-                    ui.add_space(6.0);
-                    muted(ui, "Defaults come from Settings › Requests.");
-                    if small_link(ui, "Open Settings › Requests", c::ACCENT).clicked() {
-                        out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
+                    HttpPane::Options => {
+                        timeout_row(ui, &mut req.options.timeout_secs, cx.settings.timeout_secs);
+                        toggle_row(
+                            ui,
+                            "Follow redirects",
+                            "Automatically follow 3xx responses (max 5)",
+                            &mut req.options.follow_redirects,
+                        );
+                        toggle_row(
+                            ui,
+                            "Verify TLS certificate",
+                            "Turn off only for local servers with self-signed certs",
+                            &mut req.options.verify_tls,
+                        );
+                        ui.add_space(6.0);
+                        muted(ui, "Defaults come from Settings › Requests.");
+                        if small_link(ui, "Open Settings › Requests", c::ACCENT).clicked() {
+                            out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
+                        }
                     }
-                }
-                HttpPane::Capture => {
-                    super::save_env::editor(ui, saves, cx.envs, out);
-                }
+                    HttpPane::Capture => {
+                        super::save_env::editor(ui, saves, cx.envs, out);
+                    }
+                });
             });
         });
 }

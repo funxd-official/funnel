@@ -218,14 +218,18 @@ fn method_picker(
 
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     let tab_id = tab.id;
-    let Tab { draft, view, .. } = tab;
+    let Tab {
+        draft, view, example, ..
+    } = tab;
+    // An example's request: its tabs can be looked at, nothing changed.
+    let read_only = example.is_some();
     let funnel_domain::Request { kind, captures, .. } = draft;
     let RequestKind::Grpc(req) = kind else {
         return;
     };
     let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
-    let on_message = view.grpc_pane == GrpcPane::Message;
-    let on_metadata = view.grpc_pane == GrpcPane::Metadata;
+    let on_message = view.grpc_pane == GrpcPane::Message && !read_only;
+    let on_metadata = view.grpc_pane == GrpcPane::Metadata && !read_only;
     let mut format_clicked = false;
     let mut fill_example = false;
     pane_header(
@@ -262,7 +266,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         }
     }
 
-    match view.grpc_pane {
+    ui.add_enabled_ui(!read_only, |ui| match view.grpc_pane {
         GrpcPane::Message => {
             let rect = ui.available_rect_before_wrap();
             let banner_h = if view.schema.is_some() && !view.schema_closed {
@@ -353,5 +357,5 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                 });
             });
         }
-    }
+    });
 }

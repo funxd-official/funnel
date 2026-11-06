@@ -18,6 +18,7 @@ mod c {
     pub const TEXT: C = C::from_rgb(0xd6, 0xd7, 0xd9);
     pub const MUTED: C = C::from_rgb(0x8a, 0x8d, 0x92);
     pub const ACCENT: C = C::from_rgb(0xe4, 0xac, 0x59);
+    pub const INFO: C = C::from_rgb(0x5f, 0xc8, 0xd8);
     pub const OK: C = C::from_rgb(0x7c, 0xcd, 0x8e);
     pub const ERR: C = C::from_rgb(0xf0, 0x7f, 0x77);
 }
@@ -192,7 +193,7 @@ pub enum EditorAction {
     Delete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RespTab {
     Body,
     Headers,
@@ -205,6 +206,9 @@ pub struct ExampleEditor {
     pub draft: Example,
     saved: Example,
     tab: RespTab,
+    /// Shown, selectable and copyable, but not edited: no Status picker,
+    /// no Format, no + Add / ×, and ⌘S does nothing.
+    pub read_only: bool,
 }
 
 impl ExampleEditor {
@@ -213,7 +217,14 @@ impl ExampleEditor {
             saved: ex.clone(),
             draft: ex,
             tab: RespTab::Body,
+            read_only: false,
         }
+    }
+
+    /// The same editor, view only.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Tab title shows ● while true, like a normal request.
@@ -258,7 +269,16 @@ impl ExampleEditor {
                 tab(ui, &mut self.tab, RespTab::Trailers, &format!("Trailers {n}"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                status_picker(ui, &mut self.draft.response);
+                // As tall as the other small controls in the header (22).
+                ui.spacing_mut().interact_size.y = 22.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                if self.read_only {
+                    let resp = &self.draft.response;
+                    let color = if resp.is_success() { c::OK } else { c::ERR };
+                    ui.label(RichText::new(resp.status_label()).monospace().color(color));
+                } else {
+                    status_picker(ui, &mut self.draft.response);
+                }
                 ui.label(RichText::new("Status").size(11.0).color(c::MUTED));
             });
         });
@@ -271,52 +291,72 @@ impl ExampleEditor {
             .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("e.g.").monospace().size(10.0).color(c::MUTED));
-                    ui.label(
-                        RichText::new("This is an example. Edit freely; it does not change the request.")
-                            .color(c::MUTED),
-                    );
+                    let note = if self.read_only {
+                        "This is an example, kept as it was saved. It does not change the request."
+                    } else {
+                        "This is an example. Edit freely; it does not change the request."
+                    };
+                    ui.label(RichText::new(note).color(c::MUTED));
                 });
             });
         ui.add_space(8.0);
 
-        match self.tab {
-            RespTab::Body => {
-                let text = match &mut self.draft.response {
-                    ResponseSnapshot::Rest { body, .. } => body,
-                    ResponseSnapshot::Grpc { message, .. } => message,
-                };
-                egui::ScrollArea::vertical().id_salt("example_body").show(ui, |ui| {
-                    ui.add(
+        // The content takes what is left above the footer and scrolls in it,
+        // so the footer never covers the last lines.
+        const FOOTER_H: f32 = 36.0;
+        let height = (ui.available_height() - FOOTER_H).max(80.0);
+        let read_only = self.read_only;
+        egui::ScrollArea::vertical()
+            .id_salt(("example_content", self.tab))
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.tab {
+                RespTab::Body => {
+                    let text = match &mut self.draft.response {
+                        ResponseSnapshot::Rest { body, .. } => body,
+                        ResponseSnapshot::Grpc { message, .. } => message,
+                    };
+                    // A `&str` buffer can be selected and copied, not changed.
+                    let mut shown: &str = text.as_str();
+                    let edit = if read_only {
+                        egui::TextEdit::multiline(&mut shown)
+                    } else {
                         egui::TextEdit::multiline(text)
-                            .code_editor()
+                    };
+                    ui.add(
+                        edit.code_editor()
                             .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+                            .min_size(egui::vec2(0.0, height)),
                     );
-                });
-            }
-            RespTab::Headers => {
-                let pairs = match &mut self.draft.response {
-                    ResponseSnapshot::Rest { headers, .. } => headers,
-                    ResponseSnapshot::Grpc { metadata, .. } => metadata,
-                };
-                pairs_editor(ui, "example_headers", pairs);
-            }
-            RespTab::Trailers => {
-                if let ResponseSnapshot::Grpc { trailers, .. } = &mut self.draft.response {
-                    pairs_editor(ui, "example_trailers", trailers);
                 }
-            }
-        }
+                RespTab::Headers => {
+                    let pairs = match &mut self.draft.response {
+                        ResponseSnapshot::Rest { headers, .. } => headers,
+                        ResponseSnapshot::Grpc { metadata, .. } => metadata,
+                    };
+                    pairs_editor(ui, "example_headers", pairs, read_only);
+                }
+                RespTab::Trailers => {
+                    if let ResponseSnapshot::Grpc { trailers, .. } = &mut self.draft.response {
+                        pairs_editor(ui, "example_trailers", trailers, read_only);
+                    }
+                }
+            });
 
-        // Footer
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        // Footer, under the content.
+        ui.separator();
+        {
             ui.horizontal(|ui| {
-                if link(ui, "Format").clicked() {
+                // Format and Copy act on the body only.
+                let body = self.tab == RespTab::Body;
+                if body && !self.read_only && link(ui, "Format").clicked() {
                     format_json(&mut self.draft.response);
                 }
-                if link(ui, "Copy").clicked() {
+                if body && link(ui, "Copy").clicked() {
                     let text = match &self.draft.response {
                         ResponseSnapshot::Rest { body, .. } => body.clone(),
                         ResponseSnapshot::Grpc { message, .. } => message.clone(),
@@ -329,11 +369,10 @@ impl ExampleEditor {
                     }
                 });
             });
-            ui.separator();
-        });
+        }
 
         let save_shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        if save_shortcut && self.is_dirty() {
+        if save_shortcut && self.is_dirty() && !self.read_only {
             action = Some(EditorAction::Save);
         }
         action
@@ -404,34 +443,57 @@ fn status_picker(ui: &mut Ui, resp: &mut ResponseSnapshot) {
     }
 }
 
-fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>) {
+/// Headers / metadata / trailers as rows: key (35%), value (the rest), ×.
+/// Fixed widths: in an egui Grid an "infinite" column shrinks to nothing.
+fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>, read_only: bool) {
+    const GAP: f32 = 8.0;
+    const REMOVE_W: f32 = 22.0;
+    // A TextEdit adds its margin (4 a side) to the width it is given.
+    const MARGIN: f32 = 8.0;
+    let width = ui.available_width();
+    let key_w = (width * 0.35).clamp(120.0, 320.0);
+    let value_w = (width - key_w - REMOVE_W - GAP * 2.0).max(80.0);
     let mut remove = None;
-    egui::Grid::new(id)
-        .num_columns(3)
-        .striped(false)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            for (i, (k, v)) in pairs.iter_mut().enumerate() {
-                ui.add(
-                    egui::TextEdit::singleline(k)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(160.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(v)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.small_button("×").clicked() {
-                    remove = Some(i);
-                }
-                ui.end_row();
+    for (i, (k, v)) in pairs.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            let (mut key, mut value): (&str, &str) = (k.as_str(), v.as_str());
+            let key_edit = if read_only {
+                egui::TextEdit::singleline(&mut key)
+            } else {
+                egui::TextEdit::singleline(k)
+            };
+            ui.add(
+                key_edit
+                    .id_salt((id, "key", i))
+                    .font(egui::TextStyle::Monospace)
+                    .text_color(c::INFO)
+                    .hint_text("name")
+                    .desired_width(key_w - MARGIN),
+            );
+            let value_edit = if read_only {
+                egui::TextEdit::singleline(&mut value)
+            } else {
+                egui::TextEdit::singleline(v)
+            };
+            ui.add(
+                value_edit
+                    .id_salt((id, "value", i))
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("value")
+                    .desired_width(value_w - MARGIN),
+            );
+            if !read_only && link(ui, "×").on_hover_text("Remove").clicked() {
+                remove = Some(i);
             }
         });
+        ui.add_space(4.0);
+    }
     if let Some(i) = remove {
         pairs.remove(i);
     }
-    if ui.small_button("+ Add").clicked() {
+    ui.add_space(4.0);
+    if !read_only && link(ui, "+ Add").clicked() {
         pairs.push((String::new(), String::new()));
     }
 }

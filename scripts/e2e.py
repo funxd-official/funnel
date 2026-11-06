@@ -965,6 +965,34 @@ def minimize_cases(tmp):
     return results
 
 
+def banner_cases(tmp):
+    """The response's status banner folds away by itself: 3 s after a
+    success, 8 s after an error; a short label stays in the header."""
+    results = []
+    d = os.path.join(tmp, "banner")
+    base = edge_server()
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    wait = ",x" * 6  # about 5 s
+    s = app("b1", "sample,tab:1,seturl:%s/ok,send,x,dump:early%s,dump" % (base, wait))
+    early = read(os.path.join(d, "b1", "state-early.txt"))
+    add("B1 A success banner shows, then folds away after 3 s",
+        field(early, "banner_folded") == "Some(false)" and field(s, "banner_folded") == "Some(true)", s, "b1")
+    s = app("b2", "sample,tab:1,seturl:%s/status/500,send,x%s,dump:five%s,dump" % (base, wait, wait))
+    five = read(os.path.join(d, "b2", "state-five.txt"))
+    add("B2 An error banner stays longer (still there at 5 s, folded by 10 s)",
+        field(five, "banner_folded") == "Some(false)" and field(s, "banner_folded") == "Some(true)"
+        and field(s, "response").startswith("500"), s, "b2")
+    s = app("b3", "sample,tab:1,seturl:%s/ok,send,x%s,send,x,dump" % (base, wait))
+    add("B3 Sending again shows the banner again", field(s, "banner_folded") == "Some(false)", s, "b3")
+    return results
+
+
 def layout_cases(tmp):
     """The window opens the way it was left: closed folders in the tree stay
     closed, and the request/response divider stays where it was dragged."""
@@ -2258,6 +2286,8 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("banner", "response"):
+        results += banner_cases(tmp)
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
         results += capture_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):

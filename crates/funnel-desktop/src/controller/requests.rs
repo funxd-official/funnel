@@ -372,6 +372,7 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         Err(e) => RunState::Failed(e),
     };
     t.view.response_pane = crate::state::ResponsePane::Body;
+    t.view.banner_since = Some(Instant::now());
     if failed {
         state.set_status("Last request failed", StatusKind::Error);
     } else {

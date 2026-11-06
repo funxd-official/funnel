@@ -1305,6 +1305,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    lines.push(format!(
+        "banner_folded={:?}",
+        state.active_tab().map(|t| t.view.banner_closed)
+    ));
     let button = |below: bool| {
         ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("layout_button", below))))
             .map(|p| format!("{:.0}:{:.0}", p.x, p.y))

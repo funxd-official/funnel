@@ -49,6 +49,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         })
     };
     let mut picked = None;
+    let mut reload = false;
     let example = tab.example.as_deref().map(|e| &e.editor);
     let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
@@ -94,7 +95,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 c::DIM,
             );
             let rest = egui::Rect::from_min_max(pos2(addr.max.x + 14.0, field.min.y), field.max);
-            picked = method_picker(ui, rest, &req.service, &req.method, &methods);
+            picked = method_picker(ui, rest, req, &methods, &mut reload);
             let border = if resp.has_focus() {
                 stroke(1.0, c::ACCENT)
             } else {
@@ -131,6 +132,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     if save {
         out.push(Action::SaveExampleTab(tab_id));
     }
+    if reload {
+        out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)));
+    }
     if let Some((service, method)) = picked {
         out.push(Action::SelectGrpcMethod {
             tab: tab_id,
@@ -141,14 +145,15 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 }
 
 /// `orders.v1.OrderService / CreateOrder` with a picker of every method.
-/// Returns the `(service, method)` the user picked.
+/// Returns the `(service, method)` the user picked; the footer's ↻ sets `reload`.
 fn method_picker(
     ui: &mut Ui,
     rect: egui::Rect,
-    service: &str,
-    method: &str,
+    req: &funnel_domain::GrpcRequest,
     methods: &[(String, String)],
+    reload: &mut bool,
 ) -> Option<(String, String)> {
+    let (service, method) = (req.service.as_str(), req.method.as_str());
     let mut picked = None;
     let popup = ui.make_persistent_id("grpc_method");
     let resp = ui.interact(rect, popup.with("field"), Sense::click());
@@ -212,6 +217,34 @@ fn method_picker(
                 picked = Some((svc.clone(), m.clone()));
             }
         }
+        // Where the methods come from, and reading them again (as in Postman).
+        let name = |p: &std::path::PathBuf| {
+            p.file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        };
+        let (using, tip) = match req.proto_files.as_slice() {
+            [] => return,
+            [one] if req.server_schema().is_some() => {
+                (name(one), format!("Load the services from {} again", req.address))
+            }
+            [one] => (name(one), "Read the .proto file again".to_string()),
+            many => (
+                format!("{} .proto files", many.len()),
+                "Read the .proto files again".to_string(),
+            ),
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Using {using}")).color(c::DIM));
+            if ui
+                .add(egui::Button::new(egui::RichText::new("↻").color(c::MUTED)).frame(false))
+                .on_hover_text(tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *reload = true;
+            }
+        });
     });
     picked
 }

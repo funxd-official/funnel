@@ -97,6 +97,16 @@ impl WorkspaceService {
         None
     }
 
+    /// A newer schema from the server over the file requests already use
+    /// (Reload from server): every request on it gets the new one.
+    pub fn replace_proto(&self, path: &Path, bytes: &[u8]) -> StorageResult<PathBuf> {
+        let protos = self.root().join("protos");
+        let rel = relative(path, &protos).ok_or_else(|| {
+            crate::ports::StorageError(format!("{} isn't in the workspace's protos folder", path.display()))
+        })?;
+        self.repo.store_proto(&rel, bytes)
+    }
+
     /// A server's schema (reflection), read from where the Import dialog kept
     /// it, stored as `protos/reflected/<name>` when the import is applied.
     pub fn store_reflected(&self, kept: &Path, bytes: &[u8]) -> Option<PathBuf> {

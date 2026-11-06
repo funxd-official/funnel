@@ -811,6 +811,22 @@ fn failed(
         }
         RequestError::Schema { .. } => {
             muted(ui, "Fix the highlighted line in the Message tab, then send again.");
+            // The server may have a newer schema than the one stored.
+            if let RequestKind::Grpc(g) = &draft.kind {
+                if let Some(file) = g.server_schema().and_then(|f| f.file_name()) {
+                    ui.add_space(8.0);
+                    check_row(
+                        ui,
+                        "Did the server's schema change?",
+                        &file.to_string_lossy(),
+                        Some((
+                            "Reload from server",
+                            Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)),
+                        )),
+                        out,
+                    );
+                }
+            }
         }
         _ => {}
     }

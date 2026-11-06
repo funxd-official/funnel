@@ -327,9 +327,13 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
         collection: funnel_domain::CollectionId,
         chain: &mut Vec<funnel_domain::FolderId>,
         out: &mut Vec<tree_menu::Place>,
+        server: &mut Vec<funnel_domain::FolderId>,
     ) {
         for n in nodes {
             if let Node::Folder(f) = n {
+                if from_server(&f.children) {
+                    server.push(f.id);
+                }
                 chain.push(f.id);
                 out.push(tree_menu::Place {
                     collection,
@@ -338,12 +342,19 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
                     depth: chain.len(),
                     chain: chain.clone(),
                 });
-                walk(&f.children, collection, chain, out);
+                walk(&f.children, collection, chain, out, server);
                 chain.pop();
             }
         }
     }
+    fn from_server(nodes: &[Node]) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Folder(f) => from_server(&f.children),
+            Node::Request(r) => matches!(&r.kind, funnel_domain::RequestKind::Grpc(g) if g.server_schema().is_some()),
+        })
+    }
     let mut places = Vec::new();
+    let mut server_folders = Vec::new();
     for c in &state.collections {
         places.push(tree_menu::Place {
             collection: c.id,
@@ -352,7 +363,7 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
             depth: 0,
             chain: Vec::new(),
         });
-        walk(&c.nodes, c.id, &mut Vec::new(), &mut places);
+        walk(&c.nodes, c.id, &mut Vec::new(), &mut places, &mut server_folders);
     }
     tree_menu::MenuCx {
         suites: state.tests.suites.iter().map(|s| (s.id, s.name.clone())).collect(),
@@ -364,6 +375,7 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
             .filter(|r| r.protocol() == Protocol::WebSocket)
             .map(|r| r.id)
             .collect(),
+        server_folders,
     }
 }
 

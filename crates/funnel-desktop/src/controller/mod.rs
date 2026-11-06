@@ -11,6 +11,7 @@ mod load;
 mod report;
 mod requests;
 mod save_env;
+mod schema_reload;
 mod tests;
 mod update;
 mod workspace;
@@ -18,6 +19,7 @@ mod workspace;
 pub use data::variable_users;
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
+pub use schema_reload::ReloadFrom;
 pub use update::update_jobs;
 
 use crate::actions::Action;
@@ -134,6 +136,7 @@ impl Controller {
                 }
                 self.close_tabs(state, |_, t| t.id == tab);
             }
+            Action::ReloadSchema(from) => self.reload_schema(state, from),
             Action::SetResponseBelow(below) => {
                 state.settings.response_below = below;
                 state.mark_settings_dirty();
@@ -739,6 +742,7 @@ impl Controller {
             AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
+            AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),
             AppEvent::Reflected {
                 job,
                 address,

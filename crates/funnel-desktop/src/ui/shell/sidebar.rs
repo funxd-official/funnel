@@ -384,7 +384,6 @@ fn matches(node: &Node, query: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Returns true when it drew the indent guide of a hovered open folder.
 #[allow(clippy::too_many_arguments)]
 fn nodes(

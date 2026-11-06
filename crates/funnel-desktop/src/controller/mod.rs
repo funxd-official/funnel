@@ -739,7 +739,12 @@ impl Controller {
             AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
-            AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
+            AppEvent::Reflected {
+                job,
+                address,
+                tls,
+                result,
+            } => self.on_reflected(state, job, address, tls, result),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),

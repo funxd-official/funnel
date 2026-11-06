@@ -82,6 +82,7 @@ pub enum AppEvent {
     },
     /// Descriptors read from a server through reflection.
     Reflected {
+        job: u64,
         address: String,
         tls: bool,
         result: Result<Vec<u8>, RequestError>,

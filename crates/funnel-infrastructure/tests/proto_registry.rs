@@ -212,6 +212,22 @@ message CreateRequest {
             r#"{"id": "o1", "total": {"units": "5", "currency": "IDR"}, "memo": "x"}"#,
         )
         .unwrap();
+    // To copy them as they are: the file and every import on disk (not the
+    // option-only ones that aren't there, nor Google's built-in types).
+    let sources = registry.source_files(&files).unwrap();
+    let names: Vec<String> = sources
+        .iter()
+        .map(|(p, _)| p.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "repo/proto/common/v1/currency.proto",
+            "repo/proto/common/v1/money.proto",
+            "repo/proto/orders/v1/orders.proto"
+        ]
+    );
+    assert!(String::from_utf8_lossy(&sources[1].1).contains("message Money"));
     // Bundled for the workspace, it still works without the tree.
     let set = registry.descriptor_set(&files).unwrap();
     let bundled = base.join("orders.binpb");

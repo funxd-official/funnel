@@ -402,6 +402,8 @@ pub struct ServerImport {
     pub address: String,
     pub tls: bool,
     pub loading: bool,
+    /// The Load services being waited for: an older answer is dropped.
+    pub job: u64,
     /// Sources found on servers so far, one per address.
     pub sources: Vec<ImportSource>,
 }

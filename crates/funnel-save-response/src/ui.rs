@@ -206,6 +206,9 @@ pub struct ExampleEditor {
     pub draft: Example,
     saved: Example,
     tab: RespTab,
+    /// Shown, selectable and copyable, but not edited: no Status picker,
+    /// no Format, no + Add / ×, and ⌘S does nothing.
+    pub read_only: bool,
 }
 
 impl ExampleEditor {
@@ -214,7 +217,14 @@ impl ExampleEditor {
             saved: ex.clone(),
             draft: ex,
             tab: RespTab::Body,
+            read_only: false,
         }
+    }
+
+    /// The same editor, view only.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Tab title shows ● while true, like a normal request.
@@ -262,7 +272,13 @@ impl ExampleEditor {
                 // As tall as the other small controls in the header (22).
                 ui.spacing_mut().interact_size.y = 22.0;
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-                status_picker(ui, &mut self.draft.response);
+                if self.read_only {
+                    let resp = &self.draft.response;
+                    let color = if resp.is_success() { c::OK } else { c::ERR };
+                    ui.label(RichText::new(resp.status_label()).monospace().color(color));
+                } else {
+                    status_picker(ui, &mut self.draft.response);
+                }
                 ui.label(RichText::new("Status").size(11.0).color(c::MUTED));
             });
         });
@@ -278,10 +294,12 @@ impl ExampleEditor {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("e.g.").monospace().size(10.0).color(c::MUTED));
-                    ui.label(
-                        RichText::new("This is an example. Edit freely; it does not change the request.")
-                            .color(c::MUTED),
-                    );
+                    let note = if self.read_only {
+                        "This is an example, kept as it was saved. It does not change the request."
+                    } else {
+                        "This is an example. Edit freely; it does not change the request."
+                    };
+                    ui.label(RichText::new(note).color(c::MUTED));
                 });
             });
         ui.add_space(8.0);
@@ -290,6 +308,7 @@ impl ExampleEditor {
         // so the footer never covers the last lines.
         const FOOTER_H: f32 = 36.0;
         let height = (ui.available_height() - FOOTER_H).max(80.0);
+        let read_only = self.read_only;
         egui::ScrollArea::vertical()
             .id_salt(("example_content", self.tab))
             .max_height(height)
@@ -301,9 +320,15 @@ impl ExampleEditor {
                         ResponseSnapshot::Rest { body, .. } => body,
                         ResponseSnapshot::Grpc { message, .. } => message,
                     };
-                    ui.add(
+                    // A `&str` buffer can be selected and copied, not changed.
+                    let mut shown: &str = text.as_str();
+                    let edit = if read_only {
+                        egui::TextEdit::multiline(&mut shown)
+                    } else {
                         egui::TextEdit::multiline(text)
-                            .code_editor()
+                    };
+                    ui.add(
+                        edit.code_editor()
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0, height)),
                     );
@@ -313,11 +338,11 @@ impl ExampleEditor {
                         ResponseSnapshot::Rest { headers, .. } => headers,
                         ResponseSnapshot::Grpc { metadata, .. } => metadata,
                     };
-                    pairs_editor(ui, "example_headers", pairs);
+                    pairs_editor(ui, "example_headers", pairs, read_only);
                 }
                 RespTab::Trailers => {
                     if let ResponseSnapshot::Grpc { trailers, .. } = &mut self.draft.response {
-                        pairs_editor(ui, "example_trailers", trailers);
+                        pairs_editor(ui, "example_trailers", trailers, read_only);
                     }
                 }
             });
@@ -328,7 +353,7 @@ impl ExampleEditor {
             ui.horizontal(|ui| {
                 // Format and Copy act on the body only.
                 let body = self.tab == RespTab::Body;
-                if body && link(ui, "Format").clicked() {
+                if body && !self.read_only && link(ui, "Format").clicked() {
                     format_json(&mut self.draft.response);
                 }
                 if body && link(ui, "Copy").clicked() {
@@ -347,7 +372,7 @@ impl ExampleEditor {
         }
 
         let save_shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        if save_shortcut && self.is_dirty() {
+        if save_shortcut && self.is_dirty() && !self.read_only {
             action = Some(EditorAction::Save);
         }
         action
@@ -420,7 +445,7 @@ fn status_picker(ui: &mut Ui, resp: &mut ResponseSnapshot) {
 
 /// Headers / metadata / trailers as rows: key (35%), value (the rest), ×.
 /// Fixed widths: in an egui Grid an "infinite" column shrinks to nothing.
-fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>) {
+fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>, read_only: bool) {
     const GAP: f32 = 8.0;
     const REMOVE_W: f32 = 22.0;
     // A TextEdit adds its margin (4 a side) to the width it is given.
@@ -432,22 +457,33 @@ fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>) {
     for (i, (k, v)) in pairs.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            ui.add(
+            let (mut key, mut value): (&str, &str) = (k.as_str(), v.as_str());
+            let key_edit = if read_only {
+                egui::TextEdit::singleline(&mut key)
+            } else {
                 egui::TextEdit::singleline(k)
+            };
+            ui.add(
+                key_edit
                     .id_salt((id, "key", i))
                     .font(egui::TextStyle::Monospace)
                     .text_color(c::INFO)
                     .hint_text("name")
                     .desired_width(key_w - MARGIN),
             );
-            ui.add(
+            let value_edit = if read_only {
+                egui::TextEdit::singleline(&mut value)
+            } else {
                 egui::TextEdit::singleline(v)
+            };
+            ui.add(
+                value_edit
                     .id_salt((id, "value", i))
                     .font(egui::TextStyle::Monospace)
                     .hint_text("value")
                     .desired_width(value_w - MARGIN),
             );
-            if link(ui, "×").on_hover_text("Remove").clicked() {
+            if !read_only && link(ui, "×").on_hover_text("Remove").clicked() {
                 remove = Some(i);
             }
         });
@@ -457,7 +493,7 @@ fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>) {
         pairs.remove(i);
     }
     ui.add_space(4.0);
-    if link(ui, "+ Add").clicked() {
+    if !read_only && link(ui, "+ Add").clicked() {
         pairs.push((String::new(), String::new()));
     }
 }

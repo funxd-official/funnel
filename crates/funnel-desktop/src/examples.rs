@@ -236,7 +236,8 @@ pub fn open_example(state: &mut AppState, collection: CollectionId, request: Req
     tab.example = Some(Box::new(ExampleTab {
         request,
         request_name: base.name.clone(),
-        editor: ExampleEditor::new(ex),
+        // Examples are kept as they were saved: shown, never edited.
+        editor: ExampleEditor::new(ex).read_only(),
     }));
     state.tabs.push(tab);
     state.active = Some(state.tabs.len() - 1);
@@ -394,6 +395,10 @@ mod tests {
         assert!(
             t.example.is_some() && t.draft.id != rid,
             "the example tab has its own draft"
+        );
+        assert!(
+            t.example.as_ref().unwrap().editor.read_only,
+            "an example opens view only"
         );
         // The editor on the left gives back the same request: a fresh tab isn't dirty.
         assert_eq!(

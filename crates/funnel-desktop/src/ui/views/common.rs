@@ -483,8 +483,14 @@ pub fn request_bar(
                 if let Some(editor) = example {
                     ui.allocate_ui_with_layout(vec2(120.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        field_label(ui, &crate::ui::theme::shortcut("S"));
-                        save = editor.save_button(ui);
+                        if editor.read_only {
+                            field_label(ui, "Example");
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Read-only").font(font::sans(12.5)).color(c::MUTED));
+                        } else {
+                            field_label(ui, &crate::ui::theme::shortcut("S"));
+                            save = editor.save_button(ui);
+                        }
                     });
                 } else {
                     ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
@@ -501,9 +507,10 @@ pub fn request_bar(
                         }
                     });
                 }
+                let locked = example.is_some_and(|e| e.read_only);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    rest(ui);
+                    ui.add_enabled_ui(!locked, rest);
                 });
             });
         });

@@ -26,8 +26,12 @@ impl HistoryService {
     }
 
     pub fn record(&self, entry: HistoryEntry) {
+        // File and memory change under one lock, so a Clear in between can't
+        // leave an entry on disk that the list no longer shows.
+        let mut entries = self.entries.lock().expect("history lock");
         let _ = self.repo.append(&entry);
-        self.entries.lock().expect("history lock").insert(0, entry);
+        entries.insert(0, entry);
+        drop(entries);
         *self.revision.lock().expect("history lock") += 1;
     }
 
@@ -50,8 +54,10 @@ impl HistoryService {
     }
 
     pub fn clear(&self) -> StorageResult<()> {
+        let mut entries = self.entries.lock().expect("history lock");
         self.repo.replace_all(&[])?;
-        self.entries.lock().expect("history lock").clear();
+        entries.clear();
+        drop(entries);
         *self.revision.lock().expect("history lock") += 1;
         Ok(())
     }

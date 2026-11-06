@@ -469,27 +469,9 @@ fn copy_tree(from: &Path, to: &Path) -> StorageResult<()> {
 }
 
 fn slug(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    // Short enough for Windows paths (260 characters in all) even when the
-    // workspace sits deep in a folder tree.
-    let s = s[..s.len().min(40)].trim_end_matches('-').to_string();
-    if s.is_empty() {
-        "collection".into()
-    } else if funnel_domain::file_names::reserved_on_windows(&s) {
-        format!("{s}-file")
-    } else {
-        s
-    }
+    // 40: short enough for Windows paths (260 characters in all) even when
+    // the workspace sits deep in a folder tree.
+    funnel_domain::file_names::slug(name, "collection", 40)
 }
 
 /// `text` with Git's conflict markers resolved to your side; `None` when it

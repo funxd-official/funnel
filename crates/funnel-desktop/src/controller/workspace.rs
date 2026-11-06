@@ -154,6 +154,8 @@ impl Controller {
             }
         };
         state.collections = collections;
+        // Read again when next shown: Git or another workspace may have changed them.
+        state.examples.clear();
         self.sync_tabs_with_collections(state);
         state.tests.suites = self.services.tests.load_suites();
         if state.tests.selected.is_some_and(|id| state.tests.suite(id).is_none()) {

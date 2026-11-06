@@ -98,9 +98,25 @@ pub fn write(request_file: &Path, ex: &Example) -> Result<PathBuf, StoreError> {
     let path = dir.join(format!("{}.yaml", ex.id));
     let text = serde_yaml::to_string(ex).expect("Example always serializes");
     // Write to a temp file first so a crash never leaves half a file in Git.
-    let tmp = dir.join(format!(".{}.yaml.tmp", ex.id));
+    // As funnel-infrastructure's `write_atomic` (this crate stands alone): a
+    // temp name per write, and a few tries while Windows holds the file open
+    // for a moment (an editor, `git status`).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.yaml.{}-{n}.tmp", ex.id, std::process::id()));
     fs::write(&tmp, text).map_err(io_err(&tmp))?;
-    fs::rename(&tmp, &path).map_err(io_err(&path))?;
+    for tries in 1.. {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => break,
+            Err(e) if tries <= 5 && e.kind() == io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(40 * tries));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(io_err(&path)(e));
+            }
+        }
+    }
     Ok(path)
 }
 

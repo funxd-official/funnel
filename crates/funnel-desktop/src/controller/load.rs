@@ -264,12 +264,5 @@ fn send_context(state: &AppState) -> SendContext {
 
 /// "Create session · load", "Create session · load 2", …
 fn unique_name(state: &AppState, base: &str) -> String {
-    let taken = |n: &str| state.tests.load.tests.iter().any(|t| t.name == n);
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|i| format!("{base} {i}"))
-        .find(|n| !taken(n))
-        .expect("some name is free")
+    super::free_name(base, |n| state.tests.load.tests.iter().any(|t| t.name == n))
 }

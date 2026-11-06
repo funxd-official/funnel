@@ -20,9 +20,11 @@ name: dockerhub
 #   vars.UPDATE_REPO, vars.FUNNEL_UPDATE_PUBKEY (optional): the installers
 #     then check for updates like the release.yml ones
 
+# Off by default: it builds the same installers as release.yml again, which
+# doubles the paid macOS minutes on every tag. Run it by hand (Actions ›
+# dockerhub › Run workflow, choosing the tag) when an image is wanted.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 env:
   STABLE_BRANCH: production

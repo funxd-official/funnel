@@ -136,6 +136,10 @@ impl Controller {
                 })
                 .unwrap_or_default()
         };
+        // Git started changing the files meanwhile: write nothing now.
+        if self.files_wait_first(state) {
+            return;
+        }
         let before = methods(&file);
         if let Err(e) = self.services.workspace.replace_proto(&file, &bytes) {
             state.set_status("Couldn't reload the schema", StatusKind::Error);

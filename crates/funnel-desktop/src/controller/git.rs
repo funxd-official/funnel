@@ -190,6 +190,18 @@ impl Controller {
         }
     }
 
+    /// True (and says why) while Git is changing the workspace's files or a
+    /// merge is open, so nothing else writes them meanwhile.
+    pub(super) fn files_wait_first(&mut self, state: &mut AppState) -> bool {
+        if !state.git.files_locked() {
+            return false;
+        }
+        if !self.git_wait_first(state) {
+            state.toast("Finish or abort the merge first: the workspace files are in the middle of it.");
+        }
+        true
+    }
+
     fn git_root(&self, state: &AppState) -> Option<PathBuf> {
         state.git.repo().map(|r| r.root.clone())
     }

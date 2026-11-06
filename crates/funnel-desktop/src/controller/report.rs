@@ -233,12 +233,12 @@ fn short_folder(path: &Path) -> String {
     }
 }
 
-/// `184 KB`, `1.2 MB`.
+/// `184 KB`, `1.2 MB`: whole KB for a saved file (never `0 KB` or bytes).
 fn size_label(bytes: u64) -> String {
     if bytes < 1024 * 1024 {
         format!("{} KB", bytes.div_ceil(1024).max(1))
     } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        funnel_domain::response::format_bytes(bytes as usize)
     }
 }
 

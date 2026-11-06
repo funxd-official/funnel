@@ -49,6 +49,9 @@ impl Controller {
     }
 
     pub fn dispatch(&mut self, state: &mut AppState, action: Action, ctx: &egui::Context) {
+        if writes_workspace_now(state, &action) && self.files_wait_first(state) {
+            return;
+        }
         match action {
             Action::Section(s) => {
                 if s == Section::Git && state.section != Section::Git {
@@ -901,6 +904,39 @@ impl Controller {
 }
 
 /// Seconds elapsed, for the live "1.2 s" counters.
+/// Actions that write workspace files straight away rather than through
+/// `flush`, which waits while Git changes them.
+fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
+    use crate::state::{DeleteTarget, RenameTarget};
+    match action {
+        Action::SaveResponseAsExample(_)
+        | Action::SaveExampleTab(_)
+        | Action::DeleteExample { .. }
+        | Action::RestoreExample(..)
+        | Action::CloseExampleTab { save: true, .. }
+        | Action::ApplyImport
+        | Action::ReloadSchema(_) => true,
+        Action::ConfirmDelete => {
+            matches!(&state.dialog, Some(Dialog::Delete(d)) if matches!(d.target, DeleteTarget::Collection(_)))
+        }
+        Action::ConfirmRename => {
+            matches!(&state.dialog, Some(Dialog::Rename(d)) if matches!(d.target, RenameTarget::Example { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// `base`, or `base 2`, `base 3`, … whichever is free first.
+fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|i| format!("{base} {i}"))
+        .find(|n| !taken(n))
+        .expect("some name is free")
+}
+
 pub fn elapsed_label(since: Instant) -> String {
     funnel_domain::response::format_ms(since.elapsed().as_secs_f64() * 1000.0)
 }

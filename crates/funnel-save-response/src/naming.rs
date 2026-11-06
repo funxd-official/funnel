@@ -25,25 +25,7 @@ pub fn unique(base: &str, existing: &[String]) -> String {
 
 /// Lowercase, ASCII, dash-separated; never empty. Used for file names.
 pub fn slug(name: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "example".into()
-    } else {
-        out.chars().take(60).collect()
-    }
+    funnel_domain::file_names::slug(name, "example", 60)
 }
 
 #[cfg(test)]

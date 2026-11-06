@@ -44,6 +44,8 @@ pub enum Action {
     SetPaneSplit(Option<f32>),
     /// The response under the request (true) or next to it.
     SetResponseBelow(bool),
+    /// Read a gRPC schema from its server again (↻, a folder's menu, a schema error).
+    ReloadSchema(crate::controller::ReloadFrom),
     /// Response panel › Save Response › Save as example.
     SaveResponseAsExample(TabId),
     /// An "e.g." row in the tree.

@@ -181,6 +181,11 @@ impl Controller {
             Action::NewGrpc => self.open_import(state, Vec::new()),
             Action::NewFolder => self.new_folder(state),
             Action::NewCollection => self.new_collection(state),
+            Action::CollapseCollections(collapsed) => {
+                for id in state.collections.iter().map(|c| c.id.to_string()).collect::<Vec<_>>() {
+                    state.set_folder_collapsed(id, collapsed);
+                }
+            }
             Action::NewEnvironment => self.new_environment(state),
             Action::NewVariable => self.new_variable(state),
 

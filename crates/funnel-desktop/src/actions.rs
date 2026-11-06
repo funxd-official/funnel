@@ -86,6 +86,8 @@ pub enum Action {
     NewGrpc,
     NewFolder,
     NewCollection,
+    /// Fold (true) or open every collection in the sidebar.
+    CollapseCollections(bool),
     NewEnvironment,
     NewVariable,
     /// From a tree row's menu: create right there (folder `None` = top level).

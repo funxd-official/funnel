@@ -269,11 +269,18 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             let cx = menu_cx(state);
             for ci in 0..state.collections.len() {
                 let col = state.collections[ci].clone();
-                collection_header(ui, &col, single, &cx, out);
-                let open: Vec<(funnel_domain::RequestId, bool)> =
-                    state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
-                nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
-                ui.add_space(8.0);
+                // Folded like a folder (same remembered set); a search shows matches anyway.
+                let key = col.id.to_string();
+                let collapsed = query.is_empty() && state.tree.collapsed.contains(&key);
+                if collection_header(ui, &col, single, collapsed, &cx, out) {
+                    state.set_folder_collapsed(key, !collapsed);
+                }
+                if !collapsed {
+                    let open: Vec<(funnel_domain::RequestId, bool)> =
+                        state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
+                    nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
+                }
+                ui.add_space(if collapsed { 2.0 } else { 8.0 });
             }
             tree_dnd::overlay(ui, list);
             background_menu(ui, out);
@@ -291,8 +298,20 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     });
 }
 
-fn collection_header(ui: &mut Ui, col: &Collection, single: bool, cx: &tree_menu::MenuCx, out: &mut Vec<Action>) {
+/// Returns true when clicked (fold or open the collection).
+fn collection_header(
+    ui: &mut Ui,
+    col: &Collection,
+    single: bool,
+    collapsed: bool,
+    cx: &tree_menu::MenuCx,
+    out: &mut Vec<Action>,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    if resp.hovered() || resp.context_menu_opened() {
+        ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+    }
+    chevron(ui, pos2(rect.min.x + 16.0, rect.center().y), collapsed);
     let text = if single {
         format!("COLLECTIONS · {}", col.name.to_uppercase())
     } else {
@@ -311,13 +330,26 @@ fn collection_header(ui: &mut Ui, col: &Collection, single: bool, cx: &tree_menu
     );
     let galley = ui.fonts(|f| f.layout_job(job));
     ui.painter().galley(
-        pos2(rect.min.x + 12.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.min.x + 28.0, rect.center().y - galley.size().y / 2.0),
         galley,
         c::DIM,
     );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.context_menu(|ui| tree_menu::show(ui, Target::Collection(col.id), cx, out));
     tree_menu::more_button(ui, rect, Target::Collection(col.id), cx, out);
     out.extend(tree_dnd::target(ui, rect, 0.0, col.id, DropRow::Collection));
+    resp.clicked()
+}
+
+/// The tree's fold arrow: › closed, ⌄ open, drawn as lines so it stays crisp and readable.
+fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
+    let (a, b) = (4.0, 2.2);
+    let points = if collapsed {
+        vec![center + vec2(-b, -a), center + vec2(b, 0.0), center + vec2(-b, a)]
+    } else {
+        vec![center + vec2(-a, -b), center + vec2(0.0, b), center + vec2(a, -b)]
+    };
+    ui.painter().add(egui::Shape::line(points, stroke(1.5, c::MUTED)));
 }
 
 /// Test suites and move destinations for the tree's menus.
@@ -415,14 +447,7 @@ fn nodes(
                 if resp.hovered() || resp.context_menu_opened() {
                     ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
                 }
-                let arrow = if collapsed { "▸" } else { "▾" };
-                ui.painter().text(
-                    pos2(rect.min.x + indent + 4.0, rect.center().y),
-                    Align2::CENTER_CENTER,
-                    arrow,
-                    font::sans(10.0),
-                    c::DIM,
-                );
+                chevron(ui, pos2(rect.min.x + indent + 4.0, rect.center().y), collapsed);
                 let family_w = if f.family().is_some() { 44.0 } else { 0.0 };
                 let name_max = rect.max.x - 34.0 - family_w - (rect.min.x + indent + 16.0);
                 let name = elided(ui, &f.name, font::sans(font::BODY), c::TEXT, name_max);

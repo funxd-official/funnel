@@ -73,6 +73,13 @@ pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
                 out.push(Action::AskRename(RenameTarget::Collection(collection)));
             }
             menu::sep(ui);
+            if menu::item(ui, "Collapse all collections", "", true) {
+                out.push(Action::CollapseCollections(true));
+            }
+            if menu::item(ui, "Expand all collections", "", true) {
+                out.push(Action::CollapseCollections(false));
+            }
+            menu::sep(ui);
             if menu::danger_item(ui, "Delete collection…", "") {
                 out.push(Action::AskDelete(DeleteTarget::Collection(collection)));
             }

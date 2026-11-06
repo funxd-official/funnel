@@ -903,7 +903,6 @@ impl Controller {
     }
 }
 
-/// Seconds elapsed, for the live "1.2 s" counters.
 /// Actions that write workspace files straight away rather than through
 /// `flush`, which waits while Git changes them.
 fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
@@ -912,7 +911,6 @@ fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
         Action::SaveResponseAsExample(_)
         | Action::SaveExampleTab(_)
         | Action::DeleteExample { .. }
-        | Action::RestoreExample(..)
         | Action::CloseExampleTab { save: true, .. }
         | Action::ApplyImport
         | Action::ReloadSchema(_) => true,
@@ -937,6 +935,7 @@ fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
         .expect("some name is free")
 }
 
+/// Seconds elapsed, for the live "1.2 s" counters.
 pub fn elapsed_label(since: Instant) -> String {
     funnel_domain::response::format_ms(since.elapsed().as_secs_f64() * 1000.0)
 }

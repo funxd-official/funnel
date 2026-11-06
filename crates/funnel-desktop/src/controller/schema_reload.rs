@@ -138,6 +138,7 @@ impl Controller {
         };
         // Git started changing the files meanwhile: write nothing now.
         if self.files_wait_first(state) {
+            state.set_status("Ready", StatusKind::Normal);
             return;
         }
         let before = methods(&file);

@@ -498,6 +498,9 @@ impl Controller {
         if revision != state.history.revision || state.history.entries.is_empty() && revision == 0 {
             state.history.revision = revision;
             state.history.entries = self.services.history.list();
+            if let Some(e) = self.services.history.take_write_error() {
+                state.toast_error(format!("History couldn't be saved: {e}"));
+            }
         }
 
         for tab in &mut state.tabs {

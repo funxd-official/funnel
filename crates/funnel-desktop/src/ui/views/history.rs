@@ -208,6 +208,12 @@ fn detail(ui: &mut Ui, e: &HistoryEntry, pane: &mut HistoryPane) {
                             format!("{} · {}", format_ms(r.timing.total_ms), format_bytes(r.size_bytes)),
                         );
                     });
+                    if r.truncated {
+                        muted(
+                            ui,
+                            format!("History keeps the first {} of the body.", format_bytes(r.body.len())),
+                        );
+                    }
                     code_view(ui, ("hist_resp", e.id.to_string()), &r.body, Lang::guess(&r.body));
                 }
                 HistoryOutcome::Failed(err) => {

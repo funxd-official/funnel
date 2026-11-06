@@ -423,7 +423,11 @@ fn done(
             ui,
             BannerKind::Warning,
             "Large",
-            &format!("Showing the first 5 MB of {}.", format_bytes(resp.size_bytes)),
+            &format!(
+                "Showing the first {} of {}.",
+                format_bytes(resp.body.len()),
+                format_bytes(resp.size_bytes)
+            ),
             None,
             Some("Save to file"),
             false,

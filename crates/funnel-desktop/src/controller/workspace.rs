@@ -146,8 +146,16 @@ impl Controller {
 
     /// Read collections, tests and load tests as they are on disk now.
     pub(super) fn load_from_disk(&mut self, state: &mut AppState) -> bool {
-        let collections = match self.services.workspace.load_all() {
-            Ok(c) => c,
+        // A file this version can't read (damaged, or written by a newer
+        // Funnel) is left out, as at start-up; the rest still shows what's on
+        // disk now, so nothing older gets saved over a teammate's changes.
+        let collections = match self.services.workspace.load_readable() {
+            Ok((c, problems)) => {
+                if !problems.is_empty() {
+                    state.toast_error(format!("Some collections couldn't be read: {}", problems.join(" · ")));
+                }
+                c
+            }
             Err(e) => {
                 state.toast_error(format!("Some collections couldn't be read: {e}"));
                 return false;

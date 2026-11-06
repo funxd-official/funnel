@@ -846,6 +846,8 @@ impl Screenshot {
                 }
             }
             "reopentab" => out.push(Action::ReopenClosedTab),
+            // Save Response › Save as example, for the active tab.
+            "saveexample" => out.extend(tab.map(Action::SaveResponseAsExample)),
             "closeall" => out.push(Action::CloseAllTabs),
             // reopentabs:on|off — Settings › General › Reopen tabs from last time.
             s if s.starts_with("reopentabs:") => {
@@ -1172,6 +1174,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
         Some(Dialog::Disconnect) => "disconnect".into(),
+        Some(Dialog::CloseExample(_)) => "close-example".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -1312,6 +1315,20 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    lines.push(format!(
+        "examples={:?} selected_example={:?} example_tab={:?}",
+        state
+            .examples
+            .values()
+            .flatten()
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>(),
+        state.tree.selected_example,
+        state
+            .active_tab()
+            .and_then(|t| t.example.as_ref())
+            .map(|e| e.editor.draft.name.clone())
+    ));
     lines.push(format!(
         "banner_folded={:?}",
         state.active_tab().map(|t| t.view.banner_closed)

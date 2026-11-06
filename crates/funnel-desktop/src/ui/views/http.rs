@@ -40,6 +40,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
                 }
             }
+            Side::Right if tab.example.is_some() => response::example(ui, tab, out),
             Side::Right => response::show(ui, tab, cx, out, tab_id),
         },
     );
@@ -62,7 +63,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             Action::Send(tab_id)
         })
     };
-    common::request_bar(ui, sending, &mut on_send, |ui| {
+    let example = tab.example.as_deref().map(|e| &e.editor);
+    let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
         labeled(ui, "Method", None, |ui| method_picker(ui, &mut req.method));
         let url_w = ui.available_width() - 20.0;
         labeled(ui, "URL", None, |ui| {
@@ -85,6 +87,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             }
         });
     });
+    if save {
+        out.push(Action::SaveExampleTab(tab_id));
+    }
     if from_curl {
         // The headers' JSON text was of the old request.
         tab.view.kv_json = None;

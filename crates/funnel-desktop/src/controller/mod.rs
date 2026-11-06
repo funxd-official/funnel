@@ -23,7 +23,7 @@ pub use update::update_jobs;
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
 use crate::services::Services;
-use crate::state::{AppState, Section, StatusKind, Tab};
+use crate::state::{AppState, Dialog, Section, StatusKind, Tab};
 use std::time::{Duration, Instant};
 
 pub struct Controller {
@@ -74,6 +74,66 @@ impl Controller {
                 state.settings.sidebar_width = width;
                 state.mark_settings_dirty();
             }
+            Action::SaveResponseAsExample(tab) => {
+                if let Err(e) = crate::examples::save_as_example(state, tab) {
+                    state.toast_error(format!("Couldn't save the example: {e}"));
+                }
+            }
+            Action::OpenExample {
+                collection,
+                request,
+                id,
+            } => {
+                crate::examples::open_example(state, collection, request, &id);
+            }
+            Action::SaveExampleTab(tab) => match crate::examples::save_example_tab(state, tab) {
+                Ok(()) => state.set_status("Example saved", StatusKind::Normal),
+                Err(e) => state.toast_error(format!("Couldn't save the example: {e}")),
+            },
+            Action::DeleteExample { request, id } => match crate::examples::delete_example(state, request, &id) {
+                Ok(ex) => state.toasts.push(crate::state::Toast {
+                    title: format!("Deleted example \"{}\"", ex.name),
+                    detail: None,
+                    undo: None,
+                    action: Some(("Undo".into(), Action::RestoreExample(request, Box::new(ex)))),
+                    created: Instant::now(),
+                    ttl: Duration::from_secs(8),
+                    error: false,
+                    links: Vec::new(),
+                }),
+                Err(e) => state.toast_error(format!("Couldn't delete the example: {e}")),
+            },
+            Action::RestoreExample(request, ex) => {
+                if let Err(e) = crate::examples::restore_example(state, request, &ex) {
+                    state.toast_error(format!("Couldn't bring the example back: {e}"));
+                }
+            }
+            Action::CloseExampleTab { tab, save } => {
+                state.dialog = None;
+                if save {
+                    if let Err(e) = crate::examples::save_example_tab(state, tab) {
+                        state.toast_error(format!("Couldn't save the example: {e}"));
+                        return;
+                    }
+                } else if let Some((request, id)) = state
+                    .tab_mut(tab)
+                    .and_then(|t| t.example.as_ref())
+                    .map(|e| (e.request, e.editor.draft.id.clone()))
+                {
+                    // Discard: back to the file on disk, so the tab can close.
+                    let saved = crate::examples::examples_of(state, request)
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned();
+                    if let Some(t) = state.tab_mut(tab) {
+                        if let (Some(e), Some(saved)) = (t.example.as_mut(), saved) {
+                            e.editor = funnel_save_response::ui::ExampleEditor::new(saved);
+                        }
+                        t.draft = t.saved.clone();
+                    }
+                }
+                self.close_tabs(state, |_, t| t.id == tab);
+            }
             Action::SetResponseBelow(below) => {
                 state.settings.response_below = below;
                 state.mark_settings_dirty();
@@ -90,7 +150,12 @@ impl Controller {
                     state.tree.selected = Some(state.tabs[i].request_id);
                 }
             }
-            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
+            Action::CloseTab(i) => match state.tabs.get(i) {
+                Some(t) if t.example.is_some() && t.is_dirty() => {
+                    state.dialog = Some(Dialog::CloseExample(t.id));
+                }
+                _ => self.close_tabs(state, |idx, _| idx == i),
+            },
             Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
             Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
@@ -565,7 +630,8 @@ impl Controller {
         }
         let mut touched = Vec::new();
         for i in 0..state.tabs.len() {
-            if !state.tabs[i].is_dirty() {
+            // An example tab is saved with ⌘S into its own file, never into the request.
+            if !state.tabs[i].is_dirty() || state.tabs[i].example.is_some() {
                 continue;
             }
             let (cid, draft) = (state.tabs[i].collection, state.tabs[i].draft.clone());
@@ -695,10 +761,13 @@ impl Controller {
         let mut idx = 0;
         let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
-            let remove = close(idx, t);
+            // An example with edits stays open: Close all mustn't drop them unasked.
+            let remove = close(idx, t) && !(t.example.is_some() && t.is_dirty());
             idx += 1;
-            if remove {
+            if remove && t.example.is_none() {
                 closed.push((t.collection, t.draft.id));
+            }
+            if remove {
                 if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
                     handle.abort();
                 }
@@ -765,6 +834,7 @@ impl Controller {
     ) {
         state.section = Section::Collections;
         state.tree.selected = Some(request);
+        state.tree.selected_example = None;
         if let Some(i) = state.tabs.iter().position(|t| t.request_id == request) {
             if !preview {
                 state.tabs[i].preview = false;

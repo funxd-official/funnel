@@ -1596,10 +1596,12 @@ dependencies = [
  "funnel-application",
  "funnel-domain",
  "funnel-infrastructure",
+ "funnel-save-response",
  "image",
  "rfd",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "whoami",
  "winresource",
@@ -1650,6 +1652,20 @@ dependencies = [
  "tokio-tungstenite",
  "tonic",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "funnel-save-response"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "egui",
+ "rfd",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

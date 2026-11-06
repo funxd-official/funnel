@@ -79,9 +79,14 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
         Section::Collections => match state.active_tab() {
             Some(tab) => {
                 let mut v = Vec::new();
+                // An example sits under its request: … › Request › Example.
+                let request = tab.example.as_ref().map_or(tab.request_id, |e| e.request);
                 if let Some(col) = state.collection(tab.collection) {
                     v.push(col.name.clone());
-                    v.extend(col.folder_trail(tab.request_id).unwrap_or_default());
+                    v.extend(col.folder_trail(request).unwrap_or_default());
+                }
+                if let Some(e) = &tab.example {
+                    v.push(e.request_name.clone());
                 }
                 v.push(tab.draft.name.clone());
                 v

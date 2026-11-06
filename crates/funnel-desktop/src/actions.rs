@@ -44,6 +44,27 @@ pub enum Action {
     SetPaneSplit(Option<f32>),
     /// The response under the request (true) or next to it.
     SetResponseBelow(bool),
+    /// Response panel › Save Response › Save as example.
+    SaveResponseAsExample(TabId),
+    /// An "e.g." row in the tree.
+    OpenExample {
+        collection: CollectionId,
+        request: RequestId,
+        id: String,
+    },
+    /// ⌘S or Save Example in an example tab.
+    SaveExampleTab(TabId),
+    DeleteExample {
+        request: RequestId,
+        id: String,
+    },
+    /// Undo of a delete (8 s toast).
+    RestoreExample(RequestId, Box<funnel_save_response::model::Example>),
+    /// Closing an example tab with edits: save them, or drop them.
+    CloseExampleTab {
+        tab: TabId,
+        save: bool,
+    },
     /// ⇧⌘T: open the tabs closed last.
     ReopenClosedTab,
     /// The sidebar was dragged to this width (`None` = back to the default).

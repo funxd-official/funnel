@@ -25,6 +25,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         cx.settings.response_below,
         |ui, side| match side {
             Side::Left => left_pane(ui, tab, cx, out),
+            Side::Right if tab.example.is_some() => response::example(ui, tab, out),
             Side::Right => response::show(ui, tab, cx, out, tab_id),
         },
     );
@@ -48,7 +49,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         })
     };
     let mut picked = None;
-    common::request_bar(ui, sending, &mut on_send, |ui| {
+    let example = tab.example.as_deref().map(|e| &e.editor);
+    let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
@@ -126,6 +128,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             }
         });
     });
+    if save {
+        out.push(Action::SaveExampleTab(tab_id));
+    }
     if let Some((service, method)) = picked {
         out.push(Action::SelectGrpcMethod {
             tab: tab_id,

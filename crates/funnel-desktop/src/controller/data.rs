@@ -882,6 +882,10 @@ impl Controller {
             RenameTarget::Environment(id) => state.envs.get(*id).map(|e| e.name.clone()),
             RenameTarget::TestSuite(id) => state.tests.suite(*id).map(|s| s.name.clone()),
             RenameTarget::LoadTest(id) => state.tests.load.test(*id).map(|t| t.name.clone()),
+            RenameTarget::Example { request, id } => crate::examples::examples_of(state, *request)
+                .iter()
+                .find(|e| e.id == *id)
+                .map(|e| e.name.clone()),
         };
         if let Some(name) = name {
             state.dialog = Some(Dialog::Rename(RenameDialog { target, name }));
@@ -954,6 +958,11 @@ impl Controller {
                     t.name = name;
                 }
                 state.mark_load_dirty(id);
+            }
+            RenameTarget::Example { request, id } => {
+                if let Err(e) = crate::examples::rename_example(state, request, &id, &name) {
+                    state.toast_error(format!("Couldn't rename the example: {e}"));
+                }
             }
         }
         self.flush(state);

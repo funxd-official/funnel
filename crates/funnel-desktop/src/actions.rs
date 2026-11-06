@@ -44,6 +44,8 @@ pub enum Action {
     SetPaneSplit(Option<f32>),
     /// The response under the request (true) or next to it.
     SetResponseBelow(bool),
+    /// The sidebar was dragged to this width (`None` = back to the default).
+    SetSidebarWidth(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

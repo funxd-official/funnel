@@ -1,8 +1,10 @@
 //! Pieces shared by the REST, gRPC and WebSocket workspaces.
 
+use crate::actions::Action;
 use crate::state::KvJson;
-use crate::ui::kit::{field_label, input, input_with_vars, mono, muted, toggle};
+use crate::ui::kit::{elided_job, field_label, input, input_with_vars, mono, muted, toggle};
 use crate::ui::theme::{c, font, stroke};
+use egui::text::LayoutJob;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
 use funnel_domain::variables::mask_value;
 use funnel_domain::{kv_from_json, kv_to_json, ApiKeyLocation, Auth, KeyValue, VariableScope};
@@ -17,27 +19,169 @@ pub enum Side {
 
 /// Split the remaining area into a left and right pane with a divider.
 /// `pane` is called once per side, so it can borrow the same state.
-pub fn split(ui: &mut Ui, ratio: f32, mut pane: impl FnMut(&mut Ui, Side)) {
+pub fn split(ui: &mut Ui, ratio: f32, pane: impl FnMut(&mut Ui, Side)) {
     let rect = ui.available_rect_before_wrap();
     let x = (rect.min.x + rect.width() * ratio).round();
-    let l = Rect::from_min_max(rect.min, pos2(x, rect.max.y));
-    let r = Rect::from_min_max(pos2(x + 1.0, rect.min.y), rect.max);
-    ui.painter().vline(x + 0.5, rect.y_range(), stroke(1.0, c::LINE));
-    let mut lu = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(l)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    lu.set_clip_rect(l);
-    pane(&mut lu, Side::Left);
-    let mut ru = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(r)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    ru.set_clip_rect(r);
-    pane(&mut ru, Side::Right);
+    panes(ui, rect, x, false, pane);
+}
+
+/// Neither pane gets narrower than this while dragging the divider.
+pub const MIN_PANE_W: f32 = 320.0;
+/// The same with the response below the request.
+pub const MIN_PANE_H: f32 = 160.0;
+
+/// Like `split`, but the divider can be dragged; double-click puts it back.
+/// The response is next to the request, or `below` it. `saved` is the
+/// remembered share of the request pane (`None` = `ratio`). Returns the new
+/// share when a drag ends (`Some(None)` after a reset).
+pub fn split_resizable(
+    ui: &mut Ui,
+    ratio: f32,
+    saved: Option<f32>,
+    below: bool,
+    pane: impl FnMut(&mut Ui, Side),
+) -> Option<Option<f32>> {
+    let rect = ui.available_rect_before_wrap();
+    let id = egui::Id::new(if below { "pane_split_below" } else { "pane_split" });
+    let (start, length, min) = if below {
+        (rect.min.y, rect.height(), MIN_PANE_H)
+    } else {
+        (rect.min.x, rect.width(), MIN_PANE_W)
+    };
+    // While dragging, the divider follows the pointer before it's saved.
+    let live = ui.data(|d| d.get_temp::<f32>(id));
+    let share = clamp_share(live.or(saved).unwrap_or(ratio), length, min);
+    let at = (start + length * share).round();
+    panes(ui, rect, at, below, pane);
+    ui.data_mut(|d| d.insert_temp(id.with(if below { "y" } else { "x" }), at));
+
+    let handle = if below {
+        Rect::from_x_y_ranges(rect.x_range(), at - 3.0..=at + 4.0)
+    } else {
+        Rect::from_x_y_ranges(at - 3.0..=at + 4.0, rect.y_range())
+    };
+    let resp = ui.interact(handle, id, Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(if below {
+            egui::CursorIcon::ResizeVertical
+        } else {
+            egui::CursorIcon::ResizeHorizontal
+        });
+        let color = stroke(1.0, if resp.dragged() { c::ACCENT } else { c::DIM });
+        if below {
+            ui.painter().hline(rect.x_range(), at + 0.5, color);
+        } else {
+            ui.painter().vline(at + 0.5, rect.y_range(), color);
+        }
+    }
+    if resp.double_clicked() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+        return Some(None);
+    }
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let pointer = if below { p.y } else { p.x };
+            let share = clamp_share((pointer - start) / length, length, min);
+            ui.data_mut(|d| d.insert_temp(id, share));
+        }
+    }
+    if resp.drag_stopped() {
+        let share = ui.data_mut(|d| d.remove_temp::<f32>(id));
+        return share.map(Some);
+    }
+    None
+}
+
+/// Keep both panes at least `min` long when there's room for it.
+fn clamp_share(share: f32, length: f32, min: f32) -> f32 {
+    let min = min / length;
+    if min >= 0.5 {
+        0.5
+    } else {
+        share.clamp(min, 1.0 - min)
+    }
+}
+
+fn panes(ui: &mut Ui, rect: Rect, at: f32, below: bool, mut pane: impl FnMut(&mut Ui, Side)) {
+    let (first, second) = if below {
+        ui.painter().hline(rect.x_range(), at + 0.5, stroke(1.0, c::LINE));
+        (
+            Rect::from_min_max(rect.min, pos2(rect.max.x, at)),
+            Rect::from_min_max(pos2(rect.min.x, at + 1.0), rect.max),
+        )
+    } else {
+        ui.painter().vline(at + 0.5, rect.y_range(), stroke(1.0, c::LINE));
+        (
+            Rect::from_min_max(rect.min, pos2(at, rect.max.y)),
+            Rect::from_min_max(pos2(at + 1.0, rect.min.y), rect.max),
+        )
+    };
+    for (area, side) in [(first, Side::Left), (second, Side::Right)] {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(area);
+        pane(&mut child, side);
+    }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A report header: `actions` on the right keep their size, `text` on the
+/// left gets the width they leave (use [`elided_line`] for its lines).
+pub fn header_row(
+    ui: &mut Ui,
+    out: &mut Vec<Action>,
+    text: impl FnOnce(&mut Ui, &mut Vec<Action>),
+    actions: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
+    const GAP: f32 = 16.0;
+    // The actions are laid out after the text: last frame's width says how much they need.
+    let id = ui.id().with("header_actions");
+    let needed = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let text_w = (ui.available_width() - needed - GAP).max(120.0);
+    let text_right = ui
+        .allocate_ui(vec2(text_w, 0.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.set_max_width(text_w);
+                text(ui, out)
+            });
+        })
+        .response
+        .rect
+        .right();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let right = ui.cursor().right();
+        actions(ui, out);
+        let used = right - ui.cursor().right();
+        // Scripted runs check that the text stops before the actions.
+        #[cfg(feature = "screenshot")]
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("header_gap"), right - used - text_right));
+        #[cfg(not(feature = "screenshot"))]
+        let _ = text_right;
+        if (used - needed).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, used));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// One line that never runs past `max_width`: cut with "…", all of it on hover.
+pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
+    let galley = elided_job(ui, job, max_width);
+    let (cut, full) = (galley.elided, galley.job.text.clone());
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, c::TEXT);
+    if cut {
+        resp.on_hover_text(full);
+    }
+}
+
+/// [`elided_line`] for a title, leaving `reserve` px for what follows it.
+pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
+    let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
+    elided_line(ui, job, ui.available_width() - reserve);
 }
 
 /// Pane header (36 px): tabs on the left, small actions on the right.
@@ -66,8 +210,15 @@ pub fn padded(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Auth tab, shared by REST and gRPC. Returns true when edited.
-pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool {
+/// Auth tab, shared by REST and gRPC. `headers`: the REST request's
+/// headers, where one of the same name replaces what Auth would send.
+/// Returns true when edited.
+pub fn auth_editor(
+    ui: &mut Ui,
+    auth: &mut Auth,
+    headers: Option<&mut Vec<funnel_domain::KeyValue>>,
+    scope: &VariableScope,
+) -> bool {
     let mut changed = false;
     let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal(|ui| {
@@ -139,16 +290,20 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool 
                 changed |= input_with_vars(ui, username, field_w, "user", font::BODY).changed()
             });
             row(ui, "Password", &mut |ui| {
-                let hide = !password.contains("{{");
-                changed |= ui
-                    .add(
+                // A `{{variable}}` is a name, not the secret: show it like
+                // the other fields; a typed password stays hidden.
+                changed |= if password.contains("{{") {
+                    input_with_vars(ui, password, field_w, "", font::BODY).changed()
+                } else {
+                    ui.add(
                         egui::TextEdit::singleline(password)
-                            .password(hide)
+                            .password(true)
                             .font(font::mono(font::BODY))
                             .desired_width(field_w)
                             .margin(Margin::symmetric(10, 6)),
                     )
                     .changed()
+                }
             });
         }
         Auth::ApiKey { key, value, location } => {
@@ -168,7 +323,55 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool 
         }
     }
 
-    if let Some(preview) = will_send(auth, scope) {
+    let overridden = auth.header_name().and_then(|name| {
+        let headers = headers?;
+        headers
+            .iter()
+            .position(|h| h.enabled && h.key.trim().eq_ignore_ascii_case(name))
+            .map(|i| (i, headers))
+    });
+    let missing = missing_vars(auth, scope);
+    if !missing.is_empty() {
+        ui.add_space(8.0);
+        let names = missing
+            .iter()
+            .map(|m| format!("{{{{{m}}}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::ui::kit::banner(
+            ui,
+            crate::ui::kit::BannerKind::Error,
+            "Not found",
+            &format!(
+                "{names} {} in the active environment. Add it in Env, or pick another environment.",
+                if missing.len() == 1 {
+                    "has no value"
+                } else {
+                    "have no values"
+                }
+            ),
+            None,
+            None,
+            false,
+        );
+    }
+    if let Some((i, headers)) = overridden {
+        ui.add_space(8.0);
+        let name = headers[i].key.trim().to_string();
+        let o = crate::ui::kit::banner(
+            ui,
+            crate::ui::kit::BannerKind::Warning,
+            "Not sent",
+            &format!("Headers has its own {name}, and that one is sent instead."),
+            None,
+            Some("Turn off that header"),
+            false,
+        );
+        if o.action {
+            headers[i].enabled = false;
+            changed = true;
+        }
+    } else if let Some(preview) = will_send(auth, scope) {
         ui.add_space(8.0);
         Frame::new()
             .fill(c::CHROME)
@@ -196,6 +399,25 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, scope: &VariableScope) -> bool 
             );
         });
     changed
+}
+
+/// Variables in the Auth fields that have no value right now.
+pub fn missing_vars(auth: &Auth, scope: &VariableScope) -> Vec<String> {
+    let fields: Vec<&str> = match auth {
+        Auth::None => Vec::new(),
+        Auth::Bearer { token, .. } => vec![token],
+        Auth::Basic { username, password } => vec![username, password],
+        Auth::ApiKey { key, value, .. } => vec![key, value],
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for f in fields {
+        for m in scope.interpolate(f).1 {
+            if !missing.contains(&m) {
+                missing.push(m);
+            }
+        }
+    }
+    missing
 }
 
 fn will_send(auth: &Auth, scope: &VariableScope) -> Option<String> {
@@ -346,4 +568,29 @@ pub fn kv_json_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &mut Vec
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_variables_without_a_value_are_named() {
+        let mut scope = VariableScope::new();
+        scope.insert("user", "imam", false);
+        scope.insert("empty", "", false);
+        let basic = Auth::Basic {
+            username: "{{user}}".into(),
+            password: "{{ data}}".into(),
+        };
+        assert_eq!(missing_vars(&basic, &scope), ["data"]);
+        let bearer = Auth::Bearer {
+            token: "{{empty}}{{empty}}".into(),
+            prefix: "Bearer".into(),
+        };
+        assert_eq!(missing_vars(&bearer, &scope), ["empty"]);
+        scope.insert("data", "s3cret", true);
+        assert!(missing_vars(&basic, &scope).is_empty());
+        assert!(missing_vars(&Auth::None, &scope).is_empty());
+    }
 }

@@ -59,15 +59,20 @@ impl eframe::App for FunnelApp {
         shortcuts(ctx, &self.state, &mut out);
         dropped_files(ctx, &mut out);
 
-        shell::title_bar::show(ctx, &self.state, &mut out);
-        shell::status_bar::show(ctx, &self.state, &mut out);
-        shell::rail::show(ctx, &self.state, &mut out);
-        shell::sidebar::show(ctx, &mut self.state, &mut out);
-        views::central(ctx, &mut self.state, &mut out);
-        dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
-        dialogs::toasts::show(ctx, &self.state, &mut out);
-        if crate::platform::draws_window_controls() {
-            shell::window_frame::frame(ctx);
+        // Minimized on Windows the window is 0 × 0: the views can't be laid
+        // out in that (egui panics on a negative width). The work above and
+        // below goes on, only the drawing waits.
+        if ctx.screen_rect().size().min_elem() > 64.0 {
+            shell::title_bar::show(ctx, &self.state, &mut out);
+            shell::status_bar::show(ctx, &self.state, &mut out);
+            shell::rail::show(ctx, &self.state, &mut out);
+            shell::sidebar::show(ctx, &mut self.state, &mut out);
+            views::central(ctx, &mut self.state, &mut out);
+            dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
+            dialogs::toasts::show(ctx, &self.state, &mut out);
+            if crate::platform::draws_window_controls() {
+                shell::window_frame::frame(ctx);
+            }
         }
 
         for action in out {
@@ -120,11 +125,20 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::P)) {
             out.push(Action::FocusSearch);
         }
+        // ⇧⌘E before ⌘E, which would also take it.
+        if let Some(run) = state.open_report() {
+            if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
+                out.push(Action::ExportReport(run, crate::actions::ReportFormat::Pdf));
+            }
+        }
         if i.consume_shortcut(&cmd(Key::E)) {
             out.push(Action::CycleEnv);
         }
         if i.consume_shortcut(&cmd(Key::N)) {
             out.push(Action::NewHttp);
+        }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+            out.push(Action::OpenFromGit);
         }
         if i.consume_shortcut(&cmd(Key::I)) {
             out.push(Action::OpenImport(Vec::new()));

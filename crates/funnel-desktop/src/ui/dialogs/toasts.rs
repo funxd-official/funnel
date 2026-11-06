@@ -34,6 +34,9 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                         ui.set_width(WIDTH);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         body(ui, toast, out);
+                        if !toast.links.is_empty() {
+                            links(ui, toast, out);
+                        }
                         if toast.undo.is_some() {
                             countdown(ui, toast);
                         }
@@ -94,6 +97,52 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
                 }
             });
         });
+}
+
+/// "Open · Show in Finder" under the text (the first one stands out), and a
+/// × in the corner to close the toast.
+fn links(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
+    let (row, _) = ui.allocate_exact_size(vec2(WIDTH, 40.0), Sense::hover());
+    let mut x = row.left() + PAD + 8.0 + 8.0;
+    for (i, (label, action)) in toast.links.iter().enumerate() {
+        let primary = i == 0;
+        let font = if primary { font::strong(12.0) } else { font::sans(12.0) };
+        let g = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font, if primary { c::MAIN } else { c::TEXT });
+        let r = Rect::from_min_size(pos2(x, row.top() + 2.0), g.size() + vec2(24.0, 12.0));
+        let resp = ui.interact(r, ui.id().with(("toast_link", toast.title.as_str(), i)), Sense::click());
+        let fill = match (primary, resp.hovered()) {
+            (true, true) => c::ACCENT_HOVER,
+            (true, false) => c::ACCENT,
+            (false, true) => c::INPUT,
+            (false, false) => c::PANEL,
+        };
+        let border = if primary { fill } else { c::LINE_STRONG };
+        ui.painter().rect(r, 4, fill, stroke(1.0, border), StrokeKind::Inside);
+        ui.painter().galley(r.center() - g.size() / 2.0, g, c::TEXT);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            out.push(action.clone());
+        }
+        x = r.right() + 8.0;
+    }
+    // × at the end of the row closes it.
+    let close = Rect::from_center_size(pos2(row.right() - PAD - 6.0, row.top() + 15.0), vec2(20.0, 20.0));
+    let resp = ui.interact(
+        close,
+        ui.id().with(("toast_close", toast.title.as_str())),
+        Sense::click(),
+    );
+    ui.painter().text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        font::sans(14.0),
+        if resp.hovered() { c::TEXT } else { c::DIM },
+    );
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        out.push(Action::DismissToast(toast.created));
+    }
 }
 
 /// Progress bar and "Undo available for N s", drawn at a fixed height.

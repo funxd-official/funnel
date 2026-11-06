@@ -65,8 +65,10 @@ pub enum ItemKey {
     /// The collection itself: added, deleted, renamed or its folders.
     Collection(CollectionId),
     Suite(SuiteId),
-    /// The shared environment names (`environments.yaml`).
+    /// The shared variable list (`environments.yaml`).
     Environments,
+    /// One environment in `environments.yaml`, by name.
+    Environment(String),
     /// Any other file in the workspace, by its path.
     File(String),
 }
@@ -214,6 +216,23 @@ fn timeout(t: Option<u32>) -> String {
 }
 
 fn request_fields(r: &Request) -> Vec<Field> {
+    let mut fields = kind_fields(r);
+    let saves: Vec<String> = r
+        .captures
+        .iter()
+        .filter(|s| !s.is_blank())
+        .map(|s| {
+            let off = if s.enabled { "" } else { "  (off)" };
+            format!("{} ← {}{off}", s.variable.trim(), s.source())
+        })
+        .collect();
+    if !saves.is_empty() {
+        fields.push(field("save", "Capture", saves.join("\n")));
+    }
+    fields
+}
+
+fn kind_fields(r: &Request) -> Vec<Field> {
     match &r.kind {
         RequestKind::Http(h) => {
             let body = match h.body.kind {
@@ -816,79 +835,174 @@ fn template_fields(t: &EnvironmentTemplate) -> Vec<Field> {
         field(
             "variables",
             "Variables",
-            t.variables
-                .iter()
-                .map(|v| {
-                    let mut s = v.name.clone();
-                    if v.secret {
-                        s.push_str("  (secret)");
-                    }
-                    if !v.description.is_empty() {
-                        s.push_str(&format!("  # {}", v.description));
-                    }
-                    s
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+            t.variables.iter().map(variable_line).collect::<Vec<_>>().join("\n"),
         ),
     ]
 }
 
 /// Changes to the shared environment names. Values are never in the
 /// workspace, so they can't show up here.
-pub fn diff_env_template(old: Option<&EnvironmentTemplate>, new: Option<&EnvironmentTemplate>) -> Option<ItemChange> {
+/// `token  (secret)`: one line per variable, as the readable view shows it.
+fn variable_line(v: &crate::environment::TemplateVariable) -> String {
+    let mut s = v.name.clone();
+    if v.secret {
+        s.push_str(SECRET_MARK);
+    }
+    if !v.description.is_empty() {
+        s.push_str(&format!("  # {}", v.description));
+    }
+    s
+}
+
+/// Marks a secret variable's line in an environment change.
+pub const SECRET_MARK: &str = "  (secret)";
+
+/// Section titles of environment changes (the view draws them as rows).
+pub const ENV_SECTION: &str = "Environment";
+pub const VARIABLES_SECTION: &str = "Variables";
+
+fn plural_variables(n: usize) -> String {
+    if n == 0 {
+        "no variables".into()
+    } else if n == 1 {
+        "1 variable".into()
+    } else {
+        format!("{n} variables")
+    }
+}
+
+/// `environments.yaml` by entity: one change per environment added,
+/// removed or changed, and one for the variable list when it changed in a
+/// file that was already committed (a new environment lists its variables).
+pub fn diff_env_template(old: Option<&EnvironmentTemplate>, new: Option<&EnvironmentTemplate>) -> Vec<ItemChange> {
     let empty = EnvironmentTemplate::default();
     let (o, n) = (old.unwrap_or(&empty), new.unwrap_or(&empty));
     if o == n {
-        return None;
+        return Vec::new();
     }
-    let kind = match (old, new) {
-        (None, Some(_)) => ChangeKind::Added,
-        (Some(_), None) => ChangeKind::Deleted,
-        _ => ChangeKind::Modified,
+    let mut out = Vec::new();
+    let env_item = |kind, name: &str, summary: String, sections: Vec<Section>| ItemChange {
+        kind,
+        key: ItemKey::Environment(name.to_string()),
+        badge: "ENV".into(),
+        name: name.to_string(),
+        place: "Env".into(),
+        summary,
+        sections,
+        unchanged: Vec::new(),
     };
-    let (sections, unchanged, _) = compare(&template_fields(o), &template_fields(n));
-    let mut phrases = Vec::new();
+    let all_vars = |t: &EnvironmentTemplate, kind: LineKind| Section {
+        title: format!("{VARIABLES_SECTION} · {} · names only", t.variables.len()),
+        lines: t
+            .variables
+            .iter()
+            .map(|v| Line {
+                kind,
+                text: variable_line(v),
+            })
+            .collect(),
+    };
     for e in &n.environments {
-        if !o.environments.iter().any(|x| x.name == e.name) {
-            phrases.push(format!("{} added", e.name));
+        match o.environments.iter().find(|x| x.name == e.name) {
+            None => out.push(env_item(
+                ChangeKind::Added,
+                &e.name,
+                format!("New environment · {}", plural_variables(n.variables.len())),
+                vec![
+                    Section {
+                        title: ENV_SECTION.into(),
+                        lines: vec![Line {
+                            kind: LineKind::Added,
+                            text: e.name.clone(),
+                        }],
+                    },
+                    all_vars(n, LineKind::Added),
+                ],
+            )),
+            Some(x) if x.protected != e.protected => out.push(env_item(
+                ChangeKind::Modified,
+                &e.name,
+                if e.protected {
+                    "Now protected"
+                } else {
+                    "No longer protected"
+                }
+                .into(),
+                vec![Section {
+                    title: ENV_SECTION.into(),
+                    lines: vec![
+                        Line {
+                            kind: LineKind::Removed,
+                            text: format!("{}{}", x.name, if x.protected { "  (protected)" } else { "" }),
+                        },
+                        Line {
+                            kind: LineKind::Added,
+                            text: format!("{}{}", e.name, if e.protected { "  (protected)" } else { "" }),
+                        },
+                    ],
+                }],
+            )),
+            Some(_) => {}
         }
     }
     for e in &o.environments {
         if !n.environments.iter().any(|x| x.name == e.name) {
-            phrases.push(format!("{} removed", e.name));
+            out.push(env_item(
+                ChangeKind::Deleted,
+                &e.name,
+                "Environment removed".into(),
+                vec![Section {
+                    title: ENV_SECTION.into(),
+                    lines: vec![Line {
+                        kind: LineKind::Removed,
+                        text: e.name.clone(),
+                    }],
+                }],
+            ));
         }
     }
-    let added: Vec<_> = n
-        .variables
+    // The variable list itself, unless every environment is new (then each
+    // of them already lists the variables).
+    let kept_envs = n
+        .environments
         .iter()
-        .filter(|v| !o.variables.iter().any(|x| x.name == v.name))
-        .collect();
-    let removed: Vec<_> = o
-        .variables
-        .iter()
-        .filter(|v| !n.variables.iter().any(|x| x.name == v.name))
-        .collect();
-    for (list, verb) in [(added, "added"), (removed, "removed")] {
-        match list.len() {
-            0 => {}
-            1 => phrases.push(format!("variable {} {verb}", list[0].name)),
-            k => phrases.push(format!("{k} variables {verb}")),
+        .any(|e| o.environments.iter().any(|x| x.name == e.name));
+    if o.variables != n.variables && (kept_envs || n.environments.is_empty()) {
+        let (sections, unchanged, _) = compare(&template_fields(o), &template_fields(n));
+        let sections: Vec<Section> = sections.into_iter().filter(|s| s.title == VARIABLES_SECTION).collect();
+        let added: Vec<_> = n
+            .variables
+            .iter()
+            .filter(|v| !o.variables.iter().any(|x| x.name == v.name))
+            .collect();
+        let removed: Vec<_> = o
+            .variables
+            .iter()
+            .filter(|v| !n.variables.iter().any(|x| x.name == v.name))
+            .collect();
+        let mut phrases = Vec::new();
+        for (list, verb) in [(added, "added"), (removed, "removed")] {
+            match list.len() {
+                0 => {}
+                1 => phrases.push(format!("variable {} {verb}", list[0].name)),
+                k => phrases.push(format!("{k} variables {verb}")),
+            }
         }
+        if phrases.is_empty() {
+            phrases.push("Variable details changed".into());
+        }
+        out.push(ItemChange {
+            kind: ChangeKind::Modified,
+            key: ItemKey::Environments,
+            badge: "ENV".into(),
+            name: "Variables".into(),
+            place: "Env".into(),
+            summary: summary(phrases),
+            sections,
+            unchanged: unchanged.into_iter().filter(|t| t != "Environments").collect(),
+        });
     }
-    if phrases.is_empty() {
-        phrases.push("Variable details changed".into());
-    }
-    Some(ItemChange {
-        kind,
-        key: ItemKey::Environments,
-        badge: "ENV".into(),
-        name: "Environment names".into(),
-        place: "Env".into(),
-        summary: summary(phrases),
-        sections,
-        unchanged,
-    })
+    out
 }
 
 #[cfg(test)]
@@ -896,6 +1010,47 @@ mod tests {
     use super::*;
     use crate::request::{HttpMethod, HttpRequest};
     use crate::Folder;
+
+    #[test]
+    fn environments_are_diffed_one_by_one() {
+        use crate::environment::{TemplateEnvironment, TemplateVariable};
+        let var = |n: &str, secret| TemplateVariable {
+            name: n.into(),
+            description: String::new(),
+            secret,
+        };
+        let env = |n: &str| TemplateEnvironment {
+            name: n.into(),
+            protected: false,
+        };
+        let new = EnvironmentTemplate {
+            environments: vec![env("Local dev")],
+            variables: vec![var("base_url", false), var("token", true), var("timeout", false)],
+        };
+        let items = diff_env_template(None, Some(&new));
+        assert_eq!(
+            items.len(),
+            1,
+            "a new file: one change per environment, no separate variable list"
+        );
+        assert_eq!(items[0].name, "Local dev");
+        assert_eq!(items[0].summary, "New environment · 3 variables");
+        assert_eq!(items[0].sections[1].title, "Variables · 3 · names only");
+        assert_eq!(items[0].sections[1].lines[1].text, "token  (secret)");
+
+        let mut more = new.clone();
+        more.environments.push(env("Staging"));
+        more.variables.push(var("region", false));
+        let items = diff_env_template(Some(&new), Some(&more));
+        let names: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.summary.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("Staging", "New environment · 4 variables"),
+                ("Variables", "Variable region added")
+            ]
+        );
+    }
 
     fn http(name: &str, method: HttpMethod) -> Request {
         Request::new(
@@ -1012,8 +1167,9 @@ mod tests {
             description: String::new(),
             secret: true,
         });
-        let c = diff_env_template(Some(&old), Some(&new)).unwrap();
-        assert_eq!(c.summary, "Staging added · variable token added");
-        assert_eq!(c.sections[1].lines[0].text, "token  (secret)");
+        let c = diff_env_template(Some(&old), Some(&new));
+        assert_eq!(c.len(), 1, "the new environment lists the new variable");
+        assert_eq!(c[0].summary, "New environment · 1 variable");
+        assert_eq!(c[0].sections[1].lines[0].text, "token  (secret)");
     }
 }

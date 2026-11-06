@@ -5,7 +5,7 @@ use funnel_application::ports::{
     CollectionRepository, EnvironmentRepository, HistoryRepository, LoadRepository, SettingsRepository, StorageError,
     StorageResult, TestRepository, WorkspaceFormat,
 };
-use funnel_domain::loadtest::{LoadRun, LoadTest, LoadTestId};
+use funnel_domain::loadtest::{LoadRun, LoadRunId, LoadTest, LoadTestId};
 use funnel_domain::testing::SuiteId;
 use funnel_domain::{
     Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, Settings, TestRun, TestSuite,
@@ -65,6 +65,75 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
     }
 }
 
+/// A blank line before every request, folder and test step but the first in
+/// its list, so a long file reads in blocks. YAML ignores blank lines, and
+/// text inside block scalars (bodies, messages) is left alone.
+/// environments.yaml: the list indented under `environments:`, a blank line
+/// before each environment, and `name:` (not `name: null`) for a variable
+/// with no description.
+fn env_layout(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() * 5 / 4);
+    let mut in_list = false;
+    for line in yaml.lines() {
+        if !line.starts_with([' ', '-']) {
+            in_list = line == "environments:";
+            out.push_str(line);
+        } else if in_list {
+            if line.starts_with("- ") {
+                out.push('\n');
+            }
+            if !line.trim().is_empty() {
+                out.push_str("  ");
+            }
+            out.push_str(line);
+        } else {
+            out.push_str(line);
+        }
+        if let Some(key) = out.strip_suffix(": null") {
+            out.truncate(key.len() + 1);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn spaced(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + yaml.len() / 20);
+    // Indentation of the key whose `|` / `>` block is being read.
+    let mut block: Option<usize> = None;
+    let mut prev = "";
+    for line in yaml.lines() {
+        let indent = line.len() - line.trim_start().len();
+        if let Some(key) = block {
+            if line.trim().is_empty() || indent > key {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            block = None;
+        }
+        let item = line.trim_start();
+        let starts_entry = item.starts_with("- node: ") || (indent == 0 && item.starts_with("- id: "));
+        let first_in_list = prev.trim_end().ends_with(':') && !prev.trim_start().starts_with("- ");
+        if starts_entry && !first_in_list && !prev.trim().is_empty() {
+            out.push('\n');
+        }
+        let value = line.trim_end();
+        if value.ends_with('|')
+            || value.ends_with("|-")
+            || value.ends_with("|+")
+            || value.ends_with('>')
+            || value.ends_with(">-")
+        {
+            block = Some(indent + usize::from(item.starts_with("- ")) * 2);
+        }
+        out.push_str(line);
+        out.push('\n');
+        prev = line;
+    }
+    out
+}
+
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
@@ -118,20 +187,25 @@ impl YamlCollectionRepository {
         self.root.join("collections")
     }
 
+    fn collection_files(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(self.dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// `shop-backend.3f9a1c2e.yaml`: readable name plus a stable id suffix.
     fn file_for(&self, c: &Collection) -> PathBuf {
         self.dir().join(format!("{}.{}.yaml", slug(&c.name), short_id(c.id)))
     }
 
     fn files_with_id(&self, id: CollectionId) -> Vec<PathBuf> {
-        let suffix = format!(".{}.yaml", short_id(id));
-        fs::read_dir(self.dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().ends_with(&suffix))
-            .collect()
+        files_of(&self.dir(), &id.to_string())
     }
 }
 
@@ -139,22 +213,37 @@ impl CollectionRepository for YamlCollectionRepository {
     fn load_all(&self) -> StorageResult<Vec<Collection>> {
         let mut out = Vec::new();
         let local: LocalPaths = read_json(&self.local_paths)?;
-        let Ok(entries) = fs::read_dir(self.dir()) else {
-            return Ok(out);
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
-            .collect();
-        paths.sort();
-        for path in paths {
+        for path in self.collection_files() {
             let text = fs::read_to_string(&path).map_err(|e| err("Can't read collection", e))?;
             let mut collection: Collection = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
             self.restore_paths(&mut collection, &local);
             out.push(collection);
         }
         Ok(out)
+    }
+
+    fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
+        let (mut out, mut problems) = (Vec::new(), Vec::new());
+        let local: LocalPaths = read_json(&self.local_paths)?;
+        let merging = crate::paths::merge_in_progress(&self.root);
+        for path in self.collection_files() {
+            let read = fs::read_to_string(&path)
+                .map_err(|e| err("Can't read collection", e))
+                .and_then(|text| {
+                    // Conflict markers are expected during a merge: your side
+                    // shows until it's finished. Without a merge they're damage.
+                    let text = ours_side(&text).filter(|_| merging).unwrap_or(text);
+                    serde_yaml::from_str::<Collection>(&text).map_err(|e| err(&file_label(&path), e))
+                });
+            match read {
+                Ok(mut collection) => {
+                    self.restore_paths(&mut collection, &local);
+                    out.push(collection);
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        Ok((out, problems))
     }
 
     fn save(&self, collection: &Collection) -> StorageResult<()> {
@@ -167,7 +256,7 @@ impl CollectionRepository for YamlCollectionRepository {
         }
         let mut portable = collection.clone();
         self.make_portable(&mut portable)?;
-        let yaml = serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?;
+        let yaml = spaced(&serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?);
         let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
         write_atomic(&target, format!("{header}{yaml}").as_bytes())
     }
@@ -208,7 +297,10 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn save_env_template(&self, template: &EnvironmentTemplate) -> StorageResult<()> {
         let yaml = serde_yaml::to_string(template).map_err(|e| err("Can't encode environment names", e))?;
-        let text = format!("# Funnel environments: names only. Values and secrets stay on each computer.\n{yaml}");
+        let text = format!(
+            "# Funnel environments: names only.\n# Values and secrets stay on each computer.\n{}",
+            env_layout(&yaml)
+        );
         let path = self.root.join(ENV_TEMPLATE);
         if fs::read_to_string(&path).is_ok_and(|old| old == text) {
             return Ok(());
@@ -393,13 +485,66 @@ fn slug(name: &str) -> String {
     let s = s[..s.len().min(40)].trim_end_matches('-').to_string();
     if s.is_empty() {
         "collection".into()
+    } else if funnel_domain::file_names::reserved_on_windows(&s) {
+        format!("{s}-file")
     } else {
         s
     }
 }
 
+/// `text` with Git's conflict markers resolved to your side; `None` when it
+/// has none.
+fn ours_side(text: &str) -> Option<String> {
+    if !text.lines().any(|l| l.starts_with("<<<<<<< ")) {
+        return None;
+    }
+    let (mut out, mut in_conflict, mut keep) = (String::with_capacity(text.len()), false, true);
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") {
+            in_conflict = true;
+        } else if in_conflict && (line.starts_with("||||||| ") || line.trim_end() == "=======") {
+            keep = false;
+        } else if in_conflict && line.starts_with(">>>>>>> ") {
+            (in_conflict, keep) = (false, true);
+        } else if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
+/// The id in a file name. A v7 id starts with the time, the same for 65
+/// seconds, so it's told apart by its random end; older ids keep the start,
+/// so their files aren't renamed.
 fn short_id(id: impl std::fmt::Display) -> String {
-    id.to_string().chars().take(8).collect()
+    let id = id.to_string();
+    if id.as_bytes().get(14) == Some(&b'7') {
+        id.chars().skip(id.len().saturating_sub(8)).collect()
+    } else {
+        id.chars().take(8).collect()
+    }
+}
+
+/// The files of one item, under any name it was saved with. A file named by
+/// the start of a v7 id (the first builds with v7 wrote those) could be a
+/// neighbour's, so that one has to say it's this item.
+fn files_of(dir: &Path, id: &str) -> Vec<PathBuf> {
+    let current = format!(".{}.yaml", short_id(id));
+    let first = format!(".{}.yaml", id.chars().take(8).collect::<String>());
+    let line = format!("id: {id}");
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.to_string_lossy();
+            name.ends_with(&current)
+                || name.ends_with(&first)
+                    && fs::read_to_string(p).is_ok_and(|text| text.lines().any(|l| l.trim_end() == line))
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------ tests
@@ -420,14 +565,7 @@ impl FileTestRepository {
     }
 
     fn files_with_id(&self, id: SuiteId) -> Vec<PathBuf> {
-        let suffix = format!(".{}.yaml", short_id(id));
-        fs::read_dir(&self.suites_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().ends_with(&suffix))
-            .collect()
+        files_of(&self.suites_dir, &id.to_string())
     }
 }
 
@@ -459,7 +597,7 @@ impl TestRepository for FileTestRepository {
                 let _ = fs::remove_file(old);
             }
         }
-        let yaml = serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?;
+        let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
         write_atomic(&target, format!("# Funnel test suite.\n{yaml}").as_bytes())
     }
 
@@ -509,15 +647,13 @@ impl FileLoadRepository {
         self.workspace.join("tests").join("load")
     }
 
+    /// `<data>/load_calls`: one CSV per kept run.
+    fn calls_dir(&self) -> PathBuf {
+        self.runs_file.with_file_name("load_calls")
+    }
+
     fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
-        let suffix = format!(".{}.yaml", short_id(id));
-        fs::read_dir(self.dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().ends_with(&suffix))
-            .collect()
+        files_of(&self.dir(), &id.to_string())
     }
 }
 
@@ -582,6 +718,29 @@ impl LoadRepository for FileLoadRepository {
             text.push('\n');
         }
         write_atomic(&self.runs_file, text.as_bytes())
+    }
+
+    fn save_calls(&self, run: LoadRunId, csv: &str) -> StorageResult<()> {
+        let dir = self.calls_dir();
+        fs::create_dir_all(&dir).map_err(|e| err("Can't write the call log", e))?;
+        write_atomic(&dir.join(format!("{run}.csv")), csv.as_bytes())?;
+        // Only the runs still kept keep their calls.
+        let kept: Vec<String> = self.load_runs()?.iter().map(|r| format!("{}.csv", r.id)).collect();
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".csv") && !kept.contains(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn load_calls(&self, run: LoadRunId) -> StorageResult<Option<String>> {
+        match fs::read_to_string(self.calls_dir().join(format!("{run}.csv"))) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err("Can't read the call log", e)),
+        }
     }
 
     fn read_data_file(&self, path: &str) -> StorageResult<String> {
@@ -677,6 +836,32 @@ impl HistoryRepository for JsonlHistoryRepository {
         }
         write_atomic(&self.path, text.as_bytes())
     }
+    /// Line by line: an old entry goes, a line this version can't read
+    /// (written by another version) stays.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(err("Can't read history", e)),
+        };
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter(|l| match serde_json::from_str::<HistoryEntry>(l) {
+                Ok(e) => e.at >= cutoff,
+                Err(_) => true,
+            })
+            .collect();
+        if kept.len() == text.lines().filter(|l| !l.trim().is_empty()).count() {
+            return Ok(());
+        }
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        write_atomic(&self.path, out.as_bytes())
+    }
 }
 
 // ------------------------------------------------------------ settings
@@ -726,9 +911,82 @@ impl funnel_application::ports::AccountRepository for JsonAccountRepository {
 }
 
 #[cfg(test)]
+mod history_prune_tests {
+    use super::*;
+    use funnel_application::ports::HistoryRepository;
+
+    #[test]
+    fn pruning_keeps_lines_it_cannot_read() {
+        let dir = std::env::temp_dir().join(format!("funnel-hist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let repo = JsonlHistoryRepository::new(path.clone());
+        let mut old: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "id": funnel_domain::HistoryId::new(), "at": "2020-01-01T00:00:00Z", "name": "old", "protocol": "Http",
+            "badge": "GET", "sent": {"target": "https://x", "headers": [], "body": ""}, "outcome": {"Failed": "Cancelled"}, "duration_ms": 1.0
+        }))
+        .unwrap();
+        repo.append(&old).unwrap();
+        old.at = chrono::Utc::now();
+        old.name = "new".into();
+        repo.append(&old).unwrap();
+        // A line from a version this one can't read.
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{{\"from\":\"a newer version\"}}").unwrap();
+        repo.prune(chrono::Utc::now() - chrono::Duration::days(30)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"old\""), "the old entry goes");
+        assert!(text.contains("\"new\""), "the recent one stays");
+        assert!(text.contains("a newer version"), "an unreadable line stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[test]
+    fn requests_and_steps_are_spaced_but_bodies_are_left_alone() {
+        let yaml = "nodes:\n- node: folder\n  children:\n  - node: request\n    json: |-\n      {\n      - node: x\n      }\n  - node: request\n- node: folder\n";
+        assert_eq!(
+            spaced(yaml),
+            "nodes:\n- node: folder\n  children:\n  - node: request\n    json: |-\n      {\n      - node: x\n      }\n\n  - node: request\n\n- node: folder\n"
+        );
+        let steps = "steps:\n- id: a\n  request: x\n- id: b\n";
+        assert_eq!(spaced(steps), "steps:\n- id: a\n  request: x\n\n- id: b\n");
+    }
+
+    #[test]
+    fn short_yaml_reads_back_and_old_files_still_read() {
+        use funnel_domain::loadtest::{LoadTest, StopWhen};
+        let mut c = Collection::new("Shop");
+        c.nodes.push(Node::Request(Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        let text = spaced(&serde_yaml::to_string(&c).unwrap());
+        assert!(
+            !text.contains("enabled: true") && !text.contains("null") && !text.contains("auth:"),
+            "{text}"
+        );
+        assert_eq!(serde_yaml::from_str::<Collection>(&text).unwrap(), c);
+
+        let mut t = LoadTest::new("Load", c.id, funnel_domain::RequestId::new());
+        t.stop = StopWhen::Seconds(30);
+        let text = serde_yaml::to_string(&t).unwrap();
+        assert!(text.contains("stop:\n  seconds: 30") && !text.contains('!'), "{text}");
+        assert_eq!(serde_yaml::from_str::<LoadTest>(&text).unwrap(), t);
+        let old = text.replace("stop:\n  seconds: 30", "stop: !requests 500");
+        assert_eq!(
+            serde_yaml::from_str::<LoadTest>(&old).unwrap().stop,
+            StopWhen::Requests(500)
+        );
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<LoadTest>(&json).unwrap(), t);
+    }
 
     #[test]
     fn history_appends_from_many_threads_stay_whole_lines() {
@@ -792,6 +1050,8 @@ mod tests {
     fn file_names_stay_short_and_plain() {
         assert_eq!(slug("Shop: Backend/API?"), "shop-backend-api");
         assert_eq!(slug("支付 💳"), "collection");
+        assert_eq!(slug("NUL"), "nul-file");
+        assert_eq!(slug("Com1"), "com1-file");
         let long = slug(&"Very long collection name ".repeat(10));
         assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
     }
@@ -814,6 +1074,92 @@ mod tests {
         repo.delete(c.id).unwrap();
         assert!(repo.load_all().unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn items_made_in_the_same_minute_keep_their_own_files() {
+        let root = std::env::temp_dir().join(format!("funnel-same-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let (a, mut b) = (Collection::new("Alpha"), Collection::new("Beta"));
+        repo.save(&a).unwrap();
+        repo.save(&b).unwrap();
+        assert_eq!(repo.load_all().unwrap().len(), 2, "saving one removed the other");
+
+        b.name = "Gamma".into();
+        repo.save(&b).unwrap();
+        assert_eq!(repo.load_all().unwrap().len(), 2, "renaming one removed the other");
+
+        // Written by the first builds with v7 ids: named by the id's start.
+        let old = repo.dir().join(format!(
+            "gamma.{}.yaml",
+            b.id.to_string().chars().take(8).collect::<String>()
+        ));
+        fs::rename(repo.file_for(&b), &old).unwrap();
+        repo.save(&a).unwrap();
+        assert!(old.exists(), "saving a neighbour removed the old name");
+        repo.save(&b).unwrap();
+        assert!(!old.exists() && repo.file_for(&b).exists(), "the old name stayed");
+
+        repo.delete(a.id).unwrap();
+        assert_eq!(repo.load_all().unwrap(), vec![b], "deleting one removed the other");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_collection_named_like_a_windows_device_is_saved_as_a_file() {
+        let root = std::env::temp_dir().join(format!("funnel-dev-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let named: Vec<Collection> = ["CON", "nul", "Aux", "COM1"].map(Collection::new).into();
+        for c in &named {
+            repo.save(c).unwrap();
+            assert!(repo.file_for(c).is_file(), "{}", c.name);
+        }
+        assert_eq!(repo.load_all().unwrap().len(), named.len());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn one_unreadable_file_doesnt_hide_the_other_collections() {
+        let root = std::env::temp_dir().join(format!("funnel-bad-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut a = Collection::new("Alpha");
+        a.nodes.push(Node::Request(Request::new(
+            "Mine",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        let b = Collection::new("Beta");
+        repo.save(&a).unwrap();
+        repo.save(&b).unwrap();
+        // A conflict on one line of Alpha, as `git merge` leaves it.
+        let file = repo.file_for(&a);
+        let text = fs::read_to_string(&file).unwrap();
+        let conflicted = text.replace(
+            "  name: Mine",
+            "<<<<<<< HEAD\n  name: Mine\n=======\n  name: Theirs\n>>>>>>> origin/main",
+        );
+        assert_ne!(text, conflicted);
+        fs::write(&file, conflicted).unwrap();
+
+        // No merge going on: that's damage, reported, and Beta still opens.
+        assert!(repo.load_all().is_err(), "the strict read still refuses it");
+        let (read, problems) = repo.load_readable().unwrap();
+        assert_eq!(read, vec![b.clone()]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+
+        // In a merge: your side, right away, and nothing to report.
+        fs::create_dir_all(root.join("ws/.git")).unwrap();
+        fs::write(root.join("ws/.git/MERGE_HEAD"), "0123\n").unwrap();
+        let (mut read, problems) = repo.load_readable().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        read.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(read, vec![a, b]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn older_ids_keep_the_file_names_they_have() {
+        assert_eq!(short_id("3f9a1c2e-1111-4222-8333-444455556666"), "3f9a1c2e");
+        assert_eq!(short_id("019a2b3c-1111-7222-8333-444455556666"), "55556666");
     }
 
     #[test]

@@ -96,7 +96,7 @@ impl Controller {
             return;
         }
         if let Some(fid) = folder {
-            state.tree.collapsed.remove(&fid.to_string());
+            state.set_folder_collapsed(fid.to_string(), false);
         }
         state.mark_collection_dirty(cid);
         state.section = Section::Collections;
@@ -314,6 +314,11 @@ impl Controller {
         tls: bool,
         result: Result<Vec<u8>, RequestError>,
     ) {
+        // The Import dialog was closed (or opened again) meanwhile: nothing is
+        // written to the workspace for an answer nobody waits for.
+        if !matches!(&state.dialog, Some(Dialog::Import(d)) if d.server.loading) {
+            return;
+        }
         let source = match result {
             Ok(bytes) => {
                 let file = format!("{}.binpb", file_safe(&address));
@@ -363,6 +368,10 @@ impl Controller {
         };
         // Nothing to import: keep the dialog open rather than create an empty collection.
         if !importable {
+            return;
+        }
+        // A .env locked with a password: ask for it, then come back here.
+        if self.import_needs_password(state) {
             return;
         }
         let Some(Dialog::Import(mut dialog)) = state.dialog.take() else {
@@ -482,15 +491,7 @@ impl Controller {
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let n = state.envs.import_dotenv(env, &text);
-                let name = state.envs.get(env).map(|e| e.name.clone()).unwrap_or_default();
-                state.mark_envs_dirty();
-                state.toast(format!("Imported {n} variables into {name}"));
-            }
-            Err(e) => state.toast_error(format!("Can't read {}: {e}", path.display())),
-        }
+        self.import_dotenv_from(state, env, path);
     }
 
     // ------------------------------------------------------------ history
@@ -766,6 +767,7 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
         self.flush(state);
     }
@@ -832,6 +834,7 @@ impl Controller {
                     created: Instant::now(),
                     ttl: UNDO_WINDOW,
                     error: false,
+                    links: Vec::new(),
                 });
                 return;
             }
@@ -848,7 +851,6 @@ impl Controller {
                 self.reload_from_disk(state);
                 self.git_refresh(state);
             }
-            Some(Undo::Account(account, token)) => self.restore_account(state, account, token),
             None => {}
         }
         self.flush(state);
@@ -1060,7 +1062,7 @@ impl Controller {
             return;
         }
         if let DropPlace::Into(Some(fid)) = place {
-            state.tree.collapsed.remove(&fid.to_string());
+            state.set_folder_collapsed(fid.to_string(), false);
         }
         for id in [from, to] {
             state.mark_collection_dirty(id);
@@ -1082,6 +1084,7 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: false,
+            links: Vec::new(),
         });
     }
 }

@@ -598,46 +598,57 @@ fn report(ui: &mut Ui, state: &mut AppState, run: &TestRun, live_total: Option<u
         })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(env) = &run.environment {
-                    env_chip(ui, env);
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let title = if live_total.is_some() {
-                        format!("{} · running", run.suite_name)
-                    } else {
-                        format!("{} · Run #{}", run.suite_name, run.number)
-                    };
-                    ui.label(RichText::new(title).font(font::strong(18.0)).color(c::TEXT));
-                    let started = run.started_at.with_timezone(&Local).format("%-d %b %H:%M");
-                    muted(
-                        ui,
-                        format!(
-                            "Functional test · {} · started {started}{}",
-                            plural(run.iterations as usize, "iteration"),
-                            if run.cancelled { " · stopped early" } else { "" }
-                        ),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if live_total.is_some() {
-                        if crate::ui::kit::danger_outline_button(ui, "■ Stop").clicked() {
-                            out.push(Action::StopTestRun);
+                super::common::header_row(
+                    ui,
+                    out,
+                    |ui, _| {
+                        if let Some(env) = &run.environment {
+                            env_chip(ui, env);
                         }
-                    } else {
-                        let can_run = suite_exists && state.tests.running.is_none();
-                        if crate::ui::kit::primary_button_enabled(ui, &format!("Run again  {}", shortcut("↵")), can_run)
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let title = if live_total.is_some() {
+                                format!("{} · running", run.suite_name)
+                            } else {
+                                format!("{} · Run #{}", run.suite_name, run.number)
+                            };
+                            super::common::elided_title(ui, &title, 18.0, 0.0);
+                            let started = run.started_at.with_timezone(&Local).format("%-d %b %H:%M");
+                            let line = format!(
+                                "Functional test · {} · started {started}{}",
+                                plural(run.iterations as usize, "iteration"),
+                                if run.cancelled { " · stopped early" } else { "" }
+                            );
+                            let job =
+                                egui::text::LayoutJob::simple_singleline(line, font::sans(font::SMALL + 0.5), c::MUTED);
+                            super::common::elided_line(ui, job, ui.available_width());
+                        });
+                    },
+                    |ui, out| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if live_total.is_some() {
+                            if crate::ui::kit::danger_outline_button(ui, "■ Stop").clicked() {
+                                out.push(Action::StopTestRun);
+                            }
+                        } else {
+                            let can_run = suite_exists && state.tests.running.is_none();
+                            if crate::ui::kit::primary_button_enabled(
+                                ui,
+                                &format!("Run again  {}", shortcut("↵")),
+                                can_run,
+                            )
                             .clicked()
-                            && can_run
-                        {
-                            out.push(Action::RunSuite(run.suite));
+                                && can_run
+                            {
+                                out.push(Action::RunSuite(run.suite));
+                            }
+                            super::report_export::export_button(ui, crate::actions::ReportRun::Test(run.id), out);
+                            if suite_exists && secondary_button(ui, "Edit test").clicked() {
+                                out.push(Action::SelectSuite(run.suite));
+                            }
                         }
-                        if suite_exists && secondary_button(ui, "Edit test").clicked() {
-                            out.push(Action::SelectSuite(run.suite));
-                        }
-                    }
-                });
+                    },
+                );
             });
         });
     if let Some(total) = live_total {

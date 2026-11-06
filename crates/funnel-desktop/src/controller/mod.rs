@@ -4,13 +4,21 @@
 
 mod accounts;
 mod data;
+mod env_files;
 mod git;
+mod git_message;
 mod load;
+mod report;
 mod requests;
+mod save_env;
 mod tests;
+mod update;
 mod workspace;
 
 pub use data::variable_users;
+pub use git_message::suggest as suggest_message;
+pub use report::ReportSaved;
+pub use update::update_jobs;
 
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
@@ -23,6 +31,9 @@ pub struct Controller {
     pub runtime: Runtime,
     /// Set to stop the browser sign-in that is waiting for approval.
     device_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Report files being written now: a second export to the same file
+    /// waits instead of writing over it at the same time.
+    reports_saving: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Controller {
@@ -31,6 +42,7 @@ impl Controller {
             services,
             runtime,
             device_cancel: Default::default(),
+            reports_saving: Default::default(),
         }
     }
 
@@ -48,6 +60,18 @@ impl Controller {
             Action::OpenSettings(page) => {
                 state.section = Section::Settings;
                 state.settings_page = page;
+            }
+            Action::SetPaneSplit(share) => {
+                if state.settings.response_below {
+                    state.settings.pane_split_below = share;
+                } else {
+                    state.settings.pane_split = share;
+                }
+                state.mark_settings_dirty();
+            }
+            Action::SetResponseBelow(below) => {
+                state.settings.response_below = below;
+                state.mark_settings_dirty();
             }
             Action::OpenRequest {
                 collection,
@@ -193,6 +217,16 @@ impl Controller {
                 state.git.push_after_pull = true;
                 self.git_start_op(state, crate::state::GitOp::PullPush)
             }
+            Action::GitCopyFile(file) => {
+                let root = state.git.repo().map(|r| r.root.clone()).unwrap_or_default();
+                match std::fs::read_to_string(root.join(&file)) {
+                    Ok(text) => {
+                        ctx.copy_text(text);
+                        state.toast("Copied the file");
+                    }
+                    Err(e) => state.toast_error(format!("Can't read {file}: {e}")),
+                }
+            }
             Action::GitCloseBanner => {
                 state.git.banner_closed = true;
                 if let Some(m) = &mut state.git.merge {
@@ -282,6 +316,18 @@ impl Controller {
             }
             Action::GitSaveIdentity => self.git_save_identity(state),
             Action::OpenGitConnect => self.open_git_connect(state),
+            Action::SwitchRepository(path) => self.switch_repository(state, path),
+            Action::SwitchRepoCommit => self.switch_repo_commit(state),
+            Action::SwitchRepoStash => self.switch_repo_stash(state),
+            Action::OpenFromGit => self.open_from_git(state),
+            Action::ChangeRemoteUrl => self.change_remote_url(state),
+            Action::AskDisconnect => {
+                if state.git.repo().is_some_and(|r| r.remote.is_some()) {
+                    state.dialog = Some(crate::state::Dialog::Disconnect);
+                }
+            }
+            Action::ConfirmDisconnect => self.git_disconnect(state),
+            Action::GitReconnect => self.git_reconnect(state),
             Action::GitChooseConnectFolder => self.git_choose_connect_folder(state),
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
@@ -292,6 +338,45 @@ impl Controller {
                 crate::ui::kit::focus_search(ctx);
             }
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::ListCloneBranches(url) => self.list_clone_branches(state, url),
+            Action::AskExportEnv(env) => self.ask_export_env(state, env),
+            Action::ConfirmExportEnv => self.confirm_export_env(state),
+            Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
+            Action::UnlockFile => self.unlock_file(state),
+            Action::AskSaveVariable(tab, path) => save_env::ask_save_variable(state, tab, path),
+            Action::ConfirmSaveVariable => save_env::confirm_save_variable(state),
+            Action::AddSaveRule(tab, path) => save_env::add_save_rule(state, tab, &path),
+            Action::RevealPath(path) => crate::platform::reveal(&path),
+            Action::OpenPath(path) => crate::platform::open_file(&path),
+            Action::ExportReport(run, format) => self.export_report(state, run, format),
+            Action::ExportReportTo(run, format, path) => self.write_report(state, run, format, path),
+            Action::DismissToast(at) => state.toasts.retain(|t| t.created != at),
+            Action::CheckForUpdates => self.check_for_updates(state, true),
+            Action::PauseUpdate => self.pause_update(state),
+            Action::ResumeUpdate => self.start_download(state),
+            Action::SkipUpdate => self.skip_update(state),
+            Action::RestartToUpdate => self.restart_to_update(state),
+            Action::RestartWhenIdle => {
+                state.update.restart_when_idle = true;
+                state.toast("Funnel restarts into the update when the test finishes.");
+            }
+            Action::UpdateLater => {
+                state.update.restart_when_idle = false;
+                state.toast("The update waits. Restart from the status bar or Help menu when you’re ready.");
+            }
+            Action::SetUpdateChannel(channel) => self.set_update_channel(state, channel),
+            Action::SetUpdateAutoCheck(on) => self.set_update_auto_check(state, on),
+            Action::SetUpdateAutoDownload(on) => self.set_update_auto_download(state, on),
+            Action::CopyVersionInfo => self.copy_version_info(state),
+            Action::OpenRunningJob => self.open_running_job(state),
+            Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
+            Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
+            Action::ShowAuth(id) => {
+                if let Some(t) = state.tab_mut(id) {
+                    t.view.http_pane = crate::state::HttpPane::Auth;
+                    t.view.grpc_pane = crate::state::GrpcPane::Auth;
+                }
+            }
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
             Action::CloseDialog => {
@@ -325,6 +410,7 @@ impl Controller {
         }
         self.refresh_schema(state);
         self.git_tick(state);
+        self.update_tick(state);
         self.refresh_load_preview(state);
 
         let revision = self.services.history.revision();
@@ -370,15 +456,25 @@ impl Controller {
             created: Instant::now(),
             ttl: UNDO_WINDOW,
             error: true,
+            links: Vec::new(),
         });
         false
     }
 
     /// Leaving: a Git operation that is changing the workspace finishes
-    /// first (up to 20 s), so edits made meanwhile are saved on top of it.
+    /// first (up to 20 s), so edits made meanwhile are saved on top of it;
+    /// a report being written finishes too (up to 10 s).
     pub fn before_exit(&mut self, state: &mut AppState) {
         let until = Instant::now() + Duration::from_secs(20);
         while state.git.busy.as_ref().is_some_and(crate::state::GitOp::changes_files) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            for event in self.runtime.drain() {
+                self.apply_event(state, event);
+            }
+        }
+        // A report being written finishes too, so its file isn't left half done.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !self.reports_saving.is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
             for event in self.runtime.drain() {
                 self.apply_event(state, event);
@@ -430,6 +526,7 @@ impl Controller {
                 created: Instant::now(),
                 ttl: Duration::from_secs(10),
                 error: true,
+                links: Vec::new(),
             });
         }
     }
@@ -488,6 +585,42 @@ impl Controller {
                 }
             }
         }
+        // Name the requests steps and load tests use, for people reading the files.
+        let label = |state: &AppState, c: funnel_domain::CollectionId, r: funnel_domain::RequestId| {
+            state
+                .collection(c)
+                .and_then(|c| c.find_request(r))
+                .map(|r| format!("{} {}", r.badge(), r.name))
+        };
+        for id in state.dirty.suites.clone() {
+            let names: Vec<Option<String>> = state
+                .tests
+                .suite(id)
+                .map(|s| {
+                    s.steps
+                        .iter()
+                        .map(|st| label(state, st.collection, st.request))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(suite) = state.tests.suite_mut(id) {
+                for (step, name) in suite.steps.iter_mut().zip(names) {
+                    if let Some(name) = name {
+                        step.request_name = name;
+                    }
+                }
+            }
+        }
+        for id in state.dirty.loads.clone() {
+            let name = state
+                .tests
+                .load
+                .test(id)
+                .and_then(|t| label(state, t.collection, t.request));
+            if let (Some(test), Some(name)) = (state.tests.load.tests.iter_mut().find(|t| t.id == id), name) {
+                test.request_name = name;
+            }
+        }
         for id in std::mem::take(&mut state.dirty.suites) {
             if let Some(suite) = state.tests.suite(id) {
                 if let Err(e) = self.services.tests.save_suite(suite) {
@@ -535,6 +668,9 @@ impl Controller {
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
+            AppEvent::Update(event) => self.on_update_event(state, event),
+            AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
+            AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
             AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),

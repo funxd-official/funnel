@@ -14,6 +14,7 @@ pub enum HttpPane {
     Body,
     Auth,
     Options,
+    Capture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub enum GrpcPane {
     Metadata,
     Auth,
     Options,
+    Capture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +40,9 @@ pub enum RunState {
     Sending {
         job: u64,
         started: Instant,
+        /// Active when it was sent: Capture saves there, even if another
+        /// environment was chosen while waiting for the answer.
+        env: Option<funnel_domain::EnvironmentId>,
         phases: Vec<Phase>,
         handle: tokio::task::JoinHandle<()>,
     },

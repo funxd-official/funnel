@@ -18,7 +18,7 @@ macro_rules! uuid_id {
 
         impl $name {
             pub fn new() -> Self {
-                Self(Uuid::new_v4())
+                Self(Uuid::now_v7())
             }
         }
 
@@ -47,8 +47,12 @@ pub struct TestSuite {
     #[serde(default)]
     pub steps: Vec<TestStep>,
     /// Times the whole list of steps runs.
-    #[serde(default = "one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub iterations: u32,
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 fn one() -> u32 {
@@ -78,9 +82,13 @@ pub struct TestStep {
     pub id: StepId,
     pub collection: CollectionId,
     pub request: RequestId,
-    #[serde(default)]
+    /// `POST Create session`: for people reading the file. Funnel goes by
+    /// `request` and fills this in when it saves.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<Assertion>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<Capture>,
 }
 
@@ -92,6 +100,7 @@ impl TestStep {
             id: StepId::new(),
             collection,
             request,
+            request_name: String::new(),
             assertions: vec![Assertion::succeeds()],
             captures: Vec::new(),
         }
@@ -176,9 +185,9 @@ pub struct Assertion {
     #[serde(flatten)]
     pub target: Target,
     pub op: Op,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub expected: String,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", skip_serializing_if = "crate::request::is_true")]
     pub enabled: bool,
 }
 
@@ -294,7 +303,7 @@ pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// Strings without quotes, everything else as compact JSON.
-fn value_text(v: &Value) -> String {
+pub(crate) fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),

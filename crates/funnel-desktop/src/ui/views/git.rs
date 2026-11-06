@@ -158,9 +158,11 @@ fn kind_color(kind: ChangeKind) -> egui::Color32 {
 /// `MODIFIED` chip in the change's colour.
 fn kind_pill(ui: &mut Ui, kind: ChangeKind) {
     let color = kind_color(kind);
-    let g = ui
-        .painter()
-        .layout_no_wrap(kind.label().into(), font::mono_strong(font::CAPTION), color);
+    let g = ui.painter().layout_no_wrap(
+        if kind == ChangeKind::Added { "NEW" } else { kind.label() }.into(),
+        font::mono_strong(font::CAPTION),
+        color,
+    );
     let (rect, _) = ui.allocate_exact_size(g.size() + vec2(12.0, 6.0), Sense::hover());
     ui.painter().rect_filled(rect, 3, tint(color, 34));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
@@ -227,18 +229,29 @@ fn change_detail(ui: &mut Ui, state: &AppState, change: &Change, out: &mut Vec<A
             Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                compared_with(ui, state, change);
+                if change.new_file {
+                    new_file_banner(ui);
+                } else {
+                    compared_with(ui, state, change);
+                }
                 ui.add_space(16.0);
                 if state.git.raw {
                     match &state.git.raw_diff {
-                        Some((file, None, text)) if *file == change.file => raw_diff(ui, text),
+                        Some((file, None, text)) if *file == change.file => {
+                            raw_file(ui, text, change.new_file, &change.file, out)
+                        }
                         _ => {
                             ui.add(egui::Spinner::new().size(14.0).color(c::MUTED));
                         }
                     }
                     return;
                 }
-                sections(ui, &item.sections);
+                let env = matches!(item.key, ItemKey::Environments | ItemKey::Environment(_));
+                if env {
+                    env_sections(ui, &item.sections);
+                } else {
+                    sections(ui, &item.sections);
+                }
                 if item.sections.is_empty() {
                     muted(ui, binary_note(item));
                 }
@@ -252,11 +265,364 @@ fn change_detail(ui: &mut Ui, state: &AppState, change: &Change, out: &mut Vec<A
                             .color(c::SOFT),
                     );
                 }
-                if matches!(item.key, ItemKey::Request { .. } | ItemKey::Environments) {
+                if env {
+                    ui.add_space(18.0);
+                    names_only_note(ui);
+                } else if matches!(item.key, ItemKey::Request { .. }) {
                     ui.add_space(18.0);
                     secrets_note(ui);
                 }
             });
+        });
+}
+
+/// "NEW FILE · Not in Git yet…": neutral, because green means success.
+fn new_file_banner(ui: &mut Ui) {
+    Frame::new()
+        .fill(c::PANEL)
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(RichText::new("NEW FILE").font(font::mono_strong(12.0)).color(c::TEXT));
+                ui.label(
+                    RichText::new("Not in Git yet. It will be added with your next commit.")
+                        .font(font::sans(12.5))
+                        .color(c::MUTED),
+                );
+            });
+        });
+}
+
+/// One row of an environment change: `+ ● Local dev   added by you`,
+/// `+ token [SECRET]   value stays in your keychain`.
+fn env_row(ui: &mut Ui, kind: LineKind, name: &str, secret: bool, right: &str, dot: bool) {
+    let (sign, color, fill) = match kind {
+        LineKind::Added => ("+", c::OK, tint(c::OK, 14)),
+        LineKind::Removed => ("−", c::ERR, tint(c::ERR, 16)),
+        LineKind::Same => (" ", c::DIM, egui::Color32::TRANSPARENT),
+    };
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0, fill);
+    let cy = rect.center().y;
+    ui.painter().text(
+        pos2(rect.left() + 14.0, cy),
+        Align2::LEFT_CENTER,
+        sign,
+        font::mono(12.5),
+        color,
+    );
+    let mut x = rect.left() + 36.0;
+    if dot {
+        ui.painter().circle_filled(pos2(x + 3.0, cy), 3.5, c::OK);
+        x += 16.0;
+    }
+    let mono = !dot;
+    let g = ui.painter().layout_no_wrap(
+        name.to_string(),
+        if mono { font::mono(12.5) } else { font::sans(12.5) },
+        if kind == LineKind::Removed { c::SOFT } else { c::TEXT },
+    );
+    let gw = g.size().x;
+    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, c::TEXT);
+    x += gw + 10.0;
+    if secret {
+        let t = ui
+            .painter()
+            .layout_no_wrap("SECRET".into(), font::mono_strong(9.5), c::MUTED);
+        let r = egui::Rect::from_min_size(pos2(x, cy - 8.0), t.size() + vec2(10.0, 4.0));
+        ui.painter()
+            .rect_stroke(r, 3, stroke(1.0, c::LINE_STRONG), egui::StrokeKind::Inside);
+        ui.painter().galley(r.center() - t.size() / 2.0, t, c::MUTED);
+        x = r.right() + 10.0;
+    }
+    if dot {
+        ui.painter()
+            .text(pos2(x, cy), Align2::LEFT_CENTER, right, font::sans(11.0), c::DIM);
+    } else {
+        ui.painter().text(
+            pos2(rect.right() - 12.0, cy),
+            Align2::RIGHT_CENTER,
+            right,
+            font::sans(11.0),
+            c::DIM,
+        );
+    }
+}
+
+/// ENVIRONMENT and VARIABLES · N · NAMES ONLY as rows (22.5).
+fn env_sections(ui: &mut Ui, sections: &[Section]) {
+    use funnel_domain::changes::{ENV_SECTION, SECRET_MARK, VARIABLES_SECTION};
+    for (i, s) in sections.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(14.0);
+        }
+        caption(ui, &s.title);
+        ui.add_space(6.0);
+        let env = s.title == ENV_SECTION;
+        let vars = s.title.starts_with(VARIABLES_SECTION);
+        if !env && !vars {
+            diff_box(ui, &s.lines);
+            continue;
+        }
+        Frame::new()
+            .stroke(stroke(1.0, c::LINE))
+            .corner_radius(4)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (j, l) in s.lines.iter().enumerate() {
+                    if j > 0 {
+                        hline(ui);
+                    }
+                    let text = l.text.split("  # ").next().unwrap_or(&l.text);
+                    let secret = text.ends_with(SECRET_MARK);
+                    let name = text.trim_end_matches(SECRET_MARK).trim_end_matches("  (protected)");
+                    if env {
+                        let what = match l.kind {
+                            LineKind::Added => "added by you",
+                            LineKind::Removed => "removed",
+                            LineKind::Same => "",
+                        };
+                        env_row(ui, l.kind, name, false, what, true);
+                    } else {
+                        let right = if secret {
+                            "value stays in your keychain"
+                        } else {
+                            "value stays on this computer"
+                        };
+                        env_row(ui, l.kind, name, secret, right, false);
+                    }
+                }
+            });
+    }
+}
+
+fn names_only_note(ui: &mut Ui) {
+    let w = ui.available_width();
+    let mut job = LayoutJob::default();
+    for (t, color) in [
+        ("Only names go to Git. After pulling, teammates see ", c::MUTED),
+        ("Fill in env values", c::TEXT),
+        (" and add their own.", c::MUTED),
+    ] {
+        job.append(
+            t,
+            0.0,
+            TextFormat {
+                font_id: font::sans(11.5),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    job.wrap.max_width = w - 28.0;
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let (rect, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 20.0), Sense::hover());
+    dashed_rect(ui, rect, c::LINE_STRONG);
+    ui.painter().galley(rect.min + vec2(14.0, 10.0), galley, c::MUTED);
+}
+
+/// One line of the raw file: (old number, new number, sign, text).
+type RawLine<'a> = (Option<usize>, Option<usize>, char, &'a str);
+
+/// The unified diff without Git's headers: numbered lines only.
+fn raw_lines(text: &str) -> Vec<RawLine<'_>> {
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("@@") {
+            // @@ -a,b +c,d @@
+            let nums: Vec<usize> = rest
+                .split_whitespace()
+                .take(2)
+                .map(|p| {
+                    p.trim_start_matches(['-', '+'])
+                        .split(',')
+                        .next()
+                        .unwrap_or("0")
+                        .parse()
+                        .unwrap_or(0)
+                })
+                .collect();
+            old = nums.first().copied().unwrap_or(1).max(1);
+            new = nums.get(1).copied().unwrap_or(1).max(1);
+            if !out.is_empty() {
+                out.push((None, None, '⋯', ""));
+            }
+            continue;
+        }
+        if old == 0 && new == 0 {
+            continue; // diff --git, index, ---, +++, new file mode…
+        }
+        if line.starts_with('\\') {
+            continue; // \ No newline at end of file
+        }
+        match line.chars().next() {
+            Some('+') => {
+                out.push((None, Some(new), '+', &line[1..]));
+                new += 1;
+            }
+            Some('-') => {
+                out.push((Some(old), None, '-', &line[1..]));
+                old += 1;
+            }
+            _ => {
+                out.push((Some(old), Some(new), ' ', line.get(1..).unwrap_or("")));
+                old += 1;
+                new += 1;
+            }
+        }
+    }
+    out
+}
+
+/// YAML colours: comments dim, keys teal, values by kind.
+fn yaml_job(text: &str, removed: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let fmt = |color| TextFormat {
+        font_id: font::mono(12.5),
+        color,
+        strikethrough: if removed {
+            stroke(1.0, c::DIM)
+        } else {
+            egui::Stroke::NONE
+        },
+        ..Default::default()
+    };
+    let trimmed = text.trim_start();
+    let indent = &text[..text.len() - trimmed.len()];
+    job.append(indent, 0.0, fmt(c::TEXT));
+    if trimmed.starts_with('#') {
+        job.append(trimmed, 0.0, fmt(c::DIM));
+        return job;
+    }
+    let (dash, rest) = match trimmed.strip_prefix("- ") {
+        Some(r) => ("- ", r),
+        None => ("", trimmed),
+    };
+    job.append(dash, 0.0, fmt(c::SOFT));
+    match rest.split_once(':') {
+        Some((key, value)) if !key.contains(' ') || key.starts_with('"') => {
+            job.append(key, 0.0, fmt(c::INFO));
+            job.append(":", 0.0, fmt(c::SOFT));
+            let v = value.trim();
+            let color = match v {
+                "true" | "false" | "null" => c::ACCENT,
+                _ if v.parse::<f64>().is_ok() => c::ACCENT,
+                _ => c::OK,
+            };
+            job.append(value, 0.0, fmt(color));
+        }
+        _ => job.append(rest, 0.0, fmt(c::TEXT)),
+    }
+    job
+}
+
+/// Raw file (22.6): Git's headers hidden, line numbers, a +/− gutter and
+/// YAML colours, with "+9 lines · new file" and Copy file.
+fn raw_file(ui: &mut Ui, text: &str, new_file: bool, file: &str, out: &mut Vec<Action>) {
+    let lines = raw_lines(text);
+    let plus = lines.iter().filter(|l| l.2 == '+').count();
+    let minus = lines.iter().filter(|l| l.2 == '-').count();
+    ui.horizontal(|ui| {
+        let mut job = LayoutJob::default();
+        let part = |job: &mut LayoutJob, t: &str, color| {
+            job.append(
+                t,
+                0.0,
+                TextFormat {
+                    font_id: font::sans(11.5),
+                    color,
+                    ..Default::default()
+                },
+            )
+        };
+        if plus > 0 {
+            part(&mut job, &format!("+{plus} lines"), c::OK);
+        }
+        if minus > 0 {
+            if plus > 0 {
+                part(&mut job, " ", c::MUTED);
+            }
+            part(&mut job, &format!("−{minus} lines"), c::ERR);
+        }
+        if new_file {
+            part(&mut job, " · new file", c::MUTED);
+        }
+        ui.label(job);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if small_link(ui, "Copy file", c::ACCENT).clicked() {
+                out.push(Action::GitCopyFile(file.to_string()));
+            }
+            ui.label(RichText::new("Git headers hidden").font(font::sans(11.5)).color(c::DIM));
+        });
+    });
+    ui.add_space(8.0);
+    if lines.is_empty() {
+        muted(ui, "Git shows no line changes for this file.");
+        return;
+    }
+    Frame::new()
+        .fill(c::CHROME)
+        .stroke(stroke(1.0, c::LINE))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let numbers_w = 44.0;
+            for (old, new, sign, text) in lines {
+                let w = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+                let (fill, sign_color) = match sign {
+                    '+' => (tint(c::OK, 12), c::OK),
+                    '-' => (tint(c::ERR, 14), c::ERR),
+                    _ => (egui::Color32::TRANSPARENT, c::DIM),
+                };
+                ui.painter().rect_filled(rect, 0, fill);
+                let cy = rect.center().y;
+                if sign == '⋯' {
+                    ui.painter().text(
+                        pos2(rect.left() + numbers_w + 28.0, cy),
+                        Align2::LEFT_CENTER,
+                        "⋯",
+                        font::sans(11.0),
+                        c::DIM,
+                    );
+                    continue;
+                }
+                if let Some(n) = new.or(old) {
+                    ui.painter().text(
+                        pos2(rect.left() + numbers_w - 8.0, cy),
+                        Align2::RIGHT_CENTER,
+                        n.to_string(),
+                        font::mono(11.5),
+                        c::DIM,
+                    );
+                }
+                let shown = match sign {
+                    '-' => "−",
+                    '+' => "+",
+                    _ => " ",
+                };
+                ui.painter().text(
+                    pos2(rect.left() + numbers_w + 4.0, cy),
+                    Align2::LEFT_CENTER,
+                    shown,
+                    font::mono(12.5),
+                    sign_color,
+                );
+                let job = yaml_job(text, sign == '-');
+                let g = ui.fonts(|f| f.layout_job(job));
+                ui.painter()
+                    .galley(pos2(rect.left() + numbers_w + 22.0, cy - g.size().y / 2.0), g, c::TEXT);
+            }
         });
 }
 
@@ -393,40 +759,6 @@ fn diff_box(ui: &mut Ui, lines: &[Line]) {
         });
 }
 
-/// The file's unified diff, as Git shows it.
-fn raw_diff(ui: &mut Ui, text: &str) {
-    Frame::new()
-        .fill(c::CHROME)
-        .stroke(stroke(1.0, c::LINE))
-        .corner_radius(4)
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ScrollArea::horizontal().id_salt("raw_diff").show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if text.trim().is_empty() {
-                    muted(ui, "Git shows no line changes for this file.");
-                }
-                for line in text.lines() {
-                    let color = if line.starts_with("+++") || line.starts_with("---") {
-                        c::MUTED
-                    } else if line.starts_with('+') {
-                        c::OK
-                    } else if line.starts_with('-') {
-                        c::ERR
-                    } else if line.starts_with("@@") {
-                        c::INFO
-                    } else if line.starts_with("diff ") || line.starts_with("index ") || line.starts_with("new file") {
-                        c::DIM
-                    } else {
-                        c::SOFT
-                    };
-                    ui.add(egui::Label::new(RichText::new(line).font(font::mono(12.0)).color(color)).extend());
-                }
-            });
-        });
-}
-
 fn secrets_note(ui: &mut Ui) {
     let w = ui.available_width();
     let galley = ui.painter().layout(
@@ -535,7 +867,7 @@ fn everything_pushed(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(job);
         ui.add_space(6.0);
         if let Some(h) = head {
-            let w = 470.0_f32.min(ui.available_width() - 40.0);
+            let w = 470.0_f32.min(ui.available_width() - 40.0).max(0.0);
             Frame::new()
                 .fill(c::PANEL)
                 .stroke(stroke(1.0, c::LINE))

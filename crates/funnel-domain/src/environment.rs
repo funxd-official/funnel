@@ -72,12 +72,163 @@ pub struct EnvironmentSet {
 /// The shareable part of the environments: names, descriptions and flags,
 /// never values. Lives in the workspace (and so in Git) so a teammate who
 /// checks it out sees which variables to fill in.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// In the file every environment lists the variables under it (they are
+/// the same for all: each environment has its own value for each one), one
+/// line each: `token: API token (secret)`. Older forms — a list of
+/// `{name, description, secret}`, or one `variables:` list at the top —
+/// are still read.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EnvironmentTemplate {
-    #[serde(default)]
     pub environments: Vec<TemplateEnvironment>,
-    #[serde(default)]
     pub variables: Vec<TemplateVariable>,
+}
+
+/// How [`EnvironmentTemplate`] is written.
+#[derive(Serialize, Deserialize)]
+struct TemplateFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environments: Vec<TemplateFileEnvironment>,
+    /// Only when there's no environment to put them under (and from older files).
+    #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
+    variables: TemplateVars,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemplateFileEnvironment {
+    name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    protected: bool,
+    #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
+    variables: TemplateVars,
+}
+
+/// Variables in the file: `name: description`, ` (secret)` at the end of a
+/// secret one, nothing after the colon when there's neither. A list of
+/// `{name, description, secret}` (the older form) is read too.
+#[derive(Default)]
+struct TemplateVars(Vec<TemplateVariable>);
+
+const SECRET_SUFFIX: &str = "(secret)";
+
+impl TemplateVars {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for TemplateVars {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for v in &self.0 {
+            let text = match (v.description.trim(), v.secret) {
+                ("", false) => None,
+                ("", true) => Some(SECRET_SUFFIX.to_string()),
+                (d, false) => Some(d.to_string()),
+                (d, true) => Some(format!("{d} {SECRET_SUFFIX}")),
+            };
+            map.serialize_entry(&v.name, &text)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TemplateVars {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TemplateVars;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("variables as `name: description`, or a list")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<TemplateVars, E> {
+                Ok(TemplateVars::default())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TemplateVars, A::Error> {
+                let mut out = Vec::new();
+                while let Some((name, text)) = map.next_entry::<String, Option<String>>()? {
+                    let text = text.unwrap_or_default();
+                    let text = text.trim();
+                    let (description, secret) = match text.strip_suffix(SECRET_SUFFIX) {
+                        Some(rest) => (rest.trim_end(), true),
+                        None => (text, false),
+                    };
+                    out.push(TemplateVariable {
+                        name,
+                        description: description.to_string(),
+                        secret,
+                    });
+                }
+                Ok(TemplateVars(out))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TemplateVars, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<TemplateVariable>()? {
+                    out.push(v);
+                }
+                Ok(TemplateVars(out))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+impl Serialize for EnvironmentTemplate {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let nested = !self.environments.is_empty();
+        TemplateFile {
+            environments: self
+                .environments
+                .iter()
+                .map(|e| TemplateFileEnvironment {
+                    name: e.name.clone(),
+                    protected: e.protected,
+                    variables: TemplateVars(self.variables.clone()),
+                })
+                .collect(),
+            variables: TemplateVars(if nested { Vec::new() } else { self.variables.clone() }),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvironmentTemplate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file = TemplateFile::deserialize(d)?;
+        let mut variables: Vec<TemplateVariable> = Vec::new();
+        let all = file
+            .variables
+            .0
+            .into_iter()
+            .chain(file.environments.iter().flat_map(|e| e.variables.0.iter().cloned()));
+        for v in all {
+            match variables.iter_mut().find(|x| x.name == v.name) {
+                Some(x) => {
+                    x.secret |= v.secret;
+                    if x.description.is_empty() {
+                        x.description = v.description;
+                    }
+                }
+                None => variables.push(v),
+            }
+        }
+        Ok(EnvironmentTemplate {
+            environments: file
+                .environments
+                .into_iter()
+                .map(|e| TemplateEnvironment {
+                    name: e.name,
+                    protected: e.protected,
+                })
+                .collect(),
+            variables,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +427,22 @@ impl EnvironmentSet {
         }
     }
 
+    /// Set one variable's value in one environment, adding the variable
+    /// when it doesn't exist (secret when its name says so, as for a
+    /// `.env`). True when it was added.
+    pub fn set_value(&mut self, env: EnvironmentId, name: &str, value: &str) -> bool {
+        let name = name.trim();
+        if let Some(var) = self.variables.iter_mut().find(|v| v.name == name) {
+            var.values.insert(env, value.to_string());
+            return false;
+        }
+        let mut var = Variable::new(name);
+        var.secret = looks_secret(name);
+        var.values.insert(env, value.to_string());
+        self.variables.push(var);
+        true
+    }
+
     /// Import `KEY=value` lines (a `.env` file) into one environment.
     pub fn import_dotenv(&mut self, env: EnvironmentId, text: &str) -> usize {
         let mut count = 0;
@@ -290,11 +457,7 @@ impl EnvironmentSet {
             };
             let key = key.trim();
             // `=x`, `MY KEY=x`: not a variable name.
-            let valid = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-            if !valid {
+            if !dotenv_key(key) {
                 continue;
             }
             let value = dotenv_value(value.trim());
@@ -316,12 +479,70 @@ impl EnvironmentSet {
     }
 }
 
-/// A `.env` value: quoted as written (`"a # b"`), or unquoted up to an
-/// inline ` # comment`.
+/// A `.env` (or any text) holding values locked with a password.
+pub fn is_locked(text: &str) -> bool {
+    text.contains(LOCKED_PREFIX)
+}
+
+const LOCKED_PREFIX: &str = "ENC[v1:";
+
+/// Unlock the `ENC[v1:…]` values of a `.env`. `None` when any of them
+/// doesn't open (a wrong password): then nothing should be imported.
+pub fn unlock_dotenv(text: &str, open: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some((key, value)) if value.trim().starts_with(LOCKED_PREFIX) => {
+                let plain = open(value.trim())?;
+                out.push_str(key);
+                out.push('=');
+                if !plain.is_empty() {
+                    out.push_str(&dotenv_quote(&plain));
+                }
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// A name a `.env` file can hold: `API_KEY`, `db.host`, `x-tenant`.
+fn dotenv_key(key: &str) -> bool {
+    key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// A `.env` value: `"double quoted"` (with `\"`, `\\`, `\n`, `\r`, `\t`),
+/// `'single quoted'` as written, or unquoted up to an inline ` # comment`.
 fn dotenv_value(raw: &str) -> String {
-    if let Some(q) = raw.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        let body = &raw[1..];
-        return match body.find(q) {
+    if let Some(body) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return out,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(q @ ('"' | '\\')) => out.push(q),
+                    // Any other backslash is kept (`"C:\Users\me"` from Windows).
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                c => out.push(c),
+            }
+        }
+        return out;
+    }
+    if let Some(body) = raw.strip_prefix('\'') {
+        return match body.find('\'') {
             Some(end) => body[..end].to_string(),
             None => body.to_string(),
         };
@@ -329,6 +550,133 @@ fn dotenv_value(raw: &str) -> String {
     match raw.find(" #") {
         Some(i) => raw[..i].trim_end().to_string(),
         None => raw.to_string(),
+    }
+}
+
+/// A value as written in a `.env`: plain when it reads back the same,
+/// otherwise double-quoted with escapes.
+fn dotenv_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '#' | '`' | '$'));
+    if plain {
+        return value.to_string();
+    }
+    let mut out = String::from('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// How an environment is exported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// `KEY=value` lines.
+    #[default]
+    DotEnv,
+    /// A JSON environment (`name` + `values`), which API tools import.
+    Json,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::DotEnv => "env",
+            ExportFormat::Json => "json",
+        }
+    }
+}
+
+impl EnvironmentSet {
+    /// What an environment exports: `(name, value, secret)` in the list's
+    /// order. A secret's value is left empty unless `with_secrets`.
+    pub fn export_values(&self, env: EnvironmentId, with_secrets: bool) -> Vec<(String, String, bool)> {
+        self.variables
+            .iter()
+            .filter(|v| !v.name.trim().is_empty())
+            .map(|v| {
+                let value = if v.secret && !with_secrets {
+                    String::new()
+                } else {
+                    v.effective(Some(env)).to_string()
+                };
+                (v.name.trim().to_string(), value, v.secret)
+            })
+            .collect()
+    }
+
+    /// The environment as a `.env` file, and the names a `.env` can't hold
+    /// (left out).
+    pub fn to_dotenv(&self, env: EnvironmentId, with_secrets: bool) -> (String, Vec<String>) {
+        self.to_dotenv_locked(env, with_secrets, None)
+    }
+
+    /// Like `to_dotenv`; with `lock`, every value is written locked
+    /// (`ENC[v1:…]`, see the Sealer port) and only Funnel can read it back.
+    pub fn to_dotenv_locked(
+        &self,
+        env: EnvironmentId,
+        with_secrets: bool,
+        lock: Option<&dyn Fn(&str) -> String>,
+    ) -> (String, Vec<String>) {
+        let name = self.get(env).map_or("Environment", |e| e.name.as_str());
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        let mut text = match lock {
+            Some(_) => format!("# Funnel environment \"{name}\" (values locked with a password)\n"),
+            None => format!("# Funnel environment \"{name}\"\n"),
+        };
+        let values = self.export_values(env, with_secrets);
+        if !with_secrets && values.iter().any(|(_, _, secret)| *secret) {
+            text.push_str("# Secrets are left empty: fill them in.\n");
+        }
+        let mut skipped = Vec::new();
+        for (key, value, _) in values {
+            if !dotenv_key(&key) {
+                skipped.push(key);
+                continue;
+            }
+            let written = match (value.is_empty(), lock) {
+                (true, _) => String::new(),
+                (false, Some(lock)) => lock(&value),
+                (false, None) => dotenv_quote(&value),
+            };
+            text.push_str(&format!("{key}={written}\n"));
+        }
+        (text, skipped)
+    }
+
+    /// The environment as JSON (`name` + `values`, the layout API tools
+    /// import, and Funnel's Import… too).
+    /// back into Funnel).
+    pub fn to_json(&self, env: EnvironmentId, with_secrets: bool) -> serde_json::Value {
+        let name = self.get(env).map_or("Environment", |e| e.name.as_str());
+        let values: Vec<serde_json::Value> = self
+            .export_values(env, with_secrets)
+            .into_iter()
+            .map(|(key, value, secret)| {
+                serde_json::json!({
+                    "key": key,
+                    "value": value,
+                    "type": if secret { "secret" } else { "default" },
+                    "enabled": true,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": uuid::Uuid::now_v7().to_string(),
+            "name": name,
+            "values": values,
+        })
     }
 }
 
@@ -353,6 +701,128 @@ pub fn looks_secret(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_value_updates_one_environment_or_adds_the_variable() {
+        let mut set = EnvironmentSet::default();
+        let staging = set.add_environment("Staging");
+        let prod = set.add_environment("Production");
+        set.variables.push(Variable::new("host"));
+        set.variables[0].values.insert(prod, "prod.example.com".into());
+        assert!(!set.set_value(staging, "host", "staging.example.com"));
+        assert_eq!(set.variables[0].value_in(staging), "staging.example.com");
+        assert_eq!(set.variables[0].value_in(prod), "prod.example.com");
+        assert!(set.set_value(staging, "access_token", "eyJ"));
+        let added = set.variables.iter().find(|v| v.name == "access_token").unwrap();
+        assert!(added.secret, "a token goes to the keychain");
+        assert_eq!(added.value_in(staging), "eyJ");
+    }
+
+    #[test]
+    fn a_dotenv_export_reads_back_the_same() {
+        let mut set = EnvironmentSet::default();
+        let staging = set.add_environment("Staging");
+        let tricky = [
+            ("host", "api.example.com:8443"),
+            ("greeting", "hello world # not a comment"),
+            ("quoted", r#"say "hi" and 'bye'"#),
+            ("path", r"C:\Users\Ü"),
+            ("multi", "line one\nline two"),
+            ("empty", ""),
+            ("eq", "a=b=c"),
+        ];
+        for (name, value) in tricky {
+            let mut v = Variable::new(name);
+            v.values.insert(staging, value.to_string());
+            set.variables.push(v);
+        }
+        let mut bad = Variable::new("has space");
+        bad.values.insert(staging, "x".into());
+        set.variables.push(bad);
+
+        let (text, skipped) = set.to_dotenv(staging, true);
+        assert_eq!(skipped, ["has space"]);
+        // A Windows path written by hand keeps its backslashes.
+        let mut win = EnvironmentSet::default();
+        let w = win.add_environment("Win");
+        win.import_dotenv(w, "DIR=\"C:\\Users\\me\"\n");
+        assert_eq!(win.variables[0].value_in(w), r"C:\Users\me");
+        assert!(text.starts_with("# Funnel environment \"Staging\""));
+
+        let mut back = EnvironmentSet::default();
+        let env = back.add_environment("Back");
+        back.import_dotenv(env, &text);
+        for (name, value) in tricky.iter().filter(|(_, v)| !v.is_empty()) {
+            let got = back.variables.iter().find(|v| v.name == *name).map(|v| v.value_in(env));
+            assert_eq!(got, Some(*value), "{name}");
+        }
+    }
+
+    #[test]
+    fn locked_values_round_trip_and_a_wrong_password_imports_nothing() {
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("Staging");
+        for (name, value) in [("host", "api.example.com"), ("token", r#"t "q" #1"#), ("empty", "")] {
+            let mut v = Variable::new(name);
+            v.values.insert(env, value.to_string());
+            set.variables.push(v);
+        }
+        // A stand-in lock: reversible, so the test needs no crypto.
+        let lock = |v: &str| format!("ENC[v1:{}]", v.chars().rev().collect::<String>());
+        let (text, _) = set.to_dotenv_locked(env, true, Some(&lock));
+        assert!(text.contains("values locked with a password"));
+        assert!(!text.contains("api.example.com"));
+        assert!(is_locked(&text));
+        assert!(text.contains("empty=\n"), "an empty value stays empty");
+
+        let mut open = |t: &str| {
+            t.strip_prefix("ENC[v1:")?
+                .strip_suffix(']')
+                .map(|r| r.chars().rev().collect())
+        };
+        let plain = unlock_dotenv(&text, &mut open).unwrap();
+        assert!(!is_locked(&plain));
+        let mut back = EnvironmentSet::default();
+        let b = back.add_environment("Back");
+        back.import_dotenv(b, &plain);
+        let get = |n: &str| {
+            back.variables
+                .iter()
+                .find(|v| v.name == n)
+                .map(|v| v.value_in(b).to_string())
+        };
+        assert_eq!(get("host").as_deref(), Some("api.example.com"));
+        assert_eq!(get("token").as_deref(), Some(r#"t "q" #1"#));
+
+        let mut wrong = |_: &str| None;
+        assert_eq!(unlock_dotenv(&text, &mut wrong), None);
+    }
+
+    #[test]
+    fn secrets_are_left_out_unless_asked() {
+        let mut set = EnvironmentSet::default();
+        let prod = set.add_environment("Production");
+        let mut token = Variable::new("token");
+        token.secret = true;
+        token.values.insert(prod, "s3cret-value".into());
+        set.variables.push(token);
+        let mut host = Variable::new("host");
+        host.global = "shared.example".into();
+        set.variables.push(host);
+
+        let (text, _) = set.to_dotenv(prod, false);
+        assert!(!text.contains("s3cret-value"));
+        assert!(text.contains("token=\n"));
+        assert!(text.contains("Secrets are left empty"));
+        assert!(text.contains("host=shared.example"), "the shared value is used");
+        assert!(set.to_dotenv(prod, true).0.contains("token=s3cret-value"));
+
+        let pm = set.to_json(prod, false);
+        assert_eq!(pm["name"], "Production");
+        assert_eq!(pm["values"][0]["type"], "secret");
+        assert_eq!(pm["values"][0]["value"], "");
+        assert_eq!(set.to_json(prod, true)["values"][0]["value"], "s3cret-value");
+    }
 
     #[test]
     fn finds_missing_and_resolves_active() {
@@ -457,5 +927,53 @@ mod tests {
             .iter()
             .all(|v| !v.name.is_empty() && !v.name.contains(' ')));
         assert!(set.variables.iter().find(|v| v.name == "DB_PASSWORD").unwrap().secret);
+    }
+}
+
+#[cfg(test)]
+mod template_file {
+    use super::*;
+
+    #[test]
+    fn variables_are_written_under_each_environment_and_old_files_still_read() {
+        let mut set = EnvironmentSet::default();
+        set.add_environment("Local dev");
+        let mut token = Variable::new("token");
+        token.secret = true;
+        set.variables = vec![Variable::new("base_url"), token, Variable::new("timeout")];
+        set.variables[0].description = "REST base URL".into();
+        set.variables[1].description = "API token".into();
+        let t = set.template();
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(
+            json["environments"][0]["variables"],
+            serde_json::json!({"base_url": "REST base URL", "token": "API token (secret)", "timeout": null})
+        );
+        assert!(json.get("variables").is_none());
+        // Through text: a JSON `Value` would sort the names.
+        let back: EnvironmentTemplate = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t, "order, descriptions and secret come back");
+
+        // A secret with no description.
+        let only = serde_json::json!({"environments": [{"name": "Dev", "variables": {"key": "(secret)", "x": ""}}]});
+        let read: EnvironmentTemplate = serde_json::from_value(only).unwrap();
+        assert!(read.variables[0].secret && read.variables[0].description.is_empty());
+        assert!(!read.variables[1].secret);
+
+        // The list form of the previous version.
+        let list = serde_json::json!({
+            "environments": [{"name": "Dev", "variables": [{"name": "api"}, {"name": "token", "secret": true}]}]
+        });
+        let read: EnvironmentTemplate = serde_json::from_value(list).unwrap();
+        assert_eq!(read.variables.len(), 2);
+        assert!(read.variables[1].secret);
+
+        let old = serde_json::json!({
+            "environments": [{"name": "Staging"}],
+            "variables": [{"name": "api"}, {"name": "token", "secret": true}]
+        });
+        let read: EnvironmentTemplate = serde_json::from_value(old).unwrap();
+        assert_eq!(read.variables.len(), 2);
+        assert!(read.variables[1].secret);
     }
 }

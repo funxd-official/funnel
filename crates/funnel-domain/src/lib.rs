@@ -7,15 +7,20 @@
 pub mod accounts;
 pub mod changes;
 pub mod collection;
+pub mod env_save;
 pub mod environment;
+pub mod file_names;
 pub mod history;
 pub mod ids;
 pub mod loadtest;
+pub mod masking;
 pub mod merge;
+pub mod report;
 pub mod request;
 pub mod response;
 pub mod settings;
 pub mod testing;
+pub mod update;
 pub mod url;
 pub mod variables;
 

@@ -1,6 +1,6 @@
 //! REST workspace (screens 04–06).
 
-use super::common::{self, auth_editor, labeled, padded, pane_header, split, timeout_row, toggle_row, Side};
+use super::common::{self, auth_editor, labeled, padded, pane_header, split_resizable, timeout_row, toggle_row, Side};
 use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{HttpPane, Tab};
@@ -10,21 +10,42 @@ use crate::ui::kit::{
 };
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Id, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
+use funnel_application::import::curl;
+use funnel_domain::env_save::EnvSave;
 use funnel_domain::response::format_bytes;
-use funnel_domain::{BodyKind, HttpMethod, HttpRequest, MultipartField, RawType, RequestKind};
+use funnel_domain::{BodyKind, HttpMethod, HttpRequest, MultipartField, RawType, Request, RequestKind};
+
+/// Rules that will run: on, with a variable and a path.
+pub fn active_saves(saves: &[EnvSave]) -> usize {
+    saves.iter().filter(|s| s.enabled && !s.is_blank()).count()
+}
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     request_bar(ui, tab, out);
     let tab_id = tab.id;
-    split(ui, 0.54, |ui, side| match side {
-        Side::Left => {
-            let Tab { draft, view, .. } = &mut *tab;
-            if let RequestKind::Http(req) = &mut draft.kind {
-                left_pane(ui, req, &mut view.http_pane, &mut view.kv_json, cx, out);
+    let moved = split_resizable(
+        ui,
+        if cx.settings.response_below { 0.45 } else { 0.54 },
+        if cx.settings.response_below {
+            cx.settings.pane_split_below
+        } else {
+            cx.settings.pane_split
+        },
+        cx.settings.response_below,
+        |ui, side| match side {
+            Side::Left => {
+                let Tab { draft, view, .. } = &mut *tab;
+                let Request { kind, captures, .. } = draft;
+                if let RequestKind::Http(req) = kind {
+                    left_pane(ui, req, captures, &mut view.http_pane, &mut view.kv_json, cx, out);
+                }
             }
-        }
-        Side::Right => response::show(ui, tab, cx, out, tab_id),
-    });
+            Side::Right => response::show(ui, tab, cx, out, tab_id),
+        },
+    );
+    if let Some(share) = moved {
+        out.push(Action::SetPaneSplit(share));
+    }
 }
 
 fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
@@ -33,6 +54,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     let RequestKind::Http(req) = &mut tab.draft.kind else {
         return;
     };
+    let mut from_curl = false;
     let mut on_send = |cancel: bool| {
         out.push(if cancel {
             Action::Cancel(tab_id)
@@ -45,10 +67,29 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         let url_w = ui.available_width() - 20.0;
         labeled(ui, "URL", None, |ui| {
             if input_with_vars(ui, &mut req.url, url_w, "https://api.example.com/v1/…", 13.0).changed() {
-                req.sync_params_from_url();
+                // A pasted cURL command (as Postman does): the whole request,
+                // read from the clipboard text with its line breaks.
+                let pasted = ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Paste(t) if curl::looks_like_curl(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+                match pasted.map(|t| curl::parse(&t)) {
+                    Some(Ok(parsed)) => {
+                        *req = parsed;
+                        from_curl = true;
+                    }
+                    _ => req.sync_params_from_url(),
+                }
             }
         });
     });
+    if from_curl {
+        // The headers' JSON text was of the old request.
+        tab.view.kv_json = None;
+        out.push(Action::FilledFromCurl);
+    }
 }
 
 fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
@@ -88,6 +129,7 @@ fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
 fn left_pane(
     ui: &mut Ui,
     req: &mut HttpRequest,
+    saves: &mut Vec<EnvSave>,
     pane: &mut HttpPane,
     kv_json: &mut Option<crate::state::KvJson>,
     cx: &Cx,
@@ -111,6 +153,7 @@ fn left_pane(
                     TabItem::new(HttpPane::Body, "Body"),
                     TabItem::new(HttpPane::Auth, "Auth").check(auth_set),
                     TabItem::new(HttpPane::Options, "Options"),
+                    TabItem::new(HttpPane::Capture, "Capture").count(active_saves(saves)),
                 ],
             );
         },
@@ -142,7 +185,7 @@ fn left_pane(
                 },
                 HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
                 HttpPane::Auth => {
-                    auth_editor(ui, &mut req.auth, &cx.envs.scope());
+                    auth_editor(ui, &mut req.auth, Some(&mut req.headers), &cx.envs.scope());
                 }
                 HttpPane::Options => {
                     timeout_row(ui, &mut req.options.timeout_secs, cx.settings.timeout_secs);
@@ -163,6 +206,9 @@ fn left_pane(
                     if small_link(ui, "Open Settings › Requests", c::ACCENT).clicked() {
                         out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
                     }
+                }
+                HttpPane::Capture => {
+                    super::save_env::editor(ui, saves, cx.envs, out);
                 }
             });
         });

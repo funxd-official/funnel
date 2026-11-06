@@ -270,7 +270,9 @@ fn init_commits_only_the_workspace_folder() {
     git.set_identity(&root, "Imam", "imam@example.com").unwrap();
     let snap = git.snapshot(&ws, &[]).unwrap().unwrap();
     assert_eq!(snap.state.branch.as_deref(), Some("main"));
-    assert_eq!(snap.changes[0].item.summary, "Staging added");
+    let env = snap.changes.iter().find(|c| c.item.name == "Staging").expect("Staging");
+    assert_eq!(env.item.summary, "New environment · no variables");
+    assert!(env.new_file);
     assert!(snap.state.remote.is_none());
     git.commit(&root, &ws, "Environments").unwrap();
     assert!(git.snapshot(&ws, &[]).unwrap().unwrap().changes.is_empty());

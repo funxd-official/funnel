@@ -6,7 +6,7 @@ use crate::runtime::AppEvent;
 use crate::state::{AppState, LoadPreview, RenameTarget, RunningLoad, Section, StatusKind};
 use funnel_application::services::load::{target_label, KEEP_RUNS};
 use funnel_application::SendContext;
-use funnel_domain::loadtest::{command_for, LoadRunId, LoadTest, LoadTestId};
+use funnel_domain::loadtest::{LoadRunId, LoadTest, LoadTestId};
 use funnel_domain::{CollectionId, Request, RequestId, RequestKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -220,7 +220,9 @@ impl Controller {
                     Ok(r) => LoadPreview {
                         test: Some(id),
                         target: target_label(&request),
-                        command: command_for(&test, &request, &r.target, &r.headers),
+                        command: funnel_domain::masking::repeat_command(
+                            &test, &request, &r.target, &r.headers, &ctx.scope,
+                        ),
                         headers: r.headers.len(),
                         host: r.host,
                         problem: None,

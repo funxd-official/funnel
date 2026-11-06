@@ -5,6 +5,7 @@
 
 mod actions;
 mod app;
+mod build_info;
 mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
@@ -112,6 +113,23 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             Arc::new(YamlFormat),
         )),
         accounts,
+        reports: Arc::new(funnel_infrastructure::report_pdf::PdfReports {
+            fonts: funnel_infrastructure::report_pdf::ReportFonts {
+                sans: ui::theme::PLEX,
+                sans_bold: ui::theme::PLEX_SEMIBOLD,
+                mono: ui::theme::MONO,
+                mono_bold: ui::theme::MONO_SEMIBOLD,
+            },
+            version: build_info::version().to_string(),
+            // The computer's name only, never the user's.
+            hostname: platform::user_at_host()
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        sealer: Arc::new(funnel_infrastructure::PasswordSealer),
+        updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,
         open_workspace,
     };
@@ -147,14 +165,19 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
             let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
-            let (collections, load_error) = match services.workspace.load_all() {
-                Ok(c) => (c, None),
+            let (collections, load_error) = match services.workspace.load_readable() {
+                Ok((c, problems)) => (c, Some(problems.join(" · ")).filter(|p| !p.is_empty())),
                 Err(e) => (Vec::new(), Some(e.to_string())),
             };
             let envs = services.environments.load();
             let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
             state.tests.suites = services.tests.load_suites();
             state.workspace = state::WorkspaceInfo::read(&services.paths);
+            state.restore_tree();
+            if state.settings.recent_workspaces.first() != Some(&services.paths.workspace_dir) {
+                state.settings.remember_workspace(&services.paths.workspace_dir);
+                state.mark_settings_dirty();
+            }
             state.tests.runs = services.tests.load_runs();
             state.tests.load.tests = services.load.load_tests();
             state.tests.load.runs = services.load.load_runs();
@@ -165,6 +188,7 @@ fn main() -> eframe::Result {
             controller.sync_env_template(&mut state);
             controller.adopt_external_protos(&mut state);
             controller.git_start(&mut state);
+            controller.update_start(&mut state);
             Ok(Box::new(app::FunnelApp::new(state, controller)))
         }),
     )

@@ -1317,6 +1317,16 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         state.settings.reopen_tabs,
         state.closed_tabs.len()
     ));
+    let sidebar = ctx.data_mut(|d| {
+        d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::new("sidebar"))
+            .map(|p| p.rect)
+    });
+    lines.push(format!(
+        "sidebar_width={:?} saved={:?} sidebar_right={:?}",
+        sidebar.map(|r| r.width().round()),
+        state.settings.sidebar_width,
+        sidebar.map(|r| r.right().round())
+    ));
     let button = |below: bool| {
         ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("layout_button", below))))
             .map(|p| format!("{:.0}:{:.0}", p.x, p.y))

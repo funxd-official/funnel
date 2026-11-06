@@ -46,6 +46,8 @@ pub enum Action {
     SetResponseBelow(bool),
     /// ⇧⌘T: open the tabs closed last.
     ReopenClosedTab,
+    /// The sidebar was dragged to this width (`None` = back to the default).
+    SetSidebarWidth(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

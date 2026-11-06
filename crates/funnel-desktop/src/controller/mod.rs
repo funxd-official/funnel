@@ -70,6 +70,10 @@ impl Controller {
                 state.mark_settings_dirty();
             }
             Action::ReopenClosedTab => self.reopen_closed_tab(state),
+            Action::SetSidebarWidth(width) => {
+                state.settings.sidebar_width = width;
+                state.mark_settings_dirty();
+            }
             Action::SetResponseBelow(below) => {
                 state.settings.response_below = below;
                 state.mark_settings_dirty();

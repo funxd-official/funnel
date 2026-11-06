@@ -1305,6 +1305,16 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    let sidebar = ctx.data_mut(|d| {
+        d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::new("sidebar"))
+            .map(|p| p.rect)
+    });
+    lines.push(format!(
+        "sidebar_width={:?} saved={:?} sidebar_right={:?}",
+        sidebar.map(|r| r.width().round()),
+        state.settings.sidebar_width,
+        sidebar.map(|r| r.right().round())
+    ));
     let button = |below: bool| {
         ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("layout_button", below))))
             .map(|p| format!("{:.0}:{:.0}", p.x, p.y))

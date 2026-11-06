@@ -1052,6 +1052,34 @@ def layout_cases(tmp):
     add("L15 The response header's corner buttons put the response below and back on the right",
         below_at and "response_below=true" in s and right_at and "response_below=false" in after, after, "icons")
 
+    # The sidebar's edge drags left and right, is kept, stays within 200-480 px, resets.
+    def sidebar(s):
+        m = re.search(r"^sidebar_width=Some\(([\d.]+)\) saved=(\S+) sidebar_right=Some\(([\d.]+)\)", s, re.M)
+        return (float(m.group(1)), m.group(2), float(m.group(3))) if m else (None, None, None)
+
+    s = app("sidebar", "sample,x,dump")
+    w0, saved0, right0 = sidebar(s)
+    add("L16 The sidebar starts at the default width", w0 is not None and abs(w0 - 264) <= 2 and saved0 == "None",
+        s, "sidebar")
+    if right0 is not None:
+        s = app("sidebar", "sample,x,drag:%d:500:%d:500,x,dump" % (right0, right0 + 100))
+        w1, saved1, _ = sidebar(s)
+        add("L17 Dragging its edge widens it, and the width is saved",
+            w1 is not None and abs(w1 - 364) <= 3 and saved1.startswith("Some("), s, "sidebar")
+        s = app("sidebar", "x,dump")
+        add("L18 After a restart the sidebar is as wide as it was left",
+            sidebar(s)[0] is not None and abs(sidebar(s)[0] - (w1 or 0)) <= 2, s, "sidebar")
+        right1 = sidebar(s)[2] or right0
+        s = app("sidebar", "x,drag:%d:500:1200:500,x,dump" % right1)
+        add("L19 Edge: it stops at 480 px", sidebar(s)[0] is not None and sidebar(s)[0] <= 481, s, "sidebar")
+        right2 = sidebar(s)[2] or right1
+        s = app("sidebar", "x,drag:%d:500:70:500,x,dump" % right2)
+        add("L20 Edge: it stops at 200 px", sidebar(s)[0] is not None and sidebar(s)[0] >= 199, s, "sidebar")
+        right3 = sidebar(s)[2] or right2
+        s = app("sidebar", "x,dblclick:%d:500,x,x,dump" % right3)
+        add("L21 Double-click on the edge puts the default width back",
+            sidebar(s)[1] == "None" and sidebar(s)[0] is not None and abs(sidebar(s)[0] - 264) <= 2, s, "sidebar")
+
     s = app("below", "new,x,responsebelow:off,x,dump")
     add("L14 Back on the right, the side-by-side divider is where it was",
         "response_below=false" in s and divider(s) is not None and abs(divider(s) - (x0 - 120)) <= 3, s, "below")

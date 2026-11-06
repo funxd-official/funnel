@@ -1313,6 +1313,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
     lines.push(format!(
+        "tree_guide={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("tree_guide")))
+    ));
+    lines.push(format!(
         "banner_folded={:?}",
         state.active_tab().map(|t| t.view.banner_closed)
     ));

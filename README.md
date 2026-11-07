@@ -204,7 +204,7 @@ It needs `vars.DOCKERHUB_REPO` (e.g. `funnelxd/funnel`), `secrets.DOCKERHUB_USER
 
 `Funnel.exe` is a single file with no installer and needs no extra DLLs. Copy the zip to the Windows PC, unzip it anywhere and run `Funnel.exe`. It is not code-signed, so the first launch may show SmartScreen's "Windows protected your PC": click **More info › Run anyway** (once).
 
-The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) does all of this automatically on every push: fmt + clippy + tests on macOS and Windows, then uploads the macOS and Windows zips as artifacts (**Actions › build › Artifacts**: `Funnel-macos-universal`, `Funnel-windows-x64`).
+The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) runs fmt + clippy + tests on macOS and Windows for pull requests into `uat` (run them locally before that). Run by hand (**Actions › build › Run workflow**), it also uploads the macOS and Windows zips as artifacts (**Actions › build › Artifacts**: `Funnel-macos-universal`, `Funnel-windows-x64`); releases are built by `release.yml` from a tag.
 
 ## End-to-end checks and screenshots
 

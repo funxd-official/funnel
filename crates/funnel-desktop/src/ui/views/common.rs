@@ -460,7 +460,15 @@ pub fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) -> boo
 
 /// Request bar: the Send/Cancel column is placed first from the right, then
 /// `rest` lays out left-to-right in the remaining width.
-pub fn request_bar(ui: &mut Ui, sending: bool, on_send: &mut dyn FnMut(bool), rest: impl FnOnce(&mut Ui)) {
+/// An example's tab shows Save Example where Send is; returns true when it is clicked.
+pub fn request_bar(
+    ui: &mut Ui,
+    sending: bool,
+    on_send: &mut dyn FnMut(bool),
+    example: Option<&funnel_save_response::ui::ExampleEditor>,
+    rest: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut save = false;
     Frame::new()
         .inner_margin(Margin {
             left: PAD,
@@ -472,26 +480,42 @@ pub fn request_bar(ui: &mut Ui, sending: bool, on_send: &mut dyn FnMut(bool), re
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let hint = if sending {
-                        "Esc".to_string()
-                    } else {
-                        crate::ui::theme::shortcut(" Enter")
-                    };
-                    field_label(ui, &hint);
-                    let label = if sending { "  Cancel  " } else { "   Send   " };
-                    if crate::ui::kit::primary_button(ui, label).clicked() {
-                        on_send(sending);
-                    }
-                });
+                if let Some(editor) = example {
+                    ui.allocate_ui_with_layout(vec2(120.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if editor.read_only {
+                            field_label(ui, "Example");
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Read-only").font(font::sans(12.5)).color(c::MUTED));
+                        } else {
+                            field_label(ui, &crate::ui::theme::shortcut("S"));
+                            save = editor.save_button(ui);
+                        }
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let hint = if sending {
+                            "Esc".to_string()
+                        } else {
+                            crate::ui::theme::shortcut(" Enter")
+                        };
+                        field_label(ui, &hint);
+                        let label = if sending { "  Cancel  " } else { "   Send   " };
+                        if crate::ui::kit::primary_button(ui, label).clicked() {
+                            on_send(sending);
+                        }
+                    });
+                }
+                let locked = example.is_some_and(|e| e.read_only);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    rest(ui);
+                    ui.add_enabled_ui(!locked, rest);
                 });
             });
         });
     crate::ui::kit::hline(ui);
+    save
 }
 
 /// Label above a control, top-aligned in a horizontal bar.

@@ -146,14 +146,24 @@ impl Controller {
 
     /// Read collections, tests and load tests as they are on disk now.
     pub(super) fn load_from_disk(&mut self, state: &mut AppState) -> bool {
-        let collections = match self.services.workspace.load_all() {
-            Ok(c) => c,
+        // A file this version can't read (damaged, or written by a newer
+        // Funnel) is left out, as at start-up; the rest still shows what's on
+        // disk now, so nothing older gets saved over a teammate's changes.
+        let collections = match self.services.workspace.load_readable() {
+            Ok((c, problems)) => {
+                if !problems.is_empty() {
+                    state.toast_error(format!("Some collections couldn't be read: {}", problems.join(" · ")));
+                }
+                c
+            }
             Err(e) => {
                 state.toast_error(format!("Some collections couldn't be read: {e}"));
                 return false;
             }
         };
         state.collections = collections;
+        // Read again when next shown: Git or another workspace may have changed them.
+        state.examples.clear();
         self.sync_tabs_with_collections(state);
         state.tests.suites = self.services.tests.load_suites();
         if state.tests.selected.is_some_and(|id| state.tests.suite(id).is_none()) {
@@ -169,6 +179,7 @@ impl Controller {
         {
             state.tests.load.selected = None;
         }
+        state.git.merge_on_disk = funnel_infrastructure::paths::merge_in_progress(&self.services.paths.workspace_dir);
         state.workspace = WorkspaceInfo::read(&self.services.paths);
         state.restore_tree();
         self.sync_env_template(state);

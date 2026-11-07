@@ -80,8 +80,15 @@ pub enum AppEvent {
         url: String,
         result: Result<funnel_application::ports::RemoteBranches, String>,
     },
+    /// Reload from server: the schema read again for `file`.
+    SchemaReloaded {
+        file: std::path::PathBuf,
+        address: String,
+        result: Result<Vec<u8>, RequestError>,
+    },
     /// Descriptors read from a server through reflection.
     Reflected {
+        job: u64,
         address: String,
         tls: bool,
         result: Result<Vec<u8>, RequestError>,

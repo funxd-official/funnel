@@ -27,6 +27,9 @@ struct Session {
 struct SessionTab {
     collection: funnel_domain::CollectionId,
     draft: funnel_domain::Request,
+    /// The request as saved when Funnel closed. `None` from older builds.
+    #[serde(default)]
+    saved: Option<funnel_domain::Request>,
     preview: bool,
 }
 
@@ -74,6 +77,10 @@ impl Controller {
                     links: Vec::new(),
                 });
             }
+        } else if state.settings.reopen_tabs {
+            self.restore_session(state);
+        } else {
+            let _ = std::fs::remove_file(self.session_file());
         }
         match self.services.updates.staged() {
             Some(staged) if offer(&staged.version, current, None) => {
@@ -370,6 +377,58 @@ impl Controller {
         }
     }
 
+    /// At quit: keep the open tabs for the next launch (Settings › General).
+    /// A restart into an update has already saved them.
+    pub(super) fn keep_tabs_for_next_launch(&mut self, state: &AppState) {
+        if state.settings.update_installing.is_some() {
+            return;
+        }
+        if let Err(e) = self.keep_tabs(state) {
+            eprintln!("funnel: couldn't keep the open tabs: {e}");
+        }
+    }
+
+    /// While Funnel runs, the open tabs are kept too (at most once a second,
+    /// only when they changed): after a crash, a power cut or Windows
+    /// restarting for an update, the next launch still has them. Edits are
+    /// on disk already (autosave); this is the list of tabs.
+    pub(super) fn keep_tabs_meanwhile(&mut self, state: &AppState) {
+        if self
+            .session_checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.session_checked = Some(Instant::now());
+        // A restart into an update has saved them for the update.
+        if state.settings.update_installing.is_some() {
+            return;
+        }
+        let _ = self.keep_tabs(state);
+    }
+
+    /// Write session.json if what it should hold changed (or remove it).
+    fn keep_tabs(&mut self, state: &AppState) -> std::io::Result<()> {
+        let json = if !state.settings.reopen_tabs || state.tabs.is_empty() {
+            String::new()
+        } else {
+            self.session_json(state)?
+        };
+        if self.session_written.as_deref() == Some(json.as_str()) {
+            return Ok(());
+        }
+        if json.is_empty() {
+            match std::fs::remove_file(self.session_file()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        } else {
+            self.write_session(&json)?;
+        }
+        self.session_written = Some(json);
+        Ok(())
+    }
+
     fn session_file(&self) -> std::path::PathBuf {
         self.services.paths.data_dir.join("session.json")
     }
@@ -379,20 +438,53 @@ impl Controller {
     }
 
     fn save_session(&self, state: &AppState) -> std::io::Result<()> {
+        self.write_session(&self.session_json(state)?)
+    }
+
+    /// A temp file then a rename: a crash while writing leaves the last
+    /// whole session, never half of one. Windows can hold the file open for
+    /// a moment (an antivirus scan): a few tries.
+    fn write_session(&self, json: &str) -> std::io::Result<()> {
+        let path = self.session_file();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) if tries < 4 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(40 * tries));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn session_json(&self, state: &AppState) -> std::io::Result<String> {
+        // Quitting during a merge said "Quit again to leave without them":
+        // those edits don't come back at the next launch either.
+        let leave_edits = state.git.merging() && state.quit_asked.is_some();
         let session = Session {
             tabs: state
                 .tabs
                 .iter()
                 .map(|t| SessionTab {
                     collection: t.collection,
-                    draft: t.draft.clone(),
+                    draft: if leave_edits { t.saved.clone() } else { t.draft.clone() },
+                    saved: Some(t.saved.clone()),
                     preview: t.preview,
                 })
                 .collect(),
             active: state.active,
         };
-        let json = serde_json::to_string(&session).map_err(std::io::Error::other)?;
-        std::fs::write(self.session_file(), json)
+        serde_json::to_string(&session).map_err(std::io::Error::other)
     }
 
     /// Reopen the tabs from before the update restart; drafts that weren't
@@ -406,6 +498,7 @@ impl Controller {
         let Ok(session) = serde_json::from_str::<Session>(&text) else {
             return false;
         };
+        let mut left_out = Vec::new();
         for t in session.tabs {
             let saved = state
                 .collections
@@ -416,9 +509,27 @@ impl Controller {
                 continue; // the request is gone (deleted by a pull meanwhile)
             };
             let id = state.next_tab_id();
+            let name = saved.name.clone();
             let mut tab = crate::state::Tab::new(id, t.collection, saved, t.preview);
-            tab.draft = t.draft;
+            // The file may have changed while Funnel was closed (a pull, a
+            // teammate, an editor): an old draft must not be saved over it.
+            match t.saved {
+                // No edits when it closed: open what's there now.
+                Some(then) if t.draft == then => {}
+                // Edits, and the file is as it was: they come back.
+                Some(then) if then == tab.saved => tab.draft = t.draft,
+                // Edits, but the file changed since: the file wins, and says so.
+                Some(_) => left_out.push(name),
+                // Kept by an older build: as before.
+                None => tab.draft = t.draft,
+            }
             state.tabs.push(tab);
+        }
+        if !left_out.is_empty() {
+            state.toast(format!(
+                "Edits from last time left out: {} changed while Funnel was closed.",
+                left_out.join(", ")
+            ));
         }
         if !state.tabs.is_empty() {
             state.active = Some(session.active.unwrap_or(0).min(state.tabs.len() - 1));

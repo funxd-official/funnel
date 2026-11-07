@@ -193,6 +193,35 @@ fn sent_http(p: &PreparedHttp, scope: &VariableScope) -> SentRequest {
     }
 }
 
+/// History's copy: secret values hidden, and `Authorization`, `Cookie` and
+/// their kin hidden whole, typed in or not (the same rule as reports).
 fn mask_pairs(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String, String)> {
-    pairs.iter().map(|(k, v)| (k.clone(), scope.mask(v))).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let v = if funnel_domain::masking::is_sensitive_header(k) {
+                funnel_domain::masking::MASK.to_string()
+            } else {
+                scope.mask(v)
+            };
+            (k.clone(), v)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_pairs;
+    use funnel_domain::VariableScope;
+
+    #[test]
+    fn history_hides_a_typed_in_authorization_header() {
+        let pairs = vec![
+            ("Authorization".to_string(), "Bearer eyJhbGciOi".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        let masked = mask_pairs(&pairs, &VariableScope::new());
+        assert_eq!(masked[0].1, funnel_domain::masking::MASK);
+        assert_eq!(masked[1].1, "application/json");
+    }
 }

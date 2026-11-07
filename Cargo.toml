@@ -5,6 +5,7 @@ members = [
     "crates/funnel-application",
     "crates/funnel-infrastructure",
     "crates/funnel-desktop",
+    "crates/funnel-save-response",
 ]
 
 [workspace.package]

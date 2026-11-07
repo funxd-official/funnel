@@ -10,7 +10,7 @@ mod layout;
 mod table;
 mod text;
 
-pub use banner::{banner, BannerKind};
+pub use banner::{banner, BannerKind, BannerOutcome};
 pub use buttons::{
     danger_button, danger_outline_button, link, primary_button, primary_button_enabled, secondary_button, sized_button,
     small_link,

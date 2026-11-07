@@ -845,6 +845,57 @@ impl Screenshot {
                     }
                 }
             }
+            "reopentab" => out.push(Action::ReopenClosedTab),
+            // protofile:PATH — the active gRPC request's schema comes from this one file.
+            s if s.starts_with("protofile:") => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Grpc(g) = &mut tab.draft.kind {
+                        g.proto_files = vec![PathBuf::from(&s[10..])];
+                    }
+                }
+            }
+            // Reload from server: the method picker's ↻ for the active tab, or a
+            // folder's right-click menu (`reloadfolder:NAME`).
+            "reloadschema" => out.extend(tab.map(|t| Action::ReloadSchema(crate::controller::ReloadFrom::Tab(t)))),
+            s if s.starts_with("reloadfolder:") => {
+                fn named(nodes: &[funnel_domain::Node], name: &str) -> Option<funnel_domain::FolderId> {
+                    nodes.iter().find_map(|n| match n {
+                        funnel_domain::Node::Folder(f) if f.name == name => Some(f.id),
+                        funnel_domain::Node::Folder(f) => named(&f.children, name),
+                        funnel_domain::Node::Request(_) => None,
+                    })
+                }
+                let found = state
+                    .collections
+                    .iter()
+                    .find_map(|c| named(&c.nodes, &s[13..]).map(|f| (c.id, f)));
+                out.extend(found.map(|(c, f)| Action::ReloadSchema(crate::controller::ReloadFrom::Folder(c, f))));
+            }
+            // foldcol:NAME — click a collection's header (fold or open it);
+            // foldall / unfoldall — its menu's Collapse / Expand all collections.
+            s if s.starts_with("foldcol:") => {
+                if let Some(id) = state
+                    .collections
+                    .iter()
+                    .find(|c| c.name == s[8..])
+                    .map(|c| c.id.to_string())
+                {
+                    let folded = state.tree.collapsed.contains(&id);
+                    state.set_folder_collapsed(id, !folded);
+                }
+            }
+            "foldall" => out.push(Action::CollapseCollections(true)),
+            "unfoldall" => out.push(Action::CollapseCollections(false)),
+            // search:TEXT — type in the sidebar's search field.
+            s if s.starts_with("search:") => state.tree.search = s[7..].to_string(),
+            // Save Response › Save as example, for the active tab.
+            "saveexample" => out.extend(tab.map(Action::SaveResponseAsExample)),
+            "closeall" => out.push(Action::CloseAllTabs),
+            // reopentabs:on|off — Settings › General › Reopen tabs from last time.
+            s if s.starts_with("reopentabs:") => {
+                state.settings.reopen_tabs = &s[11..] == "on";
+                state.mark_settings_dirty();
+            }
             "close" => out.push(Action::CloseDialog),
             "resend" => out.extend(state.history.entries.first().map(|e| Action::Resend(e.id))),
             // dump:NAME — also keep a copy as state-NAME.txt (several checks in one session).
@@ -1165,6 +1216,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
         Some(Dialog::Disconnect) => "disconnect".into(),
+        Some(Dialog::CloseExample(_)) => "close-example".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -1271,6 +1323,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     }
     let mut collapsed = Vec::new();
     for c in &state.collections {
+        // A folded collection shows as `[Name]`.
+        if state.tree.collapsed.contains(&c.id.to_string()) {
+            collapsed.push(format!("[{}]", c.name));
+        }
         closed(&c.nodes, &state.tree.collapsed, &mut collapsed);
     }
     lines.push(format!("collapsed={collapsed:?}"));
@@ -1305,6 +1361,43 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("divider_x={divider:?}"));
     let divider_y = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("pane_split_below").with("y")));
     lines.push(format!("divider_y={divider_y:?}"));
+    lines.push(format!(
+        "examples={:?} selected_example={:?} example_tab={:?}",
+        state
+            .examples
+            .values()
+            .flatten()
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>(),
+        state.tree.selected_example,
+        state
+            .active_tab()
+            .and_then(|t| t.example.as_ref())
+            .map(|e| e.editor.draft.name.clone())
+    ));
+    lines.push(format!(
+        "tree_guide={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("tree_guide")))
+    ));
+    lines.push(format!(
+        "banner_folded={:?}",
+        state.active_tab().map(|t| t.view.banner_closed)
+    ));
+    lines.push(format!(
+        "reopen_tabs={} closed_tabs={}",
+        state.settings.reopen_tabs,
+        state.closed_tabs.len()
+    ));
+    let sidebar = ctx.data_mut(|d| {
+        d.get_persisted::<egui::containers::panel::PanelState>(egui::Id::new("sidebar"))
+            .map(|p| p.rect)
+    });
+    lines.push(format!(
+        "sidebar_width={:?} saved={:?} sidebar_right={:?}",
+        sidebar.map(|r| r.width().round()),
+        state.settings.sidebar_width,
+        sidebar.map(|r| r.right().round())
+    ));
     let button = |below: bool| {
         ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("layout_button", below))))
             .map(|p| format!("{:.0}:{:.0}", p.x, p.y))

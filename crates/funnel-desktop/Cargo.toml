@@ -10,10 +10,20 @@ license.workspace = true
 name = "funnel"
 path = "src/main.rs"
 
+[target.'cfg(windows)'.dependencies]
+# One Funnel per data folder (single_instance.rs).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dependencies]
 funnel-domain.workspace = true
 funnel-application.workspace = true
 funnel-infrastructure.workspace = true
+funnel-save-response = { path = "../funnel-save-response", features = ["ui"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -23,6 +33,9 @@ eframe = "0.31"
 egui = "0.31"
 rfd = "0.15"
 whoami = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 # Embeds the app icon (packaging/windows/funnel.ico) into funnel.exe.

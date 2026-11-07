@@ -28,7 +28,7 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         state,
                         i,
                         out,
-                        tab.draft.badge(),
+                        tab.badge(),
                         &tab.draft.name,
                         tab.is_dirty(),
                         tab.preview,

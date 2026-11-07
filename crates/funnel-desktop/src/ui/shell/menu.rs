@@ -156,6 +156,10 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             if item(ui, "New folder", "", true) {
                 out.push(Action::NewFolder);
             }
+            let reopen = crate::platform::shift_shortcut("T");
+            if item(ui, "Reopen closed tab", &reopen, !state.closed_tabs.is_empty()) {
+                out.push(Action::ReopenClosedTab);
+            }
             sep(ui);
             if item(ui, "Import…", &shortcut("I"), true) {
                 out.push(Action::OpenImport(Vec::new()));

@@ -174,11 +174,7 @@ fn item(ui: &mut Ui, badge: Option<(&str, egui::Color32)>, title: &str, desc: &s
 
 /// `⇧⌘E` on a Mac, `Ctrl+Shift+E` elsewhere.
 pub fn shift_shortcut() -> String {
-    if cfg!(target_os = "macos") && !crate::platform::is_windows() {
-        "⇧⌘E".into()
-    } else {
-        "Ctrl+Shift+E".into()
-    }
+    crate::platform::shift_shortcut("E")
 }
 
 fn run_key(run: ReportRun) -> String {

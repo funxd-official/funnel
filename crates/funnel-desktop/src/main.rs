@@ -9,9 +9,11 @@ mod build_info;
 mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
+mod examples;
 mod platform;
 mod runtime;
 mod services;
+mod single_instance;
 mod state;
 mod ui;
 
@@ -137,6 +139,9 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
 }
 
 fn main() -> eframe::Result {
+    let Some(_one_funnel) = single_instance::claim(&AppPaths::resolve().data_dir) else {
+        return Ok(());
+    };
     let (services, settings) = build_services();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
@@ -173,6 +178,7 @@ fn main() -> eframe::Result {
             let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
             state.tests.suites = services.tests.load_suites();
             state.workspace = state::WorkspaceInfo::read(&services.paths);
+            state.git.merge_on_disk = funnel_infrastructure::paths::merge_in_progress(&services.paths.workspace_dir);
             state.restore_tree();
             if state.settings.recent_workspaces.first() != Some(&services.paths.workspace_dir) {
                 state.settings.remember_workspace(&services.paths.workspace_dir);

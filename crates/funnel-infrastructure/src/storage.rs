@@ -469,27 +469,9 @@ fn copy_tree(from: &Path, to: &Path) -> StorageResult<()> {
 }
 
 fn slug(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    // Short enough for Windows paths (260 characters in all) even when the
-    // workspace sits deep in a folder tree.
-    let s = s[..s.len().min(40)].trim_end_matches('-').to_string();
-    if s.is_empty() {
-        "collection".into()
-    } else if funnel_domain::file_names::reserved_on_windows(&s) {
-        format!("{s}-file")
-    } else {
-        s
-    }
+    // 40: short enough for Windows paths (260 characters in all) even when
+    // the workspace sits deep in a folder tree.
+    funnel_domain::file_names::slug(name, "collection", 40)
 }
 
 /// `text` with Git's conflict markers resolved to your side; `None` when it
@@ -1153,6 +1135,33 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         read.sort_by(|x, y| x.name.cmp(&y.name));
         assert_eq!(read, vec![a, b]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A teammate on a newer Funnel saves a kind this version doesn't know:
+    /// that file is left out and named, the others still load (a reload after
+    /// a pull must not keep the old versions around to be saved back).
+    #[test]
+    fn a_file_from_a_newer_version_doesnt_hide_the_others() {
+        let root = std::env::temp_dir().join(format!("funnel-newer-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut a = Collection::new("Alpha");
+        a.nodes.push(Node::Request(Request::new(
+            "Mine",
+            RequestKind::Http(HttpRequest::default()),
+        )));
+        let b = Collection::new("Beta");
+        repo.save(&a).unwrap();
+        repo.save(&b).unwrap();
+        let file = repo.file_for(&a);
+        let text = fs::read_to_string(&file).unwrap();
+        let newer = text.replace("protocol: http", "protocol: graphql");
+        assert_ne!(text, newer);
+        fs::write(&file, newer).unwrap();
+
+        let (read, problems) = repo.load_readable().unwrap();
+        assert_eq!(read, vec![b]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
         let _ = fs::remove_dir_all(root);
     }
 

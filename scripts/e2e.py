@@ -131,8 +131,9 @@ CASES = [
     # ---- import
     Case("09 Import .proto (bundled into workspace)", "importfile:%s,x,apply,x,dump" % fx("orders.proto"),
          lambda h, s: "CreateOrder" in s
-         and os.path.exists(os.path.join(h, "workspace", "protos", "orders.binpb"))
-         and "protos/orders.binpb" in yaml_in(h)),
+         # Copied as it is, next to the files it imports (8b1776c).
+         and os.path.exists(os.path.join(h, "workspace", "protos", "orders", "orders.proto"))
+         and "protos/orders/orders.proto" in yaml_in(h)),
     Case("10 Import Postman", "importfile:%s,x,apply,x,dump" % fx("postman.json"),
          lambda h, s: "List pets" in s and "Add pet" in s),
     Case("11 Import .env (secret goes to keychain)", "sample,importfile:%s,x,apply,x,dump" % fx(".env.qa"),
@@ -254,7 +255,7 @@ def privacy_cases(tmp, online):
     leaks = leaked_paths(h)
     local = read(os.path.join(h, "local-paths.json")) if os.path.exists(os.path.join(h, "local-paths.json")) else ""
     results.append(("46 YAML has no machine paths (outside .proto + upload)",
-                     not leaks and os.path.exists(os.path.join(h, "workspace", "protos", "orders.binpb"))
+                     not leaks and os.path.exists(os.path.join(h, "workspace", "protos", "orders", "orders.proto"))
                      and has_path(local, upload), s + "\nleaks: %s\nlocal: %s" % (leaks, local[:300]), h))
 
     s = run_app(h, "x,dump")
@@ -944,6 +945,246 @@ def hardening_cases(tmp, platform=None):
     return results
 
 
+def instance_cases(tmp):
+    """Two launches on one data folder. On Windows a second window kept its
+    own copy and its autosave undid the first one's edits; it now shows the
+    running Funnel and ends. Other data folders still run side by side."""
+    import time
+    d = os.path.join(tmp, "instance")
+    home, other = os.path.join(d, "home"), os.path.join(d, "other")
+    run_app(home, "sample,x,dump")
+    run_app(other, "sample,x,dump")
+
+    def start(where, script):
+        env = dict(os.environ, FUNNEL_HOME=where, FUNNEL_SECRETS="memory", FUNNEL_SCRIPT=script, FUNNEL_WAIT="800",
+                   FUNNEL_SCREENSHOT=os.path.join(where, "shot-%d.png" % time.time_ns()),
+                   FUNNEL_UPDATE_URL="http://127.0.0.1:9/", RUST_BACKTRACE="1")
+        env.pop("FUNNEL_WORKSPACE", None)
+        env.pop("FUNNEL_PLATFORM", None)
+        log = open(os.path.join(where, "stderr-%d.txt" % time.time_ns()), "wb")
+        return subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=log)
+
+    def wait(p, limit):
+        try:
+            return p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return None
+
+    results = []
+    first = start(home, "tab:1," + ",".join(["x"] * 10) + ",seturl:{{api}}/from-first,x,x,x,x,x,dump")
+    time.sleep(4)
+    began = time.time()
+    second = start(home, "tab:2,seturl:{{api}}/from-second,x,x,x,dump")
+    second_code = wait(second, 60)
+    took = time.time() - began
+    beside = start(other, "tab:2,seturl:{{api}}/beside,x,x,dump")
+    beside_code = wait(beside, 60)
+    first_code = wait(first, 90)
+    y = yaml_in(home)
+    if sys.platform == "win32":
+        results.append(("N1 A second launch on the same data folder ends at once and changes nothing",
+                        second_code == 0 and took < 10 and "/from-second" not in y,
+                        "second exit %s after %.1f s\n%s" % (second_code, took, y), d))
+    results.append(("N2 The first window's edit is saved, not undone", first_code == 0 and "/from-first" in y, y, d))
+    results.append(("N3 Edge: Funnel on another data folder runs alongside",
+                    beside_code == 0 and "/beside" in yaml_in(other), yaml_in(other), d))
+    s = run_app(home, "tab:2,seturl:{{api}}/after,x,x,dump")
+    results.append(("N4 Edge: after the first window closes, Funnel opens again (no stale lock)",
+                    "/after" in yaml_in(home) and bool(s), s, d))
+    return results
+
+
+def reopen_cases(tmp):
+    """Tabs from last time come back without undoing what changed on disk
+    while Funnel was closed (a pull, a teammate, an editor)."""
+    d = os.path.join(tmp, "reopen")
+    home = os.path.join(d, "home")
+    results = []
+    s = run_app(home, "sample,tab:2,x,x,dump")
+    path = glob.glob(os.path.join(home, "workspace", "collections", "*.yaml"))[0]
+    text = read(path)
+    old = "{{api}}/post?remember=true"
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace(old, "{{api}}/from-teammate"))
+    s = run_app(home, "x,x,x,dump")
+    after = read(path)
+    results.append(("N10 Race: a reopened tab doesn't put back what changed while Funnel was closed",
+                    "/from-teammate" in after and old not in after and "Create session" in field(s, "tabs"),
+                    s + after[:400], d))
+    s = run_app(home, "tab:2,seturl:{{api}}/mine,x,x,dump")
+    s = run_app(home, "x,x,dump")
+    results.append(("N11 Edge: with no outside change, the reopened tab and its saved edit are as left",
+                    "/mine" in read(path) and "Create session" in field(s, "tabs")
+                    and "left out" not in field(s, "toasts"), s, d))
+
+    # Closed by force (a crash, End task, Windows restarting for an update).
+    def killed(where, script, after=8):
+        env = dict(os.environ, FUNNEL_HOME=where, FUNNEL_SECRETS="memory", FUNNEL_SCRIPT=script, FUNNEL_WAIT="800",
+                   FUNNEL_SCREENSHOT=os.path.join(where, "killed.png"), FUNNEL_UPDATE_URL="http://127.0.0.1:9/")
+        env.pop("FUNNEL_WORKSPACE", None)
+        env.pop("FUNNEL_PLATFORM", None)
+        p = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(after)
+        p.kill()
+        p.wait()
+
+    import time
+    home = os.path.join(d, "killed")
+    run_app(home, "sample,x,dump")
+    killed(home, "tab:1,tab:2,x,x,tab:1,seturl:{{api}}/before-the-crash," + ",".join(["x"] * 40))
+    s = run_app(home, "x,x,dump")
+    results.append(("N12 After a forced close the tabs come back, with the edit made before it",
+                    # (SayHello is open from the first session too.)
+                    '"Get user", "Create session"' in field(s, "tabs") and "/before-the-crash" in yaml_in(home)
+                    and "left out" not in field(s, "toasts"), s, d))
+    home = os.path.join(d, "killed-off")
+    run_app(home, "sample,reopentabs:off,x,dump")
+    killed(home, "tab:1,x,x," + ",".join(["x"] * 40))
+    s = run_app(home, "x,x,dump")
+    results.append(("N13 Edge: with reopen tabs off, a forced close brings no tabs back either",
+                    field(s, "tabs") == "[]" and not os.path.exists(os.path.join(home, "session.json")), s, d))
+    return results
+
+
+def example_cases(tmp):
+    """Save Response as an example: saved next to the collection, named after
+    the status, a second one numbered, nothing without a response, and still
+    there after a restart."""
+    d = os.path.join(tmp, "examples")
+    base = edge_server()
+    results = []
+
+    def files(home):
+        # Relative to collections/: this case's own folder is named "examples" too.
+        col = os.path.join(home, "workspace", "collections")
+        return sorted(os.path.basename(p) for p in glob.glob(os.path.join(col, "**", "*.yaml"), recursive=True)
+                      if os.path.relpath(p, col).split(os.sep)[0] == "examples")
+
+    home = os.path.join(d, "e1")
+    s = run_app(home, "sample,tab:1,seturl:%s/token,send,x,x,saveexample,x,x,dump" % base)
+    results.append(("N5 Save as example after a 200: listed as \"200 OK\" and written as a file",
+                    '"200 OK"' in field(s, "examples") and len(files(home)) == 1, s + str(files(home)), home))
+    s = run_app(home, "tab:1,send,x,x,saveexample,x,x,dump")
+    results.append(("N6 Edge: a second example of the same status is numbered, in its own file",
+                    '"200 OK (2)"' in field(s, "examples") and len(files(home)) == 2, s + str(files(home)), home))
+    s = run_app(home, "tab:1,x,x,dump")
+    results.append(("N7 Both examples are still there after a restart",
+                    '"200 OK"' in field(s, "examples") and '"200 OK (2)"' in field(s, "examples"), s, home))
+
+    home = os.path.join(d, "e2")
+    s = run_app(home, "sample,tab:1,saveexample,x,x,dump")
+    results.append(("N8 Negative: no response yet, nothing is saved",
+                    field(s, "examples").startswith("[]") and "Send the request first" in field(s, "toasts")
+                    and not files(home), s + str(files(home)), home))
+    home = os.path.join(d, "e3")
+    s = run_app(home, "sample,tab:1,seturl:%s/status/500,send,x,x,saveexample,x,x,dump" % base)
+    results.append(("N9 Edge: a 500 is kept as an example too, named after it",
+                    '"500 Internal Server Error"' in field(s, "examples") and len(files(home)) == 1, s, home))
+    return results
+
+
+def audit_cases(tmp, online):
+    """Collections that fold, Reload schema from server, History's limits and
+    masking, and a collection from a newer Funnel after a reload: positive,
+    negative and edge cases."""
+    d = os.path.join(tmp, "audit")
+    os.makedirs(d, exist_ok=True)
+    base = edge_server()
+    results = []
+
+    # --- Collections fold (sidebar header, Collapse / Expand all)
+    home = os.path.join(d, "f1")
+    s = run_app(home, "sample,newcol,x,foldcol:Shop Backend,x,dump")
+    results.append(("A01 A collection folds from its header",
+                    "[Shop Backend]" in field(s, "collapsed") and "[New collection]" not in field(s, "collapsed"), s, home))
+    s = run_app(home, "x,x,dump")
+    results.append(("A02 A folded collection stays folded after a restart",
+                    "[Shop Backend]" in field(s, "collapsed"), s, home))
+    s = run_app(home, "foldcol:Shop Backend,x,dump")
+    results.append(("A03 A second click opens it again", "[Shop Backend]" not in field(s, "collapsed"), s, home))
+    s = run_app(home, "foldall,x,dump")
+    results.append(("A04 Collapse all collections folds every one",
+                    "[Shop Backend]" in field(s, "collapsed") and "[New collection]" in field(s, "collapsed"), s, home))
+    s = run_app(home, "unfoldall,x,dump")
+    results.append(("A05 Expand all collections opens every one", "[" not in field(s, "collapsed")[1:], s, home))
+    s = run_app(home, "foldcol:No such collection,x,dump")
+    results.append(("A06 Edge: an unknown collection changes nothing", field(s, "collapsed") == "[]", s, home))
+
+    # --- Reload schema from server
+    home = os.path.join(d, "s1")
+    s = run_app(home, "sample,tab:0,reloadschema,x,x,dump")
+    results.append(("A07 Edge: a .proto source is read again from disk, not from a server",
+                    "Read the .proto files again" in field(s, "toasts"), s, home))
+    s = run_app(home, "reloadfolder:hello.proto,x,x,dump")
+    results.append(("A08 Negative: a folder with no server schema says how to update it",
+                    "Only a schema loaded from a server can be reloaded" in field(s, "toasts"), s, home))
+    schema = os.path.join(home, "workspace", "protos", "hello.binpb")
+    shutil.copy(fx("hello.binpb"), schema)
+    def raw(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    before = raw(schema)
+    s = run_app(home, "tab:0,protofile:%s,setaddr:127.0.0.1:9,reloadschema,x,x,x,x,dump" % schema)
+    results.append(("A09 Negative: a server that is down leaves the schema as it was and says so",
+                    "Couldn't reload from 127.0.0.1:9" in field(s, "toasts") and raw(schema) == before
+                    and not field(s, "status").startswith("Reloading"), s, home))
+    s = run_app(home, "tab:0,protofile:%s,setaddr:,reloadschema,x,x,dump" % schema)
+    results.append(("A10 Edge: a server's schema with no address asks for the address",
+                    "Type the server's address first" in field(s, "toasts") and raw(schema) == before,
+                    s, home))
+    if online:
+        home = os.path.join(d, "s2")
+        # A success toast leaves after 3 s: look once a second for a while.
+        s = run_app(home, "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,x,reloadschema,"
+                    + ",".join("dump:r%d" % i for i in range(10)) + ",dump")
+        seen = "".join(read(p) for p in glob.glob(os.path.join(home, "state-r*.txt")))
+        results.append(("A11 Reload from a running server (reflection, TLS)",
+                        ("already up to date" in seen or "Schema reloaded from" in seen) and "Couldn't" not in seen,
+                        s, home))
+
+    # --- History: masked headers, shorter bodies, a write that fails
+    curl = os.path.join(d, "auth-curl.txt")
+    with open(curl, "w") as f:
+        f.write("curl -H 'Authorization: Bearer t-1' %s/me" % base)
+    home = os.path.join(d, "h1")
+    s = run_app(home, "pastefile:%s,x,send,x,x,dump" % curl)
+    hist = read(os.path.join(home, "history.jsonl"))
+    results.append(("A12 History hides a typed-in Authorization header (the token still went out)",
+                    field(s, "response").startswith("200") and "t-1" not in hist and "Authorization" in hist,
+                    s + hist[:400], home))
+    home = os.path.join(d, "h2")
+    s = run_app(home, "sample,tab:1,seturl:%s/big,send,x,x,x,dump" % base)
+    path = os.path.join(home, "history.jsonl")
+    size = os.path.getsize(path) if os.path.exists(path) else -1
+    results.append(("A13 Edge: History keeps a shorter copy of a 3 MB body",
+                    field(s, "response").startswith("200") and 0 < size < 400 * 1024 and '"truncated":true' in read(path),
+                    s + " size=%d" % size, home))
+    home = os.path.join(d, "h3")
+    os.makedirs(os.path.join(home, "history.jsonl"))  # a folder where the file goes: every write fails
+    s = run_app(home, "sample,tab:1,seturl:%s/token,send,x,x,x,dump" % base)
+    results.append(("A14 Negative: History that can't be saved says so",
+                    field(s, "response").startswith("200") and "History couldn't be saved" in field(s, "toasts"), s, home))
+
+    # --- A collection from a newer Funnel after a reload (workspace switch)
+    home = os.path.join(d, "n1")
+    run_app(home, "sample,newcol,x,dump")
+    other = os.path.join(d, "newer-ws")
+    os.makedirs(os.path.join(other, "collections"))
+    for f in glob.glob(os.path.join(home, "workspace", "collections", "*.yaml")):
+        text = read(f)
+        if "Shop Backend" in text:
+            text = text.replace("protocol: http", "protocol: graphql", 1)
+        with open(os.path.join(other, "collections", os.path.basename(f)), "w") as out:
+            out.write(text)
+    s = run_app(home, "workspace:%s,nocopy,confirmws,x,x,dump" % other)
+    results.append(("A15 Edge: a collection a newer Funnel wrote is left out, the others still open",
+                    other in field(s, "workspace") and "tree New collection" in s and "tree Shop Backend" not in s
+                    and "couldn't be read" in field(s, "toasts"), s, home))
+    return results
+
+
 def minimize_cases(tmp):
     """Minimized, the window has no size on Windows: the app must not draw
     into that. A panic fails the run by itself (see CRASHES)."""
@@ -962,6 +1203,71 @@ def minimize_cases(tmp):
     results.append(("W2 Minimized on a gRPC request, and back", 'tabs=["SayHello"' in s, s, home))
     s = run_app(home, "tab:1,x,minimize,x,x,seturl:{{api}}/while-minimized,x,x,x,unminimize,x,dump")
     results.append(("W3 Work goes on while minimized: an edit is saved", "/while-minimized" in yaml_in(home), s, home))
+    return results
+
+
+def banner_cases(tmp):
+    """The response's status banner folds away by itself: 3 s after a
+    success, 8 s after an error; a short label stays in the header."""
+    results = []
+    d = os.path.join(tmp, "banner")
+    base = edge_server()
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    wait = ",x" * 6  # about 5 s
+    s = app("b1", "sample,tab:1,seturl:%s/ok,send,x,dump:early%s,dump" % (base, wait))
+    early = read(os.path.join(d, "b1", "state-early.txt"))
+    add("B1 A success banner shows, then folds away after 3 s",
+        field(early, "banner_folded") == "Some(false)" and field(s, "banner_folded") == "Some(true)", s, "b1")
+    s = app("b2", "sample,tab:1,seturl:%s/status/500,send,x%s,dump:five%s,dump" % (base, wait, wait))
+    five = read(os.path.join(d, "b2", "state-five.txt"))
+    add("B2 An error banner stays longer (still there at 5 s, folded by 10 s)",
+        field(five, "banner_folded") == "Some(false)" and field(s, "banner_folded") == "Some(true)"
+        and field(s, "response").startswith("500"), s, "b2")
+    s = app("b3", "sample,tab:1,seturl:%s/ok,send,x%s,send,x,dump" % (base, wait))
+    add("B3 Sending again shows the banner again", field(s, "banner_folded") == "Some(false)", s, "b3")
+    return results
+
+
+def tab_cases(tmp):
+    """Closed tabs come back with Shift+Cmd+T or the toast's Reopen, and the
+    tabs open at quit come back at launch unless Settings turns it off."""
+    results = []
+    d = os.path.join(tmp, "tabs")
+
+    def app(home, script):
+        return run_app(os.path.join(d, home), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    s = app("t1", "sample,tab:1,x,key:cmd+W,x,dump")
+    add("T1 Closing a tab offers Reopen", "Tab closed" in field(s, "toasts")
+        and "closed_tabs=1" in s and "Get user" not in field(s, "tabs"), s, "t1")
+    s = app("t2", "sample,tab:1,x,key:cmd+W,x,reopentab,x,dump")
+    add("T2 Reopen brings the closed tab back", field(s, "active") == 'Some("Get user")', s, "t2")
+    s = app("t3", "sample,tab:1,x,tab:2,x,tab:0,x,closeall,x,dump:closed,reopentab,x,dump")
+    closed = read(os.path.join(d, "t3", "state-closed.txt"))
+    add("T3 Close all, then one Reopen brings all three back",
+        field(closed, "tabs") == "[]" and "3 tabs closed" in field(closed, "toasts")
+        and field(s, "tabs").count('"') == 6, s, "t3")
+    s = app("t4", "sample,x,dump:before,reopentab,x,dump")
+    before = read(os.path.join(d, "t4", "state-before.txt"))
+    add("T4 Edge: Reopen with nothing closed changes nothing",
+        "closed_tabs=0" in s and field(s, "tabs") == field(before, "tabs"), s, "t4")
+    app("t5", "sample,tab:1,x,tab:2,x,dump")
+    s = app("t5", "x,dump")
+    add("T5 The tabs open at quit come back at launch (on by default)",
+        "reopen_tabs=true" in s and "Get user" in field(s, "tabs") and "Create session" in field(s, "tabs"), s, "t5")
+    app("t6", "sample,tab:1,x,reopentabs:off,x,dump")
+    s = app("t6", "x,dump")
+    add("T6 Turned off in Settings, Funnel starts with no tabs",
+        "reopen_tabs=false" in s and field(s, "tabs") == "[]", s, "t6")
     return results
 
 
@@ -1051,6 +1357,34 @@ def layout_cases(tmp):
     after = app("icons", "new,x,click:%s,x,x,dump" % right_at) if right_at else s
     add("L15 The response header's corner buttons put the response below and back on the right",
         below_at and "response_below=true" in s and right_at and "response_below=false" in after, after, "icons")
+
+    # The sidebar's edge drags left and right, is kept, stays within 200-480 px, resets.
+    def sidebar(s):
+        m = re.search(r"^sidebar_width=Some\(([\d.]+)\) saved=(\S+) sidebar_right=Some\(([\d.]+)\)", s, re.M)
+        return (float(m.group(1)), m.group(2), float(m.group(3))) if m else (None, None, None)
+
+    s = app("sidebar", "sample,x,dump")
+    w0, saved0, right0 = sidebar(s)
+    add("L16 The sidebar starts at the default width", w0 is not None and abs(w0 - 264) <= 2 and saved0 == "None",
+        s, "sidebar")
+    if right0 is not None:
+        s = app("sidebar", "sample,x,drag:%d:500:%d:500,x,dump" % (right0, right0 + 100))
+        w1, saved1, _ = sidebar(s)
+        add("L17 Dragging its edge widens it, and the width is saved",
+            w1 is not None and abs(w1 - 364) <= 3 and saved1.startswith("Some("), s, "sidebar")
+        s = app("sidebar", "x,dump")
+        add("L18 After a restart the sidebar is as wide as it was left",
+            sidebar(s)[0] is not None and abs(sidebar(s)[0] - (w1 or 0)) <= 2, s, "sidebar")
+        right1 = sidebar(s)[2] or right0
+        s = app("sidebar", "x,drag:%d:500:1200:500,x,dump" % right1)
+        add("L19 Edge: it stops at 480 px", sidebar(s)[0] is not None and sidebar(s)[0] <= 481, s, "sidebar")
+        right2 = sidebar(s)[2] or right1
+        s = app("sidebar", "x,drag:%d:500:70:500,x,dump" % right2)
+        add("L20 Edge: it stops at 200 px", sidebar(s)[0] is not None and sidebar(s)[0] >= 199, s, "sidebar")
+        right3 = sidebar(s)[2] or right2
+        s = app("sidebar", "x,dblclick:%d:500,x,x,dump" % right3)
+        add("L21 Double-click on the edge puts the default width back",
+            sidebar(s)[1] == "None" and sidebar(s)[0] is not None and abs(sidebar(s)[0] - 264) <= 2, s, "sidebar")
 
     s = app("below", "new,x,responsebelow:off,x,dump")
     add("L14 Back on the right, the side-by-side divider is where it was",
@@ -1569,8 +1903,8 @@ def update_cases(tmp):
     s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
     add("U18 After the restart: \"Updated to\" once, tabs come back",
         "Updated to Funnel 9.9.9" in field(s, "toasts") and field(s, "tabs") == field(before, "tabs")
-        and "installing:None" in field(s, "update_settings")
-        and not os.path.exists(os.path.join(d, "u17", "session.json")), s, "u17")
+        # session.json stays: with "reopen tabs" on, quitting writes it again.
+        and "installing:None" in field(s, "update_settings"), s, "u17")
     s = app("u17", "x,dump", folder="old", FUNNEL_VERSION="9.9.9")
     add("U19 Edge: the toast shows only once", "Updated to" not in field(s, "toasts"), s, "u17")
 
@@ -1638,6 +1972,11 @@ def pointer_cases(tmp):
                       "click:1095:416,x,confirm,x,dump")
     results = [("64 Delete a variable from its row menu",
                 field(s, "variables") == '["host", "api", "token"]', s, home)]
+    # The pointer on a request inside an open folder lines that folder up.
+    home = os.path.join(tmp, "72")
+    s = run_app(home, "sample,x,hover:200:236,x,dump")
+    results.append(("72 Hovering inside an open folder draws its indent guide",
+                    field(s, "tree_guide") == 'Some("Public API")', s, home))
     # A JSON object pasted into an empty key cell becomes rows.
     home = os.path.join(tmp, "70")
     s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:243,x,click:448:243,x,pastetext:%s,x,x,dump"
@@ -1730,7 +2069,9 @@ def proto_import_cases(tmp):
     home = os.path.join(tmp, "73")
     s = run_app(home, "importfile:%s,x,apply,x,dump" % orders)
     results.append(("73 Import a .proto whose imports start above it (google.api / validate options too)",
-                    "Create" in s and bool(glob.glob(os.path.join(home, "workspace", "protos", "*.binpb"))),
+                    # The imported files come along, in their folders.
+                    "Create" in s and {"orders.proto", "money.proto"} <= {os.path.basename(p) for p in glob.glob(
+                        os.path.join(home, "workspace", "protos", "**", "*.proto"), recursive=True)},
                     s, home))
     home = os.path.join(tmp, "74")
     s = run_app(home, "importfile:%s,x,dump" % lost)
@@ -1793,7 +2134,9 @@ def deep_cases(tmp, platform=None):
          and "API_URL=%s" % base in field(s, "variables_values")),
         ("08 History never shows a secret",
          "sample,tab:2,seturl:%s/ok,x,send,x,x,dump" % base,
-         lambda h, s: "staging-token-3f1a" not in field(s, "history_sent") and "Bearer" in field(s, "history_sent")),
+         # The whole Authorization value is hidden, like in reports (d9c0ce9).
+         lambda h, s: "staging-token-3f1a" not in field(s, "history_sent")
+         and '("Authorization", "••••")' in field(s, "history_sent")),
         ("09 Load test keeps to the rate limit",
          "sample,tab:1,seturl:%s/ok,x,newload:1,close,loadcmd:oha -z 3s -c 8 -q 40,x,runload,loadwait,x,dump" % base,
          lambda h, s: 100 <= int((re.search(r"count=(\d+)", field(s, "load_runs")) or [0, 0])[1]) <= 140),
@@ -2258,15 +2601,27 @@ def main():
         results += workspace_cases(tmp, not args.offline)
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += env_file_cases(tmp)
+    if not args.k or args.k.lower() in ("banner", "response"):
+        results += banner_cases(tmp)
+    if not args.k or args.k.lower() in ("tabs", "tab"):
+        results += tab_cases(tmp)
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
         results += capture_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
         results += update_cases(tmp)
+    if not args.k or args.k.lower() in ("audit", "fold", "schema", "history", "edge", "negative"):
+        results += audit_cases(tmp, not args.offline)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += layout_cases(tmp)
         results += minimize_cases(tmp)
+    if not args.k or args.k.lower() in ("instance", "windows", "race"):
+        results += instance_cases(tmp)
+    if not args.k or args.k.lower() in ("reopen", "tabs", "race"):
+        results += reopen_cases(tmp)
+    if not args.k or args.k.lower() in ("example", "examples", "saveresponse"):
+        results += example_cases(tmp)
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
         results += pointer_cases(tmp)
     if not args.k or args.k.lower() in ("edge", "negative"):

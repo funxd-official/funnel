@@ -269,6 +269,7 @@ impl Controller {
     /// Read the services of the server typed in the Import dialog (reflection).
     pub(super) fn import_from_server(&mut self, state: &mut AppState) {
         let scope = state.envs.scope();
+        let job = state.next_job_id();
         let Some(Dialog::Import(dialog)) = &mut state.dialog else {
             return;
         };
@@ -279,12 +280,18 @@ impl Controller {
         let address = scope.interpolate(&typed).0;
         let tls = dialog.server.tls;
         dialog.server.loading = true;
+        dialog.server.job = job;
         let timeout = std::time::Duration::from_secs(state.settings.timeout_secs.max(1) as u64);
         let service = self.services.requests.clone();
         let emitter = self.runtime.emitter();
         self.runtime.spawn(async move {
             let result = service.reflect(&address, tls, timeout).await;
-            emitter.emit(AppEvent::Reflected { address, tls, result });
+            emitter.emit(AppEvent::Reflected {
+                job,
+                address,
+                tls,
+                result,
+            });
         });
     }
 
@@ -310,27 +317,31 @@ impl Controller {
     pub(super) fn on_reflected(
         &mut self,
         state: &mut AppState,
+        job: u64,
         address: String,
         tls: bool,
         result: Result<Vec<u8>, RequestError>,
     ) {
-        // The Import dialog was closed (or opened again) meanwhile: nothing is
-        // written to the workspace for an answer nobody waits for.
-        if !matches!(&state.dialog, Some(Dialog::Import(d)) if d.server.loading) {
+        // Only the answer the dialog waits for: not one for a dialog closed
+        // or opened again meanwhile, nor an older Load services.
+        let Some(Dialog::Import(dialog)) = &mut state.dialog else {
+            return;
+        };
+        if !dialog.server.loading || dialog.server.job != job {
             return;
         }
+        // Kept outside the workspace until Apply: cancelling leaves nothing
+        // in it (or in Git), and a schema in use is never replaced.
         let source = match result {
             Ok(bytes) => {
-                let file = format!("{}.binpb", file_safe(&address));
-                match self.services.workspace.store_proto(&file, &bytes) {
-                    Ok(path) => self.services.import.detect_reflected(&address, tls, path),
+                let dir = self.services.paths.data_dir.join("reflected");
+                let kept = dir.join(format!("{}.binpb", file_safe(&address)));
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&kept, &bytes)) {
+                    Ok(()) => self.services.import.detect_reflected(&address, tls, kept),
                     Err(e) => self.services.import.reflection_failed(&address, e.to_string()),
                 }
             }
             Err(e) => self.services.import.reflection_failed(&address, e.sentence()),
-        };
-        let Some(Dialog::Import(dialog)) = &mut state.dialog else {
-            return;
         };
         dialog.server.loading = false;
         dialog.server.sources.retain(|s| s.title != address);
@@ -380,6 +391,15 @@ impl Controller {
         // .proto files become one descriptor set inside the workspace, so the
         // requests work on any machine that has the workspace (e.g. via Git).
         let (workspace, protos) = (&self.services.workspace, self.services.requests.protos().clone());
+        // A server's schema moves into the workspace now, not when it was loaded.
+        self.services
+            .import
+            .store_reflected(&mut dialog.server.sources, |kept| {
+                let bytes = std::fs::read(kept).ok()?;
+                let stored = workspace.store_reflected(kept, &bytes)?;
+                let _ = std::fs::remove_file(kept);
+                Some(stored)
+            });
         self.services.import.bundle_protos(&mut dialog.sources, |files| {
             workspace.bundle_protos(protos.as_ref(), files)
         });
@@ -882,6 +902,10 @@ impl Controller {
             RenameTarget::Environment(id) => state.envs.get(*id).map(|e| e.name.clone()),
             RenameTarget::TestSuite(id) => state.tests.suite(*id).map(|s| s.name.clone()),
             RenameTarget::LoadTest(id) => state.tests.load.test(*id).map(|t| t.name.clone()),
+            RenameTarget::Example { request, id } => crate::examples::examples_of(state, *request)
+                .iter()
+                .find(|e| e.id == *id)
+                .map(|e| e.name.clone()),
         };
         if let Some(name) = name {
             state.dialog = Some(Dialog::Rename(RenameDialog { target, name }));
@@ -954,6 +978,11 @@ impl Controller {
                     t.name = name;
                 }
                 state.mark_load_dirty(id);
+            }
+            RenameTarget::Example { request, id } => {
+                if let Err(e) = crate::examples::rename_example(state, request, &id, &name) {
+                    state.toast_error(format!("Couldn't rename the example: {e}"));
+                }
             }
         }
         self.flush(state);

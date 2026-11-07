@@ -137,6 +137,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::N)) {
             out.push(Action::NewHttp);
         }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::T)) {
+            out.push(Action::ReopenClosedTab);
+        }
         if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             out.push(Action::OpenFromGit);
         }
@@ -144,7 +147,12 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenImport(Vec::new()));
         }
         if i.consume_shortcut(&cmd(Key::S)) {
-            out.push(Action::SaveNow);
+            // An example's tab saves the example, never the request.
+            match state.active_tab().filter(|t| t.example.is_some()) {
+                Some(t) if t.is_dirty() => out.push(Action::SaveExampleTab(t.id)),
+                Some(_) => {}
+                None => out.push(Action::SaveNow),
+            }
         }
         if i.consume_shortcut(&cmd(Key::Comma)) {
             out.push(Action::OpenSettings(SettingsPage::Requests));
@@ -187,7 +195,17 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenShortcuts);
         }
         if state.dialog.is_none() && state.section == Section::Collections {
-            if let Some((collection, id)) = selected_request(state) {
+            if let Some((request, id)) = state.tree.selected_example.clone() {
+                if delete {
+                    out.push(Action::DeleteExample {
+                        request,
+                        id: id.clone(),
+                    });
+                }
+                if rename {
+                    out.push(Action::AskRename(RenameTarget::Example { request, id }));
+                }
+            } else if let Some((collection, id)) = selected_request(state) {
                 if delete {
                     out.push(Action::AskDelete(DeleteTarget::Request { collection, id }));
                 }

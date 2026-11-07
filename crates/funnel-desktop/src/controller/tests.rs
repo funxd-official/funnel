@@ -181,12 +181,5 @@ impl Controller {
 
 /// "New test", "New test 2", …
 fn unique_name(state: &AppState, base: &str) -> String {
-    let taken = |n: &str| state.tests.suites.iter().any(|s| s.name == n);
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|i| format!("{base} {i}"))
-        .find(|n| !taken(n))
-        .expect("some name is free")
+    super::free_name(base, |n| state.tests.suites.iter().any(|s| s.name == n))
 }

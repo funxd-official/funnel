@@ -11,6 +11,7 @@ mod load;
 mod report;
 mod requests;
 mod save_env;
+mod schema_reload;
 mod tests;
 mod update;
 mod workspace;
@@ -18,12 +19,13 @@ mod workspace;
 pub use data::variable_users;
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
+pub use schema_reload::ReloadFrom;
 pub use update::update_jobs;
 
 use crate::actions::Action;
 use crate::runtime::{AppEvent, Runtime};
 use crate::services::Services;
-use crate::state::{AppState, Section, StatusKind, Tab};
+use crate::state::{AppState, Dialog, Section, StatusKind, Tab};
 use std::time::{Duration, Instant};
 
 pub struct Controller {
@@ -34,6 +36,10 @@ pub struct Controller {
     /// Report files being written now: a second export to the same file
     /// waits instead of writing over it at the same time.
     reports_saving: std::collections::HashSet<std::path::PathBuf>,
+    /// What session.json holds now (`Some("")`: no file), and when the tabs
+    /// were last compared with it.
+    session_written: Option<String>,
+    session_checked: Option<Instant>,
 }
 
 impl Controller {
@@ -43,10 +49,15 @@ impl Controller {
             runtime,
             device_cancel: Default::default(),
             reports_saving: Default::default(),
+            session_written: None,
+            session_checked: None,
         }
     }
 
     pub fn dispatch(&mut self, state: &mut AppState, action: Action, ctx: &egui::Context) {
+        if writes_workspace_now(state, &action) && self.files_wait_first(state) {
+            return;
+        }
         match action {
             Action::Section(s) => {
                 if s == Section::Git && state.section != Section::Git {
@@ -69,6 +80,72 @@ impl Controller {
                 }
                 state.mark_settings_dirty();
             }
+            Action::ReopenClosedTab => self.reopen_closed_tab(state),
+            Action::SetSidebarWidth(width) => {
+                state.settings.sidebar_width = width;
+                state.mark_settings_dirty();
+            }
+            Action::SaveResponseAsExample(tab) => {
+                if let Err(e) = crate::examples::save_as_example(state, tab) {
+                    state.toast_error(format!("Couldn't save the example: {e}"));
+                }
+            }
+            Action::OpenExample {
+                collection,
+                request,
+                id,
+            } => {
+                crate::examples::open_example(state, collection, request, &id);
+            }
+            Action::SaveExampleTab(tab) => match crate::examples::save_example_tab(state, tab) {
+                Ok(()) => state.set_status("Example saved", StatusKind::Normal),
+                Err(e) => state.toast_error(format!("Couldn't save the example: {e}")),
+            },
+            Action::DeleteExample { request, id } => match crate::examples::delete_example(state, request, &id) {
+                Ok(ex) => state.toasts.push(crate::state::Toast {
+                    title: format!("Deleted example \"{}\"", ex.name),
+                    detail: None,
+                    undo: None,
+                    action: Some(("Undo".into(), Action::RestoreExample(request, Box::new(ex)))),
+                    created: Instant::now(),
+                    ttl: Duration::from_secs(8),
+                    error: false,
+                    links: Vec::new(),
+                }),
+                Err(e) => state.toast_error(format!("Couldn't delete the example: {e}")),
+            },
+            Action::RestoreExample(request, ex) => {
+                if let Err(e) = crate::examples::restore_example(state, request, &ex) {
+                    state.toast_error(format!("Couldn't bring the example back: {e}"));
+                }
+            }
+            Action::CloseExampleTab { tab, save } => {
+                state.dialog = None;
+                if save {
+                    if let Err(e) = crate::examples::save_example_tab(state, tab) {
+                        state.toast_error(format!("Couldn't save the example: {e}"));
+                        return;
+                    }
+                } else if let Some((request, id)) = state
+                    .tab_mut(tab)
+                    .and_then(|t| t.example.as_ref())
+                    .map(|e| (e.request, e.editor.draft.id.clone()))
+                {
+                    // Discard: back to the file on disk, so the tab can close.
+                    let saved = crate::examples::examples_of(state, request)
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned();
+                    if let Some(t) = state.tab_mut(tab) {
+                        if let (Some(e), Some(saved)) = (t.example.as_mut(), saved) {
+                            e.editor = funnel_save_response::ui::ExampleEditor::new(saved);
+                        }
+                        t.draft = t.saved.clone();
+                    }
+                }
+                self.close_tabs(state, |_, t| t.id == tab);
+            }
+            Action::ReloadSchema(from) => self.reload_schema(state, from),
             Action::SetResponseBelow(below) => {
                 state.settings.response_below = below;
                 state.mark_settings_dirty();
@@ -85,7 +162,12 @@ impl Controller {
                     state.tree.selected = Some(state.tabs[i].request_id);
                 }
             }
-            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
+            Action::CloseTab(i) => match state.tabs.get(i) {
+                Some(t) if t.example.is_some() && t.is_dirty() => {
+                    state.dialog = Some(Dialog::CloseExample(t.id));
+                }
+                _ => self.close_tabs(state, |idx, _| idx == i),
+            },
             Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
             Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
@@ -111,6 +193,11 @@ impl Controller {
             Action::NewGrpc => self.open_import(state, Vec::new()),
             Action::NewFolder => self.new_folder(state),
             Action::NewCollection => self.new_collection(state),
+            Action::CollapseCollections(collapsed) => {
+                for id in state.collections.iter().map(|c| c.id.to_string()).collect::<Vec<_>>() {
+                    state.set_folder_collapsed(id, collapsed);
+                }
+            }
             Action::NewEnvironment => self.new_environment(state),
             Action::NewVariable => self.new_variable(state),
 
@@ -411,12 +498,16 @@ impl Controller {
         self.refresh_schema(state);
         self.git_tick(state);
         self.update_tick(state);
+        self.keep_tabs_meanwhile(state);
         self.refresh_load_preview(state);
 
         let revision = self.services.history.revision();
         if revision != state.history.revision || state.history.entries.is_empty() && revision == 0 {
             state.history.revision = revision;
             state.history.entries = self.services.history.list();
+            if let Some(e) = self.services.history.take_write_error() {
+                state.toast_error(format!("History couldn't be saved: {e}"));
+            }
         }
 
         for tab in &mut state.tabs {
@@ -481,6 +572,7 @@ impl Controller {
             }
         }
         self.flush(state);
+        self.keep_tabs_for_next_launch(state);
     }
 
     /// After Git changed the workspace (pull, switch, new branch, merge):
@@ -495,7 +587,7 @@ impl Controller {
             .filter(|t| t.is_dirty())
             .map(|t| (t.request_id, t.draft.clone()))
             .collect();
-        let dropped =
+        let mut dropped =
             !state.dirty.collections.is_empty() || !state.dirty.suites.is_empty() || !state.dirty.loads.is_empty();
         state.dirty.collections.clear();
         state.dirty.suites.clear();
@@ -505,7 +597,7 @@ impl Controller {
             t.draft = t.saved.clone();
         }
         self.load_from_disk(state);
-        let mut kept = 0;
+        let (total, mut kept) = (drafts.len(), 0);
         for (id, draft) in drafts {
             if let Some(tab) = state.tabs.iter_mut().find(|t| t.request_id == id) {
                 tab.draft = draft;
@@ -515,12 +607,18 @@ impl Controller {
         if kept > 0 {
             state.dirty.touch();
         }
+        // A tab whose request is gone (deleted, or its collection can't be
+        // read now) closed with its draft: say so too.
+        dropped |= kept < total;
         if dropped {
             state.toasts.push(crate::state::Toast {
                 title: "Some edits made while Git was working were left out".into(),
-                detail: Some(
-                    "They changed the version from before Git updated the files. Edits in open tabs are kept.".into(),
-                ),
+                detail: Some(if kept < total {
+                    "A request edited in a tab is gone after Git updated the files, or its collection can't be read now."
+                        .into()
+                } else {
+                    "They changed the version from before Git updated the files. Edits in open tabs are kept.".into()
+                }),
                 undo: None,
                 action: None,
                 created: Instant::now(),
@@ -559,7 +657,8 @@ impl Controller {
         }
         let mut touched = Vec::new();
         for i in 0..state.tabs.len() {
-            if !state.tabs[i].is_dirty() {
+            // An example tab is saved with ⌘S into its own file, never into the request.
+            if !state.tabs[i].is_dirty() || state.tabs[i].example.is_some() {
                 continue;
             }
             let (cid, draft) = (state.tabs[i].collection, state.tabs[i].draft.clone());
@@ -667,7 +766,13 @@ impl Controller {
             AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
-            AppEvent::Reflected { address, tls, result } => self.on_reflected(state, address, tls, result),
+            AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),
+            AppEvent::Reflected {
+                job,
+                address,
+                tls,
+                result,
+            } => self.on_reflected(state, job, address, tls, result),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
@@ -687,9 +792,14 @@ impl Controller {
         self.flush(state);
         let active_id = state.active_tab().map(|t| t.id);
         let mut idx = 0;
+        let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
-            let remove = close(idx, t);
+            // An example with edits stays open: Close all mustn't drop them unasked.
+            let remove = close(idx, t) && !(t.example.is_some() && t.is_dirty());
             idx += 1;
+            if remove && t.example.is_none() {
+                closed.push((t.collection, t.draft.id));
+            }
             if remove {
                 if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
                     handle.abort();
@@ -704,6 +814,48 @@ impl Controller {
             .and_then(|id| state.tab_index(id))
             .or_else(|| (!state.tabs.is_empty()).then(|| state.tabs.len() - 1));
         state.sync_tree_selection();
+        if !closed.is_empty() {
+            let title = match closed.len() {
+                1 => "Tab closed".to_string(),
+                n => format!("{n} tabs closed"),
+            };
+            state.closed_tabs.push(closed);
+            // The last 10 closes are enough to undo a slip.
+            if state.closed_tabs.len() > 10 {
+                state.closed_tabs.remove(0);
+            }
+            state.toasts.push(crate::state::Toast {
+                title,
+                detail: None,
+                undo: None,
+                action: Some(("Reopen".into(), Action::ReopenClosedTab)),
+                created: Instant::now(),
+                ttl: Duration::from_secs(5),
+                error: false,
+                links: Vec::new(),
+            });
+        }
+    }
+
+    /// Open again the tabs closed last; ones whose request is gone are skipped.
+    fn reopen_closed_tab(&mut self, state: &mut AppState) {
+        let Some(closed) = state.closed_tabs.pop() else {
+            return;
+        };
+        let mut opened = 0;
+        for (collection, request) in closed {
+            let exists = state
+                .collections
+                .iter()
+                .any(|c| c.id == collection && c.find_request(request).is_some());
+            if exists {
+                self.open_request(state, collection, request, false);
+                opened += 1;
+            }
+        }
+        if opened == 0 {
+            state.toast_error("That request isn't there any more.");
+        }
     }
 
     pub(super) fn open_request(
@@ -715,6 +867,7 @@ impl Controller {
     ) {
         state.section = Section::Collections;
         state.tree.selected = Some(request);
+        state.tree.selected_example = None;
         if let Some(i) = state.tabs.iter().position(|t| t.request_id == request) {
             if !preview {
                 state.tabs[i].preview = false;
@@ -764,6 +917,38 @@ impl Controller {
         }
         state.mark_envs_dirty();
     }
+}
+
+/// Actions that write workspace files straight away rather than through
+/// `flush`, which waits while Git changes them.
+fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
+    use crate::state::{DeleteTarget, RenameTarget};
+    match action {
+        Action::SaveResponseAsExample(_)
+        | Action::SaveExampleTab(_)
+        | Action::DeleteExample { .. }
+        | Action::CloseExampleTab { save: true, .. }
+        | Action::ApplyImport
+        | Action::ReloadSchema(_) => true,
+        Action::ConfirmDelete => {
+            matches!(&state.dialog, Some(Dialog::Delete(d)) if matches!(d.target, DeleteTarget::Collection(_)))
+        }
+        Action::ConfirmRename => {
+            matches!(&state.dialog, Some(Dialog::Rename(d)) if matches!(d.target, RenameTarget::Example { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// `base`, or `base 2`, `base 3`, … whichever is free first.
+fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|i| format!("{base} {i}"))
+        .find(|n| !taken(n))
+        .expect("some name is free")
 }
 
 /// Seconds elapsed, for the live "1.2 s" counters.

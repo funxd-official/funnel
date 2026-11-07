@@ -581,6 +581,24 @@ pub struct GrpcRequest {
     pub timeout_secs: Option<u32>,
 }
 
+impl GrpcRequest {
+    /// The one descriptor set the schema comes from (what Load services
+    /// stores), which the server can send again; none for `.proto` sources,
+    /// whose copy in the workspace no longer knows where it came from.
+    pub fn server_schema(&self) -> Option<&std::path::Path> {
+        match self.proto_files.as_slice() {
+            [one]
+                if one
+                    .extension()
+                    .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc") =>
+            {
+                Some(one)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WsRequest {
     pub url: String,
@@ -746,5 +764,19 @@ mod tests {
         assert_eq!(kv_to_json(&[]), "{}");
         assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
         assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
+    }
+
+    #[test]
+    fn only_a_single_descriptor_set_comes_from_a_server() {
+        let with = |files: &[&str]| GrpcRequest {
+            proto_files: files.iter().map(PathBuf::from).collect(),
+            ..Default::default()
+        };
+        assert!(with(&["protos/localhost-8081.binpb"]).server_schema().is_some());
+        assert!(with(&["protos/orders/orders/v1/orders.proto"])
+            .server_schema()
+            .is_none());
+        assert!(with(&["a.binpb", "b.binpb"]).server_schema().is_none());
+        assert!(with(&[]).server_schema().is_none());
     }
 }

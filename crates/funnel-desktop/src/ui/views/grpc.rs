@@ -25,6 +25,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         cx.settings.response_below,
         |ui, side| match side {
             Side::Left => left_pane(ui, tab, cx, out),
+            Side::Right if tab.example.is_some() => response::example(ui, tab, out),
             Side::Right => response::show(ui, tab, cx, out, tab_id),
         },
     );
@@ -48,7 +49,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         })
     };
     let mut picked = None;
-    common::request_bar(ui, sending, &mut on_send, |ui| {
+    let mut reload = false;
+    let example = tab.example.as_deref().map(|e| &e.editor);
+    let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
@@ -92,7 +95,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 c::DIM,
             );
             let rest = egui::Rect::from_min_max(pos2(addr.max.x + 14.0, field.min.y), field.max);
-            picked = method_picker(ui, rest, &req.service, &req.method, &methods);
+            picked = method_picker(ui, rest, req, &methods, &mut reload);
             let border = if resp.has_focus() {
                 stroke(1.0, c::ACCENT)
             } else {
@@ -126,6 +129,12 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             }
         });
     });
+    if save {
+        out.push(Action::SaveExampleTab(tab_id));
+    }
+    if reload {
+        out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)));
+    }
     if let Some((service, method)) = picked {
         out.push(Action::SelectGrpcMethod {
             tab: tab_id,
@@ -136,14 +145,15 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 }
 
 /// `orders.v1.OrderService / CreateOrder` with a picker of every method.
-/// Returns the `(service, method)` the user picked.
+/// Returns the `(service, method)` the user picked; the footer's ↻ sets `reload`.
 fn method_picker(
     ui: &mut Ui,
     rect: egui::Rect,
-    service: &str,
-    method: &str,
+    req: &funnel_domain::GrpcRequest,
     methods: &[(String, String)],
+    reload: &mut bool,
 ) -> Option<(String, String)> {
+    let (service, method) = (req.service.as_str(), req.method.as_str());
     let mut picked = None;
     let popup = ui.make_persistent_id("grpc_method");
     let resp = ui.interact(rect, popup.with("field"), Sense::click());
@@ -207,20 +217,52 @@ fn method_picker(
                 picked = Some((svc.clone(), m.clone()));
             }
         }
+        // Where the methods come from, and reading them again (as in Postman).
+        let name = |p: &std::path::PathBuf| {
+            p.file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        };
+        let (using, tip) = match req.proto_files.as_slice() {
+            [] => return,
+            [one] if req.server_schema().is_some() => {
+                (name(one), format!("Load the services from {} again", req.address))
+            }
+            [one] => (name(one), "Read the .proto file again".to_string()),
+            many => (
+                format!("{} .proto files", many.len()),
+                "Read the .proto files again".to_string(),
+            ),
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Using {using}")).color(c::DIM));
+            if ui
+                .add(egui::Button::new(egui::RichText::new("↻").color(c::MUTED)).frame(false))
+                .on_hover_text(tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *reload = true;
+            }
+        });
     });
     picked
 }
 
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     let tab_id = tab.id;
-    let Tab { draft, view, .. } = tab;
+    let Tab {
+        draft, view, example, ..
+    } = tab;
+    // An example's request: its tabs can be looked at, nothing changed.
+    let read_only = example.is_some();
     let funnel_domain::Request { kind, captures, .. } = draft;
     let RequestKind::Grpc(req) = kind else {
         return;
     };
     let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
-    let on_message = view.grpc_pane == GrpcPane::Message;
-    let on_metadata = view.grpc_pane == GrpcPane::Metadata;
+    let on_message = view.grpc_pane == GrpcPane::Message && !read_only;
+    let on_metadata = view.grpc_pane == GrpcPane::Metadata && !read_only;
     let mut format_clicked = false;
     let mut fill_example = false;
     pane_header(
@@ -257,7 +299,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         }
     }
 
-    match view.grpc_pane {
+    ui.add_enabled_ui(!read_only, |ui| match view.grpc_pane {
         GrpcPane::Message => {
             let rect = ui.available_rect_before_wrap();
             let banner_h = if view.schema.is_some() && !view.schema_closed {
@@ -348,5 +390,5 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                 });
             });
         }
-    }
+    });
 }

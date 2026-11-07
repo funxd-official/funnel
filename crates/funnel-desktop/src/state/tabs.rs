@@ -56,6 +56,8 @@ pub struct RequestView {
     pub response_pane: ResponsePane,
     pub run: RunState,
     pub banner_closed: bool,
+    /// When the status banner appeared; it folds away by itself after a while.
+    pub banner_since: Option<Instant>,
     pub schema: Option<SchemaIssue>,
     pub schema_checked: Option<String>,
     pub schema_closed: bool,
@@ -86,6 +88,7 @@ impl Default for RequestView {
             response_pane: ResponsePane::default(),
             run: RunState::Idle,
             banner_closed: false,
+            banner_since: None,
             schema: None,
             schema_checked: None,
             schema_closed: false,
@@ -110,6 +113,16 @@ pub struct Tab {
     /// Opened with a single click; editing or double-click pins it.
     pub preview: bool,
     pub view: RequestView,
+    /// Set for an example's tab: the left side edits `draft` (with an id of
+    /// its own), the right side the example's response.
+    pub example: Option<Box<ExampleTab>>,
+}
+
+pub struct ExampleTab {
+    /// The request the example belongs to.
+    pub request: RequestId,
+    pub request_name: String,
+    pub editor: funnel_save_response::ui::ExampleEditor,
 }
 
 impl Tab {
@@ -122,11 +135,24 @@ impl Tab {
             saved: request,
             preview,
             view: RequestView::default(),
+            example: None,
         }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.draft != self.saved
+        match &self.example {
+            Some(e) => e.editor.is_dirty() || self.draft != self.saved,
+            None => self.draft != self.saved,
+        }
+    }
+
+    /// Badge in the tab bar: `e.g.` for an example.
+    pub fn badge(&self) -> &'static str {
+        if self.example.is_some() {
+            "e.g."
+        } else {
+            self.draft.badge()
+        }
     }
 
     pub fn is_sending(&self) -> bool {

@@ -14,28 +14,62 @@ use funnel_domain::response::format_ms;
 use funnel_domain::{Collection, Node, NodeKey, Protocol};
 
 const ROW_H: f32 = 26.0;
+/// The sidebar's width until it is dragged, and its limits.
+pub const SIDEBAR_W: f32 = 264.0;
+const SIDEBAR_RANGE: std::ops::RangeInclusive<f32> = 200.0..=480.0;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
-    let width = if state.section == Section::Settings {
-        220.0
+    let id = egui::Id::new("sidebar");
+    let resizable = state.section != Section::Settings;
+    let panel = if resizable {
+        let handle = ctx.read_response(id.with("__resize"));
+        // Double-click on the edge: back to the default width.
+        let reset = handle.is_some_and(|r| r.hovered())
+            && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        let panel = egui::SidePanel::left(id).width_range(SIDEBAR_RANGE).resizable(true);
+        if reset {
+            out.push(Action::SetSidebarWidth(None));
+            // The second click's release also ends a "drag": not a new width.
+            ctx.data_mut(|d| d.remove_temp::<f32>(id.with("dragging")));
+            panel.exact_width(SIDEBAR_W)
+        } else {
+            panel.default_width(state.settings.sidebar_width.unwrap_or(SIDEBAR_W))
+        }
     } else {
-        264.0
+        // Its own id, so the width dragged on the other pages is kept.
+        egui::SidePanel::left("sidebar_settings")
+            .exact_width(220.0)
+            .resizable(false)
     };
-    egui::SidePanel::left("sidebar")
-        .exact_width(width)
-        .resizable(false)
-        .frame(Frame::new().fill(c::PANEL))
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            match state.section {
-                Section::Collections => collections(ui, state, out),
-                Section::History => history(ui, state, out),
-                Section::Env => environments(ui, state, out),
-                Section::Settings => settings(ui, state, out),
-                Section::Tests => super::tests_sidebar::show(ui, state, out),
-                Section::Git => super::git_sidebar::show(ui, state, out),
+    let shown = panel.frame(Frame::new().fill(c::PANEL)).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        match state.section {
+            Section::Collections => collections(ui, state, out),
+            Section::History => history(ui, state, out),
+            Section::Env => environments(ui, state, out),
+            Section::Settings => settings(ui, state, out),
+            Section::Tests => super::tests_sidebar::show(ui, state, out),
+            Section::Git => super::git_sidebar::show(ui, state, out),
+        }
+    });
+    if resizable {
+        // Saved once, when a drag of the edge ends (not when the window shrinks).
+        // Only a drag that changed the width: pressing the edge counts as a
+        // drag too, and would save the default right after a double-click
+        // reset it to "follow the default".
+        let dragging = ctx.read_response(id.with("__resize")).is_some_and(|r| r.dragged());
+        let was = id.with("dragging");
+        let width = shown.response.rect.width().round();
+        if dragging {
+            if ctx.data(|d| d.get_temp::<f32>(was)).is_none() {
+                ctx.data_mut(|d| d.insert_temp(was, width));
             }
-        });
+        } else if let Some(start) = ctx.data_mut(|d| d.remove_temp::<f32>(was)) {
+            if (width - start).abs() >= 1.0 {
+                out.push(Action::SetSidebarWidth(Some(width)));
+            }
+        }
+    }
 }
 
 /// Search box + "+ New" with the grouped New menu (screen 09).
@@ -245,11 +279,18 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             let cx = menu_cx(state);
             for ci in 0..state.collections.len() {
                 let col = state.collections[ci].clone();
-                collection_header(ui, &col, single, &cx, out);
-                let open: Vec<(funnel_domain::RequestId, bool)> =
-                    state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
-                nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
-                ui.add_space(8.0);
+                // Folded like a folder (same remembered set); a search shows matches anyway.
+                let key = col.id.to_string();
+                let collapsed = query.is_empty() && state.tree.collapsed.contains(&key);
+                if collection_header(ui, &col, single, collapsed, &cx, out) {
+                    state.set_folder_collapsed(key, !collapsed);
+                }
+                if !collapsed {
+                    let open: Vec<(funnel_domain::RequestId, bool)> =
+                        state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
+                    nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
+                }
+                ui.add_space(if collapsed { 2.0 } else { 8.0 });
             }
             tree_dnd::overlay(ui, list);
             background_menu(ui, out);
@@ -267,8 +308,20 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     });
 }
 
-fn collection_header(ui: &mut Ui, col: &Collection, single: bool, cx: &tree_menu::MenuCx, out: &mut Vec<Action>) {
+/// Returns true when clicked (fold or open the collection).
+fn collection_header(
+    ui: &mut Ui,
+    col: &Collection,
+    single: bool,
+    collapsed: bool,
+    cx: &tree_menu::MenuCx,
+    out: &mut Vec<Action>,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    if resp.hovered() || resp.context_menu_opened() {
+        ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+    }
+    chevron(ui, pos2(rect.min.x + 16.0, rect.center().y), collapsed);
     let text = if single {
         format!("COLLECTIONS · {}", col.name.to_uppercase())
     } else {
@@ -287,13 +340,26 @@ fn collection_header(ui: &mut Ui, col: &Collection, single: bool, cx: &tree_menu
     );
     let galley = ui.fonts(|f| f.layout_job(job));
     ui.painter().galley(
-        pos2(rect.min.x + 12.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.min.x + 28.0, rect.center().y - galley.size().y / 2.0),
         galley,
         c::DIM,
     );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.context_menu(|ui| tree_menu::show(ui, Target::Collection(col.id), cx, out));
     tree_menu::more_button(ui, rect, Target::Collection(col.id), cx, out);
     out.extend(tree_dnd::target(ui, rect, 0.0, col.id, DropRow::Collection));
+    resp.clicked()
+}
+
+/// The tree's fold arrow: › closed, ⌄ open, drawn as lines so it stays crisp and readable.
+fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
+    let (a, b) = (4.0, 2.2);
+    let points = if collapsed {
+        vec![center + vec2(-b, -a), center + vec2(b, 0.0), center + vec2(-b, a)]
+    } else {
+        vec![center + vec2(-a, -b), center + vec2(0.0, b), center + vec2(a, -b)]
+    };
+    ui.painter().add(egui::Shape::line(points, stroke(1.5, c::MUTED)));
 }
 
 /// Test suites and move destinations for the tree's menus.
@@ -303,9 +369,13 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
         collection: funnel_domain::CollectionId,
         chain: &mut Vec<funnel_domain::FolderId>,
         out: &mut Vec<tree_menu::Place>,
+        server: &mut Vec<funnel_domain::FolderId>,
     ) {
         for n in nodes {
             if let Node::Folder(f) = n {
+                if from_server(&f.children) {
+                    server.push(f.id);
+                }
                 chain.push(f.id);
                 out.push(tree_menu::Place {
                     collection,
@@ -314,12 +384,19 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
                     depth: chain.len(),
                     chain: chain.clone(),
                 });
-                walk(&f.children, collection, chain, out);
+                walk(&f.children, collection, chain, out, server);
                 chain.pop();
             }
         }
     }
+    fn from_server(nodes: &[Node]) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Folder(f) => from_server(&f.children),
+            Node::Request(r) => matches!(&r.kind, funnel_domain::RequestKind::Grpc(g) if g.server_schema().is_some()),
+        })
+    }
     let mut places = Vec::new();
+    let mut server_folders = Vec::new();
     for c in &state.collections {
         places.push(tree_menu::Place {
             collection: c.id,
@@ -328,7 +405,7 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
             depth: 0,
             chain: Vec::new(),
         });
-        walk(&c.nodes, c.id, &mut Vec::new(), &mut places);
+        walk(&c.nodes, c.id, &mut Vec::new(), &mut places, &mut server_folders);
     }
     tree_menu::MenuCx {
         suites: state.tests.suites.iter().map(|s| (s.id, s.name.clone())).collect(),
@@ -340,6 +417,7 @@ fn menu_cx(state: &AppState) -> tree_menu::MenuCx {
             .filter(|r| r.protocol() == Protocol::WebSocket)
             .map(|r| r.id)
             .collect(),
+        server_folders,
     }
 }
 
@@ -360,6 +438,7 @@ fn matches(node: &Node, query: &str) -> bool {
     }
 }
 
+/// Returns true when it drew the indent guide of a hovered open folder.
 #[allow(clippy::too_many_arguments)]
 fn nodes(
     ui: &mut Ui,
@@ -371,7 +450,8 @@ fn nodes(
     open: &[(funnel_domain::RequestId, bool)],
     cx: &tree_menu::MenuCx,
     out: &mut Vec<Action>,
-) {
+) -> bool {
+    let mut guided = false;
     for node in list.iter().filter(|n| matches(n, query)) {
         let indent = 12.0 + depth as f32 * 16.0;
         match node {
@@ -389,14 +469,7 @@ fn nodes(
                 if resp.hovered() || resp.context_menu_opened() {
                     ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
                 }
-                let arrow = if collapsed { "▸" } else { "▾" };
-                ui.painter().text(
-                    pos2(rect.min.x + indent + 4.0, rect.center().y),
-                    Align2::CENTER_CENTER,
-                    arrow,
-                    font::sans(10.0),
-                    c::DIM,
-                );
+                chevron(ui, pos2(rect.min.x + indent + 4.0, rect.center().y), collapsed);
                 let family_w = if f.family().is_some() { 44.0 } else { 0.0 };
                 let name_max = rect.max.x - 34.0 - family_w - (rect.min.x + indent + 16.0);
                 let name = elided(ui, &f.name, font::sans(font::BODY), c::TEXT, name_max);
@@ -424,8 +497,20 @@ fn nodes(
                 tree_menu::more_button(ui, rect, target, cx, out);
                 tree_dnd::dim_if_dragged(ui, rect, NodeKey::Folder(f.id));
                 out.extend(tree_dnd::target(ui, rect, indent, col.id, DropRow::Folder(f.id)));
-                if !collapsed {
-                    nodes(ui, state, col, &f.children, depth + 1, query, open, cx, out);
+                if !collapsed && !f.children.is_empty() {
+                    let inner = nodes(ui, state, col, &f.children, depth + 1, query, open, cx, out);
+                    // Indent guide: a line down the open folder the pointer is in
+                    // (only the innermost one, as in VS Code).
+                    let block = Rect::from_x_y_ranges(rect.x_range(), rect.min.y..=ui.cursor().top());
+                    if !inner && ui.rect_contains_pointer(block) {
+                        let x = (rect.min.x + indent + 4.0).round() + 0.5;
+                        ui.painter()
+                            .vline(x, rect.max.y + 2.0..=block.max.y - 2.0, stroke(1.0, c::LINE_STRONG));
+                        #[cfg(feature = "screenshot")]
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("tree_guide"), f.name.clone()));
+                        guided = true;
+                    }
+                    guided |= inner;
                 }
             }
             Node::Request(r) => {
@@ -494,8 +579,70 @@ fn nodes(
                     cid,
                     DropRow::Request(NodeKey::Request(rid)),
                 ));
+                if query.is_empty() {
+                    example_rows(ui, state, cid, rid, indent, out);
+                }
             }
         }
+    }
+    guided
+}
+
+/// Saved examples under their request: "e.g." rows (06.9 / 06.11).
+fn example_rows(
+    ui: &mut Ui,
+    state: &mut AppState,
+    collection: funnel_domain::CollectionId,
+    request: funnel_domain::RequestId,
+    indent: f32,
+    out: &mut Vec<Action>,
+) {
+    let rows: Vec<(String, String)> = crate::examples::examples_of(state, request)
+        .iter()
+        .map(|e| (e.id.clone(), e.name.clone()))
+        .collect();
+    for (id, name) in rows {
+        let selected = state
+            .tree
+            .selected_example
+            .as_ref()
+            .is_some_and(|(r, i)| *r == request && *i == id);
+        // The request's text starts at indent + 16; its examples one step in.
+        let resp = funnel_save_response::ui::example_row(ui, &name, selected, indent + 32.0);
+        if resp.double_clicked() {
+            out.push(Action::AskRename(crate::state::RenameTarget::Example {
+                request,
+                id: id.clone(),
+            }));
+        } else if resp.clicked() {
+            out.push(Action::OpenExample {
+                collection,
+                request,
+                id: id.clone(),
+            });
+        }
+        resp.context_menu(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if super::menu::item(ui, "Open", "", true) {
+                out.push(Action::OpenExample {
+                    collection,
+                    request,
+                    id: id.clone(),
+                });
+            }
+            if super::menu::item(ui, "Rename…", "F2", true) {
+                out.push(Action::AskRename(crate::state::RenameTarget::Example {
+                    request,
+                    id: id.clone(),
+                }));
+            }
+            if super::menu::danger_item(ui, "Delete", crate::ui::theme::delete_key()) {
+                out.push(Action::DeleteExample {
+                    request,
+                    id: id.clone(),
+                });
+            }
+        });
     }
 }
 

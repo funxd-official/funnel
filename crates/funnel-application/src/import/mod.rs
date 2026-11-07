@@ -8,7 +8,7 @@ use crate::ports::{ProtoRegistry, ProtoSchema};
 use funnel_domain::{
     Collection, EnvironmentSet, Folder, GrpcRequest, HttpRequest, Node, Request, RequestKind, Variable,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A file picked or dropped by the user, already read by the caller.
@@ -303,7 +303,7 @@ impl ImportService {
     /// don't depend on where the .proto tree lives on this machine. On
     /// failure the files are kept; the repository then keeps their paths
     /// out of the shared YAML.
-    pub fn bundle_protos(&self, sources: &mut [ImportSource], bundle: impl Fn(&[PathBuf]) -> Option<PathBuf>) {
+    pub fn bundle_protos(&self, sources: &mut [ImportSource], bundle: impl Fn(&[PathBuf]) -> Option<Vec<PathBuf>>) {
         for src in sources.iter_mut() {
             let Payload::Proto {
                 files, server: None, ..
@@ -314,8 +314,25 @@ impl ImportService {
             if files.iter().all(|f| f.extension().is_some_and(|e| e == "binpb")) {
                 continue;
             }
-            if let Some(path) = bundle(files) {
-                *files = vec![path];
+            if let Some(paths) = bundle(files) {
+                *files = paths;
+            }
+        }
+    }
+
+    /// Servers' schemas (reflection) kept outside the workspace while the
+    /// Import dialog was open move into it now, at Apply.
+    pub fn store_reflected(&self, sources: &mut [ImportSource], store: impl Fn(&Path) -> Option<PathBuf>) {
+        for src in sources.iter_mut() {
+            if let Payload::Proto {
+                files, server: Some(_), ..
+            } = &mut src.payload
+            {
+                for f in files.iter_mut() {
+                    if let Some(path) = store(f) {
+                        *f = path;
+                    }
+                }
             }
         }
     }
@@ -657,7 +674,7 @@ mod tests {
         let asked = std::sync::Mutex::new(Vec::new());
         import.bundle_protos(&mut sources, |files| {
             asked.lock().unwrap().push(files.to_vec());
-            Some(PathBuf::from("/ws/protos/rs.binpb"))
+            Some(vec![PathBuf::from("/ws/protos/rs.binpb")])
         });
         assert_eq!(*asked.lock().unwrap(), vec![vec![PathBuf::from("/far/away/rs.proto")]]);
 

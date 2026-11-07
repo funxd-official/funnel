@@ -10,14 +10,26 @@ use std::time::SystemTime;
 /// caches the result until a file changes on disk.
 #[derive(Default)]
 pub struct ProtoxRegistry {
-    cache: Mutex<HashMap<CacheKey, DescriptorPool>>,
+    /// One entry per set of files: the pool, and every file read for it
+    /// (imports too) with its modification time.
+    cache: Mutex<HashMap<CacheKey, (Stamps, DescriptorPool)>>,
     /// Folders the user pointed at for imports (Import › Choose folder…).
     search_folders: Mutex<Vec<PathBuf>>,
 }
 
-/// Each file with its modification time (edits invalidate the cache), and
-/// the extra search folders.
-type CacheKey = (Vec<(PathBuf, Option<SystemTime>)>, Vec<PathBuf>);
+/// The chosen files and the extra search folders.
+type CacheKey = (Vec<PathBuf>, Vec<PathBuf>);
+
+/// Files with their modification time: an edit to any of them, an imported
+/// one included, invalidates the cache.
+type Stamps = Vec<(PathBuf, Option<SystemTime>)>;
+
+fn stamps<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Stamps {
+    files
+        .into_iter()
+        .map(|p| (p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok()))
+        .collect()
+}
 
 impl ProtoxRegistry {
     pub fn new() -> Self {
@@ -26,15 +38,11 @@ impl ProtoxRegistry {
 
     pub fn pool(&self, files: &[PathBuf]) -> Result<DescriptorPool, String> {
         let folders = self.search_folders.lock().expect("search folders").clone();
-        let key: CacheKey = (
-            files
-                .iter()
-                .map(|p| (p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok()))
-                .collect(),
-            folders.clone(),
-        );
-        if let Some(pool) = self.cache.lock().expect("proto cache").get(&key) {
-            return Ok(pool.clone());
+        let key: CacheKey = (files.to_vec(), folders.clone());
+        if let Some((read, pool)) = self.cache.lock().expect("proto cache").get(&key) {
+            if stamps(read.iter().map(|(p, _)| p)) == *read {
+                return Ok(pool.clone());
+            }
         }
         for p in files {
             if !p.exists() {
@@ -42,30 +50,36 @@ impl ProtoxRegistry {
             }
         }
         let (sets, sources): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|p| is_descriptor_set(p));
-        let mut pool = if sources.is_empty() {
-            DescriptorPool::new()
-        } else {
-            let plan = imports::plan(&sources, &folders);
-            if let Some((_, import)) = plan.missing.first() {
-                return Err(imports::missing_message(import));
+        let plan = (!sources.is_empty()).then(|| imports::plan(&sources, &folders));
+        if let Some((_, import)) = plan.as_ref().and_then(|p| p.missing.first()) {
+            return Err(imports::missing_message(import));
+        }
+        // Taken before compiling: an edit made meanwhile is seen next time.
+        let read = stamps(sets.iter().copied().chain(plan.iter().flat_map(|p| &p.files)));
+        let mut pool = match plan {
+            None => DescriptorPool::new(),
+            Some(plan) => {
+                let mut resolver = protox::file::ChainFileResolver::new();
+                resolver.add(imports::Resolver {
+                    roots: plan.roots,
+                    skip: plan.skip,
+                });
+                resolver.add(protox::file::GoogleFileResolver::new());
+                let mut compiler = protox::Compiler::with_file_resolver(resolver);
+                compiler.include_imports(true);
+                compiler.open_files(&sources).map_err(|e| describe(&e))?;
+                compiler.descriptor_pool()
             }
-            let mut resolver = protox::file::ChainFileResolver::new();
-            resolver.add(imports::Resolver {
-                roots: plan.roots,
-                skip: plan.skip,
-            });
-            resolver.add(protox::file::GoogleFileResolver::new());
-            let mut compiler = protox::Compiler::with_file_resolver(resolver);
-            compiler.include_imports(true);
-            compiler.open_files(&sources).map_err(|e| describe(&e))?;
-            compiler.descriptor_pool()
         };
         for set in sets {
             let bytes = std::fs::read(set).map_err(|e| format!("Can't read {}: {e}", set.display()))?;
             pool.decode_file_descriptor_set(bytes.as_slice())
                 .map_err(|e| format!("{} is not a valid descriptor set: {e}", set.display()))?;
         }
-        self.cache.lock().expect("proto cache").insert(key, pool.clone());
+        self.cache
+            .lock()
+            .expect("proto cache")
+            .insert(key, (read, pool.clone()));
         Ok(pool)
     }
 
@@ -134,6 +148,22 @@ impl ProtoRegistry for ProtoxRegistry {
         // Only what the proto itself requires: the JSON must encode to the
         // method's input message. Funnel adds no rules of its own.
         parse_message(m.input(), json).map(|_| ())
+    }
+
+    fn source_files(&self, files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        let folders = self.search_folders.lock().expect("search folders").clone();
+        let sources: Vec<&PathBuf> = files.iter().collect();
+        let plan = imports::plan(&sources, &folders);
+        if let Some((_, import)) = plan.missing.first() {
+            return Err(imports::missing_message(import));
+        }
+        plan.files
+            .into_iter()
+            .map(|f| {
+                let bytes = std::fs::read(&f).map_err(|e| format!("Can't read {}: {e}", f.display()))?;
+                Ok((f, bytes))
+            })
+            .collect()
     }
 
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String> {
@@ -401,6 +431,8 @@ mod imports {
         pub skip: HashSet<String>,
         /// `(file, import)` found nowhere.
         pub missing: Vec<(String, String)>,
+        /// The sources and every file they import that is on disk.
+        pub files: Vec<PathBuf>,
     }
 
     /// Follow the imports from `sources`. An import that isn't next to the
@@ -463,7 +495,14 @@ mod imports {
                 roots.push(r.clone());
             }
         }
-        Plan { roots, skip, missing }
+        let mut files: Vec<PathBuf> = seen.into_iter().filter(|f| f.is_file()).collect();
+        files.sort();
+        Plan {
+            roots,
+            skip,
+            missing,
+            files,
+        }
     }
 
     pub fn missing_message(import: &str) -> String {

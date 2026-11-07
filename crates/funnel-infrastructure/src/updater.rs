@@ -89,6 +89,32 @@ impl HttpUpdates {
         serde_json::from_str(raw).map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))
     }
 
+    /// One channel's manifest, its signature checked.
+    async fn fetch(&self, channel: Channel) -> Result<Manifest, UpdateCheckError> {
+        let url = format!("{}{}", self.base, channel.manifest_file());
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() || e.is_timeout() || e.is_request() {
+                    UpdateCheckError::Offline
+                } else {
+                    UpdateCheckError::Other(e.to_string())
+                }
+            })?;
+        if !resp.status().is_success() {
+            return Err(UpdateCheckError::Other(format!(
+                "The update server answered {}.",
+                resp.status().as_u16()
+            )));
+        }
+        let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
+        self.verify(&raw)
+    }
+
     /// Unpack the archive and find the app inside it.
     fn unpack(&self, version: &str, archive: &Path) -> Result<PathBuf, String> {
         let dest = self.stage_dir(version);
@@ -149,28 +175,16 @@ impl Updates for HttpUpdates {
     }
 
     async fn check(&self, channel: Channel) -> Result<Manifest, UpdateCheckError> {
-        let url = format!("{}{}", self.base, channel.manifest_file());
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() || e.is_timeout() || e.is_request() {
-                    UpdateCheckError::Offline
-                } else {
-                    UpdateCheckError::Other(e.to_string())
-                }
-            })?;
-        if !resp.status().is_success() {
-            return Err(UpdateCheckError::Other(format!(
-                "The update server answered {}.",
-                resp.status().as_u16()
-            )));
+        match channel {
+            Channel::Stable => self.fetch(Channel::Stable).await,
+            // Beta reads both: a stable release newer than the last beta is
+            // offered too. Either one alone is enough when the other fails.
+            Channel::Beta => match tokio::join!(self.fetch(Channel::Stable), self.fetch(Channel::Beta)) {
+                (Ok(stable), Ok(beta)) => Ok(funnel_domain::update::newest(stable, beta)),
+                (Ok(one), Err(_)) | (Err(_), Ok(one)) => Ok(one),
+                (Err(_), Err(e)) => Err(e),
+            },
         }
-        let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
-        self.verify(&raw)
     }
 
     fn downloaded(&self, manifest: &Manifest) -> u64 {

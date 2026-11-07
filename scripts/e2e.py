@@ -1458,6 +1458,14 @@ def update_cases(tmp):
     manifest("forged/latest.json", "9.9.9", base + "/funnel-9.9.9.zip", signer=other_key)
     manifest("beta/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
     manifest("beta/latest-beta.json", "9.9.9-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
+    # Beta reads Stable too: a stable release newer than the last beta wins.
+    manifest("beta-old/latest.json", "9.9.9", base + "/funnel-9.9.9.zip")
+    manifest("beta-old/latest-beta.json", "9.9.8-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
+    # Only a beta manifest is there.
+    manifest("beta-only/latest-beta.json", "9.9.9-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
+    # Both older than this build.
+    manifest("beta-none/latest.json", "0.0.1", base + "/funnel-9.9.9.zip")
+    manifest("beta-none/latest-beta.json", "0.0.1-beta.1", base + "/funnel-9.9.9-beta.1.zip", channel="beta")
 
     def env(folder, **extra):
         e = {"FUNNEL_UPDATE_URL": base + "/" + folder + "/", "FUNNEL_UPDATE_PUBKEY": public,
@@ -1536,6 +1544,16 @@ def update_cases(tmp):
     s = app("u14", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta")
     add("U14 Beta reads latest-beta.json and gets the beta",
         state(s) == 'Ready { version: "9.9.9-beta.1" }' and "channel:Beta" in field(s, "update_settings"), s, "u14")
+
+    s = app("u14b", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-old")
+    add("U14b Beta also gets a Stable release newer than the last beta",
+        state(s) == 'Ready { version: "9.9.9" }', s, "u14b")
+    s = app("u14c", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-only")
+    add("U14c Edge: with no Stable manifest, Beta still gets the beta",
+        state(s) == 'Ready { version: "9.9.9-beta.1" }', s, "u14c")
+    s = app("u14d", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-none")
+    add("U14d Negative: nothing newer on either channel is up to date",
+        state(s).startswith("UpToDate"), s, "u14d")
 
     s = app("u15", "x,x,x,x,x,updatewait,x,dump")
     add("U15 Checks by itself shortly after launch", state(s) == 'Ready { version: "9.9.9" }', s, "u15")

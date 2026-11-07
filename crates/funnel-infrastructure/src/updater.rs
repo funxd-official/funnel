@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use funnel_application::ports::{StagedUpdate, UpdateCheckError, UpdateDownloadError, Updates};
-use funnel_domain::update::{signed_payload, Channel, Manifest};
+use funnel_domain::update::{signed_payload, Channel, Checked, Latest, Manifest};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -174,17 +174,22 @@ impl Updates for HttpUpdates {
             .unwrap_or_else(|| self.base.clone())
     }
 
-    async fn check(&self, channel: Channel) -> Result<Manifest, UpdateCheckError> {
-        match channel {
-            Channel::Stable => self.fetch(Channel::Stable).await,
-            // Beta reads both: a stable release newer than the last beta is
-            // offered too. Either one alone is enough when the other fails.
-            Channel::Beta => match tokio::join!(self.fetch(Channel::Stable), self.fetch(Channel::Beta)) {
-                (Ok(stable), Ok(beta)) => Ok(funnel_domain::update::newest(stable, beta)),
-                (Ok(one), Err(_)) | (Err(_), Ok(one)) => Ok(one),
-                (Err(_), Err(e)) => Err(e),
-            },
-        }
+    async fn check(&self, channel: Channel) -> Result<Checked, UpdateCheckError> {
+        // Both are read on either channel, so About can show what each has.
+        let (stable, beta) = tokio::join!(self.fetch(Channel::Stable), self.fetch(Channel::Beta));
+        let latest = Latest {
+            stable: stable.as_ref().ok().map(|m| m.version.clone()),
+            beta: beta.as_ref().ok().map(|m| m.version.clone()),
+        };
+        let offer = match (channel, stable, beta) {
+            (Channel::Stable, stable, _) => stable?,
+            // Beta gets a stable release newer than the last beta too. Either
+            // one alone is enough when the other fails.
+            (Channel::Beta, Ok(stable), Ok(beta)) => funnel_domain::update::newest(stable, beta),
+            (Channel::Beta, Ok(one), Err(_)) | (Channel::Beta, Err(_), Ok(one)) => one,
+            (Channel::Beta, Err(_), Err(e)) => return Err(e),
+        };
+        Ok(Checked { offer, latest })
     }
 
     fn downloaded(&self, manifest: &Manifest) -> u64 {

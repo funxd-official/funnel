@@ -1880,11 +1880,17 @@ def update_cases(tmp):
         state(s) == 'Ready { version: "9.9.9-beta.1" }' and "channel:Beta" in field(s, "update_settings"), s, "u14")
 
     s = app("u14b", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-old")
-    add("U14b Beta also gets a Stable release newer than the last beta",
-        state(s) == 'Ready { version: "9.9.9" }', s, "u14b")
+    add("U14b Beta also gets a Stable release newer than the last beta, and About lists both",
+        state(s) == 'Ready { version: "9.9.9" }'
+        and field(s, "update_latest") == 'stable:Some("9.9.9") beta:Some("9.9.8-beta.1")', s, "u14b")
     s = app("u14c", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-only")
-    add("U14c Edge: with no Stable manifest, Beta still gets the beta",
-        state(s) == 'Ready { version: "9.9.9-beta.1" }', s, "u14c")
+    add("U14c Edge: with no Stable manifest, Beta still gets the beta (and only Beta is listed)",
+        state(s) == 'Ready { version: "9.9.9-beta.1" }'
+        and field(s, "update_latest") == 'stable:None beta:Some("9.9.9-beta.1")', s, "u14c")
+    s = app("u14e", "about,checkupdate,updatewait,x,dump", folder="beta")
+    add("U14e On Stable, the newest beta is listed but not offered",
+        state(s).startswith("UpToDate") and "channel:Stable" in field(s, "update_settings")
+        and field(s, "update_latest") == 'stable:Some("0.0.1") beta:Some("9.9.9-beta.1")', s, "u14e")
     s = app("u14d", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-none")
     add("U14d Negative: nothing newer on either channel is up to date",
         state(s).startswith("UpToDate"), s, "u14d")

@@ -6,7 +6,7 @@ use super::Controller;
 use crate::runtime::{AppEvent, UpdateEvent};
 use crate::state::{AppState, Section, SettingsPage, Toast};
 use funnel_application::ports::{StagedUpdate, UpdateCheckError, UpdateDownloadError};
-use funnel_domain::update::{offer, Checked, FailReason, UpdateState};
+use funnel_domain::update::{back_to_stable, offer, Checked, FailReason, UpdateState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -174,7 +174,8 @@ impl Controller {
         state.mark_settings_dirty();
         let current = crate::build_info::version();
         let skipped = state.settings.update_skipped.as_deref();
-        if !offer(&manifest.version, current, skipped) || manifest.asset().is_none() {
+        let back = back_to_stable(state.settings.update_channel, &manifest.version, current, skipped);
+        if !(offer(&manifest.version, current, skipped) || back) || manifest.asset().is_none() {
             if matches!(
                 state.update.state,
                 UpdateState::Checking | UpdateState::Offline { .. } | UpdateState::Idle
@@ -192,7 +193,8 @@ impl Controller {
         }
         let version = manifest.version.clone();
         state.update.release = Some(manifest);
-        if state.settings.update_auto_download {
+        state.update.back_to_stable = back;
+        if state.settings.update_auto_download && !back {
             self.start_download(state);
         } else {
             state.update.state = UpdateState::Available { version };
@@ -345,7 +347,13 @@ impl Controller {
         }
         state.settings.update_channel = channel;
         state.mark_settings_dirty();
-        // A download of the other channel's version is no longer wanted.
+        // A download of the other channel's version is no longer wanted;
+        // neither is going back to Stable once Beta is chosen again.
+        if state.update.back_to_stable && matches!(state.update.state, UpdateState::Ready { .. }) {
+            self.services.updates.discard();
+            state.update.state = UpdateState::Idle;
+        }
+        state.update.back_to_stable = false;
         if !matches!(state.update.state, UpdateState::Ready { .. }) {
             if let Some(stop) = state.update.stop.take() {
                 stop.store(true, Ordering::Relaxed);
@@ -359,7 +367,7 @@ impl Controller {
     pub(super) fn set_update_auto_download(&mut self, state: &mut AppState, on: bool) {
         state.settings.update_auto_download = on;
         state.mark_settings_dirty();
-        if on && matches!(state.update.state, UpdateState::Available { .. }) {
+        if on && !state.update.back_to_stable && matches!(state.update.state, UpdateState::Available { .. }) {
             self.start_download(state);
         }
     }

@@ -1915,6 +1915,23 @@ def update_cases(tmp):
     add("U14d Negative: nothing newer on either channel is up to date",
         state(s).startswith("UpToDate"), s, "u14d")
 
+    # A beta build on the Stable channel: the older Stable is offered, never
+    # downloaded by itself, and only with Download; Beta again drops it.
+    beta_build = {"FUNNEL_VERSION": "9.9.10-beta.1"}
+    s = app("u14f", "about,checkupdate,updatewait,x,dump", **beta_build)
+    add("U14f A beta on Stable is offered Stable 9.9.9 to go back, without downloading it",
+        state(s) == 'Available { version: "9.9.9" }', s, "u14f")
+    s = app("u14g", "about,checkupdate,updatewait,x,resumeupdate,updatewait,x,dump", **beta_build)
+    add("U14g Download stages the Stable version to go back to",
+        state(s) == 'Ready { version: "9.9.9" }', s, "u14g")
+    s = app("u14h", "about,checkupdate,updatewait,x,resumeupdate,updatewait,x,updatechannel:beta,x,updatewait,x,dump",
+            **beta_build)
+    add("U14h Back on Beta, the staged Stable is dropped",
+        state(s).startswith("UpToDate") and not os.path.exists(os.path.join(d, "u14h", "updates", "staged.json")),
+        s, "u14h")
+    s = app("u14i", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-old", **beta_build)
+    add("U14i Negative: on Beta, an older Stable is never offered", state(s).startswith("UpToDate"), s, "u14i")
+
     s = app("u15", "x,x,x,x,x,updatewait,x,dump")
     add("U15 Checks by itself shortly after launch", state(s) == 'Ready { version: "9.9.9" }', s, "u15")
 

@@ -708,11 +708,12 @@ pub struct StagedUpdate {
 pub trait Updates: Send + Sync {
     /// Shown only in Copy version info.
     fn endpoint_host(&self) -> String;
-    /// Fetch the channel's manifest and check its signature.
+    /// Fetch both channels' manifests (signatures checked): what `channel`
+    /// offers, and the newest version on each.
     async fn check(
         &self,
         channel: funnel_domain::update::Channel,
-    ) -> Result<funnel_domain::update::Manifest, UpdateCheckError>;
+    ) -> Result<funnel_domain::update::Checked, UpdateCheckError>;
     /// Bytes of `manifest`'s installer already on disk (to resume).
     fn downloaded(&self, manifest: &funnel_domain::update::Manifest) -> u64;
     /// Download (resuming), check, then unpack it for the next restart.

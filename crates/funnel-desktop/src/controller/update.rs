@@ -6,7 +6,7 @@ use super::Controller;
 use crate::runtime::{AppEvent, UpdateEvent};
 use crate::state::{AppState, Section, SettingsPage, Toast};
 use funnel_application::ports::{StagedUpdate, UpdateCheckError, UpdateDownloadError};
-use funnel_domain::update::{offer, FailReason, Manifest, UpdateState};
+use funnel_domain::update::{offer, Checked, FailReason, UpdateState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -147,10 +147,13 @@ impl Controller {
         }
     }
 
-    fn on_checked(&mut self, state: &mut AppState, result: Result<Manifest, UpdateCheckError>) {
+    fn on_checked(&mut self, state: &mut AppState, result: Result<Checked, UpdateCheckError>) {
         let now = chrono::Utc::now();
         let manifest = match result {
-            Ok(m) => m,
+            Ok(checked) => {
+                state.update.latest = checked.latest;
+                checked.offer
+            }
             Err(_) => {
                 // Offline (or a manifest that isn't ours) is silent: the card
                 // shows a small "Couldn't check" line; the next interval retries.

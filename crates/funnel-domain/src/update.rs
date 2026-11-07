@@ -93,6 +93,21 @@ pub fn offer(manifest: &str, current: &str, skipped: Option<&str>) -> bool {
     m > c
 }
 
+/// The newest version on each channel, as last read (None: couldn't be read).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Latest {
+    pub stable: Option<String>,
+    pub beta: Option<String>,
+}
+
+/// A check's answer: what to offer on the chosen channel, and what each
+/// channel has (shown in About).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub offer: Manifest,
+    pub latest: Latest,
+}
+
 /// The Beta channel gets Stable releases too: of the two manifests, the
 /// newer one (Stable on a tie, and when a version can't be read).
 pub fn newest(stable: Manifest, beta: Manifest) -> Manifest {

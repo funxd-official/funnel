@@ -1278,6 +1278,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     lines.push(format!("update_state={:?}", state.update.state));
     lines.push(format!("update_blocked={}", state.update.blocked.is_some()));
     lines.push(format!(
+        "update_latest=stable:{:?} beta:{:?}",
+        state.update.latest.stable, state.update.latest.beta
+    ));
+    lines.push(format!(
         "update_release={:?}",
         state.update.release.as_ref().map(|r| r.version.clone())
     ));

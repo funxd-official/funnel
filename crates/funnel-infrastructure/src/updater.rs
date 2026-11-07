@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use funnel_application::ports::{StagedUpdate, UpdateCheckError, UpdateDownloadError, Updates};
-use funnel_domain::update::{signed_payload, Channel, Manifest};
+use funnel_domain::update::{signed_payload, Channel, Checked, Latest, Manifest};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,32 @@ impl HttpUpdates {
         serde_json::from_str(raw).map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))
     }
 
+    /// One channel's manifest, its signature checked.
+    async fn fetch(&self, channel: Channel) -> Result<Manifest, UpdateCheckError> {
+        let url = format!("{}{}", self.base, channel.manifest_file());
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() || e.is_timeout() || e.is_request() {
+                    UpdateCheckError::Offline
+                } else {
+                    UpdateCheckError::Other(e.to_string())
+                }
+            })?;
+        if !resp.status().is_success() {
+            return Err(UpdateCheckError::Other(format!(
+                "The update server answered {}.",
+                resp.status().as_u16()
+            )));
+        }
+        let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
+        self.verify(&raw)
+    }
+
     /// Unpack the archive and find the app inside it.
     fn unpack(&self, version: &str, archive: &Path) -> Result<PathBuf, String> {
         let dest = self.stage_dir(version);
@@ -148,29 +174,22 @@ impl Updates for HttpUpdates {
             .unwrap_or_else(|| self.base.clone())
     }
 
-    async fn check(&self, channel: Channel) -> Result<Manifest, UpdateCheckError> {
-        let url = format!("{}{}", self.base, channel.manifest_file());
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() || e.is_timeout() || e.is_request() {
-                    UpdateCheckError::Offline
-                } else {
-                    UpdateCheckError::Other(e.to_string())
-                }
-            })?;
-        if !resp.status().is_success() {
-            return Err(UpdateCheckError::Other(format!(
-                "The update server answered {}.",
-                resp.status().as_u16()
-            )));
-        }
-        let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
-        self.verify(&raw)
+    async fn check(&self, channel: Channel) -> Result<Checked, UpdateCheckError> {
+        // Both are read on either channel, so About can show what each has.
+        let (stable, beta) = tokio::join!(self.fetch(Channel::Stable), self.fetch(Channel::Beta));
+        let latest = Latest {
+            stable: stable.as_ref().ok().map(|m| m.version.clone()),
+            beta: beta.as_ref().ok().map(|m| m.version.clone()),
+        };
+        let offer = match (channel, stable, beta) {
+            (Channel::Stable, stable, _) => stable?,
+            // Beta gets a stable release newer than the last beta too. Either
+            // one alone is enough when the other fails.
+            (Channel::Beta, Ok(stable), Ok(beta)) => funnel_domain::update::newest(stable, beta),
+            (Channel::Beta, Ok(one), Err(_)) | (Channel::Beta, Err(_), Ok(one)) => one,
+            (Channel::Beta, Err(_), Err(e)) => return Err(e),
+        };
+        Ok(Checked { offer, latest })
     }
 
     fn downloaded(&self, manifest: &Manifest) -> u64 {

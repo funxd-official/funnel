@@ -99,7 +99,7 @@ pub enum AppEvent {
 pub enum UpdateEvent {
     Checked {
         job: u64,
-        result: Result<funnel_domain::update::Manifest, funnel_application::ports::UpdateCheckError>,
+        result: Result<funnel_domain::update::Checked, funnel_application::ports::UpdateCheckError>,
     },
     Progress {
         job: u64,

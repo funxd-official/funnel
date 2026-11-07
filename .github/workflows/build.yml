@@ -1,9 +1,11 @@
 name: build
 
+# Tests run on pull requests into `uat` only (each run uses paid macOS and
+# Windows minutes); before that, fmt, clippy and tests run locally. The app
+# itself is built by release.yml on a tag, or here by hand (Run workflow).
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [uat]
   workflow_dispatch:
 
 jobs:
@@ -25,6 +27,7 @@ jobs:
 
   release-macos:
     needs: test
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +44,7 @@ jobs:
 
   release-windows:
     needs: test
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

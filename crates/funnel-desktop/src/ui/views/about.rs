@@ -97,6 +97,7 @@ pub fn page(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         .color(c::DIM),
                 );
             });
+            latest_line(ui, &state.update.latest);
             ui.add_space(18.0);
             whats_new(ui, state, out);
         });
@@ -136,10 +137,15 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         .update_last_checked
                         .map(checked_label)
                         .unwrap_or_else(|| "not checked yet".into());
-                    let detail = format!(
-                        "Funnel {current} is the latest {} version · {when}",
-                        state.settings.update_channel.label()
-                    );
+                    let detail = match state.settings.update_channel {
+                        funnel_domain::update::Channel::Stable => {
+                            format!("Funnel {current} is the latest Stable version · {when}")
+                        }
+                        // Beta gets Stable releases too: no beta newer than this yet.
+                        funnel_domain::update::Channel::Beta => {
+                            format!("Funnel {current} is the latest version, and no beta is newer · {when}")
+                        }
+                    };
                     title_row(ui, Some(c::OK), "You’re up to date", &detail, |ui| {
                         if secondary_button(ui, "Check now").clicked() {
                             out.push(Action::CheckForUpdates);
@@ -653,6 +659,24 @@ pub fn when_label(at: chrono::DateTime<chrono::Utc>) -> String {
     } else {
         local.format("%-d %b, %H:%M").to_string()
     }
+}
+
+/// "Latest: Stable 1.0.1 · Beta 1.0.2-beta.1", from the last check, whichever
+/// channel is chosen.
+fn latest_line(ui: &mut Ui, latest: &funnel_domain::update::Latest) {
+    let parts: Vec<String> = [("Stable", &latest.stable), ("Beta", &latest.beta)]
+        .into_iter()
+        .filter_map(|(name, v)| v.as_ref().map(|v| format!("{name} {v}")))
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!("Latest: {}", parts.join(" · ")))
+            .font(font::sans(font::SMALL))
+            .color(c::DIM),
+    );
 }
 
 #[cfg(test)]

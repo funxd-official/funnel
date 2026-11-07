@@ -93,6 +93,30 @@ pub fn offer(manifest: &str, current: &str, skipped: Option<&str>) -> bool {
     m > c
 }
 
+/// The newest version on each channel, as last read (None: couldn't be read).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Latest {
+    pub stable: Option<String>,
+    pub beta: Option<String>,
+}
+
+/// A check's answer: what to offer on the chosen channel, and what each
+/// channel has (shown in About).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub offer: Manifest,
+    pub latest: Latest,
+}
+
+/// The Beta channel gets Stable releases too: of the two manifests, the
+/// newer one (Stable on a tie, and when a version can't be read).
+pub fn newest(stable: Manifest, beta: Manifest) -> Manifest {
+    match (stable.parsed_version(), beta.parsed_version()) {
+        (Some(s), Some(b)) if b > s => beta,
+        _ => stable,
+    }
+}
+
 /// Which installer a build takes from the manifest.
 pub fn platform_key() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -335,5 +359,34 @@ mod tests {
         assert_eq!(m.platforms["macos-arm64"].size, 50331648);
         assert_eq!(m.parsed_version().unwrap().minor, 3);
         assert_eq!(Channel::Beta.manifest_file(), "latest-beta.json");
+    }
+
+    #[test]
+    fn beta_gets_whichever_release_is_newer() {
+        let m = |v: &str, c: Channel| Manifest {
+            version: v.into(),
+            channel: c,
+            ..Default::default()
+        };
+        // A stable release after the last beta: Beta users get it too.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("1.0.0-beta.7", Channel::Beta)).version,
+            "1.0.0"
+        );
+        // A new beta: Beta users get it before Stable does.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("1.0.1-beta.1", Channel::Beta)).version,
+            "1.0.1-beta.1"
+        );
+        // The same version in both: the Stable one.
+        assert_eq!(
+            newest(m("1.1.0", Channel::Stable), m("1.1.0", Channel::Beta)).channel,
+            Channel::Stable
+        );
+        // A version that can't be read never wins.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("next", Channel::Beta)).version,
+            "1.0.0"
+        );
     }
 }

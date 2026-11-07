@@ -11,6 +11,8 @@ pub struct UpdateUi {
     pub state: UpdateState,
     /// The newest release offered (its notes are "What's new").
     pub release: Option<Manifest>,
+    /// The newest version on Stable and on Beta, from the last check.
+    pub latest: funnel_domain::update::Latest,
     /// Release notes of the version that is staged or was just installed.
     pub staged_notes: Option<String>,
     /// Stops the running download (Pause).

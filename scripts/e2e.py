@@ -1084,6 +1084,107 @@ def example_cases(tmp):
     return results
 
 
+def audit_cases(tmp, online):
+    """Collections that fold, Reload schema from server, History's limits and
+    masking, and a collection from a newer Funnel after a reload: positive,
+    negative and edge cases."""
+    d = os.path.join(tmp, "audit")
+    os.makedirs(d, exist_ok=True)
+    base = edge_server()
+    results = []
+
+    # --- Collections fold (sidebar header, Collapse / Expand all)
+    home = os.path.join(d, "f1")
+    s = run_app(home, "sample,newcol,x,foldcol:Shop Backend,x,dump")
+    results.append(("A01 A collection folds from its header",
+                    "[Shop Backend]" in field(s, "collapsed") and "[New collection]" not in field(s, "collapsed"), s, home))
+    s = run_app(home, "x,x,dump")
+    results.append(("A02 A folded collection stays folded after a restart",
+                    "[Shop Backend]" in field(s, "collapsed"), s, home))
+    s = run_app(home, "foldcol:Shop Backend,x,dump")
+    results.append(("A03 A second click opens it again", "[Shop Backend]" not in field(s, "collapsed"), s, home))
+    s = run_app(home, "foldall,x,dump")
+    results.append(("A04 Collapse all collections folds every one",
+                    "[Shop Backend]" in field(s, "collapsed") and "[New collection]" in field(s, "collapsed"), s, home))
+    s = run_app(home, "unfoldall,x,dump")
+    results.append(("A05 Expand all collections opens every one", "[" not in field(s, "collapsed")[1:], s, home))
+    s = run_app(home, "foldcol:No such collection,x,dump")
+    results.append(("A06 Edge: an unknown collection changes nothing", field(s, "collapsed") == "[]", s, home))
+
+    # --- Reload schema from server
+    home = os.path.join(d, "s1")
+    s = run_app(home, "sample,tab:0,reloadschema,x,x,dump")
+    results.append(("A07 Edge: a .proto source is read again from disk, not from a server",
+                    "Read the .proto files again" in field(s, "toasts"), s, home))
+    s = run_app(home, "reloadfolder:hello.proto,x,x,dump")
+    results.append(("A08 Negative: a folder with no server schema says how to update it",
+                    "Only a schema loaded from a server can be reloaded" in field(s, "toasts"), s, home))
+    schema = os.path.join(home, "workspace", "protos", "hello.binpb")
+    shutil.copy(fx("hello.binpb"), schema)
+    def raw(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    before = raw(schema)
+    s = run_app(home, "tab:0,protofile:%s,setaddr:127.0.0.1:9,reloadschema,x,x,x,x,dump" % schema)
+    results.append(("A09 Negative: a server that is down leaves the schema as it was and says so",
+                    "Couldn't reload from 127.0.0.1:9" in field(s, "toasts") and raw(schema) == before
+                    and not field(s, "status").startswith("Reloading"), s, home))
+    s = run_app(home, "tab:0,protofile:%s,setaddr:,reloadschema,x,x,dump" % schema)
+    results.append(("A10 Edge: a server's schema with no address asks for the address",
+                    "Type the server's address first" in field(s, "toasts") and raw(schema) == before,
+                    s, home))
+    if online:
+        home = os.path.join(d, "s2")
+        # A success toast leaves after 3 s: look once a second for a while.
+        s = run_app(home, "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,x,reloadschema,"
+                    + ",".join("dump:r%d" % i for i in range(10)) + ",dump")
+        seen = "".join(read(p) for p in glob.glob(os.path.join(home, "state-r*.txt")))
+        results.append(("A11 Reload from a running server (reflection, TLS)",
+                        ("already up to date" in seen or "Schema reloaded from" in seen) and "Couldn't" not in seen,
+                        s, home))
+
+    # --- History: masked headers, shorter bodies, a write that fails
+    curl = os.path.join(d, "auth-curl.txt")
+    with open(curl, "w") as f:
+        f.write("curl -H 'Authorization: Bearer t-1' %s/me" % base)
+    home = os.path.join(d, "h1")
+    s = run_app(home, "pastefile:%s,x,send,x,x,dump" % curl)
+    hist = read(os.path.join(home, "history.jsonl"))
+    results.append(("A12 History hides a typed-in Authorization header (the token still went out)",
+                    field(s, "response").startswith("200") and "t-1" not in hist and "Authorization" in hist,
+                    s + hist[:400], home))
+    home = os.path.join(d, "h2")
+    s = run_app(home, "sample,tab:1,seturl:%s/big,send,x,x,x,dump" % base)
+    path = os.path.join(home, "history.jsonl")
+    size = os.path.getsize(path) if os.path.exists(path) else -1
+    results.append(("A13 Edge: History keeps a shorter copy of a 3 MB body",
+                    field(s, "response").startswith("200") and 0 < size < 400 * 1024 and '"truncated":true' in read(path),
+                    s + " size=%d" % size, home))
+    home = os.path.join(d, "h3")
+    os.makedirs(os.path.join(home, "history.jsonl"))  # a folder where the file goes: every write fails
+    s = run_app(home, "sample,tab:1,seturl:%s/token,send,x,x,x,dump" % base)
+    results.append(("A14 Negative: History that can't be saved says so",
+                    field(s, "response").startswith("200") and "History couldn't be saved" in field(s, "toasts"), s, home))
+
+    # --- A collection from a newer Funnel after a reload (workspace switch)
+    home = os.path.join(d, "n1")
+    run_app(home, "sample,newcol,x,dump")
+    other = os.path.join(d, "newer-ws")
+    os.makedirs(os.path.join(other, "collections"))
+    for f in glob.glob(os.path.join(home, "workspace", "collections", "*.yaml")):
+        text = read(f)
+        if "Shop Backend" in text:
+            text = text.replace("protocol: http", "protocol: graphql", 1)
+        with open(os.path.join(other, "collections", os.path.basename(f)), "w") as out:
+            out.write(text)
+    s = run_app(home, "workspace:%s,nocopy,confirmws,x,x,dump" % other)
+    results.append(("A15 Edge: a collection a newer Funnel wrote is left out, the others still open",
+                    other in field(s, "workspace") and "tree New collection" in s and "tree Shop Backend" not in s
+                    and "couldn't be read" in field(s, "toasts"), s, home))
+    return results
+
+
 def minimize_cases(tmp):
     """Minimized, the window has no size on Windows: the app must not draw
     into that. A panic fails the run by itself (see CRASHES)."""
@@ -2510,6 +2611,8 @@ def main():
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
         results += update_cases(tmp)
+    if not args.k or args.k.lower() in ("audit", "fold", "schema", "history", "edge", "negative"):
+        results += audit_cases(tmp, not args.offline)
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += layout_cases(tmp)
         results += minimize_cases(tmp)

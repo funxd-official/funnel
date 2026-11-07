@@ -76,11 +76,18 @@ impl Controller {
         if let (true, ReloadFrom::Tab(id)) = (targets.is_empty(), from) {
             // .proto sources: read the files again (the registry notices edits).
             if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == id) {
-                if matches!(&tab.draft.kind, RequestKind::Grpc(g) if !g.proto_files.is_empty()) {
-                    tab.view.methods_from = None;
-                    tab.view.schema_checked = None;
-                    state.toast("Read the .proto files again.");
-                    return;
+                if let RequestKind::Grpc(g) = &tab.draft.kind {
+                    // A server's schema with no address: nothing to ask.
+                    if g.server_schema().is_some() {
+                        state.toast_error("Type the server's address first, then reload.");
+                        return;
+                    }
+                    if !g.proto_files.is_empty() {
+                        tab.view.methods_from = None;
+                        tab.view.schema_checked = None;
+                        state.toast("Read the .proto files again.");
+                        return;
+                    }
                 }
             }
         }

@@ -136,10 +136,15 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         .update_last_checked
                         .map(checked_label)
                         .unwrap_or_else(|| "not checked yet".into());
-                    let detail = format!(
-                        "Funnel {current} is the latest {} version · {when}",
-                        state.settings.update_channel.label()
-                    );
+                    let detail = match state.settings.update_channel {
+                        funnel_domain::update::Channel::Stable => {
+                            format!("Funnel {current} is the latest Stable version · {when}")
+                        }
+                        // Beta gets Stable releases too: no beta newer than this yet.
+                        funnel_domain::update::Channel::Beta => {
+                            format!("Funnel {current} is the latest version, and no beta is newer · {when}")
+                        }
+                    };
                     title_row(ui, Some(c::OK), "You’re up to date", &detail, |ui| {
                         if secondary_button(ui, "Check now").clicked() {
                             out.push(Action::CheckForUpdates);

@@ -154,7 +154,10 @@ impl Controller {
                 collection,
                 request,
                 preview,
-            } => self.open_request(state, collection, request, preview),
+            } => {
+                let preview = preview && state.settings.preview_tabs;
+                self.open_request(state, collection, request, preview)
+            }
             Action::ActivateTab(i) => {
                 if i < state.tabs.len() {
                     state.active = Some(i);

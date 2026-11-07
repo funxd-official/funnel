@@ -1300,6 +1300,26 @@ def layout_cases(tmp):
     s = app("tree2", "sample,x,dump")
     add("L4 Another data folder starts with everything open", field(s, "collapsed") == "[]", s, "tree2")
 
+    # Preview tabs: one click shows a request in a tab the next click replaces,
+    # unless Settings › Requests turns that off.
+    s = app("pv-on", "sample,click:170:235,x,click:170:261,x,dump")
+    add("L4b One click replaces the preview tab",
+        field(s, "tabs") == '["SayHello", "Create session"]', s, "pv-on")
+    run_app(os.path.join(d, "pv-off"), "x,dump")
+    cfg_path = os.path.join(d, "pv-off", "settings.json")
+    cfg = json.load(open(cfg_path))
+    cfg["preview_tabs"] = False
+    json.dump(cfg, open(cfg_path, "w"))
+    s = app("pv-off", "sample,click:170:235,x,click:170:261,x,dump")
+    add("L4c Preview tabs off: every click keeps its own tab",
+        field(s, "tabs") == '["SayHello", "Get user", "Create session"]', s, "pv-off")
+
+    # Number fields in Settings: clicking selects the number, the box can be
+    # emptied while typing, and the new number is kept.
+    s = app("timeout", "settings,x,click:682:175,x,key:Backspace,x,pastetext:%s,x,dump" % fx("thirty.txt"))
+    cfg = json.load(open(os.path.join(d, "timeout", "settings.json")))
+    add("L4d Timeout can be cleared and typed again (30)", cfg["timeout_secs"] == 30, s, "timeout")
+
     # Divider: where it starts, dragged, kept, clamped, reset.
     s = app("split", "sample,new,x,dump")
     x0 = divider(s)

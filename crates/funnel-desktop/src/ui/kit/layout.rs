@@ -100,7 +100,7 @@ pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, s
 }
 
 /// Width of [`unit_input`], so a column of them lines up.
-pub const UNIT_INPUT_W: f32 = 96.0;
+pub const UNIT_INPUT_W: f32 = 120.0;
 
 /// Number field with its unit inside the box (`30  s`), as in the Settings mockup.
 pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Response {
@@ -117,9 +117,13 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
     let edit = Rect::from_min_max(rect.min, rect.max - vec2(unit_w, 0.0));
     // Reserve the background slot first so it paints under the text.
     let bg = ui.painter().add(egui::Shape::Noop);
+    // While focused, the box keeps what was typed, even when it doesn't parse
+    // yet (empty, "3" on the way to "30"); callers rebuild `text` every frame.
+    let draft_id = ui.next_auto_id().with("unit_input_draft");
+    let mut draft: String = ui.data(|d| d.get_temp(draft_id)).unwrap_or_else(|| text.clone());
     let resp = ui.put(
         edit,
-        TextEdit::singleline(text)
+        TextEdit::singleline(&mut draft)
             .frame(false)
             .font(font::mono(font::BODY))
             .desired_width(edit.width() - 20.0)
@@ -128,6 +132,28 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
     );
     // `put` only advanced past the text box; the unit is part of the field too.
     ui.advance_cursor_after_rect(rect);
+    if resp.changed() {
+        text.clone_from(&draft);
+    }
+    if resp.gained_focus() {
+        // Clicking in selects the number, so typing replaces it.
+        if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(draft.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), resp.id);
+        }
+    }
+    let focused = resp.has_focus(); // not inside `data_mut`: both lock the context
+    ui.data_mut(|d| {
+        if focused {
+            d.insert_temp(draft_id, draft);
+        } else {
+            d.remove::<String>(draft_id);
+        }
+    });
     let border = if resp.has_focus() {
         c::ACCENT
     } else if resp.hovered() {

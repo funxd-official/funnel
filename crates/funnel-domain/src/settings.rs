@@ -19,6 +19,8 @@ pub struct Settings {
     pub schema_check: bool,
     pub format_json_on_paste: bool,
     pub confirm_production: bool,
+    /// One click in the tree opens a tab the next click replaces.
+    pub preview_tabs: bool,
     // Data & privacy
     pub history_days: u32,
     pub mask_secrets: bool,
@@ -129,6 +131,7 @@ impl Default for Settings {
             schema_check: true,
             format_json_on_paste: true,
             confirm_production: true,
+            preview_tabs: true,
             history_days: 30,
             mask_secrets: true,
             ui_scale: 1.0,
@@ -192,5 +195,6 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"timeout_secs": 5}"#).unwrap();
         assert!(s.tree_collapsed.is_empty());
         assert_eq!(s.timeout_secs, 5);
+        assert!(s.preview_tabs, "older settings keep preview tabs on");
     }
 }

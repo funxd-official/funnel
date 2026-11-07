@@ -190,18 +190,6 @@ Funnel checks for a new version at launch and every 6 hours (Settings › About 
 
 Releasing (once): `cargo run -p funnel-infrastructure --bin funnel-release -- keygen ~/funnel-release.key` prints the public key. Keep the key file out of Git. In the repository's Actions settings set `vars.UPDATE_REPO` (a **public** repo whose releases serve the files; this repo can stay private), `vars.FUNNEL_UPDATE_PUBKEY` (the printed key), `secrets.FUNNEL_UPDATE_SECRET` (the key file's contents) and `secrets.UPDATE_REPO_TOKEN`. Then each release is a tag on the right branch: **Stable** is a `vX.Y.Z` tag on a commit in `production`, **Beta** a `vX.Y.Z-beta.N` tag on a commit in `stagging` (`git tag -a v1.3.0 -m "- What changed"` then `git push origin v1.3.0`). A tag anywhere else, or a version that doesn't match its branch, stops the workflow before anything is built. The app is built with the tag's version. [`.github/workflows/release.yml`](.github/workflows/release.yml) builds both installers, writes and signs the manifest with the tag message as release notes, and publishes the installers before the manifest. A local build without `FUNNEL_UPDATE_PUBKEY` can't verify updates, so it never installs one. `FUNNEL_UPDATE_URL` / `FUNNEL_UPDATE_PUBKEY` set at run time override the built-in endpoint and key (a mirror, tests).
 
-### Installing from Docker Hub
-
-The same tags also publish the installers as a small image ([`.github/workflows/dockerhub.yml`](.github/workflows/dockerhub.yml), [`packaging/docker/`](packaging/docker/)): `<repo>:<version>` plus `:stable` and `:latest` from `production`, or `:beta` from `stagging`. Funnel is a desktop app, so the image only hands over the zips:
-
-```sh
-docker run --rm -v "$PWD:/out" <repo>:stable           # Mac and Windows zips into this folder
-docker run --rm -v "$PWD:/out" <repo>:beta windows     # only the Windows zip, Beta
-docker run --rm <repo>:stable list                     # what the image holds
-```
-
-It needs `vars.DOCKERHUB_REPO` (e.g. `funnelxd/funnel`), `secrets.DOCKERHUB_USERNAME` and `secrets.DOCKERHUB_TOKEN`. The app checks for updates through the release endpoint above, not Docker Hub.
-
 `Funnel.exe` is a single file with no installer and needs no extra DLLs. Copy the zip to the Windows PC, unzip it anywhere and run `Funnel.exe`. It is not code-signed, so the first launch may show SmartScreen's "Windows protected your PC": click **More info › Run anyway** (once).
 
 The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) runs fmt + clippy + tests on macOS and Windows for pull requests into `uat` (run them locally before that). Run by hand (**Actions › build › Run workflow**), it also uploads the macOS and Windows zips as artifacts (**Actions › build › Artifacts**: `Funnel-macos-universal`, `Funnel-windows-x64`); releases are built by `release.yml` from a tag.

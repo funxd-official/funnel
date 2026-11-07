@@ -93,6 +93,19 @@ pub fn offer(manifest: &str, current: &str, skipped: Option<&str>) -> bool {
     m > c
 }
 
+/// A beta is installed, the channel is Stable and Stable has nothing newer:
+/// the Stable release can be installed instead, but only when asked.
+pub fn back_to_stable(channel: Channel, manifest: &str, current: &str, skipped: Option<&str>) -> bool {
+    let (Some(m), Some(c)) = (parse_version(manifest), parse_version(current)) else {
+        return false;
+    };
+    channel == Channel::Stable
+        && !c.pre.is_empty()
+        && m.pre.is_empty()
+        && m < c
+        && skipped.and_then(parse_version) != Some(m)
+}
+
 /// The newest version on each channel, as last read (None: couldn't be read).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Latest {
@@ -305,6 +318,18 @@ mod tests {
         assert!(offer("1.3.0-beta.2", "1.2.4", None));
         assert!(!offer("1.3.0-beta.2", "1.3.0", None));
         assert!(!offer("not a version", "1.2.4", None));
+    }
+
+    #[test]
+    fn a_beta_can_go_back_to_stable_only_on_the_stable_channel() {
+        assert!(back_to_stable(Channel::Stable, "1.0.2", "1.0.3-beta.1", None));
+        assert!(!back_to_stable(Channel::Beta, "1.0.2", "1.0.3-beta.1", None));
+        // Already on a Stable build: nothing to go back to.
+        assert!(!back_to_stable(Channel::Stable, "1.0.1", "1.0.2", None));
+        // A newer Stable is an ordinary update, not going back.
+        assert!(!back_to_stable(Channel::Stable, "1.0.3", "1.0.3-beta.1", None));
+        assert!(!back_to_stable(Channel::Stable, "1.0.2", "1.0.3-beta.1", Some("1.0.2")));
+        assert!(!back_to_stable(Channel::Stable, "nope", "1.0.3-beta.1", None));
     }
 
     #[test]

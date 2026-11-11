@@ -114,6 +114,12 @@ pub struct Limits {
     pub error_pct: Option<f64>,
 }
 
+/// The error limit is "at most": 0% means no call may fail, and passes
+/// when none did (a strict "below 0%" could never pass).
+pub fn errors_within(error_pct: f64, max: f64) -> bool {
+    error_pct <= max
+}
+
 /// A saved load test (YAML in the workspace, next to the functional tests).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoadTest {
@@ -737,8 +743,8 @@ impl LoadSummary {
         }
         if let Some(max) = limits.error_pct {
             let e = self.error_pct();
-            if e >= max {
-                out.push(format!("errors {} ≥ {}", pct_label(e), pct_label(max)));
+            if !errors_within(e, max) {
+                out.push(format!("errors {} > {}", pct_label(e), pct_label(max)));
             }
         }
         out
@@ -793,7 +799,7 @@ impl LoadRun {
         self.error.is_none() && !self.cancelled && self.summary.count > 0 && self.failures().is_empty()
     }
 
-    /// Short label for chips: `Passed`, `Failed · errors 1.2% ≥ 1%`,
+    /// Short label for chips: `Passed`, `Failed · errors 1.2% > 1%`,
     /// `Stopped`, `Didn't start`.
     pub fn verdict(&self) -> String {
         if self.error.is_some() {
@@ -802,7 +808,7 @@ impl LoadRun {
         self.headline()
     }
 
-    /// `Passed`, `Failed · errors 1.2% ≥ 1%`, `Stopped`.
+    /// `Passed`, `Failed · errors 1.2% > 1%`, `Stopped`.
     pub fn headline(&self) -> String {
         if let Some(e) = &self.error {
             return format!("Didn't start · {e}");
@@ -907,7 +913,7 @@ mod tests {
             error_pct: Some(1.0),
             ..Default::default()
         };
-        assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
+        assert_eq!(sum.failures(&limits), vec!["errors 3% > 1%".to_string()]);
         // Average and p99 limits fail on their own numbers; generous ones pass.
         limits.avg_ms = Some(1);
         limits.p99_ms = Some(1);
@@ -916,7 +922,10 @@ mod tests {
         assert!(failed[0].starts_with("avg ") && failed[1].starts_with("p99 "));
         limits.avg_ms = Some(3000);
         limits.p99_ms = Some(3000);
-        assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
+        assert_eq!(sum.failures(&limits), vec!["errors 3% > 1%".to_string()]);
+        // 0% errors allowed: passes with no failures, fails with any.
+        assert!(errors_within(0.0, 0.0) && !errors_within(0.1, 0.0));
+        assert!(errors_within(1.0, 1.0));
     }
 
     #[test]

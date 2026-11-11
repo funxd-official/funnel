@@ -2619,7 +2619,7 @@ def load_cases(tmp, online):
     runs = field(s, "load_runs")
     results.append(("61 Load test runs every call and reports statuses and pass/fail",
                     "count=300 failed=12" in runs and "503 Service Unavailable" in runs
-                    and "Failed · errors 4% ≥ 1%" in runs and "report=true" in s, s, home))
+                    and "Failed · errors 4% > 1%" in runs and "report=true" in s, s, home))
 
     s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
     results.append(("62 Load test Stop ends the run and keeps a report",

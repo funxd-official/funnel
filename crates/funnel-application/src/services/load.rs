@@ -477,6 +477,6 @@ mod load_tests {
         assert_eq!(run.summary.failed, 20);
         assert_eq!(run.host, "api.test");
         assert_eq!(run.target, "GET /users/{{user}}");
-        assert_eq!(run.headline(), "Failed · errors 10% ≥ 5%");
+        assert_eq!(run.headline(), "Failed · errors 10% > 5%");
     }
 }

@@ -12,7 +12,7 @@ use crate::ui::kit::{
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
-use funnel_domain::loadtest::{pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::loadtest::{errors_within, pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
 
@@ -560,7 +560,8 @@ fn form_body(
     );
     row(ui, "p99 latency", &p99, |ui| opt_num(ui, &mut l.p99_ms, "ms", "off"));
     let errors = match l.error_pct {
-        Some(e) => format!("Passes when fewer than {} of calls fail.", pct_label(e)),
+        Some(e) if e <= 0.0 => "Passes only when no call fails.".into(),
+        Some(e) => format!("Passes when at most {} of calls fail.", pct_label(e)),
         None => "Share of calls that fail (any status but OK).".into(),
     };
     row(ui, "Error rate", &errors, |ui| opt_pct(ui, &mut l.error_pct, "off"));
@@ -806,7 +807,7 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                 let p95 = summary.percentile(95);
                 let p95_ok = limit_p95.is_none_or(|l| p95 < l as f64);
                 let err = summary.error_pct();
-                let err_ok = test.limits.error_pct.is_none_or(|l| err < l);
+                let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
                 metric_row(
                     ui,
                     vec![
@@ -926,7 +927,7 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
         limits.push(format!("p99 < {p} ms"));
     }
     if let Some(e) = test.limits.error_pct {
-        limits.push(format!("errors < {}", pct_label(e)));
+        limits.push(format!("errors ≤ {}", pct_label(e)));
     }
     Frame::new()
         .stroke(stroke(1.0, c::LINE))
@@ -1069,7 +1070,7 @@ fn status_codes(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest, width: f32)
                 let (text, color) = match test.limits.error_pct {
                     Some(l) => (
                         format!("errors {} · limit {}", pct_label(e), pct_label(l)),
-                        if e < l { c::OK } else { c::ERR },
+                        if errors_within(e, l) { c::OK } else { c::ERR },
                     ),
                     None => (format!("errors {}", pct_label(e)), c::MUTED),
                 };

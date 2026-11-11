@@ -185,7 +185,7 @@ impl Report {
                 max,
                 actual: (e * 100.0).round() / 100.0,
                 actual_label: pct_label(e),
-                pass: e < max,
+                pass: crate::loadtest::errors_within(e, max),
             });
         }
         let reason = load_reason(run, &limits);

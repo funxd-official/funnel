@@ -892,12 +892,13 @@ fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String,
         c.caption("Throughput · req/s");
         let calls: Vec<f64> = s.timeline.iter().map(|t| t.calls as f64).collect();
         c.bars(&calls, teal(), None, &end);
-        let (p, limit, latency) = s.latency_timeline(limit_of(r, "p95_ms"), limit_of(r, "p99_ms"));
-        c.caption(&match limit {
-            Some(l) => format!("p{p} latency · limit {l} ms"),
-            None => format!("p{p} latency"),
-        });
-        c.bars(&latency, bar_amber(), limit, &end);
+        for (p, limit, latency) in s.latency_timelines(limit_of(r, "p95_ms"), limit_of(r, "p99_ms")) {
+            c.caption(&match limit {
+                Some(l) => format!("p{p} latency · limit {l} ms"),
+                None => format!("p{p} latency"),
+            });
+            c.bars(&latency, bar_amber(), limit, &end);
+        }
     }
     if !s.statuses.is_empty() {
         c.caption(&format!("Status codes · errors {}", pct_label(s.error_pct())));

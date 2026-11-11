@@ -1701,10 +1701,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         .map(|r| ("load_live_chart", r));
     for (name, run) in report.into_iter().chain(live) {
         let l = &run.config.limits;
-        let (p, limit, _) = run
+        let charts: Vec<String> = run
             .summary
-            .latency_timeline(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from));
-        lines.push(format!("{name}=p{p} limit={limit:?}"));
+            .latency_timelines(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from))
+            .into_iter()
+            .map(|(p, limit, _)| format!("p{p} limit={limit:?}"))
+            .collect();
+        lines.push(format!("{name}={}", charts.join(" + ")));
     }
     lines.push(format!(
         "load_selected={:?} report={} running={}",

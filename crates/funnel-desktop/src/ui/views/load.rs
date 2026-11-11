@@ -978,25 +978,27 @@ fn timeline(ui: &mut Ui, summary: &LoadSummary, limits: &Limits) {
     let ticks = &summary.timeline;
     let calls: Vec<f64> = ticks.iter().map(|t| t.calls as f64).collect();
     bars(ui, &calls, 120.0, c::INFO.gamma_multiply(0.75), None);
-    ui.add_space(4.0);
-    let (p, limit, latency) = summary.latency_timeline(limits.p95_ms.map(f64::from), limits.p99_ms.map(f64::from));
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("p{p} latency"))
-                .font(font::strong(12.5))
-                .color(c::TEXT),
-        );
-        if let Some(l) = limit {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("limit {l} ms"))
-                        .font(font::sans(11.0))
-                        .color(c::ERR),
-                );
-            });
-        }
-    });
-    bars(ui, &latency, 70.0, c::ACCENT.gamma_multiply(0.55), limit);
+    // One chart per latency limit, each with its own limit line.
+    for (p, limit, latency) in summary.latency_timelines(limits.p95_ms.map(f64::from), limits.p99_ms.map(f64::from)) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("p{p} latency"))
+                    .font(font::strong(12.5))
+                    .color(c::TEXT),
+            );
+            if let Some(l) = limit {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("limit {l} ms"))
+                            .font(font::sans(11.0))
+                            .color(c::ERR),
+                    );
+                });
+            }
+        });
+        bars(ui, &latency, 70.0, c::ACCENT.gamma_multiply(0.55), limit);
+    }
     let secs = ticks.len() as u64;
     ui.horizontal(|ui| {
         ui.label(RichText::new("0:00").font(font::mono(10.5)).color(c::DIM));

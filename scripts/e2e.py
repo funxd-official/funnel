@@ -2615,8 +2615,8 @@ def report_cases(tmp):
         and ticks and all("p99_ms" in t for t in ticks), s, "r8")
     s = app("r9", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 100 -c 4,x,"
             "loadlimits:-:300:2000:5,x,runload,loadwait,x,dump" % base)
-    add("R9 With both p95 and p99 limits the chart stays on p95",
-        "load_chart=p95 limit=Some(300.0)" in s, s, "r9")
+    add("R9 With both p95 and p99 limits there are two charts, each with its limit",
+        "load_chart=p95 limit=Some(300.0) + p99 limit=Some(2000.0)\n" in s, s, "r9")
 
     def limits_run(home, path, cmd, limits, tail="runload,loadwait,x,dump"):
         return app(home, "sample,tab:1,seturl:%s%s,x,newload:1,close,loadcmd:%s,x,loadlimits:%s,x,%s"
@@ -2667,7 +2667,7 @@ def report_cases(tmp):
     _, l95 = limit_json("p95_ms")
     add("R18 Negative: p95 over its limit fails even when p99 passes",
         re.search(r"Failed · p95 \d+ ms ≥ 10 ms", headline(s)) and l95.get("pass") is False and l99.get("pass") is True
-        and "load_chart=p95 limit=Some(10.0)" in s, s, "r18")
+        and "load_chart=p95 limit=Some(10.0) + p99 limit=Some(2000.0)" in s, s, "r18")
     s = limits_run("r19", "/sleep/40", "oha -n 40 -c 4", "-:10:10:-", "runload,loadwait,x,exportreport:json,x,x,dump")
     j, l99 = limit_json("p99_ms")
     _, l95 = limit_json("p95_ms")

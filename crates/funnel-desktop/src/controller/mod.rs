@@ -240,6 +240,11 @@ impl Controller {
             Action::LoadServicesFromServer(tab) => self.load_services_from_server(state, tab),
             Action::SelectGrpcMethod { tab, service, method } => self.select_grpc_method(state, tab, service, method),
             Action::ApplyImport => self.apply_import(state),
+            Action::RemoveImportSource(i) => {
+                if let Some(Dialog::Import(d)) = &mut state.dialog {
+                    d.remove_source(i);
+                }
+            }
             Action::ChooseProtoFolder => self.choose_proto_folder(state),
             Action::AddProtoFolder(dir) => self.add_proto_folder(state, dir),
             Action::RemoveProtoFolder(dir) => {

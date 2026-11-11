@@ -12,7 +12,7 @@ use crate::ui::kit::{
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
-use funnel_domain::loadtest::{errors_within, pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::loadtest::{errors_within, pct_label, Limits, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
 
@@ -803,9 +803,6 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 12.0;
                 config_strip(ui, test);
-                let limit_p95 = test.limits.p95_ms;
-                let p95 = summary.percentile(95);
-                let p95_ok = limit_p95.is_none_or(|l| p95 < l as f64);
                 let err = summary.error_pct();
                 let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
                 metric_row(
@@ -827,12 +824,7 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                             Some(("median".into(), c::DIM)),
                             c::TEXT,
                         ),
-                        (
-                            "p95".into(),
-                            format_ms(p95),
-                            limit_p95.map(|l| (format!("limit {l} ms {}", if p95_ok { "✓" } else { "✗" }), c::DIM)),
-                            if p95_ok { c::OK } else { c::ERR },
-                        ),
+                        limit_metric("p95", summary.percentile(95), test.limits.p95_ms, "slowest 5%"),
                         limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
                         (
                             "Errors".into(),
@@ -955,14 +947,14 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
         });
 }
 
-/// Throughput and p95 per second on the left; status codes and top errors on the right.
+/// Throughput and latency per second on the left; status codes and top errors on the right.
 fn charts_and_statuses(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest) {
     let gap = 12.0;
     let right_w = 320.0;
     let left_w = ui.available_width() - right_w - gap;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        card(ui, left_w, |ui| timeline(ui, summary, test.limits.p95_ms));
+        card(ui, left_w, |ui| timeline(ui, summary, &test.limits));
         ui.vertical(|ui| {
             ui.set_width(right_w);
             ui.spacing_mut().item_spacing.y = gap;
@@ -972,7 +964,7 @@ fn charts_and_statuses(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest) {
     });
 }
 
-fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
+fn timeline(ui: &mut Ui, summary: &LoadSummary, limits: &Limits) {
     ui.spacing_mut().item_spacing.y = 6.0;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Throughput").font(font::strong(12.5)).color(c::TEXT));
@@ -987,9 +979,14 @@ fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
     let calls: Vec<f64> = ticks.iter().map(|t| t.calls as f64).collect();
     bars(ui, &calls, 120.0, c::INFO.gamma_multiply(0.75), None);
     ui.add_space(4.0);
+    let (p, limit, latency) = summary.latency_timeline(limits.p95_ms.map(f64::from), limits.p99_ms.map(f64::from));
     ui.horizontal(|ui| {
-        ui.label(RichText::new("p95 latency").font(font::strong(12.5)).color(c::TEXT));
-        if let Some(l) = p95_limit {
+        ui.label(
+            RichText::new(format!("p{p} latency"))
+                .font(font::strong(12.5))
+                .color(c::TEXT),
+        );
+        if let Some(l) = limit {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("limit {l} ms"))
@@ -999,14 +996,7 @@ fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
             });
         }
     });
-    let p95: Vec<f64> = ticks.iter().map(|t| t.p95_ms).collect();
-    bars(
-        ui,
-        &p95,
-        70.0,
-        c::ACCENT.gamma_multiply(0.55),
-        p95_limit.map(|l| l as f64),
-    );
+    bars(ui, &latency, 70.0, c::ACCENT.gamma_multiply(0.55), limit);
     let secs = ticks.len() as u64;
     ui.horizontal(|ui| {
         ui.label(RichText::new("0:00").font(font::mono(10.5)).color(c::DIM));
@@ -1229,12 +1219,12 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                     ui.vertical(|ui| {
                         ui.set_width(right_w);
                         ui.spacing_mut().item_spacing.y = gap;
-                        percentiles(ui, s, run.config.limits.p95_ms, right_w);
+                        percentiles(ui, s, &run.config.limits, right_w);
                         status_codes(ui, s, &run.config, right_w);
                         top_errors(ui, s, right_w);
                     });
                 });
-                card(ui, ui.available_width(), |ui| timeline(ui, s, run.config.limits.p95_ms));
+                card(ui, ui.available_width(), |ui| timeline(ui, s, &run.config.limits));
             });
         });
 }
@@ -1287,26 +1277,32 @@ fn histogram(ui: &mut Ui, s: &LoadSummary) {
     }
 }
 
-fn percentiles(ui: &mut Ui, s: &LoadSummary, p95_limit: Option<u32>, width: f32) {
+fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
     card(ui, width, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        let p95 = s.percentile(95);
-        let ok = p95_limit.is_none_or(|l| p95 < l as f64);
+        // Each percentile with a limit: (p, passed).
+        let checked: Vec<(u8, bool)> = [(95, limits.p95_ms), (99, limits.p99_ms)]
+            .into_iter()
+            .filter_map(|(p, l)| l.map(|l| (p, s.percentile(p) < l as f64)))
+            .collect();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Latency distribution")
                     .font(font::strong(12.5))
                     .color(c::TEXT),
             );
-            if let Some(l) = p95_limit {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("p95 limit {l} ms {}", if ok { "✓" } else { "✗" }))
-                            .font(font::sans(11.0))
-                            .color(if ok { c::OK } else { c::ERR }),
-                    );
-                });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (p, l) in [(99, limits.p99_ms), (95, limits.p95_ms)] {
+                    if let Some(l) = l {
+                        let ok = s.percentile(p) < l as f64;
+                        ui.label(
+                            RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
+                                .font(font::sans(11.0))
+                                .color(if ok { c::OK } else { c::ERR }),
+                        );
+                    }
+                }
+            });
         });
         let n = s.percentiles.len().max(1) as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -1316,17 +1312,13 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, p95_limit: Option<u32>, width: f32)
                 pos2(rect.left() + slot * i as f32, rect.top()),
                 vec2(slot, rect.height()),
             );
-            let is95 = *p == 95 && p95_limit.is_some();
-            let color = if is95 {
-                if ok {
-                    c::OK
-                } else {
-                    c::ERR
-                }
-            } else {
-                c::TEXT
+            let check = checked.iter().find(|(q, _)| q == p);
+            let color = match check {
+                Some((_, true)) => c::OK,
+                Some((_, false)) => c::ERR,
+                None => c::TEXT,
             };
-            if is95 {
+            if check.is_some() {
                 ui.painter().rect_filled(r.shrink(1.0), 3, tint(color, 26));
             }
             ui.painter().text(

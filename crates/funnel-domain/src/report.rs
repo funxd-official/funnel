@@ -422,7 +422,13 @@ impl Report {
                     .timeline
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() }))
+                    .map(|(i, t)| {
+                        let mut tick = serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() });
+                        if let Some(p99) = t.p99_ms {
+                            tick["p99_ms"] = p99.round().into();
+                        }
+                        tick
+                    })
                     .collect::<Vec<_>>()
                     .into();
                 out["config"] = config
@@ -480,12 +486,13 @@ impl Report {
         ];
         match &self.body {
             ReportBody::Load { summary: s, .. } => lines.push(format!(
-                "{} requests in {} · {} req/s · avg {} · p95 {} · errors {}",
+                "{} requests in {} · {} req/s · avg {} · p95 {} · p99 {} · errors {}",
                 thousands(s.count),
                 format_ms(s.duration_ms),
                 s.rps.round(),
                 format_ms(s.avg_ms),
                 format_ms(s.percentile(95)),
+                format_ms(s.percentile(99)),
                 pct_label(s.error_pct())
             )),
             ReportBody::Scenario {
@@ -792,6 +799,7 @@ mod tests {
                     calls: 450,
                     failed: 5,
                     p95_ms: 200.0,
+                    p99_ms: Some(260.0),
                 }],
             },
             cancelled: false,
@@ -909,5 +917,6 @@ mod tests {
         assert_eq!(text.lines().count(), 4);
         assert!(text.starts_with("Funnel Report - Load Test · Create session #1\nFAILED: Errors were 1.2%"));
         assert!(text.contains("10,000 requests in 21.4 s"));
+        assert!(text.contains(" · p95 212 ms · p99 "));
     }
 }

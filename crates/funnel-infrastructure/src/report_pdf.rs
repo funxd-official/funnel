@@ -671,8 +671,8 @@ impl Canvas<'_, '_> {
         self.y += 10.0;
     }
 
-    /// p10 … p99 in a row of cells, p95 highlighted.
-    fn percentiles(&mut self, values: &[(u8, f64)]) {
+    /// p10 … p99 in a row of cells, the `marked` ones highlighted.
+    fn percentiles(&mut self, values: &[(u8, f64)], marked: &[u8]) {
         if values.is_empty() {
             return;
         }
@@ -680,7 +680,7 @@ impl Canvas<'_, '_> {
         box_path(self.s, rounded(M, self.y, CONTENT_W, 36.0, 3.0), None, Some(line()));
         for (i, (p, v)) in values.iter().enumerate() {
             let x = M + i as f32 * w;
-            if *p == 95 {
+            if marked.contains(p) {
                 fill_rect(
                     self.s,
                     x + 0.5,
@@ -871,8 +871,18 @@ fn load_page_one(c: &mut Canvas, r: &Report, s: &LoadSummary) {
     }
     if !s.percentiles.is_empty() {
         c.caption("Latency percentiles");
-        c.percentiles(&s.percentiles);
+        // Percentiles with a limit are marked; with none, p95 as before.
+        let marked: Vec<u8> = [(95, "p95_ms"), (99, "p99_ms")]
+            .into_iter()
+            .filter(|(_, m)| limit_of(r, m).is_some())
+            .map(|(p, _)| p)
+            .collect();
+        c.percentiles(&s.percentiles, if marked.is_empty() { &[95] } else { &marked });
     }
+}
+
+fn limit_of(r: &Report, metric: &str) -> Option<f64> {
+    r.limits.iter().find(|l| l.metric == metric).map(|l| l.max)
 }
 
 fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String, String)]) {
@@ -882,13 +892,12 @@ fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String,
         c.caption("Throughput · req/s");
         let calls: Vec<f64> = s.timeline.iter().map(|t| t.calls as f64).collect();
         c.bars(&calls, teal(), None, &end);
-        let limit = r.limits.iter().find(|l| l.metric == "p95_ms").map(|l| l.max);
+        let (p, limit, latency) = s.latency_timeline(limit_of(r, "p95_ms"), limit_of(r, "p99_ms"));
         c.caption(&match limit {
-            Some(l) => format!("p95 latency · limit {l} ms"),
-            None => "p95 latency".to_string(),
+            Some(l) => format!("p{p} latency · limit {l} ms"),
+            None => format!("p{p} latency"),
         });
-        let p95: Vec<f64> = s.timeline.iter().map(|t| t.p95_ms).collect();
-        c.bars(&p95, bar_amber(), limit, &end);
+        c.bars(&latency, bar_amber(), limit, &end);
     }
     if !s.statuses.is_empty() {
         c.caption(&format!("Status codes · errors {}", pct_label(s.error_pct())));
@@ -1154,6 +1163,7 @@ mod tests {
                         calls: 380 + (i * 37 % 90) as u64,
                         failed: 5,
                         p95_ms: 150.0 + (i * 53 % 80) as f64,
+                        p99_ms: Some(190.0 + (i * 53 % 80) as f64),
                     })
                     .collect(),
             },

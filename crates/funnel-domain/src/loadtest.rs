@@ -642,15 +642,18 @@ impl LoadStats {
             .map(|(n, f, lat)| {
                 let mut l = lat.clone();
                 l.sort_by(f32::total_cmp);
-                let p95 = if l.is_empty() {
-                    0.0
-                } else {
-                    l[((0.95 * (l.len() - 1) as f64).round() as usize).min(l.len() - 1)] as f64
+                let at = |q: f64| {
+                    if l.is_empty() {
+                        0.0
+                    } else {
+                        l[((q * (l.len() - 1) as f64).round() as usize).min(l.len() - 1)] as f64
+                    }
                 };
                 Tick {
                     calls: *n,
                     failed: *f,
-                    p95_ms: p95,
+                    p95_ms: at(0.95),
+                    p99_ms: Some(at(0.99)),
                 }
             })
             .collect();
@@ -694,6 +697,9 @@ pub struct Tick {
     pub calls: u64,
     pub failed: u64,
     pub p95_ms: f64,
+    /// Runs saved before p99 limits have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -718,6 +724,17 @@ pub struct LoadSummary {
 impl LoadSummary {
     pub fn percentile(&self, p: u8) -> f64 {
         self.percentiles.iter().find(|(q, _)| *q == p).map_or(0.0, |(_, v)| *v)
+    }
+
+    /// The latency charted per second, with its limit: p99 when only p99 has
+    /// a limit (and the run kept it per second), else p95.
+    pub fn latency_timeline(&self, p95_limit: Option<f64>, p99_limit: Option<f64>) -> (u8, Option<f64>, Vec<f64>) {
+        if p95_limit.is_none() && p99_limit.is_some() {
+            if let Some(v) = self.timeline.iter().map(|t| t.p99_ms).collect::<Option<Vec<_>>>() {
+                return (99, p99_limit, v);
+            }
+        }
+        (95, p95_limit, self.timeline.iter().map(|t| t.p95_ms).collect())
     }
 
     pub fn error_pct(&self) -> f64 {
@@ -926,6 +943,16 @@ mod tests {
         // 0% errors allowed: passes with no failures, fails with any.
         assert!(errors_within(0.0, 0.0) && !errors_within(0.1, 0.0));
         assert!(errors_within(1.0, 1.0));
+
+        // The chart follows the limit: p99 when only p99 has one, else p95.
+        let (p, limit, v) = sum.latency_timeline(None, Some(500.0));
+        assert_eq!((p, limit, v.len()), (99, Some(500.0), 3));
+        assert_eq!(sum.latency_timeline(Some(300.0), Some(500.0)).0, 95);
+        assert_eq!(sum.latency_timeline(None, None).0, 95);
+        // A run saved before p99 was kept per second falls back to p95.
+        let mut old = sum.clone();
+        old.timeline.iter_mut().for_each(|t| t.p99_ms = None);
+        assert_eq!(old.latency_timeline(None, Some(500.0)).0, 95);
     }
 
     #[test]

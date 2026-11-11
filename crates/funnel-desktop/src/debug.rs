@@ -567,6 +567,11 @@ impl Screenshot {
                     state.mark_load_dirty(id);
                 }
             }
+            // openrun:N — the Nth load run in Recent runs (0 = newest).
+            s if s.starts_with("openrun:") => {
+                let n: usize = s[8..].parse().unwrap_or(0);
+                out.extend(state.tests.load.runs.get(n).map(|r| Action::OpenLoadRun(r.id)));
+            }
             "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
             "stopload" => out.push(Action::StopLoadTest),
             "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
@@ -1687,13 +1692,19 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
             .collect::<Vec<_>>()
     ));
-    // The latency the open report charts per second, and its limit.
-    if let Some(run) = load.report.and_then(|id| load.run(id)) {
+    // The latency the open report (or the live run) charts per second, and its limit.
+    let report = load.report.and_then(|id| load.run(id)).map(|r| ("load_chart", r));
+    let live = load
+        .running
+        .as_ref()
+        .and_then(|r| r.live.as_ref())
+        .map(|r| ("load_live_chart", r));
+    for (name, run) in report.into_iter().chain(live) {
         let l = &run.config.limits;
         let (p, limit, _) = run
             .summary
             .latency_timeline(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from));
-        lines.push(format!("load_chart=p{p} limit={limit:?}"));
+        lines.push(format!("{name}=p{p} limit={limit:?}"));
     }
     lines.push(format!(
         "load_selected={:?} report={} running={}",

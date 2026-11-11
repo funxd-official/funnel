@@ -35,7 +35,9 @@ pub struct HistoryService {
 impl HistoryService {
     pub fn new(repo: Arc<dyn HistoryRepository>, keep_days: u32) -> Self {
         let cutoff = Utc::now() - Duration::days(keep_days as i64);
-        let _ = repo.prune(cutoff);
+        // The file holds no more than the list shows, so a busy month
+        // doesn't make every start read thousands of entries.
+        let _ = repo.prune(cutoff, MAX_ENTRIES);
         let mut entries = repo.load().unwrap_or_default();
         entries.retain(|e| e.at >= cutoff);
         entries.sort_by_key(|e| std::cmp::Reverse(e.at));

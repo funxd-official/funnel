@@ -227,14 +227,15 @@ pub trait HistoryRepository: Send + Sync {
     fn load(&self) -> StorageResult<Vec<HistoryEntry>>;
     fn append(&self, entry: &HistoryEntry) -> StorageResult<()>;
     fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()>;
-    /// Drop entries older than `cutoff`. Lines that can't be read (from
-    /// another version) are kept, never thrown away with the old ones.
-    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+    /// Drop entries older than `cutoff`, and all but the newest `keep` (no
+    /// more than History shows). Lines that can't be read (from another
+    /// version) are kept, never thrown away with the old ones.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>, keep: usize) -> StorageResult<()> {
         let entries = self.load()?;
-        let kept: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
-        if kept.len() != entries.len() {
-            let mut newest_first = kept;
-            newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+        let mut newest_first: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
+        newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+        newest_first.truncate(keep);
+        if newest_first.len() != entries.len() {
             self.replace_all(&newest_first)?;
         }
         Ok(())

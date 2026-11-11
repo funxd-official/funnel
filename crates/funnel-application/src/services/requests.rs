@@ -111,7 +111,7 @@ impl RequestService {
                         let sent = SentRequest {
                             target: format!("{}/{}/{}", p.address, p.service, p.method),
                             headers: mask_pairs(&p.metadata, &ctx.scope),
-                            body: ctx.scope.mask(&p.message_json),
+                            body: ctx.scope.mask(&funnel_domain::masking::mask_json(&p.message_json)),
                         };
                         (sent, self.grpc.unary(p, progress).await)
                     }
@@ -178,10 +178,19 @@ impl RequestService {
 fn sent_http(p: &PreparedHttp, scope: &VariableScope) -> SentRequest {
     let body = match &p.body {
         PreparedBody::None => String::new(),
-        PreparedBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        // Fields named password, secret, token… hidden, as in reports, also
+        // when typed in literally rather than as a {{secret}}.
+        PreparedBody::Bytes(b) => funnel_domain::masking::mask_json(&String::from_utf8_lossy(b)),
         PreparedBody::Form(pairs) => pairs
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                let v = if funnel_domain::masking::is_sensitive_key(k) {
+                    funnel_domain::masking::MASK
+                } else {
+                    v
+                };
+                format!("{k}={v}")
+            })
             .collect::<Vec<_>>()
             .join("&"),
         PreparedBody::Multipart(parts) => format!("multipart/form-data · {} fields", parts.len()),
@@ -193,8 +202,8 @@ fn sent_http(p: &PreparedHttp, scope: &VariableScope) -> SentRequest {
     }
 }
 
-/// History's copy: secret values hidden, and `Authorization`, `Cookie` and
-/// their kin hidden whole, typed in or not (the same rule as reports).
+/// History's copy of headers: secret values hidden, and `Authorization`,
+/// `Cookie` and their kin hidden whole, typed in or not (as in reports).
 fn mask_pairs(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String, String)> {
     pairs
         .iter()
@@ -211,8 +220,41 @@ fn mask_pairs(pairs: &[(String, String)], scope: &VariableScope) -> Vec<(String,
 
 #[cfg(test)]
 mod tests {
-    use super::mask_pairs;
+    use super::{mask_pairs, sent_http};
+    use crate::ports::{PreparedBody, PreparedHttp};
     use funnel_domain::VariableScope;
+
+    #[test]
+    fn history_hides_a_typed_in_password_in_the_body() {
+        let mut p = PreparedHttp {
+            method: "POST".into(),
+            url: "https://x/login".into(),
+            headers: Vec::new(),
+            body: PreparedBody::Bytes(br#"{"user":"ana","password":"hunter2","otp":{"token":"991"}}"#.to_vec()),
+            timeout: std::time::Duration::from_secs(30),
+            follow_redirects: true,
+            verify_tls: true,
+        };
+        let sent = sent_http(&p, &VariableScope::new());
+        assert!(
+            !sent.body.contains("hunter2") && !sent.body.contains("991"),
+            "{}",
+            sent.body
+        );
+        assert!(sent.body.contains("ana"), "other fields stay: {}", sent.body);
+        p.body = PreparedBody::Form(vec![
+            ("user".into(), "ana".into()),
+            ("client_secret".into(), "s3".into()),
+        ]);
+        let sent = sent_http(&p, &VariableScope::new());
+        assert_eq!(
+            sent.body,
+            format!("user=ana&client_secret={}", funnel_domain::masking::MASK)
+        );
+        // Not JSON: left as it was.
+        p.body = PreparedBody::Bytes(b"plain text, password=nope".to_vec());
+        assert_eq!(sent_http(&p, &VariableScope::new()).body, "plain text, password=nope");
+    }
 
     #[test]
     fn history_hides_a_typed_in_authorization_header() {

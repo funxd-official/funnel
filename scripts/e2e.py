@@ -2146,6 +2146,72 @@ def proto_import_cases(tmp):
     return results
 
 
+def import_remove_cases(tmp):
+    """Remove in the Import dialog: one source taken out (a real click on
+    its Remove, from files, the pasted text or a server) before Import all."""
+    results = []
+    d = os.path.join(tmp, "import-remove")
+    lost_dir = os.path.join(d, "src", "elsewhere")
+    os.makedirs(lost_dir, exist_ok=True)
+    lost = os.path.join(lost_dir, "svc.proto")
+    with open(lost, "w", encoding="utf-8") as f:
+        f.write('syntax = "proto3";\nimport "shared/types.proto";\nservice S { rpc A (shared.T) returns (shared.T); }\n')
+    libs = os.path.join(d, "src", "libs", "shared")
+    os.makedirs(libs, exist_ok=True)
+    with open(os.path.join(libs, "types.proto"), "w", encoding="utf-8") as f:
+        f.write('syntax = "proto3";\npackage shared;\nmessage T { string v = 1; }\n')
+    three = "importfiles:%s;%s;%s,x," % (fx("broken.proto"), fx("postman.json"), fx("curl.txt"))
+    first_remove = "click:905:404"  # Remove on the first of three rows
+    paste_box = "click:635:266"
+
+    def add(name, home, script, check):
+        h = os.path.join(d, home)
+        s = run_app(h, script)
+        results.append((name, bool(check(h, s)), s, h))
+
+    def dialog(s):
+        return field(s, "dialog")
+
+    add("I1 Remove (a real click) takes a broken .proto out, the rest imports",
+        "i1", three + "dump:before," + first_remove + ",x,dump:after,apply,x,dump",
+        lambda h, s: 'titles=["postman.json", "curl.txt"]' in read(os.path.join(h, "state-after.txt"))
+        and "files=2" in read(os.path.join(h, "state-after.txt"))
+        and "errors=[]" in read(os.path.join(h, "state-after.txt"))
+        and dialog(s) == "none" and "List pets" in yaml_in(h) and "broken" not in yaml_in(h))
+    add("I2 Removing a middle source takes out that one only",
+        "i2", three + "removesource:1,x,dump",
+        lambda h, s: 'titles=["broken.proto", "curl.txt"]' in dialog(s) and "files=2" in dialog(s))
+    add("I3 Removing pasted cURL clears the paste box, the files stay",
+        "i3", three + paste_box + ",pastetext:%s,x,dump:pasted,removesource:3,x,dump" % fx("curl.txt"),
+        lambda h, s: "sources=4" in read(os.path.join(h, "state-pasted.txt"))
+        and 'paste=""' in dialog(s) and "sources=3" in dialog(s))
+    add("I4 Negative: a server that can't be reached is removed, its address stays to try again",
+        "i4", "import,server:127.0.0.1:9,waitserver,x,dump:failed,removesource:0,x,dump",
+        lambda h, s: "server=1" in read(os.path.join(h, "state-failed.txt"))
+        and "errors=[]" not in read(os.path.join(h, "state-failed.txt"))
+        and "server=0" in dialog(s) and 'address="127.0.0.1:9"' in dialog(s) and "errors=[]" in dialog(s))
+    add("I5 Edge: everything removed: Import all does nothing and the dialog stays",
+        "i5", "importfile:%s,x,removesource:0,x,apply,x,dump" % fx("postman.json"),
+        lambda h, s: dialog(s).startswith("import sources=0 server=0 files=0") and "List pets" not in yaml_in(h))
+    add("I6 Edge: a removed .proto doesn't come back when a proto folder is chosen",
+        "i6", "importfiles:%s;%s,x,removesource:0,x,protofolder:%s,x,dump"
+        % (lost, fx("postman.json"), os.path.join(d, "src", "libs")),
+        lambda h, s: 'titles=["postman.json"]' in dialog(s) and "files=1" in dialog(s))
+    add("I7 Edge: all .proto files are one row, Remove takes every one of them",
+        "i7", "importfiles:%s;%s;%s,x,removesource:0,x,dump" % (fx("broken.proto"), fx("orders.proto"), fx("postman.json")),
+        lambda h, s: 'titles=["postman.json"]' in dialog(s) and "files=1" in dialog(s))
+    add("I8 Edge: a Remove for a row that isn't there changes nothing",
+        "i8", three + "removesource:9,x,dump",
+        lambda h, s: "sources=3" in dialog(s) and "files=3" in dialog(s))
+    add("I9 Remove the only good file: Import all then has nothing to import",
+        "i9", three + "removesource:1,removesource:1,x,apply,x,dump",
+        lambda h, s: 'titles=["broken.proto"]' in dialog(s) and "List pets" not in yaml_in(h))
+    add("I10 After a Remove, a file dropped in again shows up again",
+        "i10", three + "removesource:1,x,importfile:%s,x,dump" % fx("postman.json"),
+        lambda h, s: "postman.json" in dialog(s))
+    return results
+
+
 def deep_cases(tmp, platform=None):
     """Second round: flows across features, messy input, names and paths."""
     base = edge_server()
@@ -2695,6 +2761,8 @@ def main():
         results += deep_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("proto", "imports"):
         results += proto_import_cases(tmp)
+    if not args.k or args.k.lower() in ("import", "imports", "remove", "edge", "negative"):
+        results += import_remove_cases(tmp)
     if not args.k or args.k.lower() in ("report", "reports", "load"):
         results += report_cases(tmp)
     if not args.k or args.k.lower() in ("load", "loadtest"):

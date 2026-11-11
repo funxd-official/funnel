@@ -950,6 +950,14 @@ impl Screenshot {
                 }
             }
             s if s.starts_with("importfile:") => out.push(Action::OpenImport(vec![PathBuf::from(&s[11..])])),
+            // importfiles:A;B;C — several files at once (one Import dialog).
+            s if s.starts_with("importfiles:") => {
+                out.push(Action::OpenImport(s[12..].split(';').map(PathBuf::from).collect()))
+            }
+            // removesource:N — the Nth source's Remove in the Import dialog.
+            s if s.starts_with("removesource:") => {
+                out.extend(s[13..].parse().ok().map(Action::RemoveImportSource));
+            }
             s if s.starts_with("pastefile:") => {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
             }
@@ -1138,9 +1146,18 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     let dialog = match &state.dialog {
         None => "none".to_string(),
         Some(Dialog::Import(d)) => format!(
-            "import sources={} server={} errors={:?}",
+            "import sources={} server={} files={} paste={:?} address={:?} titles={:?} errors={:?}",
             d.sources.len() + d.pasted.iter().count(),
             d.server.sources.len(),
+            d.files.len(),
+            d.paste,
+            d.server.address,
+            d.sources
+                .iter()
+                .chain(d.pasted.iter())
+                .chain(d.server.sources.iter())
+                .map(|s| s.title.clone())
+                .collect::<Vec<_>>(),
             d.sources
                 .iter()
                 .chain(d.server.sources.iter())

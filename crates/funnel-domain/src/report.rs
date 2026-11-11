@@ -159,16 +159,23 @@ impl Report {
             Verdict::Failed
         };
         let mut limits = Vec::new();
-        if let Some(max) = run.config.limits.p95_ms {
-            let p95 = s.percentile(95);
-            limits.push(LimitCheck {
-                metric: "p95_ms",
-                label: format!("p95 ≤ {max} ms"),
-                max: max as f64,
-                actual: p95.round(),
-                actual_label: format_ms(p95),
-                pass: p95 < max as f64,
-            });
+        let l = &run.config.limits;
+        let latency = [
+            ("avg_ms", "avg", l.avg_ms, s.avg_ms),
+            ("p95_ms", "p95", l.p95_ms, s.percentile(95)),
+            ("p99_ms", "p99", l.p99_ms, s.percentile(99)),
+        ];
+        for (metric, name, max, actual) in latency {
+            if let Some(max) = max {
+                limits.push(LimitCheck {
+                    metric,
+                    label: format!("{name} ≤ {max} ms"),
+                    max: max as f64,
+                    actual: actual.round(),
+                    actual_label: format_ms(actual),
+                    pass: actual < max as f64,
+                });
+            }
         }
         if let Some(max) = run.config.limits.error_pct {
             let e = s.error_pct();
@@ -178,7 +185,7 @@ impl Report {
                 max,
                 actual: (e * 100.0).round() / 100.0,
                 actual_label: pct_label(e),
-                pass: e < max,
+                pass: crate::loadtest::errors_within(e, max),
             });
         }
         let reason = load_reason(run, &limits);
@@ -415,7 +422,13 @@ impl Report {
                     .timeline
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() }))
+                    .map(|(i, t)| {
+                        let mut tick = serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() });
+                        if let Some(p99) = t.p99_ms {
+                            tick["p99_ms"] = p99.round().into();
+                        }
+                        tick
+                    })
                     .collect::<Vec<_>>()
                     .into();
                 out["config"] = config
@@ -473,12 +486,13 @@ impl Report {
         ];
         match &self.body {
             ReportBody::Load { summary: s, .. } => lines.push(format!(
-                "{} requests in {} · {} req/s · avg {} · p95 {} · errors {}",
+                "{} requests in {} · {} req/s · avg {} · p95 {} · p99 {} · errors {}",
                 thousands(s.count),
                 format_ms(s.duration_ms),
                 s.rps.round(),
                 format_ms(s.avg_ms),
                 format_ms(s.percentile(95)),
+                format_ms(s.percentile(99)),
                 pct_label(s.error_pct())
             )),
             ReportBody::Scenario {
@@ -596,6 +610,8 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     for l in limits.iter().filter(|l| !l.pass) {
         parts.push(match l.metric {
             "error_pct" => format!("Errors were {}, above the {} limit.", l.actual_label, pct_label(l.max)),
+            "avg_ms" => format!("Average latency was {}, above the {} ms limit.", l.actual_label, l.max),
+            "p99_ms" => format!("p99 latency was {}, above the {} ms limit.", l.actual_label, l.max),
             _ => format!("p95 latency was {}, above the {} ms limit.", l.actual_label, l.max),
         });
     }
@@ -624,6 +640,8 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     for l in limits.iter().filter(|l| l.pass) {
         parts.push(match l.metric {
             "error_pct" => format!("Errors passed ({}).", l.actual_label),
+            "avg_ms" => format!("Average latency passed ({}).", l.actual_label),
+            "p99_ms" => format!("p99 latency passed ({}).", l.actual_label),
             _ => format!("Latency passed (p95 {}).", l.actual_label),
         });
     }
@@ -732,8 +750,10 @@ mod tests {
         }))
         .unwrap();
         config.limits = Limits {
+            avg_ms: Some(3000),
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
         LoadRun {
             id: LoadRunId::new(),
@@ -779,6 +799,7 @@ mod tests {
                     calls: 450,
                     failed: 5,
                     p95_ms: 200.0,
+                    p99_ms: Some(260.0),
                 }],
             },
             cancelled: false,
@@ -794,10 +815,11 @@ mod tests {
         assert_eq!(
             r.reason,
             "Errors were 1.2%, above the 1% limit. 84 requests got 429 Too Many Requests and 36 got 503 Service \
-             Unavailable. Latency passed (p95 212 ms)."
+             Unavailable. Average latency passed (84 ms). Latency passed (p95 212 ms)."
         );
-        assert_eq!(r.limits.len(), 2);
-        assert!(r.limits[0].pass && !r.limits[1].pass);
+        assert_eq!(r.limits.len(), 3);
+        assert_eq!(r.limits[0].metric, "avg_ms");
+        assert!(r.limits[0].pass && r.limits[1].pass && !r.limits[2].pass);
     }
 
     #[test]
@@ -839,8 +861,9 @@ mod tests {
         assert_eq!(j["summary"]["duration_s"], 21.4);
         assert_eq!(j["percentiles_ms"]["p95"], 212.0);
         assert_eq!(j["status_codes"]["429 Too Many Requests"], 84);
-        assert_eq!(j["limits"][1]["metric"], "error_pct");
-        assert_eq!(j["limits"][1]["pass"], false);
+        assert_eq!(j["limits"][0]["metric"], "avg_ms");
+        assert_eq!(j["limits"][2]["metric"], "error_pct");
+        assert_eq!(j["limits"][2]["pass"], false);
         assert_eq!(j["environment"], "Staging");
         assert!(
             !j.to_string().contains("staging.api.example.com"),
@@ -894,5 +917,6 @@ mod tests {
         assert_eq!(text.lines().count(), 4);
         assert!(text.starts_with("Funnel Report - Load Test · Create session #1\nFAILED: Errors were 1.2%"));
         assert!(text.contains("10,000 requests in 21.4 s"));
+        assert!(text.contains(" · p95 212 ms · p99 "));
     }
 }

@@ -103,10 +103,21 @@ impl StopWhen {
 /// Pass limits; empty means "no limit".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
+    /// Average latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p95_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_pct: Option<f64>,
+}
+
+/// The error limit is "at most": 0% means no call may fail, and passes
+/// when none did (a strict "below 0%" could never pass).
+pub fn errors_within(error_pct: f64, max: f64) -> bool {
+    error_pct <= max
 }
 
 /// A saved load test (YAML in the workspace, next to the functional tests).
@@ -172,6 +183,7 @@ impl LoadTest {
             limits: Limits {
                 p95_ms: Some(500),
                 error_pct: Some(1.0),
+                ..Default::default()
             },
         }
     }
@@ -630,15 +642,18 @@ impl LoadStats {
             .map(|(n, f, lat)| {
                 let mut l = lat.clone();
                 l.sort_by(f32::total_cmp);
-                let p95 = if l.is_empty() {
-                    0.0
-                } else {
-                    l[((0.95 * (l.len() - 1) as f64).round() as usize).min(l.len() - 1)] as f64
+                let at = |q: f64| {
+                    if l.is_empty() {
+                        0.0
+                    } else {
+                        l[((q * (l.len() - 1) as f64).round() as usize).min(l.len() - 1)] as f64
+                    }
                 };
                 Tick {
                     calls: *n,
                     failed: *f,
-                    p95_ms: p95,
+                    p95_ms: at(0.95),
+                    p99_ms: Some(at(0.99)),
                 }
             })
             .collect();
@@ -682,6 +697,9 @@ pub struct Tick {
     pub calls: u64,
     pub failed: u64,
     pub p95_ms: f64,
+    /// Runs saved before p99 limits have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -708,6 +726,31 @@ impl LoadSummary {
         self.percentiles.iter().find(|(q, _)| *q == p).map_or(0.0, |(_, v)| *v)
     }
 
+    /// The latency charts per second, one per percentile with a limit (p95,
+    /// p99), each with its limit; p95 without a limit when none has one.
+    /// Runs saved before p99 was kept per second have no p99 chart.
+    pub fn latency_timelines(
+        &self,
+        p95_limit: Option<f64>,
+        p99_limit: Option<f64>,
+    ) -> Vec<(u8, Option<f64>, Vec<f64>)> {
+        let p95 = || self.timeline.iter().map(|t| t.p95_ms).collect();
+        let mut charts = Vec::new();
+        if p95_limit.is_some() {
+            charts.push((95, p95_limit, p95()));
+        }
+        if let (Some(_), Some(v)) = (
+            p99_limit,
+            self.timeline.iter().map(|t| t.p99_ms).collect::<Option<Vec<_>>>(),
+        ) {
+            charts.push((99, p99_limit, v));
+        }
+        if charts.is_empty() {
+            charts.push((95, None, p95()));
+        }
+        charts
+    }
+
     pub fn error_pct(&self) -> f64 {
         if self.count == 0 {
             0.0
@@ -719,16 +762,20 @@ impl LoadSummary {
     /// Why it failed against the limits (empty: passed).
     pub fn failures(&self, limits: &Limits) -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(max) = limits.p95_ms {
-            let p95 = self.percentile(95);
-            if p95 >= max as f64 {
-                out.push(format!("p95 {} ≥ {max} ms", crate::response::format_ms(p95)));
+        let latency = [
+            ("avg", limits.avg_ms, self.avg_ms),
+            ("p95", limits.p95_ms, self.percentile(95)),
+            ("p99", limits.p99_ms, self.percentile(99)),
+        ];
+        for (name, max, actual) in latency {
+            if let Some(max) = max.filter(|m| actual >= *m as f64) {
+                out.push(format!("{name} {} ≥ {max} ms", crate::response::format_ms(actual)));
             }
         }
         if let Some(max) = limits.error_pct {
             let e = self.error_pct();
-            if e >= max {
-                out.push(format!("errors {} ≥ {}", pct_label(e), pct_label(max)));
+            if !errors_within(e, max) {
+                out.push(format!("errors {} > {}", pct_label(e), pct_label(max)));
             }
         }
         out
@@ -783,7 +830,7 @@ impl LoadRun {
         self.error.is_none() && !self.cancelled && self.summary.count > 0 && self.failures().is_empty()
     }
 
-    /// Short label for chips: `Passed`, `Failed · errors 1.2% ≥ 1%`,
+    /// Short label for chips: `Passed`, `Failed · errors 1.2% > 1%`,
     /// `Stopped`, `Didn't start`.
     pub fn verdict(&self) -> String {
         if self.error.is_some() {
@@ -792,7 +839,7 @@ impl LoadRun {
         self.headline()
     }
 
-    /// `Passed`, `Failed · errors 1.2% ≥ 1%`, `Stopped`.
+    /// `Passed`, `Failed · errors 1.2% > 1%`, `Stopped`.
     pub fn headline(&self) -> String {
         if let Some(e) = &self.error {
             return format!("Didn't start · {e}");
@@ -892,11 +939,43 @@ mod tests {
         assert_eq!(sum.errors[0], ("503 Service Unavailable".into(), 2));
         assert_eq!(sum.histogram.iter().map(|b| b.1).sum::<u64>(), 100);
         assert_eq!(sum.timeline.len(), 3);
-        let limits = Limits {
+        let mut limits = Limits {
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
-        assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
+        assert_eq!(sum.failures(&limits), vec!["errors 3% > 1%".to_string()]);
+        // Average and p99 limits fail on their own numbers; generous ones pass.
+        limits.avg_ms = Some(1);
+        limits.p99_ms = Some(1);
+        let failed = sum.failures(&limits);
+        assert_eq!(failed.len(), 3);
+        assert!(failed[0].starts_with("avg ") && failed[1].starts_with("p99 "));
+        limits.avg_ms = Some(3000);
+        limits.p99_ms = Some(3000);
+        assert_eq!(sum.failures(&limits), vec!["errors 3% > 1%".to_string()]);
+        // 0% errors allowed: passes with no failures, fails with any.
+        assert!(errors_within(0.0, 0.0) && !errors_within(0.1, 0.0));
+        assert!(errors_within(1.0, 1.0));
+
+        // One chart per limited percentile; p95 alone when none is limited.
+        let shown = |s: &LoadSummary, p95, p99| {
+            s.latency_timelines(p95, p99)
+                .into_iter()
+                .map(|(p, l, v)| (p, l, v.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&sum, None, Some(500.0)), vec![(99, Some(500.0), 3)]);
+        assert_eq!(
+            shown(&sum, Some(300.0), Some(500.0)),
+            vec![(95, Some(300.0), 3), (99, Some(500.0), 3)]
+        );
+        assert_eq!(shown(&sum, None, None), vec![(95, None, 3)]);
+        // A run saved before p99 was kept per second falls back to p95.
+        let mut old = sum.clone();
+        old.timeline.iter_mut().for_each(|t| t.p99_ms = None);
+        assert_eq!(shown(&old, None, Some(500.0)), vec![(95, None, 3)]);
+        assert_eq!(shown(&old, Some(300.0), Some(500.0)), vec![(95, Some(300.0), 3)]);
     }
 
     #[test]

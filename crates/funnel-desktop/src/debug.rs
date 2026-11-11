@@ -551,6 +551,27 @@ impl Screenshot {
                 state.tests.load.paste = s[8..].to_string();
                 out.extend(state.tests.load.selected.map(Action::ApplyLoadCommand));
             }
+            // loadlimits:AVG:P95:P99:ERR — the pass limits ("-" is off).
+            s if s.starts_with("loadlimits:") => {
+                let v: Vec<&str> = s[11..].split(':').collect();
+                let ms = |i: usize| v.get(i).and_then(|n| n.parse().ok());
+                if let Some(id) = state.tests.load.selected {
+                    if let Some(t) = state.tests.load.test_mut(id) {
+                        t.limits = funnel_domain::loadtest::Limits {
+                            avg_ms: ms(0),
+                            p95_ms: ms(1),
+                            p99_ms: ms(2),
+                            error_pct: v.get(3).and_then(|n| n.parse().ok()),
+                        };
+                    }
+                    state.mark_load_dirty(id);
+                }
+            }
+            // openrun:N — the Nth load run in Recent runs (0 = newest).
+            s if s.starts_with("openrun:") => {
+                let n: usize = s[8..].parse().unwrap_or(0);
+                out.extend(state.tests.load.runs.get(n).map(|r| Action::OpenLoadRun(r.id)));
+            }
             "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
             "stopload" => out.push(Action::StopLoadTest),
             "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
@@ -1688,6 +1709,23 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
             .collect::<Vec<_>>()
     ));
+    // The latency the open report (or the live run) charts per second, and its limit.
+    let report = load.report.and_then(|id| load.run(id)).map(|r| ("load_chart", r));
+    let live = load
+        .running
+        .as_ref()
+        .and_then(|r| r.live.as_ref())
+        .map(|r| ("load_live_chart", r));
+    for (name, run) in report.into_iter().chain(live) {
+        let l = &run.config.limits;
+        let charts: Vec<String> = run
+            .summary
+            .latency_timelines(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from))
+            .into_iter()
+            .map(|(p, limit, _)| format!("p{p} limit={limit:?}"))
+            .collect();
+        lines.push(format!("{name}={}", charts.join(" + ")));
+    }
     lines.push(format!(
         "load_selected={:?} report={} running={}",
         load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),

@@ -2572,9 +2572,12 @@ def json_list(text):
 
 
 def load_server():
-    """A local HTTP server for load tests: every 25th call is a 503."""
+    """A local HTTP server for load tests: every 25th call is a 503;
+    /sleep/MS answers after MS milliseconds, /clean never fails, /spike
+    makes every 50th call take 150 ms (a rare spike)."""
     import http.server
     import threading
+    import time
     count = [0]
     lock = threading.Lock()
 
@@ -2582,10 +2585,15 @@ def load_server():
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
+            if self.path.startswith("/sleep/"):
+                time.sleep(int(self.path.split("/")[2]) / 1000)
             with lock:
                 count[0] += 1
                 i = count[0]
-            code, body = (503, b"busy") if i % 25 == 0 else (200, b'{"ok":true}')
+            if self.path.startswith("/spike") and i % 50 == 0:
+                time.sleep(0.15)
+            fail = i % 25 == 0 and not self.path.startswith("/clean")
+            code, body = (503, b"busy") if fail else (200, b'{"ok":true}')
             self.send_response(code)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -2658,6 +2666,114 @@ def report_cases(tmp):
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
         panel, "r1")
 
+    # Only a p99 limit (p95 off): the report charts and checks p99. The
+    # server fails 4% of calls, so errors ≤ 5% and a generous p99 pass.
+    s = app("r8", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 3s -c 4,x,"
+            "loadlimits:3000:-:2000:5,x,runload,loadwait,x,exportreport:json,x,x,dump" % base)
+    try:
+        j = json.loads(read(saved("json")))
+    except (ValueError, OSError):
+        j = {}
+    ticks = j.get("timeline") or []
+    add("R8 Only a p99 limit: the run is judged and charted on p99",
+        "load_chart=p99 limit=Some(2000.0)" in s and "Passed" in field(s, "load_runs")
+        and [l.get("metric") for l in j.get("limits", [])] == ["avg_ms", "p99_ms", "error_pct"]
+        and ticks and all("p99_ms" in t for t in ticks), s, "r8")
+    s = app("r9", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 100 -c 4,x,"
+            "loadlimits:-:300:2000:5,x,runload,loadwait,x,dump" % base)
+    add("R9 With both p95 and p99 limits there are two charts, each with its limit",
+        "load_chart=p95 limit=Some(300.0) + p99 limit=Some(2000.0)\n" in s, s, "r9")
+
+    def limits_run(home, path, cmd, limits, tail="runload,loadwait,x,dump"):
+        return app(home, "sample,tab:1,seturl:%s%s,x,newload:1,close,loadcmd:%s,x,loadlimits:%s,x,%s"
+                   % (base, path, cmd, limits, tail))
+
+    def limit_json(metric):
+        try:
+            j = json.loads(read(saved("json")))
+        except (ValueError, OSError):
+            return {}, {}
+        return j, next((l for l in j.get("limits", []) if l.get("metric") == metric), {})
+
+    # Calls take ~40 ms: a 10 ms p99 limit fails, on p99 alone.
+    s = limits_run("r10", "/sleep/40", "oha -n 40 -c 4", "-:-:10:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l = limit_json("p99_ms")
+    add("R10 Negative: p99 over its limit fails the run, the reason names p99",
+        re.search(r"Failed · p99 \d+ ms ≥ 10 ms", field(s, "load_runs")) and "load_chart=p99 limit=Some(10.0)" in s
+        and j.get("verdict") == "failed" and l.get("pass") is False, s, "r10")
+    s = limits_run("r11", "/sleep/40", "oha -n 40 -c 4", "10:-:-:-")
+    add("R11 Negative: average over its limit fails the run (p99 off)",
+        re.search(r"Failed · avg \d+ ms ≥ 10 ms", field(s, "load_runs")) and "load_chart=p95 limit=None" in s, s, "r11")
+    s = limits_run("r12", "/users/1", "oha -n 100 -c 4", "-:-:2000:0")
+    add("R12 Edge: errors limited to 0% fail when any call fails",
+        "Failed · errors 4% > 0%" in field(s, "load_runs"), s, "r12")
+    s = limits_run("r13", "/clean", "oha -n 100 -c 4", "-:-:2000:0")
+    add("R13 Edge: errors limited to 0% pass when no call fails",
+        "Passed" in field(s, "load_runs") and "failed=0" in field(s, "load_runs"), s, "r13")
+    s = limits_run("r14", "/users/1", "oha -n 100 -c 4", "-:-:-:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, _ = limit_json("p99_ms")
+    add("R14 Edge: every limit off passes, charts p95 without a limit line",
+        "Passed" in field(s, "load_runs") and "load_chart=p95 limit=None" in s and j.get("limits") == [], s, "r14")
+    s = limits_run("r15", "/users/1", "oha -z 60s -c 2", "-:-:2000:-", "runload,x,x,stopload,loadwait,x,dump")
+    add("R15 Edge: a run stopped early still charts p99",
+        "Stopped" in field(s, "load_runs") and "load_chart=p99 limit=Some(2000.0)" in s, s, "r15")
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(d, "r8", "workspace", "tests", "load", "*.yaml")))
+    add("R16 Edge: the saved load test keeps p99 and leaves p95 out",
+        "p99_ms: 2000" in yaml and "avg_ms: 3000" in yaml and "p95_ms" not in yaml, yaml, "r8")
+
+    def headline(s):
+        return field(s, "load_runs")
+
+    # Every 50th call is slow: the average stays low, p99 catches the spike.
+    s = limits_run("r17", "/spike", "oha -n 200 -c 1", "50:-:50:-")
+    add("R17 Negative: a rare spike fails p99 while the average passes",
+        re.search(r"Failed · p99 \d+ ms ≥ 50 ms", headline(s)) and "avg " not in headline(s), s, "r17")
+    s = limits_run("r18", "/sleep/40", "oha -n 40 -c 4", "-:10:2000:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l99 = limit_json("p99_ms")
+    _, l95 = limit_json("p95_ms")
+    add("R18 Negative: p95 over its limit fails even when p99 passes",
+        re.search(r"Failed · p95 \d+ ms ≥ 10 ms", headline(s)) and l95.get("pass") is False and l99.get("pass") is True
+        and "load_chart=p95 limit=Some(10.0) + p99 limit=Some(2000.0)" in s, s, "r18")
+    s = limits_run("r19", "/sleep/40", "oha -n 40 -c 4", "-:10:10:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l99 = limit_json("p99_ms")
+    _, l95 = limit_json("p95_ms")
+    add("R19 Negative: p95 and p99 both over: failed, both limits marked failed",
+        "Failed · p95 " in headline(s) and l95.get("pass") is False and l99.get("pass") is False
+        and j.get("verdict") == "failed", s, "r19")
+    s = limits_run("r20", "/users/1", "oha -n 100 -c 4", "-:-:2000:4")
+    add("R20 Edge: errors exactly at the limit (4% ≤ 4%) pass",
+        "Passed" in headline(s) and "failed=4" in headline(s), s, "r20")
+    s = limits_run("r21", "/users/1", "oha -n 100 -c 4", "-:-:2000:3.9")
+    add("R21 Negative: errors just over the limit (4% > 3.9%) fail",
+        "Failed · errors 4% > 3.9%" in headline(s), s, "r21")
+    s = limits_run("r22", "/users/1", "oha -n 100 -c 4", "3000:-:2000:5",
+                   "runload,loadwait,x,exportreport:summary,x,x,dump")
+    summary = read(os.path.join(out, "summary.txt"))
+    add("R22 Copy summary has average, p95 and p99",
+        re.search(r"avg \d+ ms · p95 \d+ ms · p99 \d+ ms · errors 4%", summary), summary or s, "r22")
+    s = limits_run("r23", "/users/1", "oha -z 20s -c 2", "-:-:2000:-",
+                   "runload,x,x,x,dump:live,stopload,loadwait,x,dump")
+    live = read(os.path.join(d, "r23", "state-live.txt"))
+    add("R23 While running, the live chart already follows the p99 limit",
+        "load_live_chart=p99 limit=Some(2000.0)" in live and "running=true" in live, live, "r23")
+    # A report keeps the limits it ran with, even after the test changes.
+    s = limits_run("r24", "/users/1", "oha -n 100 -c 4", "-:-:2000:-",
+                   "runload,loadwait,x,loadconfig,loadlimits:-:300:-:-,x,openrun:0,x,dump")
+    add("R24 Edge: an old report keeps its p99 chart after the limits change to p95",
+        "load_chart=p99 limit=Some(2000.0)" in s, s, "r24")
+    # A restart keeps the limits: the next run is judged on p99 again.
+    s = app("r8", "tests,x,runload,loadwait,x,dump")
+    add("R25 Edge: after a restart the p99-only limit still applies",
+        "load_chart=p99 limit=Some(2000.0)" in s and field(s, "load_runs").count("Passed") == 2, s, "r8")
+    # A run saved before p99 was kept per second: its report falls back to p95.
+    runs = glob.glob(os.path.join(d, "r24", "**", "load_runs.jsonl"), recursive=True)
+    if runs:
+        text = re.sub(r',"p99_ms":[-\d.e+]+\}', "}", read(runs[0]))
+        open(runs[0], "w").write(text)
+    s = app("r24", "tests,x,openrun:0,x,dump")
+    add("R26 Edge: an older run without p99 per second still opens, on p95",
+        runs and "load_chart=p95 limit=None" in s and "Passed" in headline(s), s, "r24")
+
     # A functional run's report.
     s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
     try:
@@ -2685,7 +2801,7 @@ def load_cases(tmp, online):
     runs = field(s, "load_runs")
     results.append(("61 Load test runs every call and reports statuses and pass/fail",
                     "count=300 failed=12" in runs and "503 Service Unavailable" in runs
-                    and "Failed · errors 4% ≥ 1%" in runs and "report=true" in s, s, home))
+                    and "Failed · errors 4% > 1%" in runs and "report=true" in s, s, home))
 
     s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
     results.append(("62 Load test Stop ends the run and keeps a report",

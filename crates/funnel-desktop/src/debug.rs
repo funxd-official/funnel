@@ -551,6 +551,22 @@ impl Screenshot {
                 state.tests.load.paste = s[8..].to_string();
                 out.extend(state.tests.load.selected.map(Action::ApplyLoadCommand));
             }
+            // loadlimits:AVG:P95:P99:ERR — the pass limits ("-" is off).
+            s if s.starts_with("loadlimits:") => {
+                let v: Vec<&str> = s[11..].split(':').collect();
+                let ms = |i: usize| v.get(i).and_then(|n| n.parse().ok());
+                if let Some(id) = state.tests.load.selected {
+                    if let Some(t) = state.tests.load.test_mut(id) {
+                        t.limits = funnel_domain::loadtest::Limits {
+                            avg_ms: ms(0),
+                            p95_ms: ms(1),
+                            p99_ms: ms(2),
+                            error_pct: v.get(3).and_then(|n| n.parse().ok()),
+                        };
+                    }
+                    state.mark_load_dirty(id);
+                }
+            }
             "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
             "stopload" => out.push(Action::StopLoadTest),
             "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
@@ -1671,6 +1687,14 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
             .collect::<Vec<_>>()
     ));
+    // The latency the open report charts per second, and its limit.
+    if let Some(run) = load.report.and_then(|id| load.run(id)) {
+        let l = &run.config.limits;
+        let (p, limit, _) = run
+            .summary
+            .latency_timeline(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from));
+        lines.push(format!("load_chart=p{p} limit={limit:?}"));
+    }
     lines.push(format!(
         "load_selected={:?} report={} running={}",
         load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),

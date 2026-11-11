@@ -2592,6 +2592,24 @@ def report_cases(tmp):
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
         panel, "r1")
 
+    # Only a p99 limit (p95 off): the report charts and checks p99. The
+    # server fails 4% of calls, so errors ≤ 5% and a generous p99 pass.
+    s = app("r8", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 3s -c 4,x,"
+            "loadlimits:3000:-:2000:5,x,runload,loadwait,x,exportreport:json,x,x,dump" % base)
+    try:
+        j = json.loads(read(saved("json")))
+    except (ValueError, OSError):
+        j = {}
+    ticks = j.get("timeline") or []
+    add("R8 Only a p99 limit: the run is judged and charted on p99",
+        "load_chart=p99 limit=Some(2000.0)" in s and "Passed" in field(s, "load_runs")
+        and [l.get("metric") for l in j.get("limits", [])] == ["avg_ms", "p99_ms", "error_pct"]
+        and ticks and all("p99_ms" in t for t in ticks), s, "r8")
+    s = app("r9", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 100 -c 4,x,"
+            "loadlimits:-:300:2000:5,x,runload,loadwait,x,dump" % base)
+    add("R9 With both p95 and p99 limits the chart stays on p95",
+        "load_chart=p95 limit=Some(300.0)" in s, s, "r9")
+
     # A functional run's report.
     s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
     try:

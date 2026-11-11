@@ -2212,6 +2212,240 @@ def import_remove_cases(tmp):
     return results
 
 
+def capture_server():
+    """A local server that answers 200 and keeps every request it got:
+    (method, path, body) — to prove what was (or wasn't) sent."""
+    import threading
+    got = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            got.append((self.command, self.path, self.rfile.read(n) if n else b""))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+        do_PUT = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def safety_cases(tmp):
+    """Audit fixes: a shared collection or load test can't send a file from
+    outside the workspace, History hides typed-in passwords and stays short,
+    run logs keep lines a newer version wrote, and error limits read as typed."""
+    results = []
+    d = os.path.join(tmp, "safety")
+    base, got = capture_server()
+    load_base = load_server()
+    secret_dir = os.path.join(d, "secrets")
+    os.makedirs(secret_dir, exist_ok=True)
+    secret = os.path.join(secret_dir, "id_rsa")
+    with open(secret, "w") as f:
+        f.write("TOP-SECRET-KEY")
+    rows = os.path.join(secret_dir, "rows.csv")
+    with open(rows, "w") as f:
+        f.write("user\nSECRETROW\n")
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def sent(text):
+        return any(text.encode() in b or text in p for _, p, b in got)
+
+    def yaml_files(home, sub="collections"):
+        return glob.glob(os.path.join(d, home, "workspace", sub, "**", "*.yaml"), recursive=True)
+
+    def rewrite(files, old, new):
+        n = 0
+        for f in files:
+            t = read(f)
+            if old in t:
+                open(f, "w").write(t.replace(old, new))
+                n += 1
+        return n
+
+    def upload_home(home):
+        """A request uploading workspace/files/note.txt to the capture server."""
+        ws_file = os.path.join(d, home, "workspace", "files", "note.txt")
+        os.makedirs(os.path.dirname(ws_file), exist_ok=True)
+        with open(ws_file, "w") as f:
+            f.write("INSIDE-OK-%s" % home)
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/up/%s,multipart:%s,x,send,x,dump"
+                       % (base, home, ws_file))
+
+    # S1 positive control: a file inside the workspace uploads, saved relative.
+    s = upload_home("s1")
+    add("S1 An upload inside the workspace is sent and saved as a relative path",
+        sent("INSIDE-OK-s1") and rewrite(yaml_files("s1"), "files/note.txt", "files/note.txt") == 1, s, "s1")
+    # S2 a teammate's commit points the upload at /…/secrets/id_rsa.
+    upload_home("s2")
+    n = rewrite(yaml_files("s2"), "files/note.txt", secret)
+    s = run_app(os.path.join(d, "s2"), "tab:1,x,send,x,dump")
+    no_file = 'Choose a file for "file" in Body › Multipart'
+    add("S2 Negative: an absolute upload path from the YAML is not read or sent; the request says to choose a file",
+        n == 1 and sum(1 for _, p, _ in got if p == "/up/s2") == 1 and not sent("TOP-SECRET-KEY")
+        and no_file in field(s, "error"), s, "s2")
+    # S3 …or climbs out of the workspace with ../
+    upload_home("s3")
+    rel = os.path.relpath(secret, os.path.join(d, "s3", "workspace"))
+    n = rewrite(yaml_files("s3"), "files/note.txt", rel)
+    s = run_app(os.path.join(d, "s3"), "tab:1,x,send,x,dump")
+    add("S3 Negative: an upload path with ../ from the YAML is not read or sent",
+        n == 1 and ".." in rel and sum(1 for _, p, _ in got if p == "/up/s3") == 1 and not sent("TOP-SECRET-KEY")
+        and no_file in field(s, "error"), s, "s3")
+    # S4 this computer's own pick outside the workspace still works after a restart.
+    h = os.path.join(d, "s4")
+    run_app(h, "sample,tab:1,seturl:%s/up/s4,multipart:%s,x,x,dump" % (base, secret))
+    s = run_app(h, "tab:1,x,send,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s4"))
+    add("S4 Edge: a file picked on this computer outside the workspace still uploads after restart",
+        sent("TOP-SECRET-KEY") and secret not in yaml and "secrets" in read(os.path.join(h, "local-paths.json")),
+        s, "s4")
+    got.clear()
+
+    # Load test data files.
+    def data_home(home, data_path):
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/user/{{user}},x,newload:1,close,"
+                       "loadcmd:oha -n 4 -c 1 --data-file %s,x,dump" % (base, data_path))
+
+    ws_rows = lambda home: os.path.join(d, home, "workspace", "data", "users.csv")
+
+    def make_rows(home, name):
+        os.makedirs(os.path.dirname(ws_rows(home)), exist_ok=True)
+        with open(ws_rows(home), "w") as f:
+            f.write("user\n%s\n" % name)
+
+    # S5 positive control: a data file inside the workspace is read and saved relative.
+    make_rows("s5", "INSIDEROW")
+    data_home("s5", ws_rows("s5"))
+    s = run_app(os.path.join(d, "s5"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s5", "tests"))
+    add("S5 A data file inside the workspace is used and saved relative",
+        sent("/user/INSIDEROW") and "data_file: data/users.csv" in yaml, s, "s5")
+    # S6 a teammate's commit points data_file at an absolute path.
+    make_rows("s6", "OKROW")
+    data_home("s6", ws_rows("s6"))
+    n = rewrite(yaml_files("s6", "tests"), "data/users.csv", rows)
+    s = run_app(os.path.join(d, "s6"), "tests,x,runload,loadwait,x,dump")
+    add("S6 Negative: an absolute data_file from the YAML is never read",
+        n == 1 and not sent("SECRETROW") and "data_file=None" in field(s, "load_config"), s, "s6")
+    # S7 …or with ../
+    make_rows("s7", "OKROW")
+    data_home("s7", ws_rows("s7"))
+    n = rewrite(yaml_files("s7", "tests"), "data/users.csv",
+                os.path.relpath(rows, os.path.join(d, "s7", "workspace")))
+    s = run_app(os.path.join(d, "s7"), "tests,x,runload,loadwait,x,dump")
+    add("S7 Negative: a data_file with ../ from the YAML is never read",
+        n == 1 and not sent("SECRETROW") and "data_file=None" in field(s, "load_config"), s, "s7")
+    # S8 this computer's own outside data file: kept locally, works after a restart.
+    data_home("s8", rows)
+    s = run_app(os.path.join(d, "s8"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8", "tests"))
+    add("S8 Edge: a data file picked on this computer outside the workspace works after restart, not in the YAML",
+        sent("/user/SECRETROW") and rows not in yaml and "rows.csv" in read(os.path.join(d, "s8", "load-local-paths.json")),
+        s, "s8")
+    got.clear()
+
+    # S9 History hides a typed-in password (the server still gets it).
+    curl = os.path.join(d, "login.txt")
+    with open(curl, "w") as f:
+        f.write("curl -X POST %s/login -H 'Content-Type: application/json' "
+                "-d '{\"user\":\"ana\",\"password\":\"hunter2\",\"client_secret\":\"s3cr3t\"}'" % base)
+    h = os.path.join(d, "s9")
+    s = run_app(h, "sample,pastefile:%s,x,send,x,dump" % curl)
+    hist = read(os.path.join(h, "history.jsonl"))
+    add("S9 History hides a password typed into the body; the server still gets it",
+        sent("hunter2") and "ana" in hist and "hunter2" not in hist and "s3cr3t" not in hist, s + "\n" + hist[-400:], "s9")
+    # S10 a big History file is cut to what the list shows, newest kept.
+    h = os.path.join(d, "s10")
+    os.makedirs(h, exist_ok=True)
+    import datetime
+    import uuid
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with open(os.path.join(h, "history.jsonl"), "w") as f:
+        for i in range(620):
+            at = (now - datetime.timedelta(minutes=620 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            f.write(json.dumps({"id": str(uuid.uuid4()), "at": at, "name": "req %d" % i, "protocol": "Http",
+                                "badge": "GET", "sent": {"target": "GET https://x", "headers": [], "body": ""},
+                                "outcome": {"Failed": "Cancelled"}, "duration_ms": 1.0}) + "\n")
+    s = run_app(h, "x,dump")
+    lines = read(os.path.join(h, "history.jsonl")).splitlines()
+    add("S10 Edge: a History file with 620 recent entries is cut to the newest 500 on start",
+        len(lines) == 500 and '"req 619"' in lines[-1] and '"req 119"' not in "".join(lines)
+        and field(s, "history").startswith("500"), s, "s10")
+
+    # S11 a load run log line from a newer version survives the next run.
+    h = os.path.join(d, "s11")
+    os.makedirs(h, exist_ok=True)
+    newer = '{"id":"0190a000-0000-7000-8000-000000000001","from":"a newer beta","stop":{"iterations":3}}'
+    with open(os.path.join(h, "load_runs.jsonl"), "w") as f:
+        f.write(newer + "\n")
+    s = run_app(h, "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 20 -c 2,x,runload,loadwait,x,dump"
+                % load_base)
+    log = read(os.path.join(h, "load_runs.jsonl"))
+    add("S11 Edge: a load run line this version can't read is kept after a new run",
+        "a newer beta" in log and len(log.splitlines()) == 2 and "count=20" in field(s, "load_runs"), s + "\n" + log[:300],
+        "s11")
+    # S12 the same for functional test runs.
+    h = os.path.join(d, "s12")
+    os.makedirs(h, exist_ok=True)
+    with open(os.path.join(h, "test_runs.jsonl"), "w") as f:
+        f.write(newer + "\n")
+    s = run_app(h, "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,dump" % base)
+    log = read(os.path.join(h, "test_runs.jsonl"))
+    add("S12 Edge: a test run line this version can't read is kept after a new run",
+        "a newer beta" in log and len(log.splitlines()) == 2, s + "\n" + log[:300], "s12")
+
+    # Error limits read as typed.
+    def limits_home(home, limits, tail="x,dump"):
+        out = os.path.join(d, home + "-out")
+        os.makedirs(out, exist_ok=True)
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/users/1,x,newload:1,close,"
+                       "loadcmd:oha -n 100 -c 4,x,loadlimits:%s,x,%s" % (load_base, limits, tail),
+                       env={"FUNNEL_REPORT_DIR": out})
+
+    s = limits_home("s13", "3000:-:2000:3.96")
+    add("S13 Pass if shows an error limit of 3.96% as 3.96%, not 4%",
+        'pass_if="avg < 3000 ms · p99 < 2000 ms · errors ≤ 3.96%"' in field(s, "load_config"), s, "s13")
+    s = limits_home("s14", "-:-:-:0.5")
+    add("S14 Edge: 0.5% reads 0.5%",
+        'pass_if="errors ≤ 0.5%"' in field(s, "load_config"), s, "s14")
+    s = limits_home("s15", "-:-:-:0")
+    add("S15 Edge: 0% reads 0%", 'pass_if="errors ≤ 0%"' in field(s, "load_config"), s, "s15")
+    s = limits_home("s16", "-:-:-:-")
+    add("S16 Edge: no limits: Pass if is empty", 'pass_if=""' in field(s, "load_config"), s, "s16")
+    s = limits_home("s17", "-:-:-:4", "runload,loadwait,x,dump")
+    add("S17 Edge: 4% errors against exactly 4% passes",
+        "Passed" in field(s, "load_runs"), s, "s17")
+    s = limits_home("s18", "-:-:-:3.96", "runload,loadwait,x,exportreport:json,x,x,dump")
+    reports = sorted(glob.glob(os.path.join(d, "s18-out", "*.json")))
+    reason = json.loads(read(reports[-1])).get("reason", "") if reports else ""
+    add("S18 Negative: 4% errors against 3.96% fails, reads 4.00% > 3.96%, and the report's reason says the 3.96% limit",
+        "Failed · errors 4.00% > 3.96%" in field(s, "load_runs")
+        and reason.startswith("Errors were 4.00%, above the 3.96% limit."), s + "\nreason: " + reason, "s18")
+    s = limits_home("s19", "-:-:-:3.999", "runload,loadwait,x,dump")
+    add("S19 Edge: a limit typed with 3 decimals reads 3.999% and 4% errors fail as 4.000% > 3.999%",
+        "Failed · errors 4.000% > 3.999%" in field(s, "load_runs")
+        and 'pass_if="errors ≤ 3.999%"' in field(s, "load_config"), s, "s19")
+    s = limits_home("s20", "-:-:-:1", "runload,loadwait,x,dump")
+    add("S20 Negative: 4% against 1% stays short: errors 4% > 1%",
+        "Failed · errors 4% > 1%" in field(s, "load_runs"), s, "s20")
+    return results
+
+
 def deep_cases(tmp, platform=None):
     """Second round: flows across features, messy input, names and paths."""
     base = edge_server()
@@ -2744,8 +2978,8 @@ def report_cases(tmp):
     add("R20 Edge: errors exactly at the limit (4% ≤ 4%) pass",
         "Passed" in headline(s) and "failed=4" in headline(s), s, "r20")
     s = limits_run("r21", "/users/1", "oha -n 100 -c 4", "-:-:2000:3.9")
-    add("R21 Negative: errors just over the limit (4% > 3.9%) fail",
-        "Failed · errors 4% > 3.9%" in headline(s), s, "r21")
+    add("R21 Negative: errors just over the limit fail, with the limit's decimals (4.0% > 3.9%)",
+        "Failed · errors 4.0% > 3.9%" in headline(s), s, "r21")
     s = limits_run("r22", "/users/1", "oha -n 100 -c 4", "3000:-:2000:5",
                    "runload,loadwait,x,exportreport:summary,x,x,dump")
     summary = read(os.path.join(out, "summary.txt"))
@@ -2883,6 +3117,8 @@ def main():
         results += deep_cases(tmp, "windows")
     if not args.k or args.k.lower() in ("proto", "imports"):
         results += proto_import_cases(tmp)
+    if not args.k or args.k.lower() in ("safety", "audit2", "edge", "negative"):
+        results += safety_cases(tmp)
     if not args.k or args.k.lower() in ("import", "imports", "remove", "edge", "negative"):
         results += import_remove_cases(tmp)
     if not args.k or args.k.lower() in ("report", "reports", "load"):

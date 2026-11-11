@@ -99,6 +99,13 @@ pub(crate) async fn multipart(parts: Vec<PreparedPart>) -> Result<reqwest::multi
         form = match part {
             PreparedPart::Text { name, value } => form.text(name, value),
             PreparedPart::File { name, path } => {
+                // No file on this computer (none picked yet, or the shared
+                // collection named one outside the workspace): say so plainly.
+                if path.as_os_str().is_empty() {
+                    return Err(RequestError::Other(format!(
+                        "Choose a file for \"{name}\" in Body › Multipart: none is set on this computer."
+                    )));
+                }
                 let data = tokio::fs::read(&path)
                     .await
                     .map_err(|e| RequestError::Other(format!("Can't read {}: {e}", path.display())))?;

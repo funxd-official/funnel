@@ -1726,6 +1726,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .collect();
         lines.push(format!("{name}={}", charts.join(" + ")));
     }
+    if let Some(t) = load.selected.and_then(|id| load.test(id)) {
+        lines.push(format!(
+            "load_config=pass_if={:?} data_file={:?}",
+            t.limits.pass_if(),
+            t.data_file
+        ));
+    }
     lines.push(format!(
         "load_selected={:?} report={} running={}",
         load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),

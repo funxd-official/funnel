@@ -226,10 +226,10 @@ impl LoadService {
                 tick.tick().await;
                 while !flag.load(Ordering::Relaxed) {
                     tick.tick().await;
-                    let summary = stats
-                        .lock()
-                        .expect("load stats")
-                        .summary(started.elapsed().as_secs_f64() * 1000.0);
+                    // Copy under the lock, sort outside it: sorting millions
+                    // of latencies there would hold up every worker.
+                    let copy = stats.lock().expect("load stats").clone();
+                    let summary = copy.summary(started.elapsed().as_secs_f64() * 1000.0);
                     let mut snapshot = run.clone();
                     snapshot.summary = summary;
                     progress(&snapshot);

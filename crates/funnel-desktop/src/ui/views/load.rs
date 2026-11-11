@@ -13,8 +13,8 @@ use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
 use funnel_domain::loadtest::{
-    error_labels, errors_within, latency_within, pct_label, Limits, LoadRun, LoadSummary, LoadTest, LoadTestId,
-    StopWhen,
+    error_labels, errors_within, latency_within, limit_label, pct_label, Limits, LoadRun, LoadSummary, LoadTest,
+    LoadTestId, StopWhen,
 };
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
@@ -564,7 +564,7 @@ fn form_body(
     row(ui, "p99 latency", &p99, |ui| opt_num(ui, &mut l.p99_ms, "ms", "off"));
     let errors = match l.error_pct {
         Some(e) if e <= 0.0 => "Passes only when no call fails.".into(),
-        Some(e) => format!("Passes when at most {} of calls fail.", pct_label(e)),
+        Some(e) => format!("Passes when at most {} of calls fail.", limit_label(e)),
         None => "Share of calls that fail (any status but OK).".into(),
     };
     row(ui, "Error rate", &errors, |ui| opt_pct(ui, &mut l.error_pct, "off"));
@@ -914,19 +914,7 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
         ),
     });
     items.push(("Rate", test.rate.map_or("no limit".into(), |r| format!("{r} rps"))));
-    let mut limits = Vec::new();
-    if let Some(p) = test.limits.avg_ms {
-        limits.push(format!("avg < {p} ms"));
-    }
-    if let Some(p) = test.limits.p95_ms {
-        limits.push(format!("p95 < {p} ms"));
-    }
-    if let Some(p) = test.limits.p99_ms {
-        limits.push(format!("p99 < {p} ms"));
-    }
-    if let Some(e) = test.limits.error_pct {
-        limits.push(format!("errors ≤ {}", pct_label(e)));
-    }
+    let limits = test.limits.pass_if();
     Frame::new()
         .stroke(stroke(1.0, c::LINE))
         .corner_radius(4)
@@ -946,7 +934,7 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new("Pass if").font(font::sans(11.0)).color(c::DIM));
-                        ui.label(RichText::new(limits.join(" · ")).font(font::mono(12.5)).color(c::TEXT));
+                        ui.label(RichText::new(&limits).font(font::mono(12.5)).color(c::TEXT));
                     });
                 }
             });

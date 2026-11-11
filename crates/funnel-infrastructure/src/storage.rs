@@ -360,13 +360,45 @@ impl YamlCollectionRepository {
     /// workspace, and this computer's outside paths are filled back in.
     fn restore_paths(&self, collection: &mut Collection, local: &LocalPaths) {
         let cid = collection.id;
-        for_each_path(&mut collection.nodes, &mut |_, _, value| {
-            if !value.is_empty() && !value.contains("{{") && !is_machine_path(Path::new(value.as_str())) {
+        for_each_path(&mut collection.nodes, &mut |_, field, value| {
+            if value.is_empty() || value.contains("{{") {
+                return;
+            }
+            // An upload's file goes to the server, and the YAML may come from
+            // someone else's repository: from there only a file inside the
+            // workspace. This computer's own outside picks come from `local`.
+            if field.starts_with("multipart:") && !inside_workspace(Path::new(value.as_str())) {
+                value.clear();
+                return;
+            }
+            if !is_machine_path(Path::new(value.as_str())) {
                 *value = self.root.join(value.as_str()).to_string_lossy().into_owned();
             }
         });
         restore_local(&mut collection.nodes, &cid.to_string(), local);
     }
+}
+
+/// Add a line to a JSON-lines log of runs and keep the newest `keep`. Lines
+/// this version can't read (a newer Funnel's, before going back to Stable)
+/// are kept as they are, never dropped on the next run.
+fn append_kept(path: &Path, line: &str, keep: usize) -> StorageResult<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(err("Can't read the run log", e)),
+    };
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.push(line);
+    let mut out = lines[lines.len().saturating_sub(keep)..].join("\n");
+    out.push('\n');
+    write_atomic(path, out.as_bytes())
+}
+
+/// A relative path that stays inside the folder it's joined to (no `..`,
+/// no root): what a shared file may point at.
+fn inside_workspace(path: &Path) -> bool {
+    !is_machine_path(path) && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 /// A path that only means something on this computer. On Windows `/x` and
@@ -599,15 +631,8 @@ impl TestRepository for FileTestRepository {
     }
 
     fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()> {
-        let mut runs = self.load_runs()?;
-        runs.push(run.clone());
-        let drop = runs.len().saturating_sub(keep);
-        let mut text = String::new();
-        for r in &runs[drop..] {
-            text.push_str(&serde_json::to_string(r).map_err(|e| err("Can't encode test run", e))?);
-            text.push('\n');
-        }
-        write_atomic(&self.runs_file, text.as_bytes())
+        let line = serde_json::to_string(run).map_err(|e| err("Can't encode test run", e))?;
+        append_kept(&self.runs_file, &line, keep)
     }
 }
 
@@ -637,6 +662,12 @@ impl FileLoadRepository {
     fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
         files_of(&self.dir(), &id.to_string())
     }
+
+    /// Data files outside the workspace chosen on this computer, by load
+    /// test id: never in the YAML, so a shared test can't name one.
+    fn local_paths(&self) -> PathBuf {
+        self.runs_file.with_file_name("load-local-paths.json")
+    }
 }
 
 impl LoadRepository for FileLoadRepository {
@@ -650,15 +681,42 @@ impl LoadRepository for FileLoadRepository {
             .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
             .collect();
         paths.sort();
+        let local: LocalPaths = read_json(&self.local_paths())?;
         let mut out = Vec::new();
         for path in paths {
             let text = fs::read_to_string(&path).map_err(|e| err("Can't read load test", e))?;
-            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
+            let mut test: LoadTest = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
+            // Its rows are sent to the server: from the YAML, only a file
+            // inside the workspace; this computer's outside pick from `local`.
+            test.data_file = test
+                .data_file
+                .filter(|f| f.contains("{{") || inside_workspace(Path::new(f)))
+                .or_else(|| local.get(&test.id.to_string()).cloned());
+            out.push(test);
         }
         Ok(out)
     }
 
     fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
+        // A data file outside the workspace stays on this computer.
+        let mut local: LocalPaths = read_json(&self.local_paths())?;
+        let before = local.clone();
+        let key = test.id.to_string();
+        local.remove(&key);
+        let mut portable = test.clone();
+        if let Some(f) = test.data_file.as_deref().filter(|f| is_machine_path(Path::new(f))) {
+            match Path::new(f).strip_prefix(&self.workspace) {
+                Ok(rel) => portable.data_file = Some(rel.to_string_lossy().replace('\\', "/")),
+                Err(_) => {
+                    local.insert(key, f.to_string());
+                    portable.data_file = None;
+                }
+            }
+        }
+        if local != before {
+            write_json(&self.local_paths(), &local)?;
+        }
+        let test = &portable;
         let target = self
             .dir()
             .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
@@ -679,6 +737,10 @@ impl LoadRepository for FileLoadRepository {
         for path in self.files_with_id(id) {
             fs::remove_file(path).map_err(|e| err("Can't delete load test", e))?;
         }
+        let mut local: LocalPaths = read_json(&self.local_paths())?;
+        if local.remove(&id.to_string()).is_some() {
+            write_json(&self.local_paths(), &local)?;
+        }
         Ok(())
     }
 
@@ -691,23 +753,22 @@ impl LoadRepository for FileLoadRepository {
     }
 
     fn append_run(&self, run: &LoadRun, keep: usize) -> StorageResult<()> {
-        let mut runs = self.load_runs()?;
-        runs.push(run.clone());
-        let drop = runs.len().saturating_sub(keep);
-        let mut text = String::new();
-        for r in &runs[drop..] {
-            text.push_str(&serde_json::to_string(r).map_err(|e| err("Can't encode load test report", e))?);
-            text.push('\n');
-        }
-        write_atomic(&self.runs_file, text.as_bytes())
+        let line = serde_json::to_string(run).map_err(|e| err("Can't encode load test report", e))?;
+        append_kept(&self.runs_file, &line, keep)
     }
 
     fn save_calls(&self, run: LoadRunId, csv: &str) -> StorageResult<()> {
         let dir = self.calls_dir();
         fs::create_dir_all(&dir).map_err(|e| err("Can't write the call log", e))?;
         write_atomic(&dir.join(format!("{run}.csv")), csv.as_bytes())?;
-        // Only the runs still kept keep their calls.
-        let kept: Vec<String> = self.load_runs()?.iter().map(|r| format!("{}.csv", r.id)).collect();
+        // Only the runs still kept keep their calls (also runs this version
+        // can't read: their id is all that's needed).
+        let text = fs::read_to_string(&self.runs_file).unwrap_or_default();
+        let kept: Vec<String> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(|id| format!("{id}.csv")))
+            .collect();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".csv") && !kept.contains(&name) {
@@ -820,14 +881,14 @@ impl HistoryRepository for JsonlHistoryRepository {
     }
     /// Line by line: an old entry goes, a line this version can't read
     /// (written by another version) stays.
-    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>, keep: usize) -> StorageResult<()> {
         let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let text = match fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(err("Can't read history", e)),
         };
-        let kept: Vec<&str> = text
+        let mut kept: Vec<&str> = text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter(|l| match serde_json::from_str::<HistoryEntry>(l) {
@@ -835,6 +896,8 @@ impl HistoryRepository for JsonlHistoryRepository {
                 Err(_) => true,
             })
             .collect();
+        // Oldest first in the file: the newest `keep` are at the end.
+        kept.drain(..kept.len().saturating_sub(keep));
         if kept.len() == text.lines().filter(|l| !l.trim().is_empty()).count() {
             return Ok(());
         }
@@ -916,11 +979,22 @@ mod history_prune_tests {
         // A line from a version this one can't read.
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(f, "{{\"from\":\"a newer version\"}}").unwrap();
-        repo.prune(chrono::Utc::now() - chrono::Duration::days(30)).unwrap();
+        repo.prune(chrono::Utc::now() - chrono::Duration::days(30), 500)
+            .unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"old\""), "the old entry goes");
         assert!(text.contains("\"new\""), "the recent one stays");
         assert!(text.contains("a newer version"), "an unreadable line stays");
+
+        // More recent entries than History shows: only the newest stay.
+        for i in 0..10 {
+            old.name = format!("recent {i}");
+            repo.append(&old).unwrap();
+        }
+        repo.prune(chrono::Utc::now() - chrono::Duration::days(30), 4).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(text.contains("recent 9") && text.contains("recent 6") && !text.contains("recent 5"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1246,6 +1320,106 @@ mod tests {
         repo.delete(c.id).unwrap();
         assert!(!fs::read_to_string(&local).unwrap().contains("elsewhere"));
         let _ = (fs::remove_dir_all(base), fs::remove_dir_all(moved));
+    }
+
+    #[test]
+    fn a_shared_yaml_cant_point_an_upload_outside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("funnel-up-{}", CollectionId::new()));
+        let (root, local) = (base.join("ws"), base.join("local-paths.json"));
+        let repo = YamlCollectionRepository::new(root.clone(), local.clone());
+        let field = |value: &str| funnel_domain::MultipartField {
+            enabled: true,
+            key: "f".into(),
+            value: value.into(),
+            is_file: true,
+        };
+        let mut http = HttpRequest::default();
+        http.body.multipart = vec![field("files/a.png"), field("{{upload}}"), field("files/b.png")];
+        let mut c = Collection::new("Shared");
+        c.nodes
+            .push(Node::Request(Request::new("Upload", RequestKind::Http(http))));
+        repo.save(&c).unwrap();
+        // Someone else's commit points uploads at this computer's files.
+        let file = repo.file_for(&c);
+        let yaml = fs::read_to_string(&file).unwrap();
+        let yaml = yaml
+            .replacen("value: files/a.png", "value: /Users/you/.ssh/id_rsa", 1)
+            .replacen("value: files/b.png", "value: ../../.aws/credentials", 1);
+        fs::write(&file, &yaml).unwrap();
+        let loaded = repo.load_all().unwrap();
+        let RequestKind::Http(h) = &loaded[0].requests()[0].kind else {
+            panic!()
+        };
+        let values: Vec<&str> = h.body.multipart.iter().map(|f| f.value.as_str()).collect();
+        assert_eq!(values, ["", "{{upload}}", ""], "{yaml}");
+
+        // A file inside the workspace still works, and so does this
+        // computer's own pick outside it.
+        let mut http = HttpRequest::default();
+        http.body.multipart = vec![field("files/a.png"), field("/Users/you/Pictures/me.png")];
+        http.body.multipart[0].value = root.join("files/a.png").to_string_lossy().into_owned();
+        c.nodes = vec![Node::Request(Request::new("Upload", RequestKind::Http(http)))];
+        repo.save(&c).unwrap();
+        let loaded = repo.load_all().unwrap();
+        let RequestKind::Http(h) = &loaded[0].requests()[0].kind else {
+            panic!()
+        };
+        assert_eq!(h.body.multipart[0].value, root.join("files/a.png").to_string_lossy());
+        assert_eq!(h.body.multipart[1].value, "/Users/you/Pictures/me.png");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_shared_load_test_cant_read_a_data_file_outside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("funnel-data-{}", CollectionId::new()));
+        let ws = base.join("ws");
+        let repo = FileLoadRepository::new(ws.clone(), base.join("load_runs.jsonl"));
+        let mut t = LoadTest::new("x", CollectionId::new(), funnel_domain::RequestId::new());
+        let set = |t: &mut LoadTest, f: &str| t.data_file = Some(f.to_string());
+        let loaded = |repo: &FileLoadRepository| repo.load_tests().unwrap()[0].data_file.clone();
+
+        // This computer's own pick outside the workspace: kept here, not in the YAML.
+        set(&mut t, "/Users/you/rows.csv");
+        repo.save_test(&t).unwrap();
+        let yaml = fs::read_to_string(&repo.files_with_id(t.id)[0]).unwrap();
+        assert!(!yaml.contains("/Users/you"), "{yaml}");
+        assert_eq!(loaded(&repo).as_deref(), Some("/Users/you/rows.csv"));
+        // Inside the workspace: relative in the YAML.
+        set(&mut t, &ws.join("data/users.csv").to_string_lossy());
+        repo.save_test(&t).unwrap();
+        assert_eq!(loaded(&repo).as_deref(), Some("data/users.csv"));
+        assert!(
+            !fs::read_to_string(repo.local_paths()).unwrap().contains("rows.csv"),
+            "the old pick is forgotten"
+        );
+
+        // From someone else's YAML: nothing outside the workspace is read.
+        let file = repo.files_with_id(t.id)[0].clone();
+        for evil in ["/Users/you/.aws/credentials", "../../.ssh/id_rsa", "data/../../x.csv"] {
+            let yaml = fs::read_to_string(&file).unwrap();
+            let at = yaml.find("data_file:").unwrap();
+            let end = at + yaml[at..].find('\n').unwrap();
+            fs::write(&file, format!("{}data_file: {evil}{}", &yaml[..at], &yaml[end..])).unwrap();
+            assert_eq!(loaded(&repo), None, "{evil}");
+        }
+        repo.delete_test(t.id).unwrap();
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn run_logs_keep_lines_a_newer_version_wrote() {
+        let base = std::env::temp_dir().join(format!("funnel-log-{}", CollectionId::new()));
+        fs::create_dir_all(&base).unwrap();
+        let log = base.join("runs.jsonl");
+        fs::write(&log, "{\"id\":\"from-a-newer-beta\",\"stop\":{\"iterations\":3}}\n").unwrap();
+        append_kept(&log, "{\"id\":\"a\"}", 3).unwrap();
+        append_kept(&log, "{\"id\":\"b\"}", 3).unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("from-a-newer-beta"), "{text}");
+        append_kept(&log, "{\"id\":\"c\"}", 3).unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "the newest 3");
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

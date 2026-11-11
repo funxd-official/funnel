@@ -610,7 +610,11 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     let mut parts = Vec::new();
     for l in limits.iter().filter(|l| !l.pass) {
         parts.push(match l.metric {
-            "error_pct" => format!("Errors were {}, above the {} limit.", l.actual_label, pct_label(l.max)),
+            "error_pct" => format!(
+                "Errors were {}, above the {} limit.",
+                l.actual_label,
+                crate::loadtest::limit_label(l.max)
+            ),
             "avg_ms" => format!("Average latency was {}, above the {} ms limit.", l.actual_label, l.max),
             "p99_ms" => format!("p99 latency was {}, above the {} ms limit.", l.actual_label, l.max),
             _ => format!("p95 latency was {}, above the {} ms limit.", l.actual_label, l.max),
@@ -910,6 +914,19 @@ mod tests {
         assert!(stamp.len() == 15 && stamp.as_bytes()[10] == b' ', "YYYY-MM-DD HHmm");
         assert_eq!(safe_file_name("a/b\\c:d*e?f\"g<h>i|j"), "a-b-c-d-e-f-g-h-i-j");
         assert_eq!(safe_file_name("  ..  "), "Funnel Report");
+    }
+
+    #[test]
+    fn the_reason_names_the_error_limit_as_typed() {
+        let mut run = load_run();
+        run.config.limits.error_pct = Some(1.15);
+        let r = Report::from_load(&run);
+        assert!(
+            r.reason.starts_with("Errors were 1.20%, above the 1.15% limit."),
+            "{}",
+            r.reason
+        );
+        assert_eq!(r.limits.last().unwrap().label, "errors ≤ 1.15%");
     }
 
     #[test]

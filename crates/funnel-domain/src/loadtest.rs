@@ -114,10 +114,32 @@ pub struct Limits {
     pub error_pct: Option<f64>,
 }
 
+impl Limits {
+    /// The limits in one line, as the run checks them:
+    /// `avg < 3000 ms · p99 < 2000 ms · errors ≤ 3.96%` (empty: none set).
+    pub fn pass_if(&self) -> String {
+        let latency = [("avg", self.avg_ms), ("p95", self.p95_ms), ("p99", self.p99_ms)];
+        let mut parts: Vec<String> = latency
+            .into_iter()
+            .filter_map(|(name, max)| max.map(|m| format!("{name} < {m} ms")))
+            .collect();
+        parts.extend(self.error_pct.map(|e| format!("errors ≤ {}", limit_label(e))));
+        parts.join(" · ")
+    }
+}
+
 /// The error limit is "at most": 0% means no call may fail, and passes
 /// when none did (a strict "below 0%" could never pass).
 pub fn errors_within(error_pct: f64, max: f64) -> bool {
     error_pct <= max
+}
+
+/// An error limit as it was typed: `3.96%`, `0.5%`, `1%`. Results are
+/// rounded for reading (`pct_label`); a limit never is, or 3.96 would read 4%.
+pub fn limit_label(max: f64) -> String {
+    let fixed = format!("{max:.4}");
+    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}%")
 }
 
 /// A latency limit is "under": 2000 ms passes at 1999.9 ms, not at 2000.
@@ -125,17 +147,24 @@ pub fn latency_within(actual_ms: f64, max_ms: u32) -> bool {
     actual_ms < max_ms as f64
 }
 
-/// The error rate and its limit as shown side by side, with as many
-/// decimals as it takes to tell them apart: "1.04% > 1.00%", never "1% > 1%".
+/// The error rate and its limit as shown side by side. The limit reads as
+/// typed; the rate gets at least the limit's decimals, and more when they
+/// would still look alike: "4.00% > 3.96%", "1.04% > 1.00%", never "1% > 1%".
 pub fn error_labels(error_pct: f64, max: f64) -> (String, String) {
-    let short = (pct_label(error_pct), pct_label(max));
-    if error_pct == max || short.0 != short.1 {
-        return short;
+    let limit = limit_label(max);
+    let decimals = |s: &str| s.trim_end_matches('%').split_once('.').map_or(0, |(_, d)| d.len());
+    let at_least = decimals(&limit);
+    let short = pct_label(error_pct);
+    if decimals(&short) >= at_least && (short != limit || error_pct == max) {
+        return (short, limit);
     }
-    (2..=4)
-        .map(|d| (format!("{error_pct:.d$}%"), format!("{max:.d$}%")))
-        .find(|(e, m)| e != m)
-        .unwrap_or(short)
+    for d in at_least..=4 {
+        let (e, m) = (format!("{error_pct:.d$}%"), format!("{max:.d$}%"));
+        if e != m || error_pct == max {
+            return (e, if d == at_least { limit } else { m });
+        }
+    }
+    (short, limit)
 }
 
 /// A saved load test (YAML in the workspace, next to the functional tests).
@@ -984,7 +1013,35 @@ mod tests {
         assert_eq!(labels(1.04, 1.0), "1.04% 1.00%");
         assert_eq!(labels(1.004, 1.0), "1.004% 1.000%");
         assert_eq!(labels(0.996, 1.0), "0.996% 1.000%");
-        assert_eq!(labels(4.0, 3.96), "4.00% 3.96%", "a rounded limit too");
+        assert_eq!(labels(0.3, 5.0), "0.3% 5%", "a small rate keeps its decimal");
+        assert_eq!(labels(0.04, 0.0), "0.04% 0%");
+        assert_eq!(labels(0.0, 0.0), "0% 0%");
+        assert_eq!(
+            labels(4.0, 3.96),
+            "4.00% 3.96%",
+            "the limit as typed, the rate as precise"
+        );
+        assert_eq!(labels(3.96, 3.96), "3.96% 3.96%");
+        assert_eq!(labels(3.964, 3.96), "3.964% 3.960%", "apart only at 3 decimals");
+        let typed = Limits {
+            avg_ms: Some(3000),
+            p99_ms: Some(2000),
+            error_pct: Some(3.96),
+            ..Default::default()
+        };
+        assert_eq!(typed.pass_if(), "avg < 3000 ms · p99 < 2000 ms · errors ≤ 3.96%");
+        assert_eq!(Limits::default().pass_if(), "");
+        for (max, shown) in [
+            (3.999, "3.999%"),
+            (3.96, "3.96%"),
+            (0.5, "0.5%"),
+            (1.0, "1%"),
+            (0.0, "0%"),
+            (10.0, "10%"),
+            (100.0, "100%"),
+        ] {
+            assert_eq!(limit_label(max), shown);
+        }
         assert_eq!(labels(4.0, 4.0), "4% 4%");
         assert_eq!(labels(3.0, 1.0), "3% 1%");
         let mut over = LoadSummary {

@@ -103,8 +103,13 @@ impl StopWhen {
 /// Pass limits; empty means "no limit".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
+    /// Average latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p95_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_pct: Option<f64>,
 }
@@ -172,6 +177,7 @@ impl LoadTest {
             limits: Limits {
                 p95_ms: Some(500),
                 error_pct: Some(1.0),
+                ..Default::default()
             },
         }
     }
@@ -719,10 +725,14 @@ impl LoadSummary {
     /// Why it failed against the limits (empty: passed).
     pub fn failures(&self, limits: &Limits) -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(max) = limits.p95_ms {
-            let p95 = self.percentile(95);
-            if p95 >= max as f64 {
-                out.push(format!("p95 {} ≥ {max} ms", crate::response::format_ms(p95)));
+        let latency = [
+            ("avg", limits.avg_ms, self.avg_ms),
+            ("p95", limits.p95_ms, self.percentile(95)),
+            ("p99", limits.p99_ms, self.percentile(99)),
+        ];
+        for (name, max, actual) in latency {
+            if let Some(max) = max.filter(|m| actual >= *m as f64) {
+                out.push(format!("{name} {} ≥ {max} ms", crate::response::format_ms(actual)));
             }
         }
         if let Some(max) = limits.error_pct {
@@ -892,10 +902,20 @@ mod tests {
         assert_eq!(sum.errors[0], ("503 Service Unavailable".into(), 2));
         assert_eq!(sum.histogram.iter().map(|b| b.1).sum::<u64>(), 100);
         assert_eq!(sum.timeline.len(), 3);
-        let limits = Limits {
+        let mut limits = Limits {
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
+        assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
+        // Average and p99 limits fail on their own numbers; generous ones pass.
+        limits.avg_ms = Some(1);
+        limits.p99_ms = Some(1);
+        let failed = sum.failures(&limits);
+        assert_eq!(failed.len(), 3);
+        assert!(failed[0].starts_with("avg ") && failed[1].starts_with("p99 "));
+        limits.avg_ms = Some(3000);
+        limits.p99_ms = Some(3000);
         assert_eq!(sum.failures(&limits), vec!["errors 3% ≥ 1%".to_string()]);
     }
 

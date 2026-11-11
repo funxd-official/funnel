@@ -1082,8 +1082,10 @@ mod tests {
         }))
         .unwrap();
         config.limits = Limits {
+            avg_ms: Some(3000),
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
         let hist = [
             (12.0, 140),

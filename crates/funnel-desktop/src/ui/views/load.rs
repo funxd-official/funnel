@@ -535,13 +535,35 @@ fn form_body(
 
     rule(ui);
     section(ui, "Pass if");
-    row(ui, "Limits", "The report says Passed or Failed.", |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("p95 <").font(font::sans(12.5)).color(c::MUTED));
-        opt_num(ui, &mut test.limits.p95_ms, "ms", "");
-        ui.label(RichText::new("errors <").font(font::sans(12.5)).color(c::MUTED));
-        opt_pct(ui, &mut test.limits.error_pct, "");
+    ui.label(
+        RichText::new("The report says Passed only when every limit below holds. Leave a box empty to skip it.")
+            .font(font::sans(11.5))
+            .color(c::DIM),
+    );
+    // One limit per row, each saying what it checks (all four on one line
+    // are wider than the form).
+    let l = &mut test.limits;
+    let avg = latency_hint(
+        l.avg_ms,
+        "the average call takes",
+        "Mean time per call, e.g. 3000 ms = 3 s.",
+    );
+    row(ui, "Average latency", &avg, |ui| {
+        opt_num(ui, &mut l.avg_ms, "ms", "off")
     });
+    let p95 = latency_hint(l.p95_ms, "95% of calls take", "95% of calls must be faster than this.");
+    row(ui, "p95 latency", &p95, |ui| opt_num(ui, &mut l.p95_ms, "ms", "off"));
+    let p99 = latency_hint(
+        l.p99_ms,
+        "99% of calls take",
+        "99% of calls must be faster; catches rare spikes.",
+    );
+    row(ui, "p99 latency", &p99, |ui| opt_num(ui, &mut l.p99_ms, "ms", "off"));
+    let errors = match l.error_pct {
+        Some(e) => format!("Passes when fewer than {} of calls fail.", pct_label(e)),
+        None => "Share of calls that fail (any status but OK).".into(),
+    };
+    row(ui, "Error rate", &errors, |ui| opt_pct(ui, &mut l.error_pct, "off"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,6 +819,7 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                             )),
                             c::TEXT,
                         ),
+                        limit_metric("Average", summary.avg_ms, test.limits.avg_ms, "mean"),
                         (
                             "p50".into(),
                             format_ms(summary.percentile(50)),
@@ -809,12 +832,7 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                             limit_p95.map(|l| (format!("limit {l} ms {}", if p95_ok { "✓" } else { "✗" }), c::DIM)),
                             if p95_ok { c::OK } else { c::ERR },
                         ),
-                        (
-                            "p99".into(),
-                            format_ms(summary.percentile(99)),
-                            Some(("slowest 1%".into(), c::DIM)),
-                            c::TEXT,
-                        ),
+                        limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
                         (
                             "Errors".into(),
                             pct_label(err),
@@ -843,6 +861,40 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
+/// What a latency limit means, with its value read back (`3000` → "3.0 s").
+fn latency_hint(limit: Option<u32>, who: &str, unset: &str) -> String {
+    match limit {
+        Some(ms) => format!("Passes when {who} under {}.", format_ms(ms as f64)),
+        None => unset.into(),
+    }
+}
+
+/// A latency box: green or red against its limit, plain without one.
+fn limit_metric(
+    name: &str,
+    actual: f64,
+    limit: Option<u32>,
+    note: &str,
+) -> (String, String, Option<(String, egui::Color32)>, egui::Color32) {
+    match limit {
+        Some(l) => {
+            let ok = actual < l as f64;
+            (
+                name.into(),
+                format_ms(actual),
+                Some((format!("limit {l} ms {}", if ok { "✓" } else { "✗" }), c::DIM)),
+                if ok { c::OK } else { c::ERR },
+            )
+        }
+        None => (
+            name.into(),
+            format_ms(actual),
+            (!note.is_empty()).then(|| (note.to_string(), c::DIM)),
+            c::TEXT,
+        ),
+    }
+}
+
 fn config_strip(ui: &mut Ui, test: &LoadTest) {
     let mut items: Vec<(&str, String)> = vec![("Workers", test.concurrency.to_string())];
     if let Some(from) = test.ramp_from.filter(|_| test.ramp_secs > 0) {
@@ -864,8 +916,14 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
     });
     items.push(("Rate", test.rate.map_or("no limit".into(), |r| format!("{r} rps"))));
     let mut limits = Vec::new();
+    if let Some(p) = test.limits.avg_ms {
+        limits.push(format!("avg < {p} ms"));
+    }
     if let Some(p) = test.limits.p95_ms {
         limits.push(format!("p95 < {p} ms"));
+    }
+    if let Some(p) = test.limits.p99_ms {
+        limits.push(format!("p99 < {p} ms"));
     }
     if let Some(e) = test.limits.error_pct {
         limits.push(format!("errors < {}", pct_label(e)));
@@ -1156,7 +1214,7 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                         ("Count".into(), count(s.count), None, c::TEXT),
                         ("Total time".into(), format_ms(s.duration_ms), None, c::TEXT),
                         ("Requests / s".into(), format!("{:.0}", s.rps), None, c::TEXT),
-                        ("Average".into(), format_ms(s.avg_ms), None, c::TEXT),
+                        limit_metric("Average", s.avg_ms, run.config.limits.avg_ms, ""),
                         ("Fastest".into(), format_ms(s.fastest_ms), None, c::TEXT),
                         ("Slowest".into(), format_ms(s.slowest_ms), None, c::TEXT),
                     ],

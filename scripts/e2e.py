@@ -2765,6 +2765,12 @@ def report_cases(tmp):
     s = app("r8", "tests,x,runload,loadwait,x,dump")
     add("R25 Edge: after a restart the p99-only limit still applies",
         "load_chart=p99 limit=Some(2000.0)" in s and field(s, "load_runs").count("Passed") == 2, s, "r8")
+    # 4% errors against a 3.96% limit: both would round to "4%".
+    s = limits_run("r27", "/users/1", "oha -n 100 -c 4", "-:-:-:3.96", "runload,loadwait,x,exportreport:json,x,x,dump")
+    _, le = limit_json("error_pct")
+    add("R27 Edge: a rate just over a limit that rounds the same reads 4.00% > 3.96%",
+        "Failed · errors 4.00% > 3.96%" in headline(s) and le.get("max") == 3.96 and le.get("pass") is False,
+        s, "r27")
     # A run saved before p99 was kept per second: its report falls back to p95.
     runs = glob.glob(os.path.join(d, "r24", "**", "load_runs.jsonl"), recursive=True)
     if runs:

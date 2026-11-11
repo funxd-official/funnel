@@ -120,6 +120,24 @@ pub fn errors_within(error_pct: f64, max: f64) -> bool {
     error_pct <= max
 }
 
+/// A latency limit is "under": 2000 ms passes at 1999.9 ms, not at 2000.
+pub fn latency_within(actual_ms: f64, max_ms: u32) -> bool {
+    actual_ms < max_ms as f64
+}
+
+/// The error rate and its limit as shown side by side, with as many
+/// decimals as it takes to tell them apart: "1.04% > 1.00%", never "1% > 1%".
+pub fn error_labels(error_pct: f64, max: f64) -> (String, String) {
+    let short = (pct_label(error_pct), pct_label(max));
+    if error_pct == max || short.0 != short.1 {
+        return short;
+    }
+    (2..=4)
+        .map(|d| (format!("{error_pct:.d$}%"), format!("{max:.d$}%")))
+        .find(|(e, m)| e != m)
+        .unwrap_or(short)
+}
+
 /// A saved load test (YAML in the workspace, next to the functional tests).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoadTest {
@@ -768,14 +786,15 @@ impl LoadSummary {
             ("p99", limits.p99_ms, self.percentile(99)),
         ];
         for (name, max, actual) in latency {
-            if let Some(max) = max.filter(|m| actual >= *m as f64) {
+            if let Some(max) = max.filter(|m| !latency_within(actual, *m)) {
                 out.push(format!("{name} {} ≥ {max} ms", crate::response::format_ms(actual)));
             }
         }
         if let Some(max) = limits.error_pct {
             let e = self.error_pct();
             if !errors_within(e, max) {
-                out.push(format!("errors {} > {}", pct_label(e), pct_label(max)));
+                let (e, max) = error_labels(e, max);
+                out.push(format!("errors {e} > {max}"));
             }
         }
         out
@@ -957,6 +976,31 @@ mod tests {
         // 0% errors allowed: passes with no failures, fails with any.
         assert!(errors_within(0.0, 0.0) && !errors_within(0.1, 0.0));
         assert!(errors_within(1.0, 1.0));
+        // Never "1% > 1%": the rate gets the decimals that tell it apart.
+        let labels = |e, m| {
+            let (e, m) = error_labels(e, m);
+            format!("{e} {m}")
+        };
+        assert_eq!(labels(1.04, 1.0), "1.04% 1.00%");
+        assert_eq!(labels(1.004, 1.0), "1.004% 1.000%");
+        assert_eq!(labels(0.996, 1.0), "0.996% 1.000%");
+        assert_eq!(labels(4.0, 3.96), "4.00% 3.96%", "a rounded limit too");
+        assert_eq!(labels(4.0, 4.0), "4% 4%");
+        assert_eq!(labels(3.0, 1.0), "3% 1%");
+        let mut over = LoadSummary {
+            count: 10_000,
+            failed: 104,
+            ..Default::default()
+        };
+        let one = Limits {
+            error_pct: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(over.failures(&one), vec!["errors 1.04% > 1.00%".to_string()]);
+        over.failed = 100;
+        assert!(over.failures(&one).is_empty(), "exactly at the limit passes");
+        // Latency is "under": the limit itself fails.
+        assert!(latency_within(1999.9, 2000) && !latency_within(2000.0, 2000));
 
         // One chart per limited percentile; p95 alone when none is limited.
         let shown = |s: &LoadSummary, p95, p99| {

@@ -69,12 +69,12 @@ impl Verdict {
     }
 }
 
-/// A pass limit with what came out: `p95 ≤ 300 ms ✓ 212 ms`.
+/// A pass limit with what came out: `p95 < 300 ms ✓ 212 ms`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LimitCheck {
     /// `p95_ms`, `error_pct`.
     pub metric: &'static str,
-    /// `p95 ≤ 300 ms`.
+    /// `p95 < 300 ms`.
     pub label: String,
     pub max: f64,
     pub actual: f64,
@@ -169,22 +169,23 @@ impl Report {
             if let Some(max) = max {
                 limits.push(LimitCheck {
                     metric,
-                    label: format!("{name} ≤ {max} ms"),
+                    label: format!("{name} < {max} ms"),
                     max: max as f64,
                     actual: actual.round(),
                     actual_label: format_ms(actual),
-                    pass: actual < max as f64,
+                    pass: crate::loadtest::latency_within(actual, max),
                 });
             }
         }
         if let Some(max) = run.config.limits.error_pct {
             let e = s.error_pct();
+            let (actual_label, max_label) = crate::loadtest::error_labels(e, max);
             limits.push(LimitCheck {
                 metric: "error_pct",
-                label: format!("errors ≤ {}", pct_label(max)),
+                label: format!("errors ≤ {max_label}"),
                 max,
                 actual: (e * 100.0).round() / 100.0,
-                actual_label: pct_label(e),
+                actual_label,
                 pass: crate::loadtest::errors_within(e, max),
             });
         }
@@ -642,7 +643,7 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
             "error_pct" => format!("Errors passed ({}).", l.actual_label),
             "avg_ms" => format!("Average latency passed ({}).", l.actual_label),
             "p99_ms" => format!("p99 latency passed ({}).", l.actual_label),
-            _ => format!("Latency passed (p95 {}).", l.actual_label),
+            _ => format!("p95 latency passed ({}).", l.actual_label),
         });
     }
     if parts.is_empty() {
@@ -815,7 +816,7 @@ mod tests {
         assert_eq!(
             r.reason,
             "Errors were 1.2%, above the 1% limit. 84 requests got 429 Too Many Requests and 36 got 503 Service \
-             Unavailable. Average latency passed (84 ms). Latency passed (p95 212 ms)."
+             Unavailable. Average latency passed (84 ms). p95 latency passed (212 ms)."
         );
         assert_eq!(r.limits.len(), 3);
         assert_eq!(r.limits[0].metric, "avg_ms");

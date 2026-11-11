@@ -609,7 +609,7 @@ impl Canvas<'_, '_> {
         self.y += h + 18.0;
     }
 
-    /// Pass limits on one line: `p95 ≤ 300 ms ✓ 212 ms · errors ≤ 1% ✕ 1.2%`.
+    /// Pass limits on one line: `p95 < 300 ms ✓ 212 ms · errors ≤ 1% ✕ 1.2%`.
     fn limits(&mut self, limits: &[LimitCheck]) {
         text(self.s, &self.f.sans, 8.5, dim(), M, self.y + 8.0, "Pass limits");
         let mut x = M + 110.0;

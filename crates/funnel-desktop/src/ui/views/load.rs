@@ -12,7 +12,10 @@ use crate::ui::kit::{
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
-use funnel_domain::loadtest::{errors_within, pct_label, Limits, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::loadtest::{
+    error_labels, errors_within, latency_within, pct_label, Limits, LoadRun, LoadSummary, LoadTest, LoadTestId,
+    StopWhen,
+};
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
 
@@ -805,6 +808,14 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                 config_strip(ui, test);
                 let err = summary.error_pct();
                 let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
+                // The rate and its limit with the decimals that tell them apart.
+                let (err_label, limit_label) = match test.limits.error_pct {
+                    Some(l) => {
+                        let (e, l) = error_labels(err, l);
+                        (e, Some(l))
+                    }
+                    None => (pct_label(err), None),
+                };
                 metric_row(
                     ui,
                     vec![
@@ -828,17 +839,12 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                         limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
                         (
                             "Errors".into(),
-                            pct_label(err),
+                            err_label,
                             Some((
                                 format!(
                                     "{}{} failed",
-                                    test.limits
-                                        .error_pct
-                                        .map(|l| format!(
-                                            "limit {} {} · ",
-                                            pct_label(l),
-                                            if err_ok { "✓" } else { "✗" }
-                                        ))
+                                    limit_label
+                                        .map(|l| format!("limit {l} {} · ", if err_ok { "✓" } else { "✗" }))
                                         .unwrap_or_default(),
                                     count(summary.failed)
                                 ),
@@ -871,7 +877,7 @@ fn limit_metric(
 ) -> (String, String, Option<(String, egui::Color32)>, egui::Color32) {
     match limit {
         Some(l) => {
-            let ok = actual < l as f64;
+            let ok = latency_within(actual, l);
             (
                 name.into(),
                 format_ms(actual),
@@ -1061,7 +1067,10 @@ fn status_codes(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest, width: f32)
                 let e = summary.error_pct();
                 let (text, color) = match test.limits.error_pct {
                     Some(l) => (
-                        format!("errors {} · limit {}", pct_label(e), pct_label(l)),
+                        {
+                            let (e, l) = error_labels(e, l);
+                            format!("errors {e} · limit {l}")
+                        },
                         if errors_within(e, l) { c::OK } else { c::ERR },
                     ),
                     None => (format!("errors {}", pct_label(e)), c::MUTED),
@@ -1282,10 +1291,10 @@ fn histogram(ui: &mut Ui, s: &LoadSummary) {
 fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
     card(ui, width, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        // Each percentile with a limit: (p, passed).
-        let checked: Vec<(u8, bool)> = [(95, limits.p95_ms), (99, limits.p99_ms)]
+        // Each percentile with a limit: (p, limit, passed).
+        let checked: Vec<(u8, u32, bool)> = [(95, limits.p95_ms), (99, limits.p99_ms)]
             .into_iter()
-            .filter_map(|(p, l)| l.map(|l| (p, s.percentile(p) < l as f64)))
+            .filter_map(|(p, l)| l.map(|l| (p, l, latency_within(s.percentile(p), l))))
             .collect();
         ui.horizontal(|ui| {
             ui.label(
@@ -1294,15 +1303,12 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
                     .color(c::TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (p, l) in [(99, limits.p99_ms), (95, limits.p95_ms)] {
-                    if let Some(l) = l {
-                        let ok = s.percentile(p) < l as f64;
-                        ui.label(
-                            RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
-                                .font(font::sans(11.0))
-                                .color(if ok { c::OK } else { c::ERR }),
-                        );
-                    }
+                for &(p, l, ok) in checked.iter().rev() {
+                    ui.label(
+                        RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
+                            .font(font::sans(11.0))
+                            .color(if ok { c::OK } else { c::ERR }),
+                    );
                 }
             });
         });
@@ -1314,10 +1320,10 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
                 pos2(rect.left() + slot * i as f32, rect.top()),
                 vec2(slot, rect.height()),
             );
-            let check = checked.iter().find(|(q, _)| q == p);
+            let check = checked.iter().find(|(q, _, _)| q == p);
             let color = match check {
-                Some((_, true)) => c::OK,
-                Some((_, false)) => c::ERR,
+                Some((_, _, true)) => c::OK,
+                Some((_, _, false)) => c::ERR,
                 None => c::TEXT,
             };
             if check.is_some() {

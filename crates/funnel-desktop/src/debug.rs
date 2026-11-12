@@ -1125,6 +1125,11 @@ impl Screenshot {
 
     /// Feed queued pointer events into egui's input (from `raw_input_hook`).
     pub fn inject(&mut self, raw: &mut egui::RawInput) {
+        // The script plays a user working in this window, so the window has
+        // the focus, as for anyone typing into it. Otherwise egui (0.31) sees
+        // no focused field while another app is in front (a terminal, an
+        // editor), and a run would depend on which window happens to be on top.
+        raw.focused = true;
         raw.events.append(&mut self.pending);
         if let Some(batch) = self.frames.pop_front() {
             raw.events.extend(batch);
@@ -1271,6 +1276,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             state.tabs.iter().map(|t| t.draft.name.clone()).collect::<Vec<_>>()
         ),
         format!("active={:?}", state.active_tab().map(|t| t.draft.name.clone())),
+        format!(
+            "grpc_method={:?}",
+            state.active_tab().and_then(|t| match &t.draft.kind {
+                funnel_domain::RequestKind::Grpc(g) => Some(format!("{}/{}", g.service, g.method)),
+                _ => None,
+            })
+        ),
         format!(
             "selected={:?}",
             state

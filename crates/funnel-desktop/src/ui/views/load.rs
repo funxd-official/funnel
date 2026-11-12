@@ -12,7 +12,10 @@ use crate::ui::kit::{
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align2, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
-use funnel_domain::loadtest::{pct_label, LoadRun, LoadSummary, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::loadtest::{
+    error_labels, errors_within, latency_within, limit_label, pct_label, Limits, LoadRun, LoadSummary, LoadTest,
+    LoadTestId, StopWhen,
+};
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
 
@@ -535,13 +538,36 @@ fn form_body(
 
     rule(ui);
     section(ui, "Pass if");
-    row(ui, "Limits", "The report says Passed or Failed.", |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("p95 <").font(font::sans(12.5)).color(c::MUTED));
-        opt_num(ui, &mut test.limits.p95_ms, "ms", "");
-        ui.label(RichText::new("errors <").font(font::sans(12.5)).color(c::MUTED));
-        opt_pct(ui, &mut test.limits.error_pct, "");
+    ui.label(
+        RichText::new("The report says Passed only when every limit below holds. Leave a box empty to skip it.")
+            .font(font::sans(11.5))
+            .color(c::DIM),
+    );
+    // One limit per row, each saying what it checks (all four on one line
+    // are wider than the form).
+    let l = &mut test.limits;
+    let avg = latency_hint(
+        l.avg_ms,
+        "the average call takes",
+        "Mean time per call, e.g. 3000 ms = 3 s.",
+    );
+    row(ui, "Average latency", &avg, |ui| {
+        opt_num(ui, &mut l.avg_ms, "ms", "off")
     });
+    let p95 = latency_hint(l.p95_ms, "95% of calls take", "95% of calls must be faster than this.");
+    row(ui, "p95 latency", &p95, |ui| opt_num(ui, &mut l.p95_ms, "ms", "off"));
+    let p99 = latency_hint(
+        l.p99_ms,
+        "99% of calls take",
+        "99% of calls must be faster; catches rare spikes.",
+    );
+    row(ui, "p99 latency", &p99, |ui| opt_num(ui, &mut l.p99_ms, "ms", "off"));
+    let errors = match l.error_pct {
+        Some(e) if e <= 0.0 => "Passes only when no call fails.".into(),
+        Some(e) => format!("Passes when at most {} of calls fail.", limit_label(e)),
+        None => "Share of calls that fail (any status but OK).".into(),
+    };
+    row(ui, "Error rate", &errors, |ui| opt_pct(ui, &mut l.error_pct, "off"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -780,11 +806,16 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 12.0;
                 config_strip(ui, test);
-                let limit_p95 = test.limits.p95_ms;
-                let p95 = summary.percentile(95);
-                let p95_ok = limit_p95.is_none_or(|l| p95 < l as f64);
                 let err = summary.error_pct();
-                let err_ok = test.limits.error_pct.is_none_or(|l| err < l);
+                let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
+                // The rate and its limit with the decimals that tell them apart.
+                let (err_label, limit_label) = match test.limits.error_pct {
+                    Some(l) => {
+                        let (e, l) = error_labels(err, l);
+                        (e, Some(l))
+                    }
+                    None => (pct_label(err), None),
+                };
                 metric_row(
                     ui,
                     vec![
@@ -797,37 +828,23 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
                             )),
                             c::TEXT,
                         ),
+                        limit_metric("Average", summary.avg_ms, test.limits.avg_ms, "mean"),
                         (
                             "p50".into(),
                             format_ms(summary.percentile(50)),
                             Some(("median".into(), c::DIM)),
                             c::TEXT,
                         ),
-                        (
-                            "p95".into(),
-                            format_ms(p95),
-                            limit_p95.map(|l| (format!("limit {l} ms {}", if p95_ok { "✓" } else { "✗" }), c::DIM)),
-                            if p95_ok { c::OK } else { c::ERR },
-                        ),
-                        (
-                            "p99".into(),
-                            format_ms(summary.percentile(99)),
-                            Some(("slowest 1%".into(), c::DIM)),
-                            c::TEXT,
-                        ),
+                        limit_metric("p95", summary.percentile(95), test.limits.p95_ms, "slowest 5%"),
+                        limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
                         (
                             "Errors".into(),
-                            pct_label(err),
+                            err_label,
                             Some((
                                 format!(
                                     "{}{} failed",
-                                    test.limits
-                                        .error_pct
-                                        .map(|l| format!(
-                                            "limit {} {} · ",
-                                            pct_label(l),
-                                            if err_ok { "✓" } else { "✗" }
-                                        ))
+                                    limit_label
+                                        .map(|l| format!("limit {l} {} · ", if err_ok { "✓" } else { "✗" }))
                                         .unwrap_or_default(),
                                     count(summary.failed)
                                 ),
@@ -841,6 +858,40 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
             });
         });
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+}
+
+/// What a latency limit means, with its value read back (`3000` → "3.0 s").
+fn latency_hint(limit: Option<u32>, who: &str, unset: &str) -> String {
+    match limit {
+        Some(ms) => format!("Passes when {who} under {}.", format_ms(ms as f64)),
+        None => unset.into(),
+    }
+}
+
+/// A latency box: green or red against its limit, plain without one.
+fn limit_metric(
+    name: &str,
+    actual: f64,
+    limit: Option<u32>,
+    note: &str,
+) -> (String, String, Option<(String, egui::Color32)>, egui::Color32) {
+    match limit {
+        Some(l) => {
+            let ok = latency_within(actual, l);
+            (
+                name.into(),
+                format_ms(actual),
+                Some((format!("limit {l} ms {}", if ok { "✓" } else { "✗" }), c::DIM)),
+                if ok { c::OK } else { c::ERR },
+            )
+        }
+        None => (
+            name.into(),
+            format_ms(actual),
+            (!note.is_empty()).then(|| (note.to_string(), c::DIM)),
+            c::TEXT,
+        ),
+    }
 }
 
 fn config_strip(ui: &mut Ui, test: &LoadTest) {
@@ -863,13 +914,7 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
         ),
     });
     items.push(("Rate", test.rate.map_or("no limit".into(), |r| format!("{r} rps"))));
-    let mut limits = Vec::new();
-    if let Some(p) = test.limits.p95_ms {
-        limits.push(format!("p95 < {p} ms"));
-    }
-    if let Some(e) = test.limits.error_pct {
-        limits.push(format!("errors < {}", pct_label(e)));
-    }
+    let limits = test.limits.pass_if();
     Frame::new()
         .stroke(stroke(1.0, c::LINE))
         .corner_radius(4)
@@ -889,21 +934,21 @@ fn config_strip(ui: &mut Ui, test: &LoadTest) {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new("Pass if").font(font::sans(11.0)).color(c::DIM));
-                        ui.label(RichText::new(limits.join(" · ")).font(font::mono(12.5)).color(c::TEXT));
+                        ui.label(RichText::new(&limits).font(font::mono(12.5)).color(c::TEXT));
                     });
                 }
             });
         });
 }
 
-/// Throughput and p95 per second on the left; status codes and top errors on the right.
+/// Throughput and latency per second on the left; status codes and top errors on the right.
 fn charts_and_statuses(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest) {
     let gap = 12.0;
     let right_w = 320.0;
     let left_w = ui.available_width() - right_w - gap;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        card(ui, left_w, |ui| timeline(ui, summary, test.limits.p95_ms));
+        card(ui, left_w, |ui| timeline(ui, summary, &test.limits));
         ui.vertical(|ui| {
             ui.set_width(right_w);
             ui.spacing_mut().item_spacing.y = gap;
@@ -913,7 +958,7 @@ fn charts_and_statuses(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest) {
     });
 }
 
-fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
+fn timeline(ui: &mut Ui, summary: &LoadSummary, limits: &Limits) {
     ui.spacing_mut().item_spacing.y = 6.0;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Throughput").font(font::strong(12.5)).color(c::TEXT));
@@ -927,27 +972,27 @@ fn timeline(ui: &mut Ui, summary: &LoadSummary, p95_limit: Option<u32>) {
     let ticks = &summary.timeline;
     let calls: Vec<f64> = ticks.iter().map(|t| t.calls as f64).collect();
     bars(ui, &calls, 120.0, c::INFO.gamma_multiply(0.75), None);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("p95 latency").font(font::strong(12.5)).color(c::TEXT));
-        if let Some(l) = p95_limit {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("limit {l} ms"))
-                        .font(font::sans(11.0))
-                        .color(c::ERR),
-                );
-            });
-        }
-    });
-    let p95: Vec<f64> = ticks.iter().map(|t| t.p95_ms).collect();
-    bars(
-        ui,
-        &p95,
-        70.0,
-        c::ACCENT.gamma_multiply(0.55),
-        p95_limit.map(|l| l as f64),
-    );
+    // One chart per latency limit, each with its own limit line.
+    for (p, limit, latency) in summary.latency_timelines(limits.p95_ms.map(f64::from), limits.p99_ms.map(f64::from)) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("p{p} latency"))
+                    .font(font::strong(12.5))
+                    .color(c::TEXT),
+            );
+            if let Some(l) = limit {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("limit {l} ms"))
+                            .font(font::sans(11.0))
+                            .color(c::ERR),
+                    );
+                });
+            }
+        });
+        bars(ui, &latency, 70.0, c::ACCENT.gamma_multiply(0.55), limit);
+    }
     let secs = ticks.len() as u64;
     ui.horizontal(|ui| {
         ui.label(RichText::new("0:00").font(font::mono(10.5)).color(c::DIM));
@@ -1010,8 +1055,11 @@ fn status_codes(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest, width: f32)
                 let e = summary.error_pct();
                 let (text, color) = match test.limits.error_pct {
                     Some(l) => (
-                        format!("errors {} · limit {}", pct_label(e), pct_label(l)),
-                        if e < l { c::OK } else { c::ERR },
+                        {
+                            let (e, l) = error_labels(e, l);
+                            format!("errors {e} · limit {l}")
+                        },
+                        if errors_within(e, l) { c::OK } else { c::ERR },
                     ),
                     None => (format!("errors {}", pct_label(e)), c::MUTED),
                 };
@@ -1156,7 +1204,7 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                         ("Count".into(), count(s.count), None, c::TEXT),
                         ("Total time".into(), format_ms(s.duration_ms), None, c::TEXT),
                         ("Requests / s".into(), format!("{:.0}", s.rps), None, c::TEXT),
-                        ("Average".into(), format_ms(s.avg_ms), None, c::TEXT),
+                        limit_metric("Average", s.avg_ms, run.config.limits.avg_ms, ""),
                         ("Fastest".into(), format_ms(s.fastest_ms), None, c::TEXT),
                         ("Slowest".into(), format_ms(s.slowest_ms), None, c::TEXT),
                     ],
@@ -1170,12 +1218,12 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                     ui.vertical(|ui| {
                         ui.set_width(right_w);
                         ui.spacing_mut().item_spacing.y = gap;
-                        percentiles(ui, s, run.config.limits.p95_ms, right_w);
+                        percentiles(ui, s, &run.config.limits, right_w);
                         status_codes(ui, s, &run.config, right_w);
                         top_errors(ui, s, right_w);
                     });
                 });
-                card(ui, ui.available_width(), |ui| timeline(ui, s, run.config.limits.p95_ms));
+                card(ui, ui.available_width(), |ui| timeline(ui, s, &run.config.limits));
             });
         });
 }
@@ -1228,26 +1276,29 @@ fn histogram(ui: &mut Ui, s: &LoadSummary) {
     }
 }
 
-fn percentiles(ui: &mut Ui, s: &LoadSummary, p95_limit: Option<u32>, width: f32) {
+fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
     card(ui, width, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        let p95 = s.percentile(95);
-        let ok = p95_limit.is_none_or(|l| p95 < l as f64);
+        // Each percentile with a limit: (p, limit, passed).
+        let checked: Vec<(u8, u32, bool)> = [(95, limits.p95_ms), (99, limits.p99_ms)]
+            .into_iter()
+            .filter_map(|(p, l)| l.map(|l| (p, l, latency_within(s.percentile(p), l))))
+            .collect();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Latency distribution")
                     .font(font::strong(12.5))
                     .color(c::TEXT),
             );
-            if let Some(l) = p95_limit {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for &(p, l, ok) in checked.iter().rev() {
                     ui.label(
-                        RichText::new(format!("p95 limit {l} ms {}", if ok { "✓" } else { "✗" }))
+                        RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
                             .font(font::sans(11.0))
                             .color(if ok { c::OK } else { c::ERR }),
                     );
-                });
-            }
+                }
+            });
         });
         let n = s.percentiles.len().max(1) as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -1257,17 +1308,13 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, p95_limit: Option<u32>, width: f32)
                 pos2(rect.left() + slot * i as f32, rect.top()),
                 vec2(slot, rect.height()),
             );
-            let is95 = *p == 95 && p95_limit.is_some();
-            let color = if is95 {
-                if ok {
-                    c::OK
-                } else {
-                    c::ERR
-                }
-            } else {
-                c::TEXT
+            let check = checked.iter().find(|(q, _, _)| q == p);
+            let color = match check {
+                Some((_, _, true)) => c::OK,
+                Some((_, _, false)) => c::ERR,
+                None => c::TEXT,
             };
-            if is95 {
+            if check.is_some() {
                 ui.painter().rect_filled(r.shrink(1.0), 3, tint(color, 26));
             }
             ui.painter().text(

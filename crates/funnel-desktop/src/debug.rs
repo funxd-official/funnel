@@ -130,6 +130,7 @@ impl Screenshot {
         match step.as_str() {
             "sample" => out.push(Action::CreateSample),
             "send" => out.extend(tab.map(Action::Send)),
+            "wsclose" => out.extend(tab.map(Action::WsDisconnect)),
             "history" => out.push(Action::Section(Section::History)),
             "env" => out.push(Action::Section(Section::Env)),
             "settings" => out.push(Action::OpenSettings(SettingsPage::Requests)),
@@ -551,6 +552,27 @@ impl Screenshot {
                 state.tests.load.paste = s[8..].to_string();
                 out.extend(state.tests.load.selected.map(Action::ApplyLoadCommand));
             }
+            // loadlimits:AVG:P95:P99:ERR — the pass limits ("-" is off).
+            s if s.starts_with("loadlimits:") => {
+                let v: Vec<&str> = s[11..].split(':').collect();
+                let ms = |i: usize| v.get(i).and_then(|n| n.parse().ok());
+                if let Some(id) = state.tests.load.selected {
+                    if let Some(t) = state.tests.load.test_mut(id) {
+                        t.limits = funnel_domain::loadtest::Limits {
+                            avg_ms: ms(0),
+                            p95_ms: ms(1),
+                            p99_ms: ms(2),
+                            error_pct: v.get(3).and_then(|n| n.parse().ok()),
+                        };
+                    }
+                    state.mark_load_dirty(id);
+                }
+            }
+            // openrun:N — the Nth load run in Recent runs (0 = newest).
+            s if s.starts_with("openrun:") => {
+                let n: usize = s[8..].parse().unwrap_or(0);
+                out.extend(state.tests.load.runs.get(n).map(|r| Action::OpenLoadRun(r.id)));
+            }
             "runload" => out.extend(state.tests.load.selected.map(Action::RunLoadTest)),
             "stopload" => out.push(Action::StopLoadTest),
             "loadconfig" => out.extend(state.tests.load.selected.map(Action::SelectLoadTest)),
@@ -950,6 +972,14 @@ impl Screenshot {
                 }
             }
             s if s.starts_with("importfile:") => out.push(Action::OpenImport(vec![PathBuf::from(&s[11..])])),
+            // importfiles:A;B;C — several files at once (one Import dialog).
+            s if s.starts_with("importfiles:") => {
+                out.push(Action::OpenImport(s[12..].split(';').map(PathBuf::from).collect()))
+            }
+            // removesource:N — the Nth source's Remove in the Import dialog.
+            s if s.starts_with("removesource:") => {
+                out.extend(s[13..].parse().ok().map(Action::RemoveImportSource));
+            }
             s if s.starts_with("pastefile:") => {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
             }
@@ -1138,9 +1168,18 @@ fn dump(state: &AppState, ctx: &egui::Context) {
     let dialog = match &state.dialog {
         None => "none".to_string(),
         Some(Dialog::Import(d)) => format!(
-            "import sources={} server={} errors={:?}",
+            "import sources={} server={} files={} paste={:?} address={:?} titles={:?} errors={:?}",
             d.sources.len() + d.pasted.iter().count(),
             d.server.sources.len(),
+            d.files.len(),
+            d.paste,
+            d.server.address,
+            d.sources
+                .iter()
+                .chain(d.pasted.iter())
+                .chain(d.server.sources.iter())
+                .map(|s| s.title.clone())
+                .collect::<Vec<_>>(),
             d.sources
                 .iter()
                 .chain(d.server.sources.iter())
@@ -1671,6 +1710,30 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .map(|t| format!("{} stop={:?} c={} rate={:?}", t.name, t.stop, t.concurrency, t.rate))
             .collect::<Vec<_>>()
     ));
+    // The latency the open report (or the live run) charts per second, and its limit.
+    let report = load.report.and_then(|id| load.run(id)).map(|r| ("load_chart", r));
+    let live = load
+        .running
+        .as_ref()
+        .and_then(|r| r.live.as_ref())
+        .map(|r| ("load_live_chart", r));
+    for (name, run) in report.into_iter().chain(live) {
+        let l = &run.config.limits;
+        let charts: Vec<String> = run
+            .summary
+            .latency_timelines(l.p95_ms.map(f64::from), l.p99_ms.map(f64::from))
+            .into_iter()
+            .map(|(p, limit, _)| format!("p{p} limit={limit:?}"))
+            .collect();
+        lines.push(format!("{name}={}", charts.join(" + ")));
+    }
+    if let Some(t) = load.selected.and_then(|id| load.test(id)) {
+        lines.push(format!(
+            "load_config=pass_if={:?} data_file={:?}",
+            t.limits.pass_if(),
+            t.data_file
+        ));
+    }
     lines.push(format!(
         "load_selected={:?} report={} running={}",
         load.selected.and_then(|id| load.test(id)).map(|t| t.name.clone()),

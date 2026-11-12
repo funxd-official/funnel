@@ -37,6 +37,11 @@ class LocalServer(http.server.ThreadingHTTPServer):
     # reach the server of whichever e2e run got there: not what it means here.
     allow_reuse_address = os.name != "nt"
 
+    def handle_error(self, request, client_address):
+        # The app hanging up mid-answer (Stop, a cut-off call) is expected.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            super().handle_error(request, client_address)
+
 
 class Case:
     def __init__(self, name, script, check, online=False, wait=800):
@@ -1300,6 +1305,26 @@ def layout_cases(tmp):
     s = app("tree2", "sample,x,dump")
     add("L4 Another data folder starts with everything open", field(s, "collapsed") == "[]", s, "tree2")
 
+    # Preview tabs: one click shows a request in a tab the next click replaces,
+    # unless Settings › Requests turns that off.
+    s = app("pv-on", "sample,click:170:235,x,click:170:261,x,dump")
+    add("L4b One click replaces the preview tab",
+        field(s, "tabs") == '["SayHello", "Create session"]', s, "pv-on")
+    run_app(os.path.join(d, "pv-off"), "x,dump")
+    cfg_path = os.path.join(d, "pv-off", "settings.json")
+    cfg = json.load(open(cfg_path))
+    cfg["preview_tabs"] = False
+    json.dump(cfg, open(cfg_path, "w"))
+    s = app("pv-off", "sample,click:170:235,x,click:170:261,x,dump")
+    add("L4c Preview tabs off: every click keeps its own tab",
+        field(s, "tabs") == '["SayHello", "Get user", "Create session"]', s, "pv-off")
+
+    # Number fields in Settings: clicking selects the number, the box can be
+    # emptied while typing, and the new number is kept.
+    s = app("timeout", "settings,x,click:682:175,x,key:Backspace,x,pastetext:%s,x,dump" % fx("thirty.txt"))
+    cfg = json.load(open(os.path.join(d, "timeout", "settings.json")))
+    add("L4d Timeout can be cleared and typed again (30)", cfg["timeout_secs"] == 30, s, "timeout")
+
     # Divider: where it starts, dragged, kept, clamped, reset.
     s = app("split", "sample,new,x,dump")
     x0 = divider(s)
@@ -1895,6 +1920,23 @@ def update_cases(tmp):
     add("U14d Negative: nothing newer on either channel is up to date",
         state(s).startswith("UpToDate"), s, "u14d")
 
+    # A beta build on the Stable channel: the older Stable is offered, never
+    # downloaded by itself, and only with Download; Beta again drops it.
+    beta_build = {"FUNNEL_VERSION": "9.9.10-beta.1"}
+    s = app("u14f", "about,checkupdate,updatewait,x,dump", **beta_build)
+    add("U14f A beta on Stable is offered Stable 9.9.9 to go back, without downloading it",
+        state(s) == 'Available { version: "9.9.9" }', s, "u14f")
+    s = app("u14g", "about,checkupdate,updatewait,x,resumeupdate,updatewait,x,dump", **beta_build)
+    add("U14g Download stages the Stable version to go back to",
+        state(s) == 'Ready { version: "9.9.9" }', s, "u14g")
+    s = app("u14h", "about,checkupdate,updatewait,x,resumeupdate,updatewait,x,updatechannel:beta,x,updatewait,x,dump",
+            **beta_build)
+    add("U14h Back on Beta, the staged Stable is dropped",
+        state(s).startswith("UpToDate") and not os.path.exists(os.path.join(d, "u14h", "updates", "staged.json")),
+        s, "u14h")
+    s = app("u14i", "about,updatechannel:beta,x,updatewait,x,dump", folder="beta-old", **beta_build)
+    add("U14i Negative: on Beta, an older Stable is never offered", state(s).startswith("UpToDate"), s, "u14i")
+
     s = app("u15", "x,x,x,x,x,updatewait,x,dump")
     add("U15 Checks by itself shortly after launch", state(s) == 'Ready { version: "9.9.9" }', s, "u15")
 
@@ -2106,6 +2148,306 @@ def proto_import_cases(tmp):
     results.append(("75 Choosing the folder fixes it and is remembered on this computer",
                     "errors=[]" in field(s, "dialog") and "libs" in read(os.path.join(home, "settings.json")),
                     s, home))
+    return results
+
+
+def import_remove_cases(tmp):
+    """Remove in the Import dialog: one source taken out (a real click on
+    its Remove, from files, the pasted text or a server) before Import all."""
+    results = []
+    d = os.path.join(tmp, "import-remove")
+    lost_dir = os.path.join(d, "src", "elsewhere")
+    os.makedirs(lost_dir, exist_ok=True)
+    lost = os.path.join(lost_dir, "svc.proto")
+    with open(lost, "w", encoding="utf-8") as f:
+        f.write('syntax = "proto3";\nimport "shared/types.proto";\nservice S { rpc A (shared.T) returns (shared.T); }\n')
+    libs = os.path.join(d, "src", "libs", "shared")
+    os.makedirs(libs, exist_ok=True)
+    with open(os.path.join(libs, "types.proto"), "w", encoding="utf-8") as f:
+        f.write('syntax = "proto3";\npackage shared;\nmessage T { string v = 1; }\n')
+    three = "importfiles:%s;%s;%s,x," % (fx("broken.proto"), fx("postman.json"), fx("curl.txt"))
+    first_remove = "click:905:404"  # Remove on the first of three rows
+    paste_box = "click:635:266"
+
+    def add(name, home, script, check):
+        h = os.path.join(d, home)
+        s = run_app(h, script)
+        results.append((name, bool(check(h, s)), s, h))
+
+    def dialog(s):
+        return field(s, "dialog")
+
+    add("I1 Remove (a real click) takes a broken .proto out, the rest imports",
+        "i1", three + "dump:before," + first_remove + ",x,dump:after,apply,x,dump",
+        lambda h, s: 'titles=["postman.json", "curl.txt"]' in read(os.path.join(h, "state-after.txt"))
+        and "files=2" in read(os.path.join(h, "state-after.txt"))
+        and "errors=[]" in read(os.path.join(h, "state-after.txt"))
+        and dialog(s) == "none" and "List pets" in yaml_in(h) and "broken" not in yaml_in(h))
+    add("I2 Removing a middle source takes out that one only",
+        "i2", three + "removesource:1,x,dump",
+        lambda h, s: 'titles=["broken.proto", "curl.txt"]' in dialog(s) and "files=2" in dialog(s))
+    add("I3 Removing pasted cURL clears the paste box, the files stay",
+        "i3", three + paste_box + ",pastetext:%s,x,dump:pasted,removesource:3,x,dump" % fx("curl.txt"),
+        lambda h, s: "sources=4" in read(os.path.join(h, "state-pasted.txt"))
+        and 'paste=""' in dialog(s) and "sources=3" in dialog(s))
+    add("I4 Negative: a server that can't be reached is removed, its address stays to try again",
+        "i4", "import,server:127.0.0.1:9,waitserver,x,dump:failed,removesource:0,x,dump",
+        lambda h, s: "server=1" in read(os.path.join(h, "state-failed.txt"))
+        and "errors=[]" not in read(os.path.join(h, "state-failed.txt"))
+        and "server=0" in dialog(s) and 'address="127.0.0.1:9"' in dialog(s) and "errors=[]" in dialog(s))
+    add("I5 Edge: everything removed: Import all does nothing and the dialog stays",
+        "i5", "importfile:%s,x,removesource:0,x,apply,x,dump" % fx("postman.json"),
+        lambda h, s: dialog(s).startswith("import sources=0 server=0 files=0") and "List pets" not in yaml_in(h))
+    add("I6 Edge: a removed .proto doesn't come back when a proto folder is chosen",
+        "i6", "importfiles:%s;%s,x,removesource:0,x,protofolder:%s,x,dump"
+        % (lost, fx("postman.json"), os.path.join(d, "src", "libs")),
+        lambda h, s: 'titles=["postman.json"]' in dialog(s) and "files=1" in dialog(s))
+    add("I7 Edge: all .proto files are one row, Remove takes every one of them",
+        "i7", "importfiles:%s;%s;%s,x,removesource:0,x,dump" % (fx("broken.proto"), fx("orders.proto"), fx("postman.json")),
+        lambda h, s: 'titles=["postman.json"]' in dialog(s) and "files=1" in dialog(s))
+    add("I8 Edge: a Remove for a row that isn't there changes nothing",
+        "i8", three + "removesource:9,x,dump",
+        lambda h, s: "sources=3" in dialog(s) and "files=3" in dialog(s))
+    add("I9 Remove the only good file: Import all then has nothing to import",
+        "i9", three + "removesource:1,removesource:1,x,apply,x,dump",
+        lambda h, s: 'titles=["broken.proto"]' in dialog(s) and "List pets" not in yaml_in(h))
+    add("I10 After a Remove, a file dropped in again shows up again",
+        "i10", three + "removesource:1,x,importfile:%s,x,dump" % fx("postman.json"),
+        lambda h, s: "postman.json" in dialog(s))
+    return results
+
+
+def capture_server():
+    """A local server that answers 200 and keeps every request it got:
+    (method, path, body) — to prove what was (or wasn't) sent."""
+    import threading
+    got = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            got.append((self.command, self.path, self.rfile.read(n) if n else b""))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+        do_PUT = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def safety_cases(tmp):
+    """Audit fixes: a shared collection or load test can't send a file from
+    outside the workspace, History hides typed-in passwords and stays short,
+    run logs keep lines a newer version wrote, and error limits read as typed."""
+    results = []
+    d = os.path.join(tmp, "safety")
+    base, got = capture_server()
+    load_base = load_server()
+    secret_dir = os.path.join(d, "secrets")
+    os.makedirs(secret_dir, exist_ok=True)
+    secret = os.path.join(secret_dir, "id_rsa")
+    with open(secret, "w") as f:
+        f.write("TOP-SECRET-KEY")
+    rows = os.path.join(secret_dir, "rows.csv")
+    with open(rows, "w") as f:
+        f.write("user\nSECRETROW\n")
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def sent(text):
+        return any(text.encode() in b or text in p for _, p, b in got)
+
+    def yaml_files(home, sub="collections"):
+        return glob.glob(os.path.join(d, home, "workspace", sub, "**", "*.yaml"), recursive=True)
+
+    def rewrite(files, old, new):
+        n = 0
+        for f in files:
+            t = read(f)
+            if old in t:
+                open(f, "w", encoding="utf-8", newline="").write(t.replace(old, new))
+                n += 1
+        return n
+
+    def upload_home(home):
+        """A request uploading workspace/files/note.txt to the capture server."""
+        ws_file = os.path.join(d, home, "workspace", "files", "note.txt")
+        os.makedirs(os.path.dirname(ws_file), exist_ok=True)
+        with open(ws_file, "w") as f:
+            f.write("INSIDE-OK-%s" % home)
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/up/%s,multipart:%s,x,send,x,dump"
+                       % (base, home, ws_file))
+
+    # S1 positive control: a file inside the workspace uploads, saved relative.
+    s = upload_home("s1")
+    add("S1 An upload inside the workspace is sent and saved as a relative path",
+        sent("INSIDE-OK-s1") and rewrite(yaml_files("s1"), "files/note.txt", "files/note.txt") == 1, s, "s1")
+    # S2 a teammate's commit points the upload at /…/secrets/id_rsa.
+    upload_home("s2")
+    n = rewrite(yaml_files("s2"), "files/note.txt", secret)
+    s = run_app(os.path.join(d, "s2"), "tab:1,x,send,x,dump")
+    no_file = 'Choose a file for "file" in Body › Multipart'
+    add("S2 Negative: an absolute upload path from the YAML is not read or sent; the request says to choose a file",
+        n == 1 and sum(1 for _, p, _ in got if p == "/up/s2") == 1 and not sent("TOP-SECRET-KEY")
+        and no_file in field(s, "error"), s, "s2")
+    # S3 …or climbs out of the workspace with ../
+    upload_home("s3")
+    rel = os.path.relpath(secret, os.path.join(d, "s3", "workspace"))
+    n = rewrite(yaml_files("s3"), "files/note.txt", rel)
+    s = run_app(os.path.join(d, "s3"), "tab:1,x,send,x,dump")
+    add("S3 Negative: an upload path with ../ from the YAML is not read or sent",
+        n == 1 and ".." in rel and sum(1 for _, p, _ in got if p == "/up/s3") == 1 and not sent("TOP-SECRET-KEY")
+        and no_file in field(s, "error"), s, "s3")
+    # S4 this computer's own pick outside the workspace still works after a restart.
+    h = os.path.join(d, "s4")
+    run_app(h, "sample,tab:1,seturl:%s/up/s4,multipart:%s,x,x,dump" % (base, secret))
+    s = run_app(h, "tab:1,x,send,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s4"))
+    add("S4 Edge: a file picked on this computer outside the workspace still uploads after restart",
+        sent("TOP-SECRET-KEY") and secret not in yaml and "secrets" in read(os.path.join(h, "local-paths.json")),
+        s, "s4")
+    got.clear()
+
+    # Load test data files.
+    def data_home(home, data_path):
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/user/{{user}},x,newload:1,close,"
+                       "loadcmd:oha -n 4 -c 1 --data-file %s,x,dump" % (base, data_path))
+
+    ws_rows = lambda home: os.path.join(d, home, "workspace", "data", "users.csv")
+
+    def make_rows(home, name):
+        os.makedirs(os.path.dirname(ws_rows(home)), exist_ok=True)
+        with open(ws_rows(home), "w") as f:
+            f.write("user\n%s\n" % name)
+
+    # S5 positive control: a data file inside the workspace is read and saved relative.
+    make_rows("s5", "INSIDEROW")
+    data_home("s5", ws_rows("s5"))
+    s = run_app(os.path.join(d, "s5"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s5", "tests"))
+    add("S5 A data file inside the workspace is used and saved relative",
+        sent("/user/INSIDEROW") and "data_file: data/users.csv" in yaml, s, "s5")
+    # S6 a teammate's commit points data_file at an absolute path.
+    make_rows("s6", "OKROW")
+    data_home("s6", ws_rows("s6"))
+    n = rewrite(yaml_files("s6", "tests"), "data/users.csv", rows)
+    s = run_app(os.path.join(d, "s6"), "tests,x,runload,loadwait,x,dump")
+    add("S6 Negative: an absolute data_file from the YAML is never read",
+        n == 1 and not sent("SECRETROW") and "data_file=None" in field(s, "load_config"), s, "s6")
+    # S7 …or with ../
+    make_rows("s7", "OKROW")
+    data_home("s7", ws_rows("s7"))
+    n = rewrite(yaml_files("s7", "tests"), "data/users.csv",
+                os.path.relpath(rows, os.path.join(d, "s7", "workspace")))
+    s = run_app(os.path.join(d, "s7"), "tests,x,runload,loadwait,x,dump")
+    add("S7 Negative: a data_file with ../ from the YAML is never read",
+        n == 1 and not sent("SECRETROW") and "data_file=None" in field(s, "load_config"), s, "s7")
+    # S8 this computer's own outside data file: kept locally, works after a restart.
+    data_home("s8", rows)
+    s = run_app(os.path.join(d, "s8"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8", "tests"))
+    add("S8 Edge: a data file picked on this computer outside the workspace works after restart, not in the YAML",
+        sent("/user/SECRETROW") and rows not in yaml and "rows.csv" in read(os.path.join(d, "s8", "load-local-paths.json")),
+        s, "s8")
+    got.clear()
+
+    # S9 History hides a typed-in password (the server still gets it).
+    curl = os.path.join(d, "login.txt")
+    with open(curl, "w") as f:
+        f.write("curl -X POST %s/login -H 'Content-Type: application/json' "
+                "-d '{\"user\":\"ana\",\"password\":\"hunter2\",\"client_secret\":\"s3cr3t\"}'" % base)
+    h = os.path.join(d, "s9")
+    s = run_app(h, "sample,pastefile:%s,x,send,x,dump" % curl)
+    hist = read(os.path.join(h, "history.jsonl"))
+    add("S9 History hides a password typed into the body; the server still gets it",
+        sent("hunter2") and "ana" in hist and "hunter2" not in hist and "s3cr3t" not in hist, s + "\n" + hist[-400:], "s9")
+    # S10 a big History file is cut to what the list shows, newest kept.
+    h = os.path.join(d, "s10")
+    os.makedirs(h, exist_ok=True)
+    import datetime
+    import uuid
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with open(os.path.join(h, "history.jsonl"), "w") as f:
+        for i in range(620):
+            at = (now - datetime.timedelta(minutes=620 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            f.write(json.dumps({"id": str(uuid.uuid4()), "at": at, "name": "req %d" % i, "protocol": "Http",
+                                "badge": "GET", "sent": {"target": "GET https://x", "headers": [], "body": ""},
+                                "outcome": {"Failed": "Cancelled"}, "duration_ms": 1.0}) + "\n")
+    s = run_app(h, "x,dump")
+    lines = read(os.path.join(h, "history.jsonl")).splitlines()
+    add("S10 Edge: a History file with 620 recent entries is cut to the newest 500 on start",
+        len(lines) == 500 and '"req 619"' in lines[-1] and '"req 119"' not in "".join(lines)
+        and field(s, "history").startswith("500"), s, "s10")
+
+    # S11 a load run log line from a newer version survives the next run.
+    h = os.path.join(d, "s11")
+    os.makedirs(h, exist_ok=True)
+    newer = '{"id":"0190a000-0000-7000-8000-000000000001","from":"a newer beta","stop":{"iterations":3}}'
+    with open(os.path.join(h, "load_runs.jsonl"), "w") as f:
+        f.write(newer + "\n")
+    s = run_app(h, "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 20 -c 2,x,runload,loadwait,x,dump"
+                % load_base)
+    log = read(os.path.join(h, "load_runs.jsonl"))
+    add("S11 Edge: a load run line this version can't read is kept after a new run",
+        "a newer beta" in log and len(log.splitlines()) == 2 and "count=20" in field(s, "load_runs"), s + "\n" + log[:300],
+        "s11")
+    # S12 the same for functional test runs.
+    h = os.path.join(d, "s12")
+    os.makedirs(h, exist_ok=True)
+    with open(os.path.join(h, "test_runs.jsonl"), "w") as f:
+        f.write(newer + "\n")
+    s = run_app(h, "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,dump" % base)
+    log = read(os.path.join(h, "test_runs.jsonl"))
+    add("S12 Edge: a test run line this version can't read is kept after a new run",
+        "a newer beta" in log and len(log.splitlines()) == 2, s + "\n" + log[:300], "s12")
+
+    # Error limits read as typed.
+    def limits_home(home, limits, tail="x,dump"):
+        out = os.path.join(d, home + "-out")
+        os.makedirs(out, exist_ok=True)
+        return run_app(os.path.join(d, home), "sample,tab:1,seturl:%s/users/1,x,newload:1,close,"
+                       "loadcmd:oha -n 100 -c 4,x,loadlimits:%s,x,%s" % (load_base, limits, tail),
+                       env={"FUNNEL_REPORT_DIR": out})
+
+    s = limits_home("s13", "3000:-:2000:3.96")
+    add("S13 Pass if shows an error limit of 3.96% as 3.96%, not 4%",
+        'pass_if="avg < 3000 ms · p99 < 2000 ms · errors ≤ 3.96%"' in field(s, "load_config"), s, "s13")
+    s = limits_home("s14", "-:-:-:0.5")
+    add("S14 Edge: 0.5% reads 0.5%",
+        'pass_if="errors ≤ 0.5%"' in field(s, "load_config"), s, "s14")
+    s = limits_home("s15", "-:-:-:0")
+    add("S15 Edge: 0% reads 0%", 'pass_if="errors ≤ 0%"' in field(s, "load_config"), s, "s15")
+    s = limits_home("s16", "-:-:-:-")
+    add("S16 Edge: no limits: Pass if is empty", 'pass_if=""' in field(s, "load_config"), s, "s16")
+    s = limits_home("s17", "-:-:-:4", "runload,loadwait,x,dump")
+    add("S17 Edge: 4% errors against exactly 4% passes",
+        "Passed" in field(s, "load_runs"), s, "s17")
+    s = limits_home("s18", "-:-:-:3.96", "runload,loadwait,x,exportreport:json,x,x,dump")
+    reports = sorted(glob.glob(os.path.join(d, "s18-out", "*.json")))
+    reason = json.loads(read(reports[-1])).get("reason", "") if reports else ""
+    add("S18 Negative: 4% errors against 3.96% fails, reads 4.00% > 3.96%, and the report's reason says the 3.96% limit",
+        "Failed · errors 4.00% > 3.96%" in field(s, "load_runs")
+        and reason.startswith("Errors were 4.00%, above the 3.96% limit."), s + "\nreason: " + reason, "s18")
+    s = limits_home("s19", "-:-:-:3.999", "runload,loadwait,x,dump")
+    add("S19 Edge: a limit typed with 3 decimals reads 3.999% and 4% errors fail as 4.000% > 3.999%",
+        "Failed · errors 4.000% > 3.999%" in field(s, "load_runs")
+        and 'pass_if="errors ≤ 3.999%"' in field(s, "load_config"), s, "s19")
+    s = limits_home("s20", "-:-:-:1", "runload,loadwait,x,dump")
+    add("S20 Negative: 4% against 1% stays short: errors 4% > 1%",
+        "Failed · errors 4% > 1%" in field(s, "load_runs"), s, "s20")
     return results
 
 
@@ -2469,9 +2811,12 @@ def json_list(text):
 
 
 def load_server():
-    """A local HTTP server for load tests: every 25th call is a 503."""
+    """A local HTTP server for load tests: every 25th call is a 503;
+    /sleep/MS answers after MS milliseconds, /clean never fails, /spike
+    makes every 50th call take 150 ms (a rare spike)."""
     import http.server
     import threading
+    import time
     count = [0]
     lock = threading.Lock()
 
@@ -2479,10 +2824,15 @@ def load_server():
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
+            if self.path.startswith("/sleep/"):
+                time.sleep(int(self.path.split("/")[2]) / 1000)
             with lock:
                 count[0] += 1
                 i = count[0]
-            code, body = (503, b"busy") if i % 25 == 0 else (200, b'{"ok":true}')
+            if self.path.startswith("/spike") and i % 50 == 0:
+                time.sleep(0.15)
+            fail = i % 25 == 0 and not self.path.startswith("/clean")
+            code, body = (503, b"busy") if fail else (200, b'{"ok":true}')
             self.send_response(code)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -2495,6 +2845,118 @@ def load_server():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def ws_server(mode):
+    """A local WebSocket server. "silent" finishes the handshake and then
+    never reads again (a dead line); "echo" answers pings and echoes text."""
+    import base64
+    import hashlib
+    import socket
+    import struct
+    import threading
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def frame(op, data):
+        n = len(data)
+        head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n))
+        return head + data
+
+    def recv_exact(c, n):
+        out = b""
+        while len(out) < n:
+            got = c.recv(n - len(out))
+            if not got:
+                raise OSError("closed")
+            out += got
+        return out
+
+    def serve(c):
+        req = b""
+        while b"\r\n\r\n" not in req:
+            req += c.recv(4096)
+        key = [l.split(b":", 1)[1].strip() for l in req.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        if mode == "silent":
+            threading.Event().wait()
+        try:
+            while True:
+                b1, b2 = recv_exact(c, 2)
+                op, n = b1 & 0x0F, b2 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", recv_exact(c, 2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", recv_exact(c, 8))[0]
+                mask = recv_exact(c, 4) if b2 & 0x80 else b"\0\0\0\0"
+                data = bytes(x ^ mask[i % 4] for i, x in enumerate(recv_exact(c, n)))
+                if op == 9:
+                    c.sendall(frame(10, data))
+                elif op == 1:
+                    c.sendall(frame(1, data))
+                elif op == 8:
+                    c.sendall(frame(8, b""))
+                    return
+        except OSError:
+            pass
+
+    def accept():
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return "ws://127.0.0.1:%d/live" % srv.getsockname()[1]
+
+
+def stability_cases(tmp):
+    """Hangs: a dead WebSocket line, Disconnect from it, and Stop on a load
+    test whose calls take longer than the run."""
+    results = []
+    wait = ",".join(["x"] * 34)
+    silent, echo = ws_server("silent"), ws_server("echo")
+
+    h = os.path.join(tmp, "stab-ws-dead")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,%s,dump" % (silent, wait), timeout=90)
+    log = field(s, "ws_log")
+    results.append(("ST1 Negative: a WebSocket server that goes silent is closed after a missed ping",
+                    "Connected" in log and "No answer from the server for 15 s" in log, s, h))
+
+    h = os.path.join(tmp, "stab-ws-alive")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,x,%s,send,x,x,dump" % (echo, wait), timeout=90)
+    log = field(s, "ws_log")
+    results.append(("ST2 Edge: a healthy WebSocket that answers pings stays open past 30 s",
+                    "No answer" not in log and log.count("subscribe") >= 2, s, h))
+
+    h = os.path.join(tmp, "stab-ws-close")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,x,x,wsclose,x,x,x,x,dump" % silent)
+    log = field(s, "ws_log")
+    results.append(("ST3 Negative: Disconnect from a server that stopped reading ends within seconds",
+                    "Disconnected" in log, s, h))
+
+    base = load_server()
+    h = os.path.join(tmp, "stab-load-stop")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -n 100 -c 4 -t 40s,x,"
+                   "runload,x,x,stopload,x,x,x,dump" % base)
+    results.append(("ST4 Negative: Stop ends a load test whose calls hang, without waiting for the timeout",
+                    "running=false" in s and "#1 Stopped" in field(s, "load_runs"), s, h))
+
+    h = os.path.join(tmp, "stab-load-timed")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -z 2s -c 4 -t 40s,x,"
+                   "runload,x,x,x,x,x,dump" % base)
+    results.append(("ST5 Edge: a 2 s load test ends on time when every call takes 30 s, and fails with no finished call",
+                    "running=false" in s and "#1 Failed · no call finished count=0" in field(s, "load_runs"), s, h))
+
+    h = os.path.join(tmp, "stab-load-again")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -n 100 -c 4 -t 40s,x,"
+                   "runload,x,stopload,x,x,runload,x,stopload,x,x,dump" % base)
+    results.append(("ST6 Edge: run, Stop, run again, Stop: both runs are kept, nothing still running",
+                    "running=false" in s and "#1 Stopped" in field(s, "load_runs")
+                    and "#2 Stopped" in field(s, "load_runs"), s, h))
+    return results
 
 
 def report_cases(tmp):
@@ -2555,6 +3017,120 @@ def report_cases(tmp):
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
         panel, "r1")
 
+    # Only a p99 limit (p95 off): the report charts and checks p99. The
+    # server fails 4% of calls, so errors ≤ 5% and a generous p99 pass.
+    s = app("r8", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -z 3s -c 4,x,"
+            "loadlimits:3000:-:2000:5,x,runload,loadwait,x,exportreport:json,x,x,dump" % base)
+    try:
+        j = json.loads(read(saved("json")))
+    except (ValueError, OSError):
+        j = {}
+    ticks = j.get("timeline") or []
+    add("R8 Only a p99 limit: the run is judged and charted on p99",
+        "load_chart=p99 limit=Some(2000.0)" in s and "Passed" in field(s, "load_runs")
+        and [l.get("metric") for l in j.get("limits", [])] == ["avg_ms", "p99_ms", "error_pct"]
+        and ticks and all("p99_ms" in t for t in ticks), s, "r8")
+    s = app("r9", "sample,tab:1,seturl:%s/users/1,x,newload:1,close,loadcmd:oha -n 100 -c 4,x,"
+            "loadlimits:-:300:2000:5,x,runload,loadwait,x,dump" % base)
+    add("R9 With both p95 and p99 limits there are two charts, each with its limit",
+        "load_chart=p95 limit=Some(300.0) + p99 limit=Some(2000.0)\n" in s, s, "r9")
+
+    def limits_run(home, path, cmd, limits, tail="runload,loadwait,x,dump"):
+        return app(home, "sample,tab:1,seturl:%s%s,x,newload:1,close,loadcmd:%s,x,loadlimits:%s,x,%s"
+                   % (base, path, cmd, limits, tail))
+
+    def limit_json(metric):
+        try:
+            j = json.loads(read(saved("json")))
+        except (ValueError, OSError):
+            return {}, {}
+        return j, next((l for l in j.get("limits", []) if l.get("metric") == metric), {})
+
+    # Calls take ~40 ms: a 10 ms p99 limit fails, on p99 alone.
+    s = limits_run("r10", "/sleep/40", "oha -n 40 -c 4", "-:-:10:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l = limit_json("p99_ms")
+    add("R10 Negative: p99 over its limit fails the run, the reason names p99",
+        re.search(r"Failed · p99 \d+ ms ≥ 10 ms", field(s, "load_runs")) and "load_chart=p99 limit=Some(10.0)" in s
+        and j.get("verdict") == "failed" and l.get("pass") is False, s, "r10")
+    s = limits_run("r11", "/sleep/40", "oha -n 40 -c 4", "10:-:-:-")
+    add("R11 Negative: average over its limit fails the run (p99 off)",
+        re.search(r"Failed · avg \d+ ms ≥ 10 ms", field(s, "load_runs")) and "load_chart=p95 limit=None" in s, s, "r11")
+    s = limits_run("r12", "/users/1", "oha -n 100 -c 4", "-:-:2000:0")
+    add("R12 Edge: errors limited to 0% fail when any call fails",
+        "Failed · errors 4% > 0%" in field(s, "load_runs"), s, "r12")
+    s = limits_run("r13", "/clean", "oha -n 100 -c 4", "-:-:2000:0")
+    add("R13 Edge: errors limited to 0% pass when no call fails",
+        "Passed" in field(s, "load_runs") and "failed=0" in field(s, "load_runs"), s, "r13")
+    s = limits_run("r14", "/users/1", "oha -n 100 -c 4", "-:-:-:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, _ = limit_json("p99_ms")
+    add("R14 Edge: every limit off passes, charts p95 without a limit line",
+        "Passed" in field(s, "load_runs") and "load_chart=p95 limit=None" in s and j.get("limits") == [], s, "r14")
+    s = limits_run("r15", "/users/1", "oha -z 60s -c 2", "-:-:2000:-", "runload,x,x,stopload,loadwait,x,dump")
+    add("R15 Edge: a run stopped early still charts p99",
+        "Stopped" in field(s, "load_runs") and "load_chart=p99 limit=Some(2000.0)" in s, s, "r15")
+    yaml = "".join(read(p) for p in glob.glob(os.path.join(d, "r8", "workspace", "tests", "load", "*.yaml")))
+    add("R16 Edge: the saved load test keeps p99 and leaves p95 out",
+        "p99_ms: 2000" in yaml and "avg_ms: 3000" in yaml and "p95_ms" not in yaml, yaml, "r8")
+
+    def headline(s):
+        return field(s, "load_runs")
+
+    # Every 50th call is slow: the average stays low, p99 catches the spike.
+    s = limits_run("r17", "/spike", "oha -n 200 -c 1", "50:-:50:-")
+    add("R17 Negative: a rare spike fails p99 while the average passes",
+        re.search(r"Failed · p99 \d+ ms ≥ 50 ms", headline(s)) and "avg " not in headline(s), s, "r17")
+    s = limits_run("r18", "/sleep/40", "oha -n 40 -c 4", "-:10:2000:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l99 = limit_json("p99_ms")
+    _, l95 = limit_json("p95_ms")
+    add("R18 Negative: p95 over its limit fails even when p99 passes",
+        re.search(r"Failed · p95 \d+ ms ≥ 10 ms", headline(s)) and l95.get("pass") is False and l99.get("pass") is True
+        and "load_chart=p95 limit=Some(10.0) + p99 limit=Some(2000.0)" in s, s, "r18")
+    s = limits_run("r19", "/sleep/40", "oha -n 40 -c 4", "-:10:10:-", "runload,loadwait,x,exportreport:json,x,x,dump")
+    j, l99 = limit_json("p99_ms")
+    _, l95 = limit_json("p95_ms")
+    add("R19 Negative: p95 and p99 both over: failed, both limits marked failed",
+        "Failed · p95 " in headline(s) and l95.get("pass") is False and l99.get("pass") is False
+        and j.get("verdict") == "failed", s, "r19")
+    s = limits_run("r20", "/users/1", "oha -n 100 -c 4", "-:-:2000:4")
+    add("R20 Edge: errors exactly at the limit (4% ≤ 4%) pass",
+        "Passed" in headline(s) and "failed=4" in headline(s), s, "r20")
+    s = limits_run("r21", "/users/1", "oha -n 100 -c 4", "-:-:2000:3.9")
+    add("R21 Negative: errors just over the limit fail, with the limit's decimals (4.0% > 3.9%)",
+        "Failed · errors 4.0% > 3.9%" in headline(s), s, "r21")
+    s = limits_run("r22", "/users/1", "oha -n 100 -c 4", "3000:-:2000:5",
+                   "runload,loadwait,x,exportreport:summary,x,x,dump")
+    summary = read(os.path.join(out, "summary.txt"))
+    add("R22 Copy summary has average, p95 and p99",
+        re.search(r"avg \d+ ms · p95 \d+ ms · p99 \d+ ms · errors 4%", summary), summary or s, "r22")
+    s = limits_run("r23", "/users/1", "oha -z 20s -c 2", "-:-:2000:-",
+                   "runload,x,x,x,dump:live,stopload,loadwait,x,dump")
+    live = read(os.path.join(d, "r23", "state-live.txt"))
+    add("R23 While running, the live chart already follows the p99 limit",
+        "load_live_chart=p99 limit=Some(2000.0)" in live and "running=true" in live, live, "r23")
+    # A report keeps the limits it ran with, even after the test changes.
+    s = limits_run("r24", "/users/1", "oha -n 100 -c 4", "-:-:2000:-",
+                   "runload,loadwait,x,loadconfig,loadlimits:-:300:-:-,x,openrun:0,x,dump")
+    add("R24 Edge: an old report keeps its p99 chart after the limits change to p95",
+        "load_chart=p99 limit=Some(2000.0)" in s, s, "r24")
+    # A restart keeps the limits: the next run is judged on p99 again.
+    s = app("r8", "tests,x,runload,loadwait,x,dump")
+    add("R25 Edge: after a restart the p99-only limit still applies",
+        "load_chart=p99 limit=Some(2000.0)" in s and field(s, "load_runs").count("Passed") == 2, s, "r8")
+    # 4% errors against a 3.96% limit: both would round to "4%".
+    s = limits_run("r27", "/users/1", "oha -n 100 -c 4", "-:-:-:3.96", "runload,loadwait,x,exportreport:json,x,x,dump")
+    _, le = limit_json("error_pct")
+    add("R27 Edge: a rate just over a limit that rounds the same reads 4.00% > 3.96%",
+        "Failed · errors 4.00% > 3.96%" in headline(s) and le.get("max") == 3.96 and le.get("pass") is False,
+        s, "r27")
+    # A run saved before p99 was kept per second: its report falls back to p95.
+    runs = glob.glob(os.path.join(d, "r24", "**", "load_runs.jsonl"), recursive=True)
+    if runs:
+        text = re.sub(r',"p99_ms":[-\d.e+]+\}', "}", read(runs[0]))
+        open(runs[0], "w", encoding="utf-8", newline="").write(text)
+    s = app("r24", "tests,x,openrun:0,x,dump")
+    add("R26 Edge: an older run without p99 per second still opens, on p95",
+        runs and "load_chart=p95 limit=None" in s and "Passed" in headline(s), s, "r24")
+
     # A functional run's report.
     s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
     try:
@@ -2582,7 +3158,7 @@ def load_cases(tmp, online):
     runs = field(s, "load_runs")
     results.append(("61 Load test runs every call and reports statuses and pass/fail",
                     "count=300 failed=12" in runs and "503 Service Unavailable" in runs
-                    and "Failed · errors 4% ≥ 1%" in runs and "report=true" in s, s, home))
+                    and "Failed · errors 4% > 1%" in runs and "report=true" in s, s, home))
 
     s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
     results.append(("62 Load test Stop ends the run and keeps a report",
@@ -2621,70 +3197,89 @@ def main():
 
     with ThreadPoolExecutor(max_workers=args.j) as pool:
         results = list(pool.map(check, cases))
+    print("== cases: %d/%d passed" % (sum(r[1] for r in results), len(results)), flush=True)
+
+    def group(name, run):
+        # Each group reports as soon as it ends; one that breaks doesn't lose the others.
+        try:
+            got = run()
+        except Exception as e:  # noqa: BLE001 - a broken group is a failed result, not a stopped run
+            got = [("!! %s broke: %r" % (name, e), False, "", tmp)]
+        print("== %s: %d/%d passed" % (name, sum(1 for r in got if r[1]), len(got)), flush=True)
+        for r in got:
+            if not r[1]:
+                print("   FAIL " + r[0], flush=True)
+        return got
     if not args.k or args.k.lower() in ("workspace", "git"):
-        results += workspace_cases(tmp, not args.offline)
+        results += group("workspace", lambda: workspace_cases(tmp, not args.offline))
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
-        results += env_file_cases(tmp)
+        results += group("env_file", lambda: env_file_cases(tmp))
     if not args.k or args.k.lower() in ("banner", "response"):
-        results += banner_cases(tmp)
+        results += group("banner", lambda: banner_cases(tmp))
     if not args.k or args.k.lower() in ("tabs", "tab"):
-        results += tab_cases(tmp)
+        results += group("tab", lambda: tab_cases(tmp))
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
-        results += capture_cases(tmp)
+        results += group("capture", lambda: capture_cases(tmp))
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
-        results += branch_cases(tmp)
+        results += group("branch", lambda: branch_cases(tmp))
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
-        results += update_cases(tmp)
+        results += group("update", lambda: update_cases(tmp))
     if not args.k or args.k.lower() in ("audit", "fold", "schema", "history", "edge", "negative"):
-        results += audit_cases(tmp, not args.offline)
+        results += group("audit", lambda: audit_cases(tmp, not args.offline))
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
-        results += layout_cases(tmp)
-        results += minimize_cases(tmp)
+        results += group("layout", lambda: layout_cases(tmp))
+        results += group("minimize", lambda: minimize_cases(tmp))
     if not args.k or args.k.lower() in ("instance", "windows", "race"):
-        results += instance_cases(tmp)
+        results += group("instance", lambda: instance_cases(tmp))
     if not args.k or args.k.lower() in ("reopen", "tabs", "race"):
-        results += reopen_cases(tmp)
+        results += group("reopen", lambda: reopen_cases(tmp))
     if not args.k or args.k.lower() in ("example", "examples", "saveresponse"):
-        results += example_cases(tmp)
+        results += group("example", lambda: example_cases(tmp))
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
-        results += pointer_cases(tmp)
+        results += group("pointer", lambda: pointer_cases(tmp))
     if not args.k or args.k.lower() in ("edge", "negative"):
-        results += edge_cases(tmp)
-        results += git_edge_cases(tmp)
+        results += group("edge", lambda: edge_cases(tmp))
+        results += group("git_edge", lambda: git_edge_cases(tmp))
     if not args.k or args.k.lower() in ("windows", "edge", "negative"):
-        results += edge_cases(tmp, "windows")
+        results += group("edge (windows)", lambda: edge_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("deep", "edge", "negative"):
-        results += deep_cases(tmp)
-        results += deep_cases(tmp, "windows")
+        results += group("deep", lambda: deep_cases(tmp))
+        results += group("deep (windows)", lambda: deep_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("proto", "imports"):
-        results += proto_import_cases(tmp)
+        results += group("proto_import", lambda: proto_import_cases(tmp))
+    if not args.k or args.k.lower() in ("safety", "audit2", "edge", "negative"):
+        results += group("safety", lambda: safety_cases(tmp))
+    if not args.k or args.k.lower() in ("import", "imports", "remove", "edge", "negative"):
+        results += group("import_remove", lambda: import_remove_cases(tmp))
     if not args.k or args.k.lower() in ("report", "reports", "load"):
-        results += report_cases(tmp)
+        results += group("report", lambda: report_cases(tmp))
     if not args.k or args.k.lower() in ("load", "loadtest"):
-        results += load_cases(tmp, not args.offline)
+        results += group("load", lambda: load_cases(tmp, not args.offline))
     if not args.k or args.k.lower() in ("git", "gitpanel"):
-        results += git_cases(tmp)
+        results += group("git", lambda: git_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
-        results += git_flow_cases(tmp)
+        results += group("git_flow", lambda: git_flow_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
-        results += git_flow_cases(tmp, "windows")
+        results += group("git_flow (windows)", lambda: git_flow_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "repomenu"):
-        results += repo_menu_cases(tmp)
-        results += repo_menu_cases(tmp, "windows")
+        results += group("repo_menu", lambda: repo_menu_cases(tmp))
+        results += group("repo_menu (windows)", lambda: repo_menu_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
-        results += hardening_cases(tmp)
-        results += hardening_cases(tmp, "windows")
+        results += group("hardening", lambda: hardening_cases(tmp))
+        results += group("hardening (windows)", lambda: hardening_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "design", "flow"):
-        results += design_cases(tmp)
-        results += design_cases(tmp, "windows")
+        results += group("design", lambda: design_cases(tmp))
+        results += group("design (windows)", lambda: design_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "journey", "flow"):
-        results += journey_cases(tmp)
-        results += journey_cases(tmp, "windows")
+        results += group("journey", lambda: journey_cases(tmp))
+        results += group("journey (windows)", lambda: journey_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "race"):
-        results += race_cases(tmp)
-        results += race_cases(tmp, "windows")
+        results += group("race", lambda: race_cases(tmp))
+        results += group("race (windows)", lambda: race_cases(tmp, "windows"))
+    if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
+        results += group("stability", lambda: stability_cases(tmp))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
-        results += privacy_cases(tmp, not args.offline)
+        results += group("privacy", lambda: privacy_cases(tmp, not args.offline))
 
     for what, script, details, home in CRASHES:
         results.append(("!! %s: %s" % (what, script[:90]), False, details, home))

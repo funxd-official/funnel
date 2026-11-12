@@ -25,7 +25,12 @@ impl Controller {
             return;
         };
         if format == ReportFormat::Summary {
-            self.runtime.ctx().copy_text(report.summary_text());
+            let text = report.summary_text();
+            // Scripted runs (e2e) can't read the clipboard: keep a copy too.
+            if let Some(dir) = scripted_report_dir() {
+                let _ = std::fs::write(dir.join("summary.txt"), &text);
+            }
+            self.runtime.ctx().copy_text(text);
             state.toast("Summary copied: paste it into a chat or a ticket.");
             return;
         }

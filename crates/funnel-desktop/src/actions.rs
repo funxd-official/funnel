@@ -139,6 +139,9 @@ pub enum Action {
     /// Load the services of the server typed in the Import dialog.
     ImportFromServer,
     ApplyImport,
+    /// Drop the Nth source shown in the Import dialog (files, then the
+    /// pasted text, then servers).
+    RemoveImportSource(usize),
     /// A folder to find imported .proto files in (when an import is missing).
     ChooseProtoFolder,
     /// The same with the folder already known (the e2e scripts use it).

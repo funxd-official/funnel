@@ -103,7 +103,10 @@ mod tests {
         assert_eq!(PasswordSealer.unlock_with("wrong")(&a), None);
         // A changed token is refused, not misread.
         let mut tampered = a.clone();
-        tampered.replace_range(tampered.len() - 3..tampered.len() - 2, "A");
+        // Always a different letter (replacing an `A` with `A` changes nothing).
+        let at = tampered.len() - 3;
+        let other = if &tampered[at..at + 1] == "A" { "B" } else { "A" };
+        tampered.replace_range(at..at + 1, other);
         assert_eq!(open(&tampered), None);
         assert_eq!(open("ENC[v1:nonsense]"), None);
         assert_eq!(open("plain"), None);

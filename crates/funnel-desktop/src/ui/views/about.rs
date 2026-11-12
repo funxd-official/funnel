@@ -173,6 +173,22 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         );
                     });
                 }
+                UpdateState::Available { version } if update.back_to_stable => {
+                    labelled(
+                        ui,
+                        ("STABLE", c::OK),
+                        &format!("Go back to Stable {version}"),
+                        &format!(
+                            "You have beta {current}, newer than Stable. Settings added in the beta may be reset; collections stay."
+                        ),
+                    );
+                    ui.add_space(8.0);
+                    footer(ui, out, skip_link, |ui, out| {
+                        if primary_button(ui, &format!("Download Stable {version}")).clicked() {
+                            out.push(Action::ResumeUpdate);
+                        }
+                    });
+                }
                 UpdateState::Available { version } => {
                     labelled(
                         ui,

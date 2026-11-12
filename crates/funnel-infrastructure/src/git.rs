@@ -858,7 +858,8 @@ impl GitPort for GitCli {
         let mut out = Vec::with_capacity(paths.len());
         let mut at = 0;
         for _ in paths {
-            let Some(end) = bytes[at..].iter().position(|b| *b == b'\n') else {
+            // Short output (git stopped early) leaves the rest unknown, not a crash.
+            let Some(end) = bytes.get(at..).and_then(|rest| rest.iter().position(|b| *b == b'\n')) else {
                 out.push(None);
                 continue;
             };

@@ -182,6 +182,12 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
                 "POST, PUT and DELETE ask first",
                 &mut s.confirm_production,
             );
+            toggle_row(
+                ui,
+                "Open requests in a preview tab",
+                "One click shows it in a tab the next click replaces; double-click keeps it",
+                &mut s.preview_tabs,
+            );
         },
     );
     ui.add_space(20.0);
@@ -409,6 +415,7 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.schema_check = d.schema_check;
             s.format_json_on_paste = d.format_json_on_paste;
             s.confirm_production = d.confirm_production;
+            s.preview_tabs = d.preview_tabs;
         }
         SettingsPage::Appearance => s.ui_scale = d.ui_scale,
         _ => {}

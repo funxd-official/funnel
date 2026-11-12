@@ -13,6 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
+const PING_EVERY: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct TungsteniteWsTransport;
@@ -103,7 +105,7 @@ impl WsTransport for TungsteniteWsTransport {
 
         tokio::spawn(async move {
             let mut ping_sent: Option<Instant> = None;
-            let mut ping = tokio::time::interval(Duration::from_secs(15));
+            let mut ping = tokio::time::interval(PING_EVERY);
             ping.tick().await;
             loop {
                 tokio::select! {
@@ -144,19 +146,30 @@ impl WsTransport for TungsteniteWsTransport {
                     },
                     command = rx.recv() => match command {
                         Some(Command::Text(text)) => {
-                            if let Err(e) = write.send(Message::Text(text)).await {
-                                events(WsEvent::Error(error_chain(&e)));
+                            match tokio::time::timeout(SEND_TIMEOUT, write.send(Message::Text(text))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => events(WsEvent::Error(error_chain(&e))),
+                                Err(_) => {
+                                    events(WsEvent::Closed { reason: format!("The server stopped taking messages for {} s", SEND_TIMEOUT.as_secs()) });
+                                    break;
+                                }
                             }
                         }
                         Some(Command::Close) | None => {
-                            let _ = write.send(Message::Close(None)).await;
+                            // A server that stops reading can't keep Disconnect waiting.
+                            let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                             events(WsEvent::Closed { reason: "Disconnected".into() });
                             break;
                         }
                     },
                     _ = ping.tick() => {
+                        // The last ping got no pong in 15 s: the line is dead (no FIN ever came).
+                        if ping_sent.is_some() {
+                            events(WsEvent::Closed { reason: format!("No answer from the server for {} s", PING_EVERY.as_secs()) });
+                            break;
+                        }
                         ping_sent = Some(Instant::now());
-                        let _ = write.send(Message::Ping(Vec::new())).await;
+                        let _ = tokio::time::timeout(SEND_TIMEOUT, write.send(Message::Ping(Vec::new()))).await;
                     }
                 }
             }

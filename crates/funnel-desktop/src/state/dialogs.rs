@@ -397,6 +397,54 @@ pub struct ImportDialog {
     pub server: ServerImport,
 }
 
+impl ImportDialog {
+    /// Drop the Nth source the dialog shows (files, then the pasted text,
+    /// then servers). A file source takes its files along, so reading the
+    /// files again (a proto folder chosen) doesn't bring it back.
+    pub fn remove_source(&mut self, mut i: usize) {
+        if i < self.sources.len() {
+            let gone = source_files(&self.files, i);
+            self.files.retain(|f| !gone.contains(f));
+            self.sources.remove(i);
+            return;
+        }
+        i -= self.sources.len();
+        if self.pasted.is_some() {
+            if i == 0 {
+                self.pasted = None;
+                self.paste.clear();
+                return;
+            }
+            i -= 1;
+        }
+        if i < self.server.sources.len() {
+            self.server.sources.remove(i);
+        }
+    }
+}
+
+fn is_proto(f: &std::path::Path) -> bool {
+    f.extension().is_some_and(|e| e == "proto")
+}
+
+/// The files behind file source `i`, in the order detection makes them:
+/// all .proto files as one source first (when there are any), then one
+/// source per other file.
+fn source_files(files: &[PathBuf], i: usize) -> Vec<PathBuf> {
+    let protos: Vec<PathBuf> = files.iter().filter(|f| is_proto(f)).cloned().collect();
+    let first_other = usize::from(!protos.is_empty());
+    if i < first_other {
+        return protos;
+    }
+    files
+        .iter()
+        .filter(|f| !is_proto(f))
+        .nth(i - first_other)
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
 #[derive(Default)]
 pub struct ServerImport {
     pub address: String,
@@ -453,6 +501,25 @@ pub struct RenameDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_file_source_takes_its_files_along() {
+        let files: Vec<PathBuf> = ["a.proto", "env.json", "b.proto", "curl.txt"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let p = |n: &[&str]| n.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            source_files(&files, 0),
+            p(&["a.proto", "b.proto"]),
+            "all protos are one source"
+        );
+        assert_eq!(source_files(&files, 1), p(&["env.json"]));
+        assert_eq!(source_files(&files, 2), p(&["curl.txt"]));
+        assert_eq!(source_files(&files, 3), p(&[]), "past the end: nothing");
+        let no_protos = p(&["env.json", "curl.txt"]);
+        assert_eq!(source_files(&no_protos, 0), p(&["env.json"]));
+    }
 
     #[test]
     fn addresses_that_can_list_branches() {

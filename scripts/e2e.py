@@ -2278,7 +2278,7 @@ def safety_cases(tmp):
         for f in files:
             t = read(f)
             if old in t:
-                open(f, "w").write(t.replace(old, new))
+                open(f, "w", encoding="utf-8", newline="").write(t.replace(old, new))
                 n += 1
         return n
 
@@ -3126,7 +3126,7 @@ def report_cases(tmp):
     runs = glob.glob(os.path.join(d, "r24", "**", "load_runs.jsonl"), recursive=True)
     if runs:
         text = re.sub(r',"p99_ms":[-\d.e+]+\}', "}", read(runs[0]))
-        open(runs[0], "w").write(text)
+        open(runs[0], "w", encoding="utf-8", newline="").write(text)
     s = app("r24", "tests,x,openrun:0,x,dump")
     add("R26 Edge: an older run without p99 per second still opens, on p95",
         runs and "load_chart=p95 limit=None" in s and "Passed" in headline(s), s, "r24")

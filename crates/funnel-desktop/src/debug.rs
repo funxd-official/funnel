@@ -130,6 +130,7 @@ impl Screenshot {
         match step.as_str() {
             "sample" => out.push(Action::CreateSample),
             "send" => out.extend(tab.map(Action::Send)),
+            "wsclose" => out.extend(tab.map(Action::WsDisconnect)),
             "history" => out.push(Action::Section(Section::History)),
             "env" => out.push(Action::Section(Section::Env)),
             "settings" => out.push(Action::OpenSettings(SettingsPage::Requests)),

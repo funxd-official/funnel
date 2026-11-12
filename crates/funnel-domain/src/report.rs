@@ -599,6 +599,8 @@ fn outcome(o: CaseOutcome) -> &'static str {
 
 /// "Errors were 1.2%, above the 1% limit. 84 requests got 429 Too Many
 /// Requests and 36 got 503 Service Unavailable. Latency passed."
+const NO_CALL_FINISHED: &str = "No call finished before the test ended, so there is nothing to judge.";
+
 fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     if let Some(e) = &run.error {
         return format!("The test couldn't start: {e}");
@@ -606,6 +608,9 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     let s = &run.summary;
     if run.cancelled {
         return format!("Stopped after {} requests.", thousands(s.count));
+    }
+    if s.count == 0 {
+        return NO_CALL_FINISHED.into();
     }
     let mut parts = Vec::new();
     for l in limits.iter().filter(|l| !l.pass) {
@@ -810,6 +815,17 @@ mod tests {
             cancelled: false,
             error: None,
         }
+    }
+
+    #[test]
+    fn a_run_where_no_call_finished_fails_everywhere() {
+        let mut run = load_run();
+        run.summary = LoadSummary::default();
+        let r = Report::from_load(&run);
+        assert_eq!(r.verdict, Verdict::Failed);
+        assert_eq!(r.reason, NO_CALL_FINISHED);
+        assert!(!run.passed());
+        assert_eq!(run.headline(), "Failed · no call finished");
     }
 
     #[test]

@@ -895,6 +895,10 @@ impl LoadRun {
         if self.cancelled {
             return "Stopped".into();
         }
+        // Same rule as `passed`: no finished call is no pass.
+        if self.summary.count == 0 {
+            return "Failed · no call finished".into();
+        }
         match self.failures().first() {
             None => "Passed".into(),
             Some(f) => format!("Failed · {f}"),

@@ -37,6 +37,11 @@ class LocalServer(http.server.ThreadingHTTPServer):
     # reach the server of whichever e2e run got there: not what it means here.
     allow_reuse_address = os.name != "nt"
 
+    def handle_error(self, request, client_address):
+        # The app hanging up mid-answer (Stop, a cut-off call) is expected.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            super().handle_error(request, client_address)
+
 
 class Case:
     def __init__(self, name, script, check, online=False, wait=800):
@@ -2842,6 +2847,118 @@ def load_server():
     return "http://127.0.0.1:%d" % server.server_address[1]
 
 
+def ws_server(mode):
+    """A local WebSocket server. "silent" finishes the handshake and then
+    never reads again (a dead line); "echo" answers pings and echoes text."""
+    import base64
+    import hashlib
+    import socket
+    import struct
+    import threading
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def frame(op, data):
+        n = len(data)
+        head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n))
+        return head + data
+
+    def recv_exact(c, n):
+        out = b""
+        while len(out) < n:
+            got = c.recv(n - len(out))
+            if not got:
+                raise OSError("closed")
+            out += got
+        return out
+
+    def serve(c):
+        req = b""
+        while b"\r\n\r\n" not in req:
+            req += c.recv(4096)
+        key = [l.split(b":", 1)[1].strip() for l in req.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        if mode == "silent":
+            threading.Event().wait()
+        try:
+            while True:
+                b1, b2 = recv_exact(c, 2)
+                op, n = b1 & 0x0F, b2 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", recv_exact(c, 2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", recv_exact(c, 8))[0]
+                mask = recv_exact(c, 4) if b2 & 0x80 else b"\0\0\0\0"
+                data = bytes(x ^ mask[i % 4] for i, x in enumerate(recv_exact(c, n)))
+                if op == 9:
+                    c.sendall(frame(10, data))
+                elif op == 1:
+                    c.sendall(frame(1, data))
+                elif op == 8:
+                    c.sendall(frame(8, b""))
+                    return
+        except OSError:
+            pass
+
+    def accept():
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return "ws://127.0.0.1:%d/live" % srv.getsockname()[1]
+
+
+def stability_cases(tmp):
+    """Hangs: a dead WebSocket line, Disconnect from it, and Stop on a load
+    test whose calls take longer than the run."""
+    results = []
+    wait = ",".join(["x"] * 34)
+    silent, echo = ws_server("silent"), ws_server("echo")
+
+    h = os.path.join(tmp, "stab-ws-dead")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,%s,dump" % (silent, wait), timeout=90)
+    log = field(s, "ws_log")
+    results.append(("ST1 Negative: a WebSocket server that goes silent is closed after a missed ping",
+                    "Connected" in log and "No answer from the server for 15 s" in log, s, h))
+
+    h = os.path.join(tmp, "stab-ws-alive")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,x,%s,send,x,x,dump" % (echo, wait), timeout=90)
+    log = field(s, "ws_log")
+    results.append(("ST2 Edge: a healthy WebSocket that answers pings stays open past 30 s",
+                    "No answer" not in log and log.count("subscribe") >= 2, s, h))
+
+    h = os.path.join(tmp, "stab-ws-close")
+    s = run_app(h, "sample,tab:4,seturl:%s,send,x,x,wsclose,x,x,x,x,dump" % silent)
+    log = field(s, "ws_log")
+    results.append(("ST3 Negative: Disconnect from a server that stopped reading ends within seconds",
+                    "Disconnected" in log, s, h))
+
+    base = load_server()
+    h = os.path.join(tmp, "stab-load-stop")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -n 100 -c 4 -t 40s,x,"
+                   "runload,x,x,stopload,x,x,x,dump" % base)
+    results.append(("ST4 Negative: Stop ends a load test whose calls hang, without waiting for the timeout",
+                    "running=false" in s and "#1 Stopped" in field(s, "load_runs"), s, h))
+
+    h = os.path.join(tmp, "stab-load-timed")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -z 2s -c 4 -t 40s,x,"
+                   "runload,x,x,x,x,x,dump" % base)
+    results.append(("ST5 Edge: a 2 s load test ends on time when every call takes 30 s, and fails with no finished call",
+                    "running=false" in s and "#1 Failed · no call finished count=0" in field(s, "load_runs"), s, h))
+
+    h = os.path.join(tmp, "stab-load-again")
+    s = run_app(h, "sample,tab:1,seturl:%s/sleep/30000,x,newload:1,close,loadcmd:oha -n 100 -c 4 -t 40s,x,"
+                   "runload,x,stopload,x,x,runload,x,stopload,x,x,dump" % base)
+    results.append(("ST6 Edge: run, Stop, run again, Stop: both runs are kept, nothing still running",
+                    "running=false" in s and "#1 Stopped" in field(s, "load_runs")
+                    and "#2 Stopped" in field(s, "load_runs"), s, h))
+    return results
+
+
 def report_cases(tmp):
     """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
     test against a local server, the chat summary, a functional run's
@@ -3080,74 +3197,89 @@ def main():
 
     with ThreadPoolExecutor(max_workers=args.j) as pool:
         results = list(pool.map(check, cases))
+    print("== cases: %d/%d passed" % (sum(r[1] for r in results), len(results)), flush=True)
+
+    def group(name, run):
+        # Each group reports as soon as it ends; one that breaks doesn't lose the others.
+        try:
+            got = run()
+        except Exception as e:  # noqa: BLE001 - a broken group is a failed result, not a stopped run
+            got = [("!! %s broke: %r" % (name, e), False, "", tmp)]
+        print("== %s: %d/%d passed" % (name, sum(1 for r in got if r[1]), len(got)), flush=True)
+        for r in got:
+            if not r[1]:
+                print("   FAIL " + r[0], flush=True)
+        return got
     if not args.k or args.k.lower() in ("workspace", "git"):
-        results += workspace_cases(tmp, not args.offline)
+        results += group("workspace", lambda: workspace_cases(tmp, not args.offline))
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
-        results += env_file_cases(tmp)
+        results += group("env_file", lambda: env_file_cases(tmp))
     if not args.k or args.k.lower() in ("banner", "response"):
-        results += banner_cases(tmp)
+        results += group("banner", lambda: banner_cases(tmp))
     if not args.k or args.k.lower() in ("tabs", "tab"):
-        results += tab_cases(tmp)
+        results += group("tab", lambda: tab_cases(tmp))
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
-        results += capture_cases(tmp)
+        results += group("capture", lambda: capture_cases(tmp))
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
-        results += branch_cases(tmp)
+        results += group("branch", lambda: branch_cases(tmp))
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
-        results += update_cases(tmp)
+        results += group("update", lambda: update_cases(tmp))
     if not args.k or args.k.lower() in ("audit", "fold", "schema", "history", "edge", "negative"):
-        results += audit_cases(tmp, not args.offline)
+        results += group("audit", lambda: audit_cases(tmp, not args.offline))
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
-        results += layout_cases(tmp)
-        results += minimize_cases(tmp)
+        results += group("layout", lambda: layout_cases(tmp))
+        results += group("minimize", lambda: minimize_cases(tmp))
     if not args.k or args.k.lower() in ("instance", "windows", "race"):
-        results += instance_cases(tmp)
+        results += group("instance", lambda: instance_cases(tmp))
     if not args.k or args.k.lower() in ("reopen", "tabs", "race"):
-        results += reopen_cases(tmp)
+        results += group("reopen", lambda: reopen_cases(tmp))
     if not args.k or args.k.lower() in ("example", "examples", "saveresponse"):
-        results += example_cases(tmp)
+        results += group("example", lambda: example_cases(tmp))
     if not args.k or args.k.lower() in "64 delete a variable from its row menu" or args.k in ("70", "71", "pointer"):
-        results += pointer_cases(tmp)
+        results += group("pointer", lambda: pointer_cases(tmp))
     if not args.k or args.k.lower() in ("edge", "negative"):
-        results += edge_cases(tmp)
-        results += git_edge_cases(tmp)
+        results += group("edge", lambda: edge_cases(tmp))
+        results += group("git_edge", lambda: git_edge_cases(tmp))
     if not args.k or args.k.lower() in ("windows", "edge", "negative"):
-        results += edge_cases(tmp, "windows")
+        results += group("edge (windows)", lambda: edge_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("deep", "edge", "negative"):
-        results += deep_cases(tmp)
-        results += deep_cases(tmp, "windows")
+        results += group("deep", lambda: deep_cases(tmp))
+        results += group("deep (windows)", lambda: deep_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("proto", "imports"):
-        results += proto_import_cases(tmp)
+        results += group("proto_import", lambda: proto_import_cases(tmp))
     if not args.k or args.k.lower() in ("safety", "audit2", "edge", "negative"):
-        results += safety_cases(tmp)
+        results += group("safety", lambda: safety_cases(tmp))
     if not args.k or args.k.lower() in ("import", "imports", "remove", "edge", "negative"):
-        results += import_remove_cases(tmp)
+        results += group("import_remove", lambda: import_remove_cases(tmp))
     if not args.k or args.k.lower() in ("report", "reports", "load"):
-        results += report_cases(tmp)
+        results += group("report", lambda: report_cases(tmp))
     if not args.k or args.k.lower() in ("load", "loadtest"):
-        results += load_cases(tmp, not args.offline)
+        results += group("load", lambda: load_cases(tmp, not args.offline))
     if not args.k or args.k.lower() in ("git", "gitpanel"):
-        results += git_cases(tmp)
+        results += group("git", lambda: git_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
-        results += git_flow_cases(tmp)
+        results += group("git_flow", lambda: git_flow_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
-        results += git_flow_cases(tmp, "windows")
+        results += group("git_flow (windows)", lambda: git_flow_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "repomenu"):
-        results += repo_menu_cases(tmp)
-        results += repo_menu_cases(tmp, "windows")
+        results += group("repo_menu", lambda: repo_menu_cases(tmp))
+        results += group("repo_menu (windows)", lambda: repo_menu_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("hardening", "edge", "negative"):
-        results += hardening_cases(tmp)
-        results += hardening_cases(tmp, "windows")
+        results += group("hardening", lambda: hardening_cases(tmp))
+        results += group("hardening (windows)", lambda: hardening_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "design", "flow"):
-        results += design_cases(tmp)
-        results += design_cases(tmp, "windows")
+        results += group("design", lambda: design_cases(tmp))
+        results += group("design (windows)", lambda: design_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "journey", "flow"):
-        results += journey_cases(tmp)
-        results += journey_cases(tmp, "windows")
+        results += group("journey", lambda: journey_cases(tmp))
+        results += group("journey (windows)", lambda: journey_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("git", "race"):
-        results += race_cases(tmp)
-        results += race_cases(tmp, "windows")
+        results += group("race", lambda: race_cases(tmp))
+        results += group("race (windows)", lambda: race_cases(tmp, "windows"))
+    if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
+        results += group("stability", lambda: stability_cases(tmp))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
-        results += privacy_cases(tmp, not args.offline)
+        results += group("privacy", lambda: privacy_cases(tmp, not args.offline))
 
     for what, script, details, home in CRASHES:
         results.append(("!! %s: %s" % (what, script[:90]), False, details, home))

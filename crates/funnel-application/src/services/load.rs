@@ -199,17 +199,26 @@ impl LoadService {
                             sent.fetch_add(1, Ordering::Relaxed)
                         }
                     };
+                    // Stop and the end of a timed run cut a wait or a slow call
+                    // short instead of waiting for its timeout.
+                    let end = match test.stop {
+                        StopWhen::Seconds(s) => Some(started + Duration::from_secs(s)),
+                        StopWhen::Requests(_) => None,
+                    };
                     // Rate limit: call number N may start at N / rps seconds.
                     if let Some(rate) = test.rate.filter(|r| *r > 0) {
                         let slot = slots.fetch_add(1, Ordering::Relaxed);
                         let due = started + Duration::from_secs_f64(slot as f64 / rate as f64);
-                        tokio::time::sleep_until(due.into()).await;
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(due.into()) => {}
+                            _ = stopped(&cancel, end) => return,
                         }
                     }
                     let t = Instant::now();
-                    let result = target.hit(i as usize).await;
+                    let result = tokio::select! {
+                        r = target.hit(i as usize) => r,
+                        _ = stopped(&cancel, end) => return,
+                    };
                     let latency = t.elapsed().as_secs_f64() * 1000.0;
                     let at = t.duration_since(started).as_secs_f64();
                     stats.lock().expect("load stats").record(at, latency, result);
@@ -329,6 +338,13 @@ impl LoadService {
                 scope
             })
             .collect())
+    }
+}
+
+/// Resolves once Stop is pressed or a timed run reaches its end.
+async fn stopped(cancel: &AtomicBool, end: Option<Instant>) {
+    while !cancel.load(Ordering::Relaxed) && end.is_none_or(|e| Instant::now() < e) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -478,5 +494,72 @@ mod load_tests {
         assert_eq!(run.host, "api.test");
         assert_eq!(run.target, "GET /users/{{user}}");
         assert_eq!(run.headline(), "Failed · errors 10% > 5%");
+    }
+
+    /// A server that never answers within the test.
+    struct Hangs;
+    #[async_trait]
+    impl LoadTarget for Hangs {
+        async fn hit(&self, _: usize) -> CallResult {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            CallResult::Failed("timed out".into())
+        }
+    }
+    struct HangsTransport;
+    #[async_trait]
+    impl LoadTransport for HangsTransport {
+        async fn http(&self, _: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            Ok(Arc::new(Hangs))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    fn hanging_run(stop: StopWhen) -> (LoadService, LoadTest, Request, SendContext) {
+        let service = LoadService::new(Arc::new(HangsTransport), Arc::new(NoProtos), Arc::new(Repo));
+        let request = Request::new(
+            "Slow",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/slow".into(),
+                ..Default::default()
+            }),
+        );
+        let mut test = LoadTest::new("Slow · load", Default::default(), request.id);
+        test.stop = stop;
+        test.concurrency = 4;
+        test.rate = Some(1);
+        let ctx = SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: None,
+        };
+        (service, test, request, ctx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_doesnt_wait_for_calls_in_flight() {
+        let (service, test, request, ctx) = hanging_run(StopWhen::Requests(1000));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let run = service.run(test, request, ctx, 1, cancel, |_| {}).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        assert!(run.cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_run_ends_on_time_with_slow_calls() {
+        let (service, test, request, ctx) = hanging_run(StopWhen::Seconds(1));
+        let t = Instant::now();
+        let run = service
+            .run(test, request, ctx, 1, Arc::new(AtomicBool::new(false)), |_| {})
+            .await;
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert!(!run.cancelled);
     }
 }

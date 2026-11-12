@@ -187,7 +187,7 @@ Releasing (once): `cargo run -p funnel-infrastructure --bin funnel-release -- ke
 
 ### Installing from Docker Hub
 
-The same tags also publish the installers as a small image ([`.github/workflows/dockerhub.yml`](.github/workflows/dockerhub.yml), [`packaging/docker/`](packaging/docker/)): `<repo>:<version>` plus `:stable` and `:latest` from `production`, or `:beta` from `stagging`. Funnel is a desktop app, so the image only hands over the zips:
+Run by hand (Actions › dockerhub › Run workflow, choosing the tag; it no longer runs on every tag, since it builds the installers a second time), a tag's installers can also be published as a small image ([`.github/workflows/dockerhub.yml`](.github/workflows/dockerhub.yml), [`packaging/docker/`](packaging/docker/)): `<repo>:<version>` plus `:stable` and `:latest` from `production`, or `:beta` from `stagging`. Funnel is a desktop app, so the image only hands over the zips:
 
 ```sh
 docker run --rm -v "$PWD:/out" <repo>:stable           # Mac and Windows zips into this folder

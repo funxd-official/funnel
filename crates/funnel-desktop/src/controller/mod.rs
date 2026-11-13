@@ -13,6 +13,7 @@ mod report;
 mod requests;
 mod save_env;
 mod schema_reload;
+mod scripts;
 mod tests;
 mod update;
 mod workspace;
@@ -179,6 +180,8 @@ impl Controller {
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
 
             Action::Send(tab) => self.send(state, tab, false),
+            Action::SendWithoutScripts(tab) => self.send_with(state, tab, true, false),
+            Action::FillVariable(name) => env_page::fill_variable(state, &name),
             Action::ConfirmedSend(tab) => {
                 state.dialog = None;
                 self.send(state, tab, true)
@@ -789,7 +792,9 @@ impl Controller {
     fn apply_event(&mut self, state: &mut AppState, event: AppEvent) {
         match event {
             AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
-            AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
+            AppEvent::Finished { tab, job, result } => {
+                requests::on_finished(state, tab, job, result, self.services.scripts.as_ref())
+            }
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),

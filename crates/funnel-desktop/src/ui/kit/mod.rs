@@ -15,7 +15,7 @@ pub use buttons::{
     danger_button, danger_outline_button, link, primary_button, primary_button_enabled, secondary_button, sized_button,
     small_link,
 };
-pub use code::{code_editor, code_view, code_view_menu, highlight_inline, message_editor, Lang};
+pub use code::{code_editor, code_view, code_view_menu, highlight, highlight_inline, message_editor, Lang};
 pub use controls::{caret, checkbox, segmented, segmented_sized, tab_strip, toggle, TabItem};
 pub use empty::empty_state;
 pub use layout::{

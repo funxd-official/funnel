@@ -18,6 +18,7 @@ pub mod merge;
 pub mod report;
 pub mod request;
 pub mod response;
+pub mod script;
 pub mod settings;
 pub mod testing;
 pub mod update;

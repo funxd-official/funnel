@@ -452,6 +452,28 @@ impl Screenshot {
                     state.mark_envs_dirty();
                 }
             }
+            // scriptfile:before|after:PATH — the request's script, read from a file.
+            s if s.starts_with("scriptfile:") => {
+                if let Some((phase, path)) = s[11..].split_once(':') {
+                    let code = std::fs::read_to_string(path).unwrap_or_default();
+                    if let Some(tab) = state.active_tab_mut() {
+                        match phase {
+                            "before" => tab.draft.scripts.before = code,
+                            _ => tab.draft.scripts.after = code,
+                        }
+                        tab.view.http_pane = crate::state::HttpPane::Capture;
+                        tab.view.grpc_pane = crate::state::GrpcPane::Capture;
+                    }
+                }
+            }
+            "sendraw" => out.extend(state.active_tab().map(|t| Action::SendWithoutScripts(t.id))),
+            // fillscriptvar — the S1 banner's "Fill …" button.
+            "fillscriptvar" => out.extend(
+                state
+                    .active_tab()
+                    .and_then(|t| t.view.script_failed.as_ref()?.fill.clone())
+                    .map(Action::FillVariable),
+            ),
             "newenv" => out.push(Action::NewEnvironment),
             "createenv" => out.push(Action::CreateEnvironment),
             // envform:FIELD:VALUE — the New environment dialog (name, host, color, protected, usenow).
@@ -1445,6 +1467,26 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                 .collect::<Vec<_>>()
         ),
         env_page_lines(state, ctx),
+        format!(
+            "panes={:?}",
+            state.active_tab().map(|t| (t.view.http_pane, t.view.response_pane))
+        ),
+        format!(
+            "console={:?} script_failed={:?}",
+            state
+                .active_tab()
+                .map(|t| t
+                    .view
+                    .console
+                    .iter()
+                    .map(|l| format!("{} {:?} {} | {}", l.phase, l.kind, l.text, l.detail))
+                    .collect::<Vec<_>>())
+                .unwrap_or_default(),
+            state
+                .active_tab()
+                .and_then(|t| t.view.script_failed.clone())
+                .map(|f| (f.message, f.line, f.fill)),
+        ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
         format!(

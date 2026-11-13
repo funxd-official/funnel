@@ -13,6 +13,8 @@ pub const LINE_HEIGHT: f32 = 22.0;
 pub enum Lang {
     Json,
     Xml,
+    /// Request scripts.
+    Js,
     Plain,
 }
 
@@ -64,6 +66,7 @@ pub fn highlight(text: &str, lang: Lang, font: &FontId) -> LayoutJob {
     match lang {
         Lang::Json => json_tokens(&mut job, text, font),
         Lang::Xml => xml_tokens(&mut job, text, font),
+        Lang::Js => js_tokens(&mut job, text, font),
         Lang::Plain => {
             for seg in segments(text) {
                 match seg {
@@ -149,6 +152,63 @@ fn json_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
         }
     }
     flush(job, plain_start, bytes.len());
+}
+
+/// Scripts in the app's colours: strings green, numbers and literals amber,
+/// keywords purple, `funnel` / `console` cyan, comments dim.
+fn js_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    const KEYWORDS: [&str; 22] = [
+        "const", "let", "var", "if", "else", "return", "function", "throw", "new", "for", "while", "do", "try",
+        "catch", "finally", "of", "in", "typeof", "async", "await", "break", "continue",
+    ];
+    const LITERALS: [&str; 4] = ["true", "false", "null", "undefined"];
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let (len, color) = if rest.starts_with("//") {
+            (rest.find('\n').unwrap_or(rest.len()), c::DIM)
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            (body.find("*/").map_or(rest.len(), |e| e + 4), c::DIM)
+        } else if matches!(ch, '"' | '\'' | '`') {
+            let mut end = rest.len();
+            let mut escaped = false;
+            for (i, c2) in rest.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if c2 == '\\' {
+                    escaped = true;
+                } else if c2 == ch || (c2 == '\n' && ch != '`') {
+                    end = i + c2.len_utf8();
+                    break;
+                }
+            }
+            (end, c::OK)
+        } else if ch.is_ascii_digit() {
+            (
+                rest.find(|c2: char| !(c2.is_ascii_alphanumeric() || c2 == '.'))
+                    .unwrap_or(rest.len()),
+                c::ACCENT,
+            )
+        } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let end = rest
+                .find(|c2: char| !(c2.is_alphanumeric() || c2 == '_' || c2 == '$'))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            let color = if KEYWORDS.contains(&word) {
+                c::RPC
+            } else if LITERALS.contains(&word) {
+                c::ACCENT
+            } else if word == "funnel" || word == "console" {
+                c::INFO
+            } else {
+                c::TEXT
+            };
+            (end, color)
+        } else {
+            (ch.len_utf8(), c::TEXT)
+        };
+        job.append(&rest[..len], 0.0, fmt(font, color));
+        rest = &rest[len..];
+    }
 }
 
 fn xml_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {

@@ -139,6 +139,10 @@ pub enum Action {
 
     // Requests
     Send(TabId),
+    /// After a Before request script failed: send it as it is.
+    SendWithoutScripts(TabId),
+    /// Open the active environment with this variable's value focused.
+    FillVariable(String),
     ConfirmedSend(TabId),
     Cancel(TabId),
     RetryWithTimeout(TabId, u32),

@@ -11,6 +11,7 @@ pub mod paths;
 pub mod proto;
 pub mod reflection;
 pub mod report_pdf;
+pub mod scripts;
 pub mod sealer;
 pub mod secrets;
 pub mod storage;
@@ -24,6 +25,7 @@ pub use http::ReqwestHttpTransport;
 pub use load::NativeLoadTransport;
 pub use paths::AppPaths;
 pub use proto::ProtoxRegistry;
+pub use scripts::QuickJsRunner;
 pub use sealer::PasswordSealer;
 pub use secrets::{KeyringSecretStore, MemorySecretStore};
 pub use storage::{

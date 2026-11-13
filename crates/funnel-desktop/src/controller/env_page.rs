@@ -83,6 +83,14 @@ pub(super) fn fill_in(state: &mut AppState, id: EnvironmentId) {
     }
 }
 
+/// Open the active environment (or Globals) with `name`'s value focused.
+pub(super) fn fill_variable(state: &mut AppState, name: &str) {
+    let target = state.envs.active.map_or(EnvView::Globals, EnvView::Env);
+    view(state, target);
+    state.env_view.banner_closed = None;
+    state.env_view.focus_variable = Some(format!("value:{name}"));
+}
+
 pub(super) fn open_new_environment(state: &mut AppState) {
     state.section = Section::Env;
     state.dialog = Some(Dialog::NewEnvironment(NewEnvironmentDialog {

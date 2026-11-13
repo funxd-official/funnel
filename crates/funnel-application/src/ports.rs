@@ -199,6 +199,15 @@ pub trait CollectionRepository: Send + Sync {
     fn root(&self) -> &Path;
 }
 
+/// Runs a request's Before request or After response script.
+pub trait ScriptRunner: Send + Sync {
+    fn run(
+        &self,
+        phase: funnel_domain::script::Phase,
+        input: &funnel_domain::script::ScriptInput,
+    ) -> funnel_domain::script::ScriptOutput;
+}
+
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
     fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;

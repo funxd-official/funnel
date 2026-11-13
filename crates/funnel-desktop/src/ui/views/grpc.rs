@@ -309,7 +309,13 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     } = tab;
     // An example's request: its tabs can be looked at, nothing changed.
     let read_only = example.is_some();
-    let funnel_domain::Request { kind, captures, .. } = draft;
+    let funnel_domain::Request {
+        kind,
+        captures,
+        scripts,
+        ..
+    } = draft;
+    let failed = view.script_failed.as_ref();
     let RequestKind::Grpc(req) = kind else {
         return;
     };
@@ -329,7 +335,13 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     TabItem::new(GrpcPane::Metadata, "Metadata").count(metadata),
                     TabItem::new(GrpcPane::Auth, "Auth").check(req.auth.is_set()),
                     TabItem::new(GrpcPane::Options, "Options"),
-                    TabItem::new(GrpcPane::Capture, "Capture").count(super::http::active_saves(captures)),
+                    TabItem::new(GrpcPane::Capture, "Scripts")
+                        .count(if failed.is_some() {
+                            0
+                        } else {
+                            super::scripts::count(captures, scripts)
+                        })
+                        .alert(failed.is_some()),
                 ],
             );
         },
@@ -438,9 +450,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         }
         GrpcPane::Capture => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                padded(ui, |ui| {
-                    super::save_env::editor(ui, captures, cx.envs, out);
-                });
+                padded(ui, |ui| super::scripts::pane(ui, captures, scripts, failed, cx, out));
             });
         }
     });

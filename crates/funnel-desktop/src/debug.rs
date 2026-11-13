@@ -460,7 +460,6 @@ impl Screenshot {
                     let (field, value) = s[8..].split_once(':').unwrap_or((&s[8..], ""));
                     match field {
                         "name" => d.name = value.into(),
-                        "host" => d.host = value.into(),
                         "color" => d.color = value.into(),
                         "protected" => d.protected = value == "on",
                         "usenow" => d.use_now = value == "on",
@@ -1316,8 +1315,8 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
         Some(Dialog::NewEnvironment(d)) => format!(
-            "new-env name={:?} host={:?} color={} protected={} use_now={} error={:?}",
-            d.name, d.host, d.color, d.protected, d.use_now, d.error
+            "new-env name={:?} color={} protected={} use_now={} error={:?}",
+            d.name, d.color, d.protected, d.use_now, d.error
         ),
         Some(Dialog::SaveVariable(d)) => format!(
             "save-variable path={} name={} every={}",

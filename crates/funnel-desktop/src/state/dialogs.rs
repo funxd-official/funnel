@@ -49,11 +49,9 @@ pub enum Dialog {
     NewEnvironment(NewEnvironmentDialog),
 }
 
-/// The New environment dialog: name (Dev / UAT / Prod / SIT chips), an optional
-/// server address saved as `{{host}}`, colour, protection and "use right away".
+/// The New environment dialog: name, colour, protection and "use right away".
 pub struct NewEnvironmentDialog {
     pub name: String,
-    pub host: String,
     pub color: String,
     pub protected: bool,
     pub use_now: bool,

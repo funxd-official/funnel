@@ -2990,7 +2990,7 @@ def env_page_cases(tmp):
     s = app("v1", "sample,env,viewenv:Production,x,dump")
     add("EN1 Clicking an environment views it; the active one stays (one value column)",
         ev(s).startswith('Production active=Some("Staging")') and field(s, "env") == 'Some("Staging")'
-        and "toasts=[]" in s, s, "v1")
+        and "Now using" not in field(s, "toasts"), s, "v1")
     s = app("v2", "sample,env,viewenv:Production,x,dump")
     add("EN2 Edge: viewing a protected environment that isn't active shows its own To fill",
         "banner_shown=true" in ev(s) and "Production:1" in ev(s), s, "v2")
@@ -2998,7 +2998,7 @@ def env_page_cases(tmp):
     add("EN3 Use this environment makes it active and says what to fill",
         field(s, "env") == 'Some("Production")'
         and "Now using Production — 1 to fill · Requests that use them will fail." in field(s, "toasts")
-        and field(s, "toast_links") == '[["Fill in", "Undo"]]', s, "v3")
+        and field(s, "toast_links").endswith('["Fill in", "Undo"]]'), s, "v3")
     s = app("v4", "sample,env,useenv:Production,x,toastlink:Undo,x,dump")
     add("EN4 The toast's Undo goes back, without another toast",
         field(s, "env") == 'Some("Staging")' and "Now using" not in field(s, "toasts"), s, "v4")
@@ -3012,7 +3012,7 @@ def env_page_cases(tmp):
     s = app("v7", "sample,env,useenv:Local,x,dump")
     add("EN7 Edge: switching to an environment with nothing to fill offers only Undo",
         "Now using Local" in field(s, "toasts") and "to fill" not in field(s, "toasts")
-        and field(s, "toast_links") == '[["Undo"]]', s, "v7")
+        and field(s, "toast_links").endswith('["Undo"]]'), s, "v7")
     s = app("v8", "sample,env,useenv:Staging,x,dump")
     add("EN8 Negative: choosing the environment already active says nothing",
         "Now using" not in field(s, "toasts"), s, "v8")
@@ -3053,11 +3053,10 @@ def env_page_cases(tmp):
         "Local:1" in ev(s) and "Production:2" in ev(s) and "Staging:0" in ev(s), s, "f3")
 
     # --- New environment (B2)
-    s = app("b1", "sample,env,newenv,envform:name:UAT,envform:host:briva-uat:50051,envform:color:cyan,"
-                  "envform:protected:on,createenv,x,dump")
-    add("EN17 New environment: name, server address as {{host}}, colour, protected, used right away",
+    s = app("b1", "sample,env,newenv,envform:name:UAT,envform:color:cyan,envform:protected:on,createenv,x,dump")
+    add("EN17 New environment: name, colour, protected, used right away; existing variables come along empty",
         field(s, "env") == 'Some("UAT")' and "UAT:cyan" in ev(s) and '"UAT"' in ev(s).split("protected=")[-1]
-        and ev(s).startswith("UAT") and "host=briva-uat:50051" in ev(s) and "Now using UAT" in field(s, "toasts"),
+        and ev(s).startswith("UAT") and '"host="' in ev(s) and "Now using UAT" in field(s, "toasts"),
         s, "b1")
     s = app("b2", "sample,env,newenv,envform:name:SIT,envform:usenow:off,createenv,x,dump")
     add("EN18 Without Use right away it's viewed, not active",

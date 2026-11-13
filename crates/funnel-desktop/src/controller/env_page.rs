@@ -87,7 +87,6 @@ pub(super) fn open_new_environment(state: &mut AppState) {
     state.section = Section::Env;
     state.dialog = Some(Dialog::NewEnvironment(NewEnvironmentDialog {
         name: String::new(),
-        host: String::new(),
         color: "amber".into(),
         protected: false,
         use_now: true,
@@ -114,7 +113,7 @@ pub(super) fn create_environment(state: &mut AppState) {
         return;
     };
     let name = d.name.trim().to_string();
-    let (host, color, protected, use_now) = (d.host.trim().to_string(), d.color.clone(), d.protected, d.use_now);
+    let (color, protected, use_now) = (d.color.clone(), d.protected, d.use_now);
     if let Some(problem) = environment_name_problem(state, &name) {
         if let Some(Dialog::NewEnvironment(d)) = &mut state.dialog {
             d.error = Some(problem);
@@ -130,14 +129,6 @@ pub(super) fn create_environment(state: &mut AppState) {
         // Amber is the default: nothing to write to the shared file.
         e.color = if color == "amber" { String::new() } else { color };
         e.protected = protected;
-    }
-    if !host.is_empty() {
-        if !state.envs.variables.iter().any(|v| v.name == "host") {
-            let mut v = Variable::new("host");
-            v.description = "Server address".into();
-            state.envs.variables.push(v);
-        }
-        state.envs.type_value(Some(id), "host", &host);
     }
     state.mark_envs_dirty();
     view(state, EnvView::Env(id));

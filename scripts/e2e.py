@@ -3070,6 +3070,19 @@ def env_page_cases(tmp):
     add("EN20 Edge: with no environments the page shows the empty state and Globals; creating one works",
         ev(empty).startswith("Globals") and field(empty, "envs") == "[]" and field(s, "env") == 'Some("Dev")', s, "b4")
 
+    # Real clicks on the dialog's option cards (the whole card switches it, once).
+    card, switch, use_now = "click:641:486", "click:831:486", "click:641:552"
+    s = app("c1", "sample,env,newenv,x,%s,x,dump" % card)
+    add("EN41 Clicking the Protected card turns protection on", "protected=true" in field(s, "dialog"), s, "c1")
+    s = app("c2", "sample,env,newenv,x,%s,x,dump" % switch)
+    add("EN42 Edge: clicking the switch inside the card flips it once, not twice",
+        "protected=true" in field(s, "dialog"), s, "c2")
+    s = app("c3", "sample,env,newenv,x,%s,x,%s,x,dump" % (card, card))
+    add("EN43 Edge: a second click on the card turns it off again", "protected=false" in field(s, "dialog"), s, "c3")
+    s = app("c4", "sample,env,newenv,x,%s,x,envform:name:QA,createenv,x,dump" % use_now)
+    add("EN44 Turning Use it right away off by clicking its card: created but not active",
+        field(s, "env") == 'Some("Staging")' and "QA" in field(s, "envs") and "Created QA" in field(s, "toasts"), s, "c4")
+
     # --- + Variable (B3)
     s = app("n1", "sample,env,newvar,varform:name:user_token,varform:value:abc,addvar,x,x,x,x,dump")
     add("EN21 + Variable saves name and value; the name goes to the shared file, the value doesn't",

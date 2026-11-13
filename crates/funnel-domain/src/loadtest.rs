@@ -867,6 +867,9 @@ pub struct LoadRun {
     /// Couldn't start (bad URL, missing variable…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Ran, but its report couldn't be written (disk full…): said once, never stored.
+    #[serde(skip)]
+    pub not_saved: Option<String>,
 }
 
 impl LoadRun {

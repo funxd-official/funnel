@@ -353,12 +353,25 @@ fn console(ui: &mut Ui, view: &crate::state::RequestView, tab_id: TabId, out: &m
                 out.push(Action::FillVariable(n.clone()));
             }
         }
-        ui.horizontal_wrapped(|ui| {
+        // The hint sits beside the button when it fits, else on its own line under it.
+        let hint = "Fix the script or the value, then Send again.";
+        let hint_w = ui.fonts(|f| {
+            f.layout_no_wrap(hint.into(), font::sans(font::SMALL + 0.5), c::MUTED)
+                .size()
+                .x
+        });
+        let fits = ui.available_width() > hint_w + 190.0;
+        ui.horizontal(|ui| {
             if secondary_button(ui, "Send without scripts").clicked() {
                 out.push(Action::SendWithoutScripts(tab_id));
             }
-            muted(ui, "Fix the script or the value, then Send again.");
+            if fits {
+                muted(ui, hint);
+            }
         });
+        if !fits {
+            muted(ui, hint);
+        }
     }
     if view.console.is_empty() {
         ui.add_space(ui.available_height() * 0.3);

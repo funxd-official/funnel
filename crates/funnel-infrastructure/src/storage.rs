@@ -65,6 +65,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
     }
 }
 
+/// Write `target`, then drop the item's other files (left by a rename). In
+/// that order, so a failed write never leaves the item with no file at all.
+fn replace_by_id(target: &Path, olds: Vec<PathBuf>, bytes: &[u8]) -> StorageResult<()> {
+    write_atomic(target, bytes)?;
+    for old in olds.into_iter().filter(|o| o != target) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
+}
+
 /// A blank line before every request, folder and test step but the first in
 /// its list, so a long file reads in blocks. YAML ignores blank lines, and
 /// text inside block scalars (bodies, messages) is left alone.
@@ -247,18 +257,15 @@ impl CollectionRepository for YamlCollectionRepository {
     }
 
     fn save(&self, collection: &Collection) -> StorageResult<()> {
-        let target = self.file_for(collection);
-        // A rename changes the file name; drop the old one.
-        for old in self.files_with_id(collection.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let mut portable = collection.clone();
         self.make_portable(&mut portable)?;
         let yaml = spaced(&serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?);
         let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
-        write_atomic(&target, format!("{header}{yaml}").as_bytes())
+        replace_by_id(
+            &self.file_for(collection),
+            self.files_with_id(collection.id),
+            format!("{header}{yaml}").as_bytes(),
+        )
     }
 
     fn delete(&self, id: CollectionId) -> StorageResult<()> {
@@ -630,13 +637,12 @@ impl TestRepository for FileTestRepository {
         let target = self
             .suites_dir
             .join(format!("{}.{}.yaml", slug(&suite.name), short_id(suite.id)));
-        for old in self.files_with_id(suite.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
-        write_atomic(&target, format!("# Funnel test suite.\n{yaml}").as_bytes())
+        replace_by_id(
+            &target,
+            self.files_with_id(suite.id),
+            format!("# Funnel test suite.\n{yaml}").as_bytes(),
+        )
     }
 
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()> {
@@ -748,17 +754,13 @@ impl LoadRepository for FileLoadRepository {
         let target = self
             .dir()
             .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
-        for old in self.files_with_id(test.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
         let text = format!("# Funnel load test.\n{yaml}");
-        if fs::read_to_string(&target).is_ok_and(|old| old == text) {
+        let olds = self.files_with_id(test.id);
+        if olds == [target.clone()] && fs::read_to_string(&target).is_ok_and(|old| old == text) {
             return Ok(());
         }
-        write_atomic(&target, text.as_bytes())
+        replace_by_id(&target, olds, text.as_bytes())
     }
 
     fn delete_test(&self, id: LoadTestId) -> StorageResult<()> {
@@ -1165,6 +1167,23 @@ mod tests {
         assert_eq!(loaded, vec![c.clone()]);
         repo.delete(c.id).unwrap();
         assert!(repo.load_all().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_rename_that_cant_be_written_keeps_the_old_file() {
+        let root = std::env::temp_dir().join(format!("funnel-test-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut c = Collection::new("Shop Backend");
+        repo.save(&c).unwrap();
+        c.name = "Shop API".into();
+        // A folder where the new file should go: the write fails.
+        fs::create_dir_all(repo.file_for(&c).join("blocked")).unwrap();
+        assert!(repo.save(&c).is_err());
+        fs::remove_dir_all(repo.file_for(&c)).unwrap();
+        let loaded = repo.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Shop Backend");
         let _ = fs::remove_dir_all(root);
     }
 

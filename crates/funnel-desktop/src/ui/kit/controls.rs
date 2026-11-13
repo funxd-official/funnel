@@ -119,8 +119,26 @@ impl<'a, T> TabItem<'a, T> {
 /// Underlined tab strip used in panel headers (36 px tall).
 pub fn tab_strip<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[TabItem<'_, T>]) -> bool {
     let mut changed = false;
+    // A narrow pane tightens the gaps (down to 6 px) before a tab gets cut off.
+    let widths: f32 = items
+        .iter()
+        .map(|i| {
+            let label = ui.fonts(|f| {
+                f.layout_no_wrap(i.label.to_string(), font::sans(13.0), c::TEXT)
+                    .size()
+                    .x
+            });
+            let count = i.count.map_or(0.0, |n| {
+                ui.fonts(|f| f.layout_no_wrap(n.to_string(), font::sans(10.0), c::SOFT).size().x) + 12.0
+            });
+            let marks = if i.check { 14.0 } else { 0.0 } + if i.alert && i.count.is_none() { 18.0 } else { 0.0 };
+            label + count + marks
+        })
+        .sum();
+    let gaps = items.len().saturating_sub(1).max(1) as f32;
+    let gap = ((ui.available_width() - widths) / gaps).clamp(6.0, 18.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.spacing_mut().item_spacing.x = gap;
         for item in items {
             let active = *value == item.value;
             let color = if active { c::TEXT } else { c::MUTED };
@@ -133,7 +151,7 @@ pub fn tab_strip<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[TabIt
             let bang = item.alert && item.count.is_none();
             let extra = count.as_ref().map_or(0.0, |g| g.size().x + 12.0)
                 + if item.check { 14.0 } else { 0.0 }
-                + if bang { 14.0 } else { 0.0 };
+                + if bang { 18.0 } else { 0.0 };
             let (rect, resp) = ui.allocate_exact_size(vec2(label.size().x + extra, 36.0), Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
             let y = rect.center().y - label.size().y / 2.0;

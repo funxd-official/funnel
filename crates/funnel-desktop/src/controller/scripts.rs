@@ -245,6 +245,8 @@ fn apply(state: &mut AppState, phase: Phase, out: &ScriptOutput, from: &str) -> 
             Some(v) => v.global = value.clone(),
             None => {
                 let mut v = Variable::new(name);
+                // The same rule as an environment set: a token stays in the keychain.
+                v.secret = funnel_domain::environment::looks_secret(name);
                 v.in_globals = true;
                 v.global = value.clone();
                 state.envs.variables.push(v);
@@ -343,5 +345,18 @@ mod tests {
             [("X-Debug", false), ("X-Signature", true)],
             "a turned-off row stays"
         );
+    }
+
+    #[test]
+    fn a_new_global_named_like_a_token_is_a_secret() {
+        let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), String::new());
+        let out = ScriptOutput {
+            global_sets: vec![("access_token".into(), "t-1".into()), ("region".into(), "eu".into())],
+            ..Default::default()
+        };
+        apply(&mut state, Phase::After, &out, "Login");
+        let secret = |n: &str| state.envs.variables.iter().find(|v| v.name == n).unwrap().secret;
+        assert!(secret("access_token"));
+        assert!(!secret("region"));
     }
 }

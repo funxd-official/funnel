@@ -30,19 +30,19 @@ pub fn pane(
     section(
         ui,
         "Before request",
-        "Runs before Send: funnel.env / globals / variables, funnel.request (change its url, body, headers for this send), funnel.crypto. A throw stops the request.",
+        "Runs before Send. It can change this send's url, body and headers; a throw stops it.",
         "before",
         &mut scripts.before,
         failed,
         "// Runs before the request is sent.\nconst ts = Date.now().toString();\nfunnel.env.set('timestamp', ts);\n// funnel.request.headers.upsert({ key: 'X-Signature', value: funnel.crypto.hmacSha256(funnel.env.get('secret'), ts) });\n",
     );
-    ui.add_space(10.0);
+    divider(ui);
     super::save_env::editor(ui, saves, cx.envs, out);
-    ui.add_space(10.0);
+    divider(ui);
     section(
         ui,
         "After response",
-        "Runs after the response: funnel.response (json(), code, headers, responseTime), funnel.test(name, fn) with funnel.expect(…).to.equal(…).",
+        "Runs after the response. Check it with funnel.test(); keep values with funnel.env.set().",
         "after",
         &mut scripts.after,
         None,
@@ -60,26 +60,23 @@ fn section(
     failed: Option<&ScriptFailure>,
     template: &str,
 ) {
+    // Title on the left, its one action on the right, then one line of help.
     ui.horizontal(|ui| {
         caption(ui, title);
-        if !code.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_link(ui, "Remove script", c::MUTED).clicked() {
-                    code.clear();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if code.is_empty() {
+                if small_link(ui, "+ Add script", c::ACCENT).clicked() {
+                    *code = template.to_string();
                 }
-            });
-        }
-    });
-    if code.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            if small_link(ui, "+ Add script", c::ACCENT).clicked() {
-                *code = template.to_string();
+            } else if small_link(ui, "Remove script", c::MUTED).clicked() {
+                code.clear();
             }
-            muted(ui, help);
         });
+    });
+    muted(ui, help);
+    if code.is_empty() {
         return;
     }
-    muted(ui, help);
     let bad_line = failed.and_then(|f| f.line);
     // No wrapping, so a row is a line and the failing one can be marked.
     let mut layouter = |ui: &Ui, text: &str, _wrap: f32| {
@@ -124,4 +121,11 @@ fn section(
         );
     }
     ui.add_space(2.0);
+}
+
+/// The line between the Before, Capture and After sections.
+fn divider(ui: &mut Ui) {
+    ui.add_space(8.0);
+    crate::ui::kit::hline(ui);
+    ui.add_space(8.0);
 }

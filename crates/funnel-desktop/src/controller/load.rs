@@ -143,6 +143,11 @@ impl Controller {
             state.set_status(headline.clone(), StatusKind::Error);
             state.toast_error(headline);
         }
+        if let Some(e) = &run.not_saved {
+            state.toast_error(format!(
+                "This report couldn't be saved and will be gone after a restart: {e}"
+            ));
+        }
         let id = run.id;
         state.tests.load.runs.insert(0, run);
         state.tests.load.runs.truncate(KEEP_RUNS);

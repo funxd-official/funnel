@@ -229,6 +229,15 @@ fn request_fields(r: &Request) -> Vec<Field> {
     if !saves.is_empty() {
         fields.push(field("save", "Capture", saves.join("\n")));
     }
+    // Scripts run code on a teammate's computer: shown in full, line by line.
+    for (id, title, code) in [
+        ("script_before", "Before request script", &r.scripts.before),
+        ("script_after", "After response script", &r.scripts.after),
+    ] {
+        if !code.trim().is_empty() {
+            fields.push(field(id, title, code.trim_end()));
+        }
+    }
     fields
 }
 
@@ -1081,6 +1090,23 @@ mod tests {
                 (LineKind::Same, "c"),
                 (LineKind::Added, "d"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_changed_script_shows_up_in_the_request_change() {
+        let mut old = Collection::new("Shop");
+        old.nodes.push(Node::Request(http("Login", HttpMethod::Post)));
+        let mut new = old.clone();
+        if let Some(Node::Request(r)) = new.nodes.first_mut() {
+            r.scripts.before = "funnel.env.set('ts', Date.now());\n".into();
+        }
+        let changes = diff_collections(&[old], &[new]);
+        assert_eq!(changes.len(), 1);
+        assert!(
+            changes[0].summary.contains("Before request script"),
+            "{}",
+            changes[0].summary
         );
     }
 

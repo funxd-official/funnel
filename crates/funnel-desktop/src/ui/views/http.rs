@@ -38,12 +38,17 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     draft, view, example, ..
                 } = &mut *tab;
                 let read_only = example.is_some();
-                let Request { kind, captures, .. } = draft;
+                let Request {
+                    kind,
+                    captures,
+                    scripts,
+                    ..
+                } = draft;
                 if let RequestKind::Http(req) = kind {
                     left_pane(
                         ui,
                         req,
-                        captures,
+                        (captures, scripts, view.script_failed.as_ref()),
                         &mut view.http_pane,
                         &mut view.kv_json,
                         read_only,
@@ -147,7 +152,11 @@ fn method_picker(ui: &mut Ui, method: &mut HttpMethod) {
 fn left_pane(
     ui: &mut Ui,
     req: &mut HttpRequest,
-    saves: &mut Vec<EnvSave>,
+    (saves, scripts, failed): (
+        &mut Vec<EnvSave>,
+        &mut funnel_domain::script::Scripts,
+        Option<&crate::state::ScriptFailure>,
+    ),
     pane: &mut HttpPane,
     kv_json: &mut Option<crate::state::KvJson>,
     // An example's request: its tabs can be looked at, nothing changed.
@@ -173,7 +182,13 @@ fn left_pane(
                     TabItem::new(HttpPane::Body, "Body"),
                     TabItem::new(HttpPane::Auth, "Auth").check(auth_set),
                     TabItem::new(HttpPane::Options, "Options"),
-                    TabItem::new(HttpPane::Capture, "Capture").count(active_saves(saves)),
+                    TabItem::new(HttpPane::Capture, "Scripts")
+                        .count(if failed.is_some() {
+                            0
+                        } else {
+                            super::scripts::count(saves, scripts)
+                        })
+                        .alert(failed.is_some()),
                 ],
             );
         },
@@ -228,9 +243,7 @@ fn left_pane(
                             out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
                         }
                     }
-                    HttpPane::Capture => {
-                        super::save_env::editor(ui, saves, cx.envs, out);
-                    }
+                    HttpPane::Capture => super::scripts::pane(ui, saves, scripts, failed, cx, out),
                 });
             });
         });

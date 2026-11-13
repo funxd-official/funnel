@@ -1,5 +1,5 @@
 use crate::ui::theme::{c, font, stroke};
-use egui::{pos2, vec2, Color32, CursorIcon, Rect, Response, Sense, StrokeKind, Ui};
+use egui::{pos2, vec2, Align2, Color32, CursorIcon, Rect, Response, Sense, StrokeKind, Ui};
 
 /// Segmented control: options side by side, the active one on `line`.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
@@ -85,6 +85,8 @@ pub struct TabItem<'a, T> {
     pub label: &'a str,
     pub count: Option<usize>,
     pub check: bool,
+    /// A red `!` (a script that failed), or a red count (failed tests).
+    pub alert: bool,
 }
 
 impl<'a, T> TabItem<'a, T> {
@@ -94,7 +96,13 @@ impl<'a, T> TabItem<'a, T> {
             label,
             count: None,
             check: false,
+            alert: false,
         }
+    }
+
+    pub fn alert(mut self, yes: bool) -> Self {
+        self.alert = yes;
+        self
     }
 
     pub fn count(mut self, n: usize) -> Self {
@@ -122,7 +130,10 @@ pub fn tab_strip<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[TabIt
             let count = item
                 .count
                 .map(|n| ui.painter().layout_no_wrap(n.to_string(), font::sans(10.0), c::SOFT));
-            let extra = count.as_ref().map_or(0.0, |g| g.size().x + 12.0) + if item.check { 14.0 } else { 0.0 };
+            let bang = item.alert && item.count.is_none();
+            let extra = count.as_ref().map_or(0.0, |g| g.size().x + 12.0)
+                + if item.check { 14.0 } else { 0.0 }
+                + if bang { 14.0 } else { 0.0 };
             let (rect, resp) = ui.allocate_exact_size(vec2(label.size().x + extra, 36.0), Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
             let y = rect.center().y - label.size().y / 2.0;
@@ -133,12 +144,23 @@ pub fn tab_strip<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[TabIt
             x += label_w + 5.0;
             if let Some(g) = count {
                 let chip = Rect::from_min_size(pos2(x, rect.center().y - 7.0), vec2(g.size().x + 8.0, 14.0));
-                ui.painter().rect_filled(chip, 7, c::LINE);
-                ui.painter().galley(chip.center() - g.size() / 2.0, g, c::SOFT);
+                ui.painter()
+                    .rect_filled(chip, 7, if item.alert { c::ERR } else { c::LINE });
+                ui.painter().galley(
+                    chip.center() - g.size() / 2.0,
+                    g,
+                    if item.alert { c::MAIN } else { c::SOFT },
+                );
                 x = chip.max.x + 4.0;
             }
             if item.check {
                 super::icons::mark(ui.painter(), pos2(x + 4.0, rect.center().y), true, c::OK);
+            }
+            if bang {
+                let dot = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(14.0, 14.0));
+                ui.painter().rect_filled(dot, 7, c::ERR);
+                ui.painter()
+                    .text(dot.center(), Align2::CENTER_CENTER, "!", font::strong(10.0), c::MAIN);
             }
             if active {
                 let bar = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 2.0), pos2(rect.max.x, rect.max.y));

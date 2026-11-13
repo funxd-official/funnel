@@ -298,7 +298,13 @@ fn table(ui: &mut Ui, state: &mut AppState, view: EnvView, rows: &[Row], out: &m
     let p = ui.painter().clone();
     p.rect(outer, 4, c::MAIN, stroke(1.0, c::LINE), StrokeKind::Inside);
     let vx = outer.min.x + name_w;
-    p.vline(vx, outer.y_range(), stroke(1.0, c::LINE));
+    // The empty-table note spans both columns, so the divider stops at the header.
+    let divider_end = if rows.is_empty() {
+        outer.min.y + HEAD_H
+    } else {
+        outer.max.y
+    };
+    p.vline(vx, outer.min.y..=divider_end, stroke(1.0, c::LINE));
 
     // Header: Name · ● Value · Testing (an accent line when it's the active one).
     let env = match view {
@@ -315,7 +321,7 @@ fn table(ui: &mut Ui, state: &mut AppState, view: EnvView, rows: &[Row], out: &m
         c::MUTED,
     );
     let line = if is_active { c::ACCENT } else { c::LINE_STRONG };
-    p.hline(vx..=outer.max.x - MORE_W, outer.min.y + 1.0, stroke(2.0, line));
+    p.hline(vx..=outer.max.x - 1.0, outer.min.y + 1.0, stroke(2.0, line));
     let dot = env.as_ref().map_or(c::SOFT, |e| env_dot(e, is_active));
     p.circle_filled(pos2(vx + 16.0, head.center().y), 3.0, dot);
     let g = p.layout_no_wrap("Value".into(), font::strong(12.0), c::TEXT);

@@ -14,6 +14,11 @@ use std::time::Instant;
 
 impl Controller {
     pub(super) fn send(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool) {
+        self.send_with(state, tab_id, confirmed, true);
+    }
+
+    /// Send, running the request's scripts unless `scripts` is false.
+    pub(super) fn send_with(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool, scripts: bool) {
         let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
@@ -42,10 +47,40 @@ impl Controller {
             }
         }
 
-        let request = tab.draft.clone();
+        // Before request: it may set values (used below), change this send or stop it.
+        let (changes, local) = if scripts {
+            match self.run_before(state, tab_id) {
+                super::scripts::Before::Send { request, local } => (request, local),
+                super::scripts::Before::Stop => return,
+            }
+        } else {
+            (None, Vec::new())
+        };
+        if !scripts {
+            if let Some(t) = state.tab_mut(tab_id) {
+                t.view.console = vec![crate::state::ConsoleLine {
+                    phase: "request",
+                    kind: crate::state::ConsoleKind::Note,
+                    text: "Sent without scripts".into(),
+                    detail: String::new(),
+                }];
+                t.view.script_failed = None;
+            }
+        }
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut request = tab.draft.clone();
+        if let Some(to) = &changes {
+            super::scripts::change_request(&mut request, to);
+        }
         let name = request.name.clone();
+        let mut scope = state.envs.scope();
+        for (k, v) in local {
+            scope.insert(k, v, false);
+        }
         let ctx = SendContext {
-            scope: state.envs.scope(),
+            scope,
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
@@ -80,6 +115,7 @@ impl Controller {
                 env,
                 phases: Vec::new(),
                 handle,
+                scripts,
             };
         }
         state.set_status(format!("Sending {name}…"), StatusKind::Busy);
@@ -352,12 +388,20 @@ pub(super) fn on_progress(state: &mut AppState, tab: TabId, job: u64, phase: Pha
     }
 }
 
-pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Result<Response, RequestError>) {
+pub(super) fn on_finished(
+    state: &mut AppState,
+    tab: TabId,
+    job: u64,
+    result: Result<Response, RequestError>,
+    runner: &dyn funnel_application::ports::ScriptRunner,
+) {
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    let env = match &t.view.run {
-        RunState::Sending { job: j, env, .. } if *j == job => *env,
+    let (env, scripts) = match &t.view.run {
+        RunState::Sending {
+            job: j, env, scripts, ..
+        } if *j == job => (*env, *scripts),
         _ => return,
     };
     let failed = match &result {
@@ -381,6 +425,12 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         state.set_status("Ready", StatusKind::Normal);
     }
     apply_captures(state, saves, env, &from);
+    if scripts {
+        if let Some(RunState::Done(r)) = state.tab_mut(tab).map(|t| &t.view.run) {
+            let r = r.clone();
+            super::scripts::run_after(runner, state, tab, &r);
+        }
+    }
 }
 
 /// Write what the request's Capture rules found into `env`, and say so.

@@ -13,6 +13,7 @@ pub mod merge;
 pub mod report_export;
 pub mod response;
 pub mod save_env;
+pub mod scripts;
 pub mod settings;
 pub mod tests;
 pub mod welcome;

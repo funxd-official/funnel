@@ -3162,6 +3162,177 @@ def env_page_cases(tmp):
     return results
 
 
+def header_server():
+    """A local server that answers JSON and keeps what it got, headers
+    included: (method, path, headers, body). /status/N answers with N."""
+    import threading
+    got = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            got.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()},
+                        self.rfile.read(n) if n else b""))
+            code = int(self.path.split("/status/")[1].split("?")[0]) if "/status/" in self.path else 200
+            body = b'{"ok":true,"data":{"token":"t-77","items":[1,2,3]}}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def script_cases(tmp):
+    """Request scripts (funnel.*, what Postman's pm offers): Before request
+    changes, skips or stops a send; After response tests and saves; the
+    Console, the S1 failure state, secrets, limits and where scripts are saved."""
+    import hashlib
+    import hmac as hmac_mod
+    results = []
+    d = os.path.join(tmp, "scripts")
+    js = os.path.join(d, "js")
+    os.makedirs(js, exist_ok=True)
+    base, got = header_server()
+
+    def script(name, code):
+        path = os.path.join(js, name + ".js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        return path
+
+    def app(home, steps, wait=800):
+        return run_app(os.path.join(d, home), steps, wait)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def hits(tag):
+        return [g for g in got if tag in g[1]]
+
+    def setup(tag, before=None, after=None, path=None):
+        steps = "sample,tab:1,seturl:%s/%s," % (base, path or tag)
+        if before:
+            steps += "scriptfile:before:%s," % script(tag + "-before", before)
+        if after:
+            steps += "scriptfile:after:%s," % script(tag + "-after", after)
+        return steps
+
+    # --- Before request
+    s = app("b1", setup("b1", before="funnel.env.set('ts', 'T-42');", path="b1/{{ts}}") + "x,send,x,x,dump")
+    add("SC1 A Before request script sets a value the request then uses",
+        [g[1] for g in hits("/b1/")] == ["/b1/T-42"] and "before Set {{ts}} = T-42 | → Staging" in field(s, "console"), s, "b1")
+
+    secret = "const ts = Date.now();\nconst s = funnel.env.get('client_secret');\nif (!s) {\n  throw new Error('client_secret is empty');\n}\n"
+    s = app("b2", setup("b2", before=secret) + "x,send,x,x,dump")
+    add("SC2 Negative: a Before request script that throws stops the request (S1)",
+        hits("/b2") == [] and "before Error Error: client_secret is empty | before.js:4" in field(s, "console")
+        and "request NotSent Not sent" in field(s, "console")
+        and field(s, "status") == "Last request not sent"
+        and "Some((\"Error: client_secret is empty\", Some(4), Some(\"client_secret\")))" in s
+        and "(Capture, Console)" in field(s, "panes"), s, "b2")
+
+    s = app("b3", setup("b3", before=secret) + "x,send,x,x,sendraw,x,x,dump")
+    add("SC3 Send without scripts sends it anyway",
+        len(hits("/b3")) == 1 and "request Note Sent without scripts" in field(s, "console") and "script_failed=None" in s, s, "b3")
+
+    s = app("b4", setup("b4", before=secret) + "x,send,x,x,fillscriptvar,x,dump")
+    add("SC4 Fill client_secret opens Env with that value focused",
+        field(s, "section") == "Env" and field(s, "env_view").startswith("Staging active=Some(\"Staging\")"), s, "b4")
+
+    s = app("b5", setup("b5", before="funnel.execution.skipRequest();") + "x,send,x,x,dump")
+    add("SC5 skipRequest: not sent, no error",
+        hits("/b5") == [] and "request NotSent Skipped by the script" in field(s, "console") and "script_failed=None" in s
+        and field(s, "status") == "Request skipped by its script", s, "b5")
+
+    sign = ("const sig = funnel.crypto.hmacSha256('k', 'b6');\n"
+            "funnel.request.headers.upsert({ key: 'X-Signature', value: sig });\n"
+            "funnel.request.headers.add('X-Trace: 7');\n"
+            "funnel.request.headers.remove('x-client');\n"
+            "funnel.variables.set('nonce', 'n-1');\n"
+            "funnel.request.url = funnel.request.url + '?nonce={{nonce}}';\n")
+    s = app("b6", setup("b6", before=sign) + "x,send,x,x,dump")
+    want = hmac_mod.new(b"k", b"b6", hashlib.sha256).hexdigest()
+    h6 = hits("/b6")
+    add("SC6 A Before request script changes this send: signature header, removed header, URL with a send-only variable",
+        len(h6) == 1 and h6[0][1] == "/b6?nonce=n-1" and h6[0][2].get("x-signature") == want
+        and h6[0][2].get("x-trace") == "7" and "x-client" not in h6[0][2], s, "b6")
+    add("SC7 Edge: the request in the tab stays as written; the send-only variable isn't saved",
+        "%s/b6 |" % base in field(s, "req") and "X-Client=funnel" in field(s, "req")
+        and "nonce" not in field(s, "variables"), s, "b6")
+
+    # --- After response
+    tests = ("const b = funnel.response.json();\n"
+             "funnel.env.set('token', b.data.token);\n"
+             "funnel.test('status 200', () => funnel.response.to.have.status(200));\n"
+             "funnel.test('three items', () => funnel.expect(b.data.items).to.have.lengthOf(3));\n"
+             "funnel.test('wrong', () => {\n  funnel.expect(b.ok).to.equal(false);\n});\n"
+             "funnel.test.skip('later', () => {});\n")
+    s = app("a1", setup("a1", after=tests) + "x,send,x,x,x,env,x,dump")
+    c = field(s, "console")
+    add("SC8 After response: passing, failing (with its line) and skipped tests in the Console",
+        "after Pass status 200" in c and "after Pass three items" in c
+        and "after Fail wrong | expected true to equal false (line 6)" in c and "after Skip later | skipped" in c, s, "a1")
+    add("SC9 The value it saved is marked auto, from the request",
+        "token=•••• (secret) (auto from Get user)" in field(s, "env_view"), s, "a1")
+    s = app("a2", setup("a2", after=tests) + "x,send,x,x,x,dump")
+    add("SC10 A failing test opens the Console; the response is still there",
+        "(Capture, Console)" in field(s, "panes") and field(s, "response").startswith("200"), s, "a2")
+    s = app("a3", setup("a3", after="funnel.test('fine', () => funnel.response.to.be.ok);") + "x,send,x,x,x,dump")
+    add("SC11 Edge: when every test passes the response body stays in front",
+        "after Pass fine" in field(s, "console") and "Body)" in field(s, "panes"), s, "a3")
+    s = app("a4", setup("a4", after="funnel.test('server error', () => funnel.response.to.have.status(500));",
+                        path="status/500") + "x,send,x,x,x,dump")
+    add("SC12 Edge: After response runs on an error status too",
+        "after Pass server error" in field(s, "console") and field(s, "response").startswith("500"), s, "a4")
+    s = app("a5", "sample,tab:1,seturl:http://127.0.0.1:9/x,scriptfile:after:%s,x,send,x,x,x,x,dump"
+            % script("a5", "console.log('ran');"))
+    add("SC13 Negative: no After response when nothing answered",
+        "ran" not in field(s, "console") and field(s, "error") != "", s, "a5")
+    s = app("a6", setup("a6", after="funnel.request.url = 'x';") + "x,send,x,x,x,dump")
+    add("SC14 Negative: changing the request after the response is refused; the response stays",
+        "TypeError: 'url' is read-only" in field(s, "console") and field(s, "response").startswith("200"), s, "a6")
+
+    # --- Variables, secrets, limits
+    s = app("v1", setup("v1", before="funnel.globals.set('region', 'id');\nconsole.log(funnel.env.get('missing'));") + "x,send,x,x,env,viewenv:Globals,x,dump")
+    add("SC15 globals.set saves to Globals; a missing variable reads as undefined",
+        "region=id" in field(s, "env_view") and "before Log undefined" in field(s, "console"), s, "v1")
+    s = app("v2", setup("v2", before="console.log('token is', funnel.env.get('token'));") + "envname:Staging,env,setvalue:token=tok-SECRET-9,x,tab:1,x,send,x,x,dump")
+    add("SC16 A secret logged by a script shows as •••• in the Console",
+        "tok-SECRET-9" not in field(s, "console") and "token is" in field(s, "console"), s, "v2")
+    s = app("v3", setup("v3", before="while (true) {}") + "x,send,x,x,x,x,dump")
+    add("SC17 Negative: an endless loop is stopped and nothing is sent",
+        hits("/v3") == [] and "Stopped: the script ran longer than 2 s." in field(s, "console"), s, "v3")
+    s = app("v4", setup("v4", before="funnel.env.set('a', ;") + "x,send,x,x,dump")
+    add("SC18 Negative: a syntax error stops the request and says so",
+        hits("/v4") == [] and "SyntaxError" in field(s, "console"), s, "v4")
+    s = app("v5", "sample,tab:1,seturl:%s/v5,x,send,x,x,dump" % base)
+    add("SC19 Edge: without scripts the Console stays empty and the send is unchanged",
+        len(hits("/v5")) == 1 and field(s, "console").startswith("[]"), s, "v5")
+    s = app("v6", setup("v6", before="console.log(funnel.crypto.sha256('abc'), funnel.crypto.base64Decode(funnel.crypto.base64Encode('hé')), funnel.info.requestName, funnel.info.environment);") + "x,send,x,x,dump")
+    add("SC20 crypto and info: sha256, base64 round trip with unicode, request and environment names",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad hé Get user Staging" in field(s, "console"), s, "v6")
+
+    # --- Saved with the request
+    s = app("y1", setup("y1", before="funnel.env.set('ts', 1);", after="funnel.test('t', () => {});") + "x,x,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "y1"))
+    s2 = app("y1", "tab:1,x,send,x,x,dump")
+    add("SC21 Scripts are saved in the collection file and still run after a restart",
+        "scripts:" in y and "before: funnel.env.set('ts', 1);" in y and "after Pass t |" in field(s2, "console"), s2 + "\n" + y[:400], "y1")
+    return results
+
+
 def report_cases(tmp):
     """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
     test against a local server, the chat summary, a functional run's
@@ -3481,6 +3652,8 @@ def main():
         results += group("race (windows)", lambda: race_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("envpage", "env", "globals", "tabs", "edge", "negative"):
         results += group("env_page", lambda: env_page_cases(tmp))
+    if not args.k or args.k.lower() in ("scripts", "script", "edge", "negative"):
+        results += group("scripts", lambda: script_cases(tmp))
     if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
         results += group("stability", lambda: stability_cases(tmp))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):

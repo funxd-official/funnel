@@ -316,6 +316,9 @@ impl ScriptRunner for QuickJsRunner {
 fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
     let rt = Runtime::new().map_err(|e| format!("Can't start the script engine: {e}"))?;
     rt.set_memory_limit(MEMORY_LIMIT);
+    // Well under the UI thread's own stack (1 MB on Windows), so endless
+    // recursion is a script error, not a crash.
+    rt.set_max_stack_size(256 * 1024);
     let deadline = Instant::now() + TIME_LIMIT;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let ctx = Context::full(&rt).map_err(|e| format!("Can't start the script engine: {e}"))?;
@@ -676,6 +679,18 @@ mod tests {
         let out = QuickJsRunner.run(Phase::Before, &input("while (true) {}"));
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.error.unwrap().message.starts_with("Stopped"));
+    }
+
+    #[test]
+    fn endless_recursion_is_an_error_on_a_small_stack() {
+        // Windows gives the UI thread 1 MB; the script must fail, not overflow it.
+        let out = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| QuickJsRunner.run(Phase::Before, &input("function f() { return f(); } f();")))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(out.error.is_some());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 mod accounts;
 mod data;
 mod env_files;
+mod env_page;
 mod git;
 mod git_message;
 mod load;
@@ -16,7 +17,8 @@ mod tests;
 mod update;
 mod workspace;
 
-pub use data::variable_users;
+pub use data::{variable_users, variable_uses};
+pub use env_page::{environment_name_problem, viewed as viewed_env};
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
 pub use schema_reload::ReloadFrom;
@@ -165,6 +167,7 @@ impl Controller {
                     state.tree.selected = Some(state.tabs[i].request_id);
                 }
             }
+            Action::MoveTab { from, to } => move_tab(state, from, to),
             Action::CloseTab(i) => match state.tabs.get(i) {
                 Some(t) if t.example.is_some() && t.is_dirty() => {
                     state.dialog = Some(Dialog::CloseExample(t.id));
@@ -201,8 +204,23 @@ impl Controller {
                     state.set_folder_collapsed(id, collapsed);
                 }
             }
-            Action::NewEnvironment => self.new_environment(state),
-            Action::NewVariable => self.new_variable(state),
+            Action::NewEnvironment => env_page::open_new_environment(state),
+            Action::CreateEnvironment => env_page::create_environment(state),
+            Action::NewVariable => env_page::start_new_variable(state),
+            Action::SaveNewVariable => env_page::save_new_variable(state),
+            Action::CancelNewVariable => state.env_view.new_var = None,
+            Action::ViewEnv(view) => env_page::view(state, view),
+            Action::UseEnv(id) => env_page::use_env(state, id),
+            Action::UndoEnvSwitch(id) => env_page::undo_switch(state, id),
+            Action::FillIn(id) => env_page::fill_in(state, id),
+            Action::ToggleQuickLook => state.env_view.quick_look = !state.env_view.quick_look,
+            Action::ToggleSecret(name) => {
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == name) {
+                    v.secret = !v.secret;
+                    state.mark_envs_dirty();
+                }
+            }
+            Action::ImportDotEnvNew => self.import_dotenv_new(state),
 
             Action::OpenImport(files) => self.open_import(state, files),
             Action::BrowseImportFiles => self.browse_import(state),
@@ -918,12 +936,7 @@ impl Controller {
             Some(i) => envs[(i + 1) % envs.len()].id,
             None => envs[0].id,
         };
-        state.envs.active = Some(next);
-        if let Some(e) = state.envs.active_env() {
-            let name = e.name.clone();
-            state.toast(format!("Environment: {name}"));
-        }
-        state.mark_envs_dirty();
+        env_page::use_env(state, Some(next));
     }
 }
 
@@ -965,3 +978,14 @@ pub fn elapsed_label(since: Instant) -> String {
 }
 
 pub const UNDO_WINDOW: Duration = Duration::from_secs(10);
+
+/// Move the tab at `from` so it ends up at `to`; the same tab stays active.
+fn move_tab(state: &mut AppState, from: usize, to: usize) {
+    if from >= state.tabs.len() || from == to {
+        return;
+    }
+    let active = state.active_tab().map(|t| t.id);
+    let tab = state.tabs.remove(from);
+    state.tabs.insert(to.min(state.tabs.len()), tab);
+    state.active = active.and_then(|id| state.tabs.iter().position(|t| t.id == id));
+}

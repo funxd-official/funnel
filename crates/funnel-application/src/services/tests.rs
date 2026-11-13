@@ -43,6 +43,12 @@ impl TestService {
         runs
     }
 
+    /// Delete these reports for good.
+    pub fn delete_runs(&self, ids: &[funnel_domain::testing::RunId]) -> StorageResult<()> {
+        self.repo
+            .delete_runs(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
     pub fn save_run(&self, run: &TestRun) -> StorageResult<()> {
         self.repo.append_run(run, KEEP_RUNS)
     }

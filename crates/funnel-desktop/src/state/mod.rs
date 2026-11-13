@@ -104,10 +104,39 @@ pub struct HistoryState {
 #[derive(Default)]
 pub struct EnvViewState {
     pub search: String,
-    pub banner_closed: bool,
-    /// The "To fill" banner was dismissed.
-    pub unfilled_closed: bool,
+    /// What the page shows: Globals or one environment. `None` follows the
+    /// active environment. Viewing never changes the active one.
+    pub viewing: Option<EnvView>,
+    /// The To fill banner was closed for this view at this count; it comes
+    /// back when the count changes.
+    pub banner_closed: Option<(EnvView, usize)>,
+    /// Focus this on the next frame: `name` (its Name field) or `value:name`.
     pub focus_variable: Option<String>,
+    /// The row the Used in card is about.
+    pub selected: Option<String>,
+    /// Secret values shown with Show (by variable name).
+    pub shown: std::collections::HashSet<String>,
+    /// The + Variable row being filled in.
+    pub new_var: Option<NewVariable>,
+    /// The 👁 Quick look popover is open.
+    pub quick_look: bool,
+}
+
+/// Globals, or one environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvView {
+    Globals,
+    Env(funnel_domain::EnvironmentId),
+}
+
+/// The inline row of + Variable (B3).
+#[derive(Default)]
+pub struct NewVariable {
+    pub name: String,
+    pub value: String,
+    /// Ticked by the user; never guessed from the name.
+    pub secret: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

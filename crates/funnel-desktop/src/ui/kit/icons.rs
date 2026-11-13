@@ -13,6 +13,10 @@ pub enum Icon {
     Git,
     Settings,
     Upload,
+    /// Globals: a globe.
+    Globe,
+    /// Quick look: an eye.
+    Eye,
 }
 
 pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
@@ -70,6 +74,33 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
             painter.line_segment([p(9.0, 3.0), p(12.5, 6.5)], s);
             let tray = [p(3.0, 11.0), p(3.0, 15.0), p(15.0, 15.0), p(15.0, 11.0)];
             painter.add(egui::Shape::line(tray.to_vec(), s));
+        }
+        Icon::Globe => {
+            painter.circle_stroke(center, 6.5, s);
+            painter.line_segment([p(2.5, 9.0), p(15.5, 9.0)], s);
+            let meridian: Vec<_> = (0..=16)
+                .map(|i| {
+                    let t = std::f32::consts::PI * (i as f32 / 16.0 - 0.5);
+                    pos2(center.x + 3.0 * t.cos(), center.y + 6.5 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(meridian.clone(), s));
+            let mirrored = meridian.iter().map(|q| pos2(2.0 * center.x - q.x, q.y)).collect();
+            painter.add(egui::Shape::line(mirrored, s));
+        }
+        Icon::Eye => {
+            // Two arcs meeting at the corners, and the pupil.
+            let arc = |up: f32| -> Vec<Pos2> {
+                (0..=16)
+                    .map(|i| {
+                        let t = i as f32 / 16.0;
+                        pos2(r.min.x + 2.0 + 14.0 * t, center.y + up * 9.0 * t * (1.0 - t))
+                    })
+                    .collect()
+            };
+            painter.add(egui::Shape::line(arc(-1.0), s));
+            painter.add(egui::Shape::line(arc(1.0), s));
+            painter.circle_stroke(center, 2.2, s);
         }
     }
 }

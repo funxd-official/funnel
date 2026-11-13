@@ -69,6 +69,29 @@ pub mod font {
     pub const CAPTION: f32 = 10.0;
 }
 
+/// An environment's own colour (the New environment dialog): green, cyan,
+/// amber (the default) or red.
+pub fn env_color(name: &str) -> Color32 {
+    match name {
+        "green" => c::OK,
+        "cyan" => c::INFO,
+        "red" => c::ERR,
+        _ => c::ACCENT,
+    }
+}
+
+/// The dot before an environment's name: red while protected, its colour
+/// while active, grey otherwise (state is also said in words next to it).
+pub fn env_dot(env: &funnel_domain::Environment, active: bool) -> Color32 {
+    if env.protected {
+        c::ERR
+    } else if active {
+        env_color(&env.color)
+    } else {
+        c::MUTED
+    }
+}
+
 /// Protocol / kind badge colour (rule 4).
 pub fn badge_color(badge: &str) -> Color32 {
     match badge {

@@ -12,7 +12,7 @@ use egui::{pos2, vec2, Align2, Id, Sense, StrokeKind, Ui};
 use funnel_domain::RequestKind;
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
-    request_bar(ui, tab, cx.history, out);
+    request_bar(ui, tab, out);
     let tab_id = tab.id;
     let moved = split_resizable(
         ui,
@@ -34,7 +34,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     }
 }
 
-fn request_bar(ui: &mut Ui, tab: &mut Tab, history: &[funnel_domain::HistoryEntry], out: &mut Vec<Action>) {
+fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     let sending = tab.is_sending();
     let tab_id = tab.id;
     let methods = tab.view.methods.clone();
@@ -95,7 +95,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, history: &[funnel_domain::HistoryEntr
                 c::DIM,
             );
             let rest = egui::Rect::from_min_max(pos2(addr.max.x + 14.0, field.min.y), field.max);
-            picked = method_picker(ui, rest, req, &methods, history, &mut reload);
+            picked = method_picker(ui, rest, req, &methods, &mut reload);
             let border = if resp.has_focus() {
                 stroke(1.0, c::ACCENT)
             } else {
@@ -151,7 +151,6 @@ fn method_picker(
     rect: egui::Rect,
     req: &funnel_domain::GrpcRequest,
     methods: &[(String, String)],
-    history: &[funnel_domain::HistoryEntry],
     reload: &mut bool,
 ) -> Option<(String, String)> {
     let (service, method) = (req.service.as_str(), req.method.as_str());
@@ -207,36 +206,40 @@ fn method_picker(
         if methods.is_empty() {
             ui.label("No methods found. Import the .proto file again, or load them from the server.");
         }
+        // Type-ahead, no search box: typing while it's open narrows the list
+        // and marks the first match; Enter picks it, Backspace takes a letter back.
         let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
-        let mut enter = false;
-        if methods.len() > 1 {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut search)
-                    .hint_text("Search methods")
-                    .font(font::mono(12.5))
-                    .desired_width(f32::INFINITY),
-            );
-            if !field.has_focus() && !field.lost_focus() {
-                field.request_focus();
+        let enter = ui.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Text(t) => search.push_str(t),
+                    egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        pressed: true,
+                        ..
+                    } => {
+                        search.pop();
+                    }
+                    _ => {}
+                }
             }
-            enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
-        }
+            i.key_pressed(egui::Key::Enter)
+        });
+        ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
         let query = search.trim().to_lowercase();
         let found: Vec<&(String, String)> = methods
             .iter()
             .filter(|(svc, m)| query.is_empty() || format!("{svc} {m}").to_lowercase().contains(&query))
             .collect();
-        let recent = if query.is_empty() {
-            recent_methods(history, methods, 5)
-        } else {
-            Vec::new()
-        };
+        let top = (!query.is_empty()).then(|| found.first().copied()).flatten().cloned();
         if enter {
-            picked = recent.first().or(found.first().copied()).cloned();
+            picked = top.clone();
         }
         let mut row = |ui: &mut Ui, svc: &String, m: &String, label: String| {
-            let selected = svc == service && m == method;
+            let selected = match &top {
+                Some((ts, tm)) => ts == svc && tm == m,
+                None => svc == service && m == method,
+            };
             if ui
                 .selectable_label(selected, egui::RichText::new(label).font(font::mono(12.5)))
                 .clicked()
@@ -245,13 +248,12 @@ fn method_picker(
             }
         };
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            if !recent.is_empty() {
-                ui.label(egui::RichText::new("Recent").font(font::mono(11.0)).color(c::DIM));
-                for (svc, m) in &recent {
-                    let short = svc.rsplit('.').next().unwrap_or(svc);
-                    row(ui, svc, m, format!("   {m}  ·  {short}"));
-                }
-                ui.separator();
+            if !query.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("Typed: {}", search.trim()))
+                        .font(font::mono(11.0))
+                        .color(c::DIM),
+                );
             }
             if found.is_empty() && !methods.is_empty() {
                 ui.label(egui::RichText::new("No method matches.").color(c::DIM));
@@ -298,30 +300,6 @@ fn method_picker(
         });
     });
     picked
-}
-
-/// Methods of this schema sent most recently (newest first, no repeats),
-/// read from History, where a gRPC target is `address/service/method`.
-fn recent_methods(
-    history: &[funnel_domain::HistoryEntry],
-    methods: &[(String, String)],
-    limit: usize,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for e in history.iter().filter(|e| e.protocol == funnel_domain::Protocol::Grpc) {
-        let mut parts = e.sent.target.rsplitn(3, '/');
-        let (Some(m), Some(svc)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let pair = (svc.to_string(), m.to_string());
-        if methods.contains(&pair) && !out.contains(&pair) {
-            out.push(pair);
-            if out.len() == limit {
-                break;
-            }
-        }
-    }
-    out
 }
 
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
@@ -466,56 +444,4 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             });
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use funnel_domain::{HistoryEntry, HistoryId, HistoryOutcome, Protocol, RequestError, SentRequest};
-
-    fn sent(protocol: Protocol, target: &str) -> HistoryEntry {
-        HistoryEntry {
-            id: HistoryId::new(),
-            at: chrono::Utc::now(),
-            request_id: None,
-            name: String::new(),
-            protocol,
-            badge: String::new(),
-            environment: None,
-            sent: SentRequest {
-                target: target.into(),
-                ..Default::default()
-            },
-            outcome: HistoryOutcome::Failed(RequestError::Timeout { after_secs: 1 }),
-            duration_ms: 0.0,
-        }
-    }
-
-    #[test]
-    fn recent_methods_are_newest_first_without_repeats_and_only_from_this_schema() {
-        let pair = |s: &str, m: &str| (s.to_string(), m.to_string());
-        let methods = [
-            pair("a.Users", "Get"),
-            pair("a.Users", "List"),
-            pair("a.Orders", "Create"),
-        ];
-        let history = [
-            sent(Protocol::Grpc, "localhost:8811/a.Users/List"),
-            sent(Protocol::Http, "GET https://x/a.Users/Get"),
-            sent(Protocol::Grpc, "{{host}}/a.Users/List"),
-            sent(Protocol::Grpc, "localhost:8811/other.Svc/Ping"),
-            sent(Protocol::Grpc, "localhost:8811/a.Orders/Create"),
-            sent(Protocol::Grpc, "localhost:8811/a.Users/Get"),
-        ];
-        assert_eq!(
-            recent_methods(&history, &methods, 5),
-            [
-                pair("a.Users", "List"),
-                pair("a.Orders", "Create"),
-                pair("a.Users", "Get")
-            ]
-        );
-        assert_eq!(recent_methods(&history, &methods, 1), [pair("a.Users", "List")]);
-        assert!(recent_methods(&[], &methods, 5).is_empty());
-    }
 }

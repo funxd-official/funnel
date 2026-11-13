@@ -3,6 +3,7 @@
 
 pub mod git_sidebar;
 pub mod menu;
+pub mod quick_look;
 pub mod rail;
 pub mod sidebar;
 pub mod status_bar;

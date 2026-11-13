@@ -368,6 +368,7 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         Ok(r) => env_save::run(&t.draft.captures, r),
         Err(_) => Vec::new(),
     };
+    let from = t.draft.name.clone();
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
@@ -379,11 +380,17 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     } else {
         state.set_status("Ready", StatusKind::Normal);
     }
-    apply_captures(state, saves, env);
+    apply_captures(state, saves, env, &from);
 }
 
 /// Write what the request's Capture rules found into `env`, and say so.
-pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env: Option<funnel_domain::EnvironmentId>) {
+/// The values are marked `auto`, from the request `from`, with the time.
+pub(super) fn apply_captures(
+    state: &mut AppState,
+    saves: Vec<SaveOutcome>,
+    env: Option<funnel_domain::EnvironmentId>,
+    from: &str,
+) {
     if saves.is_empty() {
         return;
     }
@@ -411,6 +418,15 @@ pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env:
                     continue;
                 }
                 state.envs.set_value(env.0, &variable, &value);
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == variable) {
+                    v.auto.insert(
+                        env.0,
+                        funnel_domain::environment::AutoSource {
+                            from: from.to_string(),
+                            at: chrono::Utc::now(),
+                        },
+                    );
+                }
                 if !saved.contains(&variable) {
                     saved.push(variable);
                 }

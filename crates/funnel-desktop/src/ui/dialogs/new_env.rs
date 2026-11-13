@@ -226,9 +226,11 @@ fn option_card(ui: &mut Ui, on: &mut bool, title: &str, detail: &str, accent: eg
     ui.add_space(4.0);
 }
 
+/// Whole words only: "Production EU" and "prod-id" yes, "Products API" no.
 fn looks_like_production(name: &str) -> bool {
-    let n = name.trim().to_lowercase();
-    n.contains("prod") || n == "live"
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "prod" | "production" | "prd" | "live"))
 }
 
 fn label(ui: &mut Ui, text: &str) {
@@ -249,5 +251,8 @@ mod tests {
         assert!(looks_like_production("prod-id"));
         assert!(looks_like_production(" Live "));
         assert!(!looks_like_production("UAT"));
+        assert!(!looks_like_production("Products API"));
+        assert!(!looks_like_production("Reproduce bug"));
+        assert!(!looks_like_production("Productivity"));
     }
 }

@@ -180,16 +180,24 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
 /// A settings row: title + description on the left, control on the right,
 /// line underneath.
 pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(44.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(title).font(font::sans(13.0)).color(c::TEXT));
-            ui.label(egui::RichText::new(desc).font(font::sans(font::SMALL)).color(c::DIM));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    // Control first, so the text wraps in what is left instead of running under it.
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 44.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, 44.0));
+            control(ui);
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(title).font(font::sans(13.0)).color(c::TEXT)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(desc).font(font::sans(font::SMALL)).color(c::DIM)).wrap());
+                ui.add_space(6.0);
+            });
+        },
+    );
     let r = ui.min_rect();
     ui.painter()
         .hline(r.x_range(), ui.cursor().min.y + 2.0, stroke(1.0, c::LINE));

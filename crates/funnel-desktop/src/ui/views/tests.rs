@@ -370,7 +370,7 @@ fn step_card(
             if let Some(k) = remove {
                 step.captures.remove(k);
             }
-            if small_link(ui, "+ Save a value from the response as {{variable}}", c::MUTED).clicked() {
+            if small_link(ui, "+ Capture a value from the response as {{variable}}", c::MUTED).clicked() {
                 step.captures.push(Capture {
                     variable: String::new(),
                     path: String::new(),

@@ -71,7 +71,7 @@ fn section(
         }
     });
     if code.is_empty() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if small_link(ui, "+ Add script", c::ACCENT).clicked() {
                 *code = template.to_string();
             }
@@ -87,25 +87,33 @@ fn section(
         job.wrap.max_width = f32::INFINITY;
         ui.fonts(|f| f.layout_job(job))
     };
-    let output = TextEdit::multiline(code)
-        .id(ui.id().with(("script", id)))
-        .code_editor()
-        .font(font::mono(12.5))
-        .desired_rows(6)
-        .desired_width(f32::INFINITY)
-        .layouter(&mut layouter)
-        .show(ui);
+    // Long lines scroll sideways inside the editor instead of widening the pane.
+    egui::ScrollArea::horizontal()
+        .id_salt(("script_scroll", id))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let output = TextEdit::multiline(code)
+                .id(ui.id().with(("script", id)))
+                .code_editor()
+                .font(font::mono(12.5))
+                .desired_rows(6)
+                .desired_width(f32::INFINITY)
+                .layouter(&mut layouter)
+                .show(ui);
+            if let Some(n) = bad_line {
+                if let Some(row) = output.galley.rows.get(n.saturating_sub(1) as usize) {
+                    let r = row.rect.translate(output.galley_pos.to_vec2());
+                    let line = Rect::from_min_max(
+                        egui::pos2(output.response.rect.min.x + 1.0, r.min.y),
+                        egui::pos2(output.response.rect.max.x - 1.0, r.max.y),
+                    );
+                    ui.painter().rect_filled(line, 0, tint(c::ERR, 34));
+                    ui.painter()
+                        .vline(line.min.x + 1.0, line.y_range(), stroke(2.0, c::ERR));
+                }
+            }
+        });
     if let (Some(n), Some(f)) = (bad_line, failed) {
-        if let Some(row) = output.galley.rows.get(n.saturating_sub(1) as usize) {
-            let r = row.rect.translate(output.galley_pos.to_vec2());
-            let line = Rect::from_min_max(
-                egui::pos2(output.response.rect.min.x + 1.0, r.min.y),
-                egui::pos2(output.response.rect.max.x - 1.0, r.max.y),
-            );
-            ui.painter().rect_filled(line, 0, tint(c::ERR, 34));
-            ui.painter()
-                .vline(line.min.x + 1.0, line.y_range(), stroke(2.0, c::ERR));
-        }
         ui.add(
             egui::Label::new(
                 RichText::new(format!("Line {n}: {}", f.message))

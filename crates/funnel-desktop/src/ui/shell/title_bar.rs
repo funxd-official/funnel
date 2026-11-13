@@ -115,11 +115,19 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
         Section::Env => vec!["Environments".into()],
         Section::Tests => {
             let mut v = vec!["Tests".to_string()];
-            if let Some(s) = state.tests.selected.and_then(|id| state.tests.suite(id)) {
-                v.push(s.name.clone());
-            }
-            if let Some(r) = state.tests.report.and_then(|id| state.tests.run(id)) {
-                v.push(format!("Run #{}", r.number));
+            // A load test shows instead of the suite while one is selected.
+            if let Some(t) = state.tests.load.selected.and_then(|id| state.tests.load.test(id)) {
+                v.push(t.name.clone());
+                if let Some(r) = state.tests.load.report.and_then(|id| state.tests.load.run(id)) {
+                    v.push(format!("Run #{}", r.number));
+                }
+            } else {
+                if let Some(s) = state.tests.selected.and_then(|id| state.tests.suite(id)) {
+                    v.push(s.name.clone());
+                }
+                if let Some(r) = state.tests.report.and_then(|id| state.tests.run(id)) {
+                    v.push(format!("Run #{}", r.number));
+                }
             }
             v
         }

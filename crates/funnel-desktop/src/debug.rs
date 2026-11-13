@@ -621,6 +621,13 @@ impl Screenshot {
             }
             "minimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             "unminimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
+            // winsize:W:H — resize the window (layout checks at the minimum size).
+            s if s.starts_with("winsize:") => {
+                let mut it = s[8..].split(':').filter_map(|n| n.parse::<f32>().ok());
+                if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                }
+            }
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {

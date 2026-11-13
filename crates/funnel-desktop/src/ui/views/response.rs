@@ -353,7 +353,7 @@ fn console(ui: &mut Ui, view: &crate::state::RequestView, tab_id: TabId, out: &m
                 out.push(Action::FillVariable(n.clone()));
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if secondary_button(ui, "Send without scripts").clicked() {
                 out.push(Action::SendWithoutScripts(tab_id));
             }

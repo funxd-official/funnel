@@ -202,6 +202,27 @@ fn target_line(ui: &mut Ui, target: &str, rest: &str) {
     elided_line(ui, job, ui.available_width());
 }
 
+/// "GET Get user · Shop" with the method in its colour, as everywhere else.
+fn method_label(label: &str) -> LayoutJob {
+    let (method, rest) = label.split_once(' ').unwrap_or(("", label));
+    let shown = if method == "DELETE" { "DEL" } else { method };
+    let color = badge_color(shown);
+    let (method, rest) = if color == c::MUTED { ("", label) } else { (shown, rest) };
+    let format = |font_id, color| TextFormat {
+        font_id,
+        color,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::default();
+    job.append(method, 0.0, format(font::mono_strong(font::CAPTION), color));
+    job.append(
+        rest,
+        if method.is_empty() { 0.0 } else { 6.0 },
+        format(font::sans(12.5), c::TEXT),
+    );
+    job
+}
+
 fn env_of(state: &AppState) -> (Option<String>, bool) {
     state
         .envs
@@ -429,7 +450,7 @@ fn form_body(
             .height(420.0)
             // Typing in the search box mustn't close it; a pick closes it below.
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .selected_text(RichText::new(current).font(font::sans(12.5)))
+            .selected_text(method_label(&current))
             .show_ui(ui, |ui| {
                 let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
                 let field = ui.add(

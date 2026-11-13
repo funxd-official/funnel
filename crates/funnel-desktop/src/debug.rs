@@ -467,6 +467,15 @@ impl Screenshot {
                 }
             }
             "sendraw" => out.extend(state.active_tab().map(|t| Action::SendWithoutScripts(t.id))),
+            // The Production dialog's "Send anyway".
+            "sendanyway" => {
+                if let Some(crate::state::Dialog::ConfirmProduction { tab, scripts, .. }) = &state.dialog {
+                    out.push(Action::ConfirmedSend {
+                        tab: *tab,
+                        scripts: *scripts,
+                    });
+                }
+            }
             // fillscriptvar — the S1 banner's "Fill …" button.
             "fillscriptvar" => out.extend(
                 state

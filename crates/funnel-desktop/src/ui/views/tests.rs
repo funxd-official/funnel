@@ -27,6 +27,8 @@ struct RequestInfo {
     badge: String,
     place: String,
     websocket: bool,
+    /// Has Before or After scripts, which a test run doesn't run yet.
+    scripted: bool,
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
@@ -312,6 +314,12 @@ fn step_card(
                 });
             });
 
+            if info.is_some_and(|i| i.scripted) {
+                muted(
+                    ui,
+                    "This request has scripts. They don't run in tests yet, so a step that needs one may fail.",
+                );
+            }
             ui.add_space(2.0);
             caption(ui, "Checks");
             let mut remove = None;
@@ -558,6 +566,7 @@ fn request_index(state: &AppState) -> HashMap<RequestId, RequestInfo> {
                             badge: r.badge().to_string(),
                             place: trail.join(" › "),
                             websocket: matches!(r.kind, RequestKind::WebSocket(_)),
+                            scripted: !r.scripts.is_empty(),
                         },
                     );
                 }

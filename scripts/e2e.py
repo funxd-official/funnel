@@ -3330,6 +3330,25 @@ def script_cases(tmp):
     s2 = app("y1", "tab:1,x,send,x,x,dump")
     add("SC21 Scripts are saved in the collection file and still run after a restart",
         "scripts:" in y and "before: funnel.env.set('ts', 1);" in y and "after Pass t |" in field(s2, "console"), s2 + "\n" + y[:400], "y1")
+    # --- Production protection still holds with scripts in the way
+    post = "funnel.request.method = 'POST';"
+    s = app("p1", setup("p1", before=post) + "envname:Production,x,send,x,x,dump")
+    asked_first = hits("/p1") == []
+    s2 = app("p1b", setup("p1", before=post) + "envname:Production,x,send,x,x,sendanyway,x,x,dump")
+    add("SC22 Negative: a script that turns GET into POST still asks before sending to Production",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and [g[0] for g in hits("/p1")] == ["POST"], s + s2, "p1")
+
+    # Create session needs {{token}}, empty in Production until filled here.
+    steps = "sample,env,viewenv:Production,setvalue:token=t-1,tab:2,seturl:%s/p2,scriptfile:before:%s,envname:Production,x," % (
+        base, script("p2-before", secret))
+    s = app("p2", steps + "send,x,sendanyway,x,x,sendraw,x,x,dump")
+    asked_first = hits("/p2") == []
+    s2 = app("p2b", steps + "send,x,sendanyway,x,x,sendraw,x,sendanyway,x,x,dump")
+    add("SC23 Negative: Send without scripts asks before a POST to Production too",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and len(hits("/p2")) == 1 and "request Note Sent without scripts" in field(s2, "console"), s + s2, "p2")
+
     return results
 
 

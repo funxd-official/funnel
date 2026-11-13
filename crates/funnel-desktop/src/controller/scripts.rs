@@ -6,7 +6,7 @@ use super::Controller;
 use crate::state::{AppState, ConsoleKind, ConsoleLine, ResponsePane, ScriptFailure, StatusKind, TabId};
 use funnel_domain::request::BodyKind;
 use funnel_domain::script::{Phase, ScriptInput, ScriptOutput, ScriptRequest, ScriptResponse};
-use funnel_domain::{KeyValue, Request, RequestKind, Response, ResponseStatus, Variable};
+use funnel_domain::{EnvironmentId, KeyValue, Request, RequestKind, Response, ResponseStatus, Variable};
 
 /// What the Before request script decided.
 pub(super) enum Before {
@@ -34,11 +34,11 @@ impl Controller {
                 local: Vec::new(),
             };
         }
-        let out = self
-            .services
-            .scripts
-            .run(Phase::Before, &input(state, &request, None, Phase::Before));
-        let mut lines = apply(state, Phase::Before, &out, &request.name);
+        let out = self.services.scripts.run(
+            Phase::Before,
+            &input(state, &request, None, Phase::Before, state.envs.active),
+        );
+        let mut lines = apply(state, Phase::Before, &out, &request.name, state.envs.active);
         let failed = out.error.as_ref().map(|e| ScriptFailure {
             message: e.message.clone(),
             line: e.line,
@@ -123,6 +123,7 @@ pub(super) fn run_after(
     state: &mut AppState,
     tab_id: TabId,
     response: &Response,
+    env: Option<EnvironmentId>,
 ) {
     let Some(request) = state.tabs.iter().find(|t| t.id == tab_id).map(|t| t.draft.clone()) else {
         return;
@@ -130,8 +131,8 @@ pub(super) fn run_after(
     if request.scripts.after.trim().is_empty() {
         return;
     }
-    let out = runner.run(Phase::After, &input(state, &request, Some(response), Phase::After));
-    let lines = apply(state, Phase::After, &out, &request.name);
+    let out = runner.run(Phase::After, &input(state, &request, Some(response), Phase::After, env));
+    let lines = apply(state, Phase::After, &out, &request.name, env);
     let failed = out.error.is_some() || out.tests.iter().any(|t| !t.passed);
     if let Some(tab) = state.tab_mut(tab_id) {
         tab.view.console.extend(lines);
@@ -142,8 +143,14 @@ pub(super) fn run_after(
     }
 }
 
-fn input(state: &AppState, request: &Request, response: Option<&Response>, phase: Phase) -> ScriptInput {
-    let active = state.envs.active;
+fn input(
+    state: &AppState,
+    request: &Request,
+    response: Option<&Response>,
+    phase: Phase,
+    env: Option<EnvironmentId>,
+) -> ScriptInput {
+    let active = env;
     let vars = state
         .envs
         .variables
@@ -161,7 +168,6 @@ fn input(state: &AppState, request: &Request, response: Option<&Response>, phase
             .map(|h| (h.key.clone(), h.value.clone()))
             .collect::<Vec<_>>()
     };
-    // As written ({{variables}} unresolved): funnel.variables.replaceIn() resolves them.
     let (method, url, body, headers) = match &request.kind {
         RequestKind::Http(h) => {
             let body = match h.body.kind {
@@ -186,7 +192,10 @@ fn input(state: &AppState, request: &Request, response: Option<&Response>, phase
         },
         vars,
         globals,
-        environment: state.envs.active_env().map(|e| e.name.clone()).unwrap_or_default(),
+        environment: env
+            .and_then(|id| state.envs.get(id))
+            .map(|e| e.name.clone())
+            .unwrap_or_default(),
         request: ScriptRequest {
             name: request.name.clone(),
             method,
@@ -217,7 +226,15 @@ fn input(state: &AppState, request: &Request, response: Option<&Response>, phase
 
 /// Save what the script set (env values marked auto, from this request;
 /// Globals) and turn the output into Console lines, with secrets as ••••.
-fn apply(state: &mut AppState, phase: Phase, out: &ScriptOutput, from: &str) -> Vec<ConsoleLine> {
+fn apply(
+    state: &mut AppState,
+    phase: Phase,
+    out: &ScriptOutput,
+    from: &str,
+    env: Option<EnvironmentId>,
+) -> Vec<ConsoleLine> {
+    // A deleted environment gets nothing.
+    let env = env.filter(|id| state.envs.get(*id).is_some());
     let label = phase.label();
     let line = |kind, text: String, detail: String| ConsoleLine {
         phase: label,
@@ -226,7 +243,7 @@ fn apply(state: &mut AppState, phase: Phase, out: &ScriptOutput, from: &str) -> 
         detail,
     };
     let mut lines = Vec::new();
-    if let Some(env) = state.envs.active {
+    if let Some(env) = env {
         for (name, value) in &out.sets {
             state.envs.set_value(env, name, value);
             if let Some(v) = state.envs.variables.iter_mut().find(|v| &v.name == name) {
@@ -253,7 +270,7 @@ fn apply(state: &mut AppState, phase: Phase, out: &ScriptOutput, from: &str) -> 
             }
         }
     }
-    if (!out.sets.is_empty() && state.envs.active.is_some()) || !out.global_sets.is_empty() {
+    if (!out.sets.is_empty() && env.is_some()) || !out.global_sets.is_empty() {
         state.mark_envs_dirty();
     }
     let scope = state.envs.scope();
@@ -264,9 +281,8 @@ fn apply(state: &mut AppState, phase: Phase, out: &ScriptOutput, from: &str) -> 
             scope.mask(value)
         }
     };
-    let env = state
-        .envs
-        .active_env()
+    let env = env
+        .and_then(|id| state.envs.get(id))
         .map_or("no environment".into(), |e| e.name.clone());
     for (sets, to) in [
         (&out.sets, env.as_str()),
@@ -354,9 +370,32 @@ mod tests {
             global_sets: vec![("access_token".into(), "t-1".into()), ("region".into(), "eu".into())],
             ..Default::default()
         };
-        apply(&mut state, Phase::After, &out, "Login");
+        let active = state.envs.active;
+        apply(&mut state, Phase::After, &out, "Login", active);
         let secret = |n: &str| state.envs.variables.iter().find(|v| v.name == n).unwrap().secret;
         assert!(secret("access_token"));
         assert!(!secret("region"));
+    }
+
+    #[test]
+    fn an_after_script_saves_into_the_environment_it_was_sent_with() {
+        let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), String::new());
+        let staging = state.envs.add_environment("Staging");
+        let prod = state.envs.add_environment("Production");
+        // Sent with Staging; Production was chosen while the response was on its way.
+        state.envs.active = Some(prod);
+        let out = ScriptOutput {
+            sets: vec![("token".into(), "t-1".into())],
+            ..Default::default()
+        };
+        let lines = apply(&mut state, Phase::After, &out, "Login", Some(staging));
+        let token = state.envs.variables.iter().find(|v| v.name == "token").unwrap();
+        assert_eq!(token.value_in(staging), "t-1");
+        assert_eq!(token.value_in(prod), "");
+        assert!(
+            lines.iter().any(|l| l.detail.contains("Staging")),
+            "{:?}",
+            lines.iter().map(|l| &l.detail).collect::<Vec<_>>()
+        );
     }
 }

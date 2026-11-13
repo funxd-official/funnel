@@ -143,7 +143,11 @@ pub enum Action {
     SendWithoutScripts(TabId),
     /// Open the active environment with this variable's value focused.
     FillVariable(String),
-    ConfirmedSend(TabId),
+    /// Production confirmed; `scripts`: whether the send runs its scripts.
+    ConfirmedSend {
+        tab: TabId,
+        scripts: bool,
+    },
     Cancel(TabId),
     RetryWithTimeout(TabId, u32),
     WsConnect(TabId),

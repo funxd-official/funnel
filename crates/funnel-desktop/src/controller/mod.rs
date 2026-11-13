@@ -180,11 +180,11 @@ impl Controller {
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
 
             Action::Send(tab) => self.send(state, tab, false),
-            Action::SendWithoutScripts(tab) => self.send_with(state, tab, true, false),
+            Action::SendWithoutScripts(tab) => self.send_with(state, tab, false, false),
             Action::FillVariable(name) => env_page::fill_variable(state, &name),
-            Action::ConfirmedSend(tab) => {
+            Action::ConfirmedSend { tab, scripts } => {
                 state.dialog = None;
-                self.send(state, tab, true)
+                self.send_with(state, tab, true, scripts)
             }
             Action::Cancel(tab) => self.cancel(state, tab),
             Action::RetryWithTimeout(tab, secs) => self.retry_with_timeout(state, tab, secs),

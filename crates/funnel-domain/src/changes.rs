@@ -848,6 +848,9 @@ fn variable_line(v: &crate::environment::TemplateVariable) -> String {
     if v.secret {
         s.push_str(SECRET_MARK);
     }
+    if v.global {
+        s.push_str("  (Globals)");
+    }
     if !v.description.is_empty() {
         s.push_str(&format!("  # {}", v.description));
     }
@@ -1018,10 +1021,12 @@ mod tests {
             name: n.into(),
             description: String::new(),
             secret,
+            global: false,
         };
         let env = |n: &str| TemplateEnvironment {
             name: n.into(),
             protected: false,
+            color: String::new(),
         };
         let new = EnvironmentTemplate {
             environments: vec![env("Local dev")],
@@ -1161,11 +1166,13 @@ mod tests {
         new.environments.push(crate::environment::TemplateEnvironment {
             name: "Staging".into(),
             protected: false,
+            color: String::new(),
         });
         new.variables.push(crate::environment::TemplateVariable {
             name: "token".into(),
             description: String::new(),
             secret: true,
+            global: false,
         });
         let c = diff_env_template(Some(&old), Some(&new));
         assert_eq!(c.len(), 1, "the new environment lists the new variable");

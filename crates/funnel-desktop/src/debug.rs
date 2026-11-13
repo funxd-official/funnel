@@ -372,6 +372,10 @@ impl Screenshot {
                     }
                 }
             }
+            s if s.starts_with("renameenv:") => {
+                let id = state.envs.environments.iter().find(|e| e.name == s[10..]).map(|e| e.id);
+                out.extend(id.map(|id| Action::AskRename(crate::state::RenameTarget::Environment(id))));
+            }
             s if s.starts_with("renameto:") => {
                 if let Some(crate::state::Dialog::Rename(r)) = &mut state.dialog {
                     r.name = s[9..].to_string();
@@ -449,7 +453,117 @@ impl Screenshot {
                 }
             }
             "newenv" => out.push(Action::NewEnvironment),
+            "createenv" => out.push(Action::CreateEnvironment),
+            // envform:FIELD:VALUE — the New environment dialog (name, host, color, protected, usenow).
+            s if s.starts_with("envform:") => {
+                if let Some(crate::state::Dialog::NewEnvironment(d)) = &mut state.dialog {
+                    let (field, value) = s[8..].split_once(':').unwrap_or((&s[8..], ""));
+                    match field {
+                        "name" => d.name = value.into(),
+                        "host" => d.host = value.into(),
+                        "color" => d.color = value.into(),
+                        "protected" => d.protected = value == "on",
+                        "usenow" => d.use_now = value == "on",
+                        _ => {}
+                    }
+                }
+            }
             "newvar" => out.push(Action::NewVariable),
+            "addvar" => out.push(Action::SaveNewVariable),
+            "cancelvar" => out.push(Action::CancelNewVariable),
+            // varform:FIELD:VALUE — the + Variable row (name, value, secret).
+            s if s.starts_with("varform:") => {
+                if let Some(d) = &mut state.env_view.new_var {
+                    let (field, value) = s[8..].split_once(':').unwrap_or((&s[8..], ""));
+                    match field {
+                        "name" => d.name = value.into(),
+                        "value" => d.value = value.into(),
+                        "secret" => d.secret = value == "on",
+                        _ => {}
+                    }
+                }
+            }
+            // viewenv:NAME (or viewenv:Globals) — click it in the sidebar.
+            s if s.starts_with("viewenv:") => {
+                let view = match &s[8..] {
+                    "Globals" => Some(crate::state::EnvView::Globals),
+                    name => state
+                        .envs
+                        .environments
+                        .iter()
+                        .find(|e| e.name == name)
+                        .map(|e| crate::state::EnvView::Env(e.id)),
+                };
+                out.extend(view.map(Action::ViewEnv));
+            }
+            // useenv:NAME — the title-bar dropdown (with the switch toast).
+            s if s.starts_with("useenv:") => {
+                let id = state.envs.environments.iter().find(|e| e.name == s[7..]).map(|e| e.id);
+                out.push(Action::UseEnv(id));
+            }
+            // toastlink:LABEL — a button on the newest toast that has it (Fill in, Undo…).
+            s if s.starts_with("toastlink:") => {
+                let action = state
+                    .toasts
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.links.iter().find(|(l, _)| l == &s[10..]).map(|(_, a)| a.clone()));
+                out.extend(action);
+            }
+            // setvalue:NAME=VALUE — type a value in the viewed environment (or Globals).
+            s if s.starts_with("setvalue:") => {
+                if let Some((name, value)) = s[9..].split_once('=') {
+                    let env = match crate::controller::viewed_env(state) {
+                        crate::state::EnvView::Env(id) => Some(id),
+                        crate::state::EnvView::Globals => None,
+                    };
+                    state.envs.type_value(env, name, value);
+                    state.mark_envs_dirty();
+                }
+            }
+            s if s.starts_with("selectvar:") => state.env_view.selected = Some(s[10..].to_string()),
+            s if s.starts_with("envsearch:") => state.env_view.search = s[10..].to_string(),
+            "bannerclose" => {
+                let view = crate::controller::viewed_env(state);
+                let n = match view {
+                    crate::state::EnvView::Env(id) => state.envs.to_fill(id).len(),
+                    crate::state::EnvView::Globals => state.envs.globals_to_fill().len(),
+                };
+                state.env_view.banner_closed = Some((view, n));
+            }
+            "quicklook" => out.push(Action::ToggleQuickLook),
+            // movetab:FROM:TO — Move left / right; dragtab:FROM:TO — a real drag with the mouse.
+            s if s.starts_with("movetab:") => {
+                let v: Vec<usize> = s[8..].split(':').filter_map(|n| n.parse().ok()).collect();
+                if let [from, to] = v[..] {
+                    out.push(Action::MoveTab { from, to });
+                }
+            }
+            s if s.starts_with("dragtab:") => {
+                let v: Vec<usize> = s[8..].split(':').filter_map(|n| n.parse().ok()).collect();
+                let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+                if let (Some(rects), &[from, to]) = (rects, &v[..]) {
+                    if let (Some(a), Some(b)) = (rects.get(from), rects.get(to)) {
+                        let (a, b) = (
+                            a.center(),
+                            b.center() + egui::vec2(if to > from { 30.0 } else { -30.0 }, 0.0),
+                        );
+                        let button = |pos, pressed| egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        };
+                        self.frames.push_back(vec![egui::Event::PointerMoved(a)]);
+                        self.frames.push_back(vec![button(a, true)]);
+                        for k in 1..=8 {
+                            self.frames
+                                .push_back(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
+                        }
+                        self.frames.push_back(vec![button(b, false)]);
+                    }
+                }
+            }
             "newtest" => out.push(Action::NewTestSuite),
             "clearhistory" => out.push(Action::ClearHistory),
             "fullbody" => {
@@ -1008,6 +1122,8 @@ impl Screenshot {
                     });
                 }
             }
+            // typetext:TEXT — type into the focused field.
+            s if s.starts_with("typetext:") => self.pending.push(egui::Event::Text(s[9..].to_string())),
             s if s.starts_with("key:") => {
                 let spec = &s[4..];
                 let (mods, name) = if let Some(rest) = spec.strip_prefix("cmd+") {
@@ -1199,6 +1315,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.problem()
         ),
         Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
+        Some(Dialog::NewEnvironment(d)) => format!(
+            "new-env name={:?} host={:?} color={} protected={} use_now={} error={:?}",
+            d.name, d.host, d.color, d.protected, d.use_now, d.error
+        ),
         Some(Dialog::SaveVariable(d)) => format!(
             "save-variable path={} name={} every={}",
             d.path, d.name, d.every_send
@@ -1316,6 +1436,15 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                 })
                 .collect::<Vec<_>>()
         ),
+        format!(
+            "toast_links={:?}",
+            state
+                .toasts
+                .iter()
+                .map(|t| t.links.iter().map(|l| l.0.clone()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        ),
+        env_page_lines(state, ctx),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
         format!(
@@ -1829,4 +1958,78 @@ fn write_icons(dir: &std::path::Path) {
             }
         }
     }
+}
+
+/// The Env page as the scripts check it: what's viewed and active, the To
+/// fill counts, the rows (secrets as ••••), Used in, Quick look and Globals.
+fn env_page_lines(state: &AppState, ctx: &egui::Context) -> String {
+    use crate::state::EnvView;
+    let view = crate::controller::viewed_env(state);
+    let env = match view {
+        EnvView::Env(id) => Some(id),
+        EnvView::Globals => None,
+    };
+    let name = |id| state.envs.get(id).map(|e| e.name.clone()).unwrap_or_default();
+    let rows: Vec<String> = match view {
+        EnvView::Env(id) => state
+            .envs
+            .env_variables()
+            .map(|v| (v, v.value_in(id).to_string()))
+            .collect::<Vec<_>>(),
+        EnvView::Globals => state.envs.global_variables().map(|v| (v, v.global.clone())).collect(),
+    }
+    .into_iter()
+    .map(|(v, value)| {
+        let shown = if v.secret && !value.is_empty() {
+            "••••".to_string()
+        } else {
+            value
+        };
+        let mut s = format!("{}={}", v.name, shown);
+        if v.secret {
+            s.push_str(" (secret)");
+        }
+        if let Some(a) = env.and_then(|e| v.auto.get(&e)) {
+            s.push_str(&format!(" (auto from {})", a.from));
+        }
+        s
+    })
+    .collect();
+    let sidebar: Vec<String> = std::iter::once(format!("Globals:{}", state.envs.globals_to_fill().len()))
+        .chain(
+            state
+                .envs
+                .environments
+                .iter()
+                .map(|e| format!("{}:{}", e.name, state.envs.to_fill(e.id).len())),
+        )
+        .collect();
+    let selected = state.env_view.selected.clone().unwrap_or_default();
+    let used = crate::controller::variable_users(state, &selected);
+    let empty = match view {
+        EnvView::Env(id) => state.envs.to_fill(id).len(),
+        EnvView::Globals => state.envs.globals_to_fill().len(),
+    };
+    let banner_closed = state.env_view.banner_closed.is_some();
+    let banner_shown = empty > 0 && state.env_view.banner_closed != Some((view, empty));
+    let q = state.env_view.search.trim().to_lowercase();
+    let matches = rows.iter().filter(|r| r.to_lowercase().contains(&q)).count();
+    let colors: Vec<String> = state
+        .envs
+        .environments
+        .iter()
+        .map(|e| format!("{}:{}", e.name, e.color))
+        .collect();
+    let quick = ctx.memory(|m| m.area_rect(egui::Id::new("quick_look"))).is_some() && state.env_view.quick_look;
+    format!(
+        "env_view={} active={:?} rows={:?} sidebar_to_fill={:?} selected={selected} used_in={:?} banner_closed={banner_closed} banner_shown={banner_shown} matches={matches} new_var={:?} colors={:?}\nquick_look={quick} protected={:?}",
+        env.map_or("Globals".to_string(), name),
+        state.envs.active_env().map(|e| e.name.clone()),
+        rows,
+        sidebar,
+        used,
+        state.env_view.new_var.as_ref().map(|d| (d.name.clone(), d.error.clone())),
+        colors,
+        state.envs.environments.iter().filter(|e| e.protected).map(|e| e.name.clone()).collect::<Vec<_>>(),
+    )
 }

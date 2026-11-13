@@ -11,7 +11,7 @@ use funnel_application::import::{ImportFile, SourceKind};
 use funnel_application::sample;
 use funnel_domain::{
     Collection, CollectionId, Folder, FolderId, HistoryId, HttpRequest, Node, NodeKey, Request, RequestError,
-    RequestId, RequestKind, Variable, WsRequest,
+    RequestId, RequestKind, WsRequest,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -145,26 +145,6 @@ impl Controller {
         state.mark_collection_dirty(id);
         state.section = Section::Collections;
         self.ask_rename(state, RenameTarget::Collection(id));
-    }
-
-    pub(super) fn new_environment(&mut self, state: &mut AppState) {
-        let id = state.envs.add_environment("New environment");
-        state.mark_envs_dirty();
-        state.section = Section::Env;
-        self.ask_rename(state, RenameTarget::Environment(id));
-    }
-
-    pub(super) fn new_variable(&mut self, state: &mut AppState) {
-        let mut name = "new_variable".to_string();
-        let mut n = 2;
-        while state.envs.variables.iter().any(|v| v.name == name) {
-            name = format!("new_variable_{n}");
-            n += 1;
-        }
-        state.envs.variables.push(Variable::new(&name));
-        state.env_view.focus_variable = Some(name);
-        state.section = Section::Env;
-        state.mark_envs_dirty();
     }
 
     // ------------------------------------------------------------ import
@@ -421,6 +401,10 @@ impl Controller {
             .collection(cid)
             .map(|c| c.requests().iter().map(|r| r.id).collect())
             .unwrap_or_default();
+        let folders_before: Vec<_> = state
+            .collection(cid)
+            .map(|c| c.folders().into_iter().map(|(id, _, _)| id).collect())
+            .unwrap_or_default();
         let envs_before = state.envs.environments.len();
 
         let mut summary = funnel_application::import::ImportSummary::default();
@@ -450,6 +434,16 @@ impl Controller {
             .and_then(|c| c.requests().into_iter().find(|r| !before.contains(&r.id)).map(|r| r.id));
         if let Some(rid) = added {
             self.open_request(state, cid, rid, false);
+        }
+        // A big import (many .proto files) arrives folded: only the folders
+        // holding a request open in a tab (the one just opened) stay open.
+        let open: Vec<RequestId> = state.tabs.iter().map(|t| t.request_id).collect();
+        let fold = state
+            .collection(cid)
+            .map(|c| new_folded_folders(c, &folders_before, &open))
+            .unwrap_or_default();
+        for key in fold {
+            state.set_folder_collapsed(key, true);
         }
         let text = summary.sentence().replacen("Adds", "Imported", 1);
         state.toast(text);
@@ -581,6 +575,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: not_affected_req,
+                    also_reports: None,
                     confirm: "Delete request".into(),
                 }
             }
@@ -593,6 +588,7 @@ impl Controller {
                     body: "This removes the folder and everything in it. You can undo for 10 seconds.".into(),
                     impact: vec![format!("{} requests inside will be removed", f.request_count())],
                     not_affected: "Not affected: .proto files on disk, environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete folder".into(),
                 }
             }
@@ -604,6 +600,7 @@ impl Controller {
                     body: "This removes the collection file from the workspace. You can undo for 10 seconds.".into(),
                     impact: vec![format!("{} requests will be removed", c.requests().len())],
                     not_affected: "Not affected: environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete collection".into(),
                 }
             }
@@ -615,6 +612,7 @@ impl Controller {
                     body: "Its variable values are removed. You can undo for 10 seconds.".into(),
                     impact: Vec::new(),
                     not_affected: "Not affected: requests, other environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete environment".into(),
                 }
             }
@@ -635,6 +633,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: the request it sends, environments and history.".into(),
+                    also_reports: (runs > 0).then_some(false),
                     confirm: "Delete load test".into(),
                 }
             }
@@ -655,7 +654,44 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: the requests it uses, environments and history.".into(),
+                    also_reports: (runs > 0).then_some(false),
                     confirm: "Delete test".into(),
+                }
+            }
+            DeleteTarget::Report(run) => {
+                let name = match run {
+                    crate::actions::ReportRun::Load(id) => {
+                        state.tests.load.run(*id).map(|r| format!("{} #{}", r.name, r.number))
+                    }
+                    crate::actions::ReportRun::Test(id) => {
+                        state.tests.run(*id).map(|r| format!("{} #{}", r.suite_name, r.number))
+                    }
+                };
+                let Some(name) = name else { return };
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete the report \"{name}\"?"),
+                    body: "Its numbers and, for a load test, every call it logged are removed. This can't be undone."
+                        .into(),
+                    impact: Vec::new(),
+                    not_affected: "Not affected: the test, its other reports and History.".into(),
+                    also_reports: None,
+                    confirm: "Delete report".into(),
+                }
+            }
+            DeleteTarget::AllReports => {
+                let n = state.tests.runs.len() + state.tests.load.runs.len();
+                if n == 0 {
+                    return;
+                }
+                DeleteDialog {
+                    target: target.clone(),
+                    title: "Clear all reports?".into(),
+                    body: "Every report under Recent runs is removed, with the calls load tests logged. This can't be undone.".into(),
+                    impact: vec![crate::ui::kit::plural(n, "report")],
+                    not_affected: "Not affected: the tests themselves and History.".into(),
+                    also_reports: None,
+                    confirm: "Clear all reports".into(),
                 }
             }
             DeleteTarget::Variable(name) => {
@@ -674,6 +710,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: requests themselves, history.".into(),
+                    also_reports: None,
                     confirm: "Delete variable".into(),
                 }
             }
@@ -685,6 +722,25 @@ impl Controller {
         let Some(Dialog::Delete(dialog)) = state.dialog.take() else {
             return;
         };
+        // Reports go for good (their call logs too): no Undo.
+        match dialog.target {
+            DeleteTarget::Report(run) => return self.delete_reports(state, &[run], "Deleted the report"),
+            DeleteTarget::AllReports => {
+                let all: Vec<_> = (state.tests.runs.iter().map(|r| crate::actions::ReportRun::Test(r.id)))
+                    .chain(
+                        state
+                            .tests
+                            .load
+                            .runs
+                            .iter()
+                            .map(|r| crate::actions::ReportRun::Load(r.id)),
+                    )
+                    .collect();
+                return self.delete_reports(state, &all, "Cleared all reports");
+            }
+            _ => {}
+        }
+        let with_reports = dialog.also_reports == Some(true);
         let (title, detail, undo) = match dialog.target {
             DeleteTarget::Request { collection, id } => {
                 let Some(c) = state.collection_mut(collection) else {
@@ -750,6 +806,17 @@ impl Controller {
                 if let Err(e) = self.services.load.delete_test(id) {
                     state.toast_error(e.to_string());
                 }
+                if with_reports {
+                    let runs: Vec<_> = state
+                        .tests
+                        .load
+                        .runs
+                        .iter()
+                        .filter(|r| r.test == id)
+                        .map(|r| crate::actions::ReportRun::Load(r.id))
+                        .collect();
+                    self.delete_reports(state, &runs, "");
+                }
                 (format!("Deleted \"{}\"", removed.name), None, Undo::LoadTest(removed))
             }
             DeleteTarget::TestSuite(id) => {
@@ -768,8 +835,19 @@ impl Controller {
                 if let Err(e) = self.services.tests.delete_suite(id) {
                     state.toast_error(e.to_string());
                 }
+                if with_reports {
+                    let runs: Vec<_> = state
+                        .tests
+                        .runs
+                        .iter()
+                        .filter(|r| r.suite == id)
+                        .map(|r| crate::actions::ReportRun::Test(r.id))
+                        .collect();
+                    self.delete_reports(state, &runs, "");
+                }
                 (format!("Deleted \"{}\"", removed.name), None, Undo::Suite(removed))
             }
+            DeleteTarget::Report(_) | DeleteTarget::AllReports => return,
             DeleteTarget::Variable(name) => {
                 let snapshot = state.envs.clone();
                 state.envs.variables.retain(|v| v.name != name);
@@ -790,6 +868,44 @@ impl Controller {
             links: Vec::new(),
         });
         self.flush(state);
+    }
+
+    /// Remove reports from the lists and from disk; `said` is the toast (none when empty).
+    fn delete_reports(&mut self, state: &mut AppState, runs: &[crate::actions::ReportRun], said: &str) {
+        use crate::actions::ReportRun;
+        let tests: Vec<_> = runs
+            .iter()
+            .filter_map(|r| match r {
+                ReportRun::Test(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let loads: Vec<_> = runs
+            .iter()
+            .filter_map(|r| match r {
+                ReportRun::Load(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        state.tests.runs.retain(|r| !tests.contains(&r.id));
+        state.tests.load.runs.retain(|r| !loads.contains(&r.id));
+        // A report on screen that's gone: back to its test.
+        if state.tests.report.is_some_and(|id| tests.contains(&id)) {
+            state.tests.report = None;
+        }
+        if state.tests.load.report.is_some_and(|id| loads.contains(&id)) {
+            state.tests.load.report = None;
+        }
+        let saved = [
+            (!tests.is_empty()).then(|| self.services.tests.delete_runs(&tests)),
+            (!loads.is_empty()).then(|| self.services.load.delete_runs(&loads)),
+        ];
+        for e in saved.into_iter().flatten().filter_map(Result::err) {
+            state.toast_error(format!("The reports couldn't be deleted from disk: {e}"));
+        }
+        if !said.is_empty() {
+            state.toast(said);
+        }
     }
 
     pub(super) fn undo(&mut self, state: &mut AppState) {
@@ -1011,20 +1127,54 @@ fn find_folder_mut(nodes: &mut [Node], id: funnel_domain::FolderId) -> Option<&m
     None
 }
 
-/// Requests whose saved text mentions `{{name}}`.
+/// Folders an import added that hold no request open in a tab: they start
+/// closed. Folders that were there before keep how they were.
+fn new_folded_folders(c: &Collection, before: &[funnel_domain::FolderId], open: &[RequestId]) -> Vec<String> {
+    c.folders()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| !before.contains(id))
+        .filter(|id| {
+            find_folder(&c.nodes, *id).is_some_and(|f| {
+                !f.children
+                    .iter()
+                    .any(|n| open.iter().any(|r| n.contains(NodeKey::Request(*r))))
+            })
+        })
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Requests that use `{{name}}` (also written `{{ name }}`, as sending
+/// reads it), counting unsaved edits in open tabs.
 pub fn count_variable_uses(state: &AppState, name: &str) -> usize {
-    variable_users(state, name).len()
+    variable_uses(state, name).len()
 }
 
 pub fn variable_users(state: &AppState, name: &str) -> Vec<String> {
-    let needle = format!("{{{{{name}}}}}");
-    state
-        .collections
-        .iter()
-        .flat_map(|c| c.requests())
-        .filter(|r| serde_json::to_string(&r.kind).is_ok_and(|s| s.contains(&needle)))
-        .map(|r| r.name.clone())
-        .collect()
+    variable_uses(state, name).into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// Collection, request and name of every request that uses `{{name}}`.
+pub fn variable_uses(state: &AppState, name: &str) -> Vec<(CollectionId, RequestId, String)> {
+    let mut out = Vec::new();
+    for c in &state.collections {
+        for r in c.requests() {
+            let request = state.tabs.iter().find(|t| t.request_id == r.id).map_or(r, |t| &t.draft);
+            if mentions(request, name) {
+                out.push((c.id, r.id, request.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn mentions(request: &funnel_domain::Request, name: &str) -> bool {
+    serde_json::to_string(&request.kind).is_ok_and(|text| {
+        funnel_domain::variables::segments(&text)
+            .iter()
+            .any(|s| matches!(s, funnel_domain::variables::Segment::Var { name: n, .. } if *n == name))
+    })
 }
 
 impl Controller {
@@ -1173,4 +1323,48 @@ fn file_safe(address: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_folders_start_closed_except_the_one_in_use() {
+        let folder = |name: &str, children: Vec<Node>| {
+            let mut f = Folder::new(name);
+            f.children = children;
+            Node::Folder(f)
+        };
+        let in_use = Request::new("InquiryBancass", RequestKind::Http(HttpRequest::default()));
+        let other = Request::new("GetBICode", RequestKind::Http(HttpRequest::default()));
+        let mut c = Collection::new("Business-Logic-v1");
+        let old = folder("kept.proto", vec![]);
+        let old_id = match &old {
+            Node::Folder(f) => f.id,
+            _ => unreachable!(),
+        };
+        c.nodes.push(old);
+        let service = folder("BancassAccountClosingService", vec![Node::Request(in_use.clone())]);
+        c.nodes.push(folder("bancass_closing.proto", vec![service]));
+        c.nodes.push(folder(
+            "bicode.proto",
+            vec![folder("BICode", vec![Node::Request(other)])],
+        ));
+        let names = |keys: Vec<String>| -> Vec<String> {
+            c.folders()
+                .into_iter()
+                .filter(|(id, _, _)| keys.contains(&id.to_string()))
+                .map(|(_, n, _)| n)
+                .collect()
+        };
+        let folded = new_folded_folders(&c, &[old_id], &[in_use.id]);
+        assert_eq!(
+            names(folded),
+            ["bicode.proto", "bicode.proto › BICode"],
+            "the file in use and its service stay open; the one from before is left alone"
+        );
+        let folded = new_folded_folders(&c, &[old_id], &[]);
+        assert_eq!(names(folded).len(), 4, "nothing open: every new folder closed");
+    }
 }

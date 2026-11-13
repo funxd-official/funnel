@@ -423,17 +423,52 @@ fn form_body(
             .find(|(_, r, _)| *r == test.request)
             .map(|(_, _, l)| l.clone())
             .unwrap_or_else(|| "Pick a request".into());
-        egui::ComboBox::from_id_salt("load_request")
+        let search_id = egui::Id::new("load_request_search");
+        let combo = egui::ComboBox::from_id_salt("load_request")
             .width(340.0)
+            .height(420.0)
+            // Typing in the search box mustn't close it; a pick closes it below.
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(RichText::new(current).font(font::sans(12.5)))
             .show_ui(ui, |ui| {
-                for (col, req, label) in requests {
-                    if ui.selectable_label(*req == test.request, label).clicked() {
-                        test.collection = *col;
-                        test.request = *req;
+                let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut search)
+                        .hint_text("Search requests")
+                        .font(font::sans(12.5))
+                        .desired_width(f32::INFINITY),
+                );
+                if !field.has_focus() && !field.lost_focus() {
+                    field.request_focus();
+                }
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
+                let query = search.trim().to_lowercase();
+                let found: Vec<_> = requests
+                    .iter()
+                    .filter(|(_, _, l)| query.is_empty() || l.to_lowercase().contains(&query))
+                    .collect();
+                if found.is_empty() {
+                    ui.label(
+                        RichText::new(format!("No request matches \u{201c}{}\u{201d}", search.trim())).color(c::MUTED),
+                    );
+                }
+                let mut pick = enter.then(|| found.first().copied()).flatten();
+                for item in &found {
+                    if ui.selectable_label(item.1 == test.request, &item.2).clicked() {
+                        pick = Some(*item);
                     }
                 }
+                if let Some((col, req, _)) = pick {
+                    test.collection = *col;
+                    test.request = *req;
+                    ui.memory_mut(|m| m.close_popup());
+                }
             });
+        // A new search each time it opens.
+        if combo.response.clicked() {
+            ui.data_mut(|d| d.remove::<String>(search_id));
+        }
     });
 
     rule(ui);

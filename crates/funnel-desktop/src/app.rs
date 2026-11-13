@@ -68,6 +68,7 @@ impl eframe::App for FunnelApp {
             shell::rail::show(ctx, &self.state, &mut out);
             shell::sidebar::show(ctx, &mut self.state, &mut out);
             views::central(ctx, &mut self.state, &mut out);
+            shell::quick_look::show(ctx, &mut self.state, &mut out);
             dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
             dialogs::toasts::show(ctx, &self.state, &mut out);
             if crate::platform::draws_window_controls() {

@@ -66,6 +66,12 @@ impl LoadService {
         self.repo.delete_test(id)
     }
 
+    /// Delete these reports and their call logs for good.
+    pub fn delete_runs(&self, ids: &[funnel_domain::loadtest::LoadRunId]) -> StorageResult<()> {
+        self.repo
+            .delete_runs(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
     /// Newest first.
     pub fn load_runs(&self) -> Vec<LoadRun> {
         let mut runs = self.repo.load_runs().unwrap_or_default();

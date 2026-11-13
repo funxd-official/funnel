@@ -395,6 +395,30 @@ fn append_kept(path: &Path, line: &str, keep: usize) -> StorageResult<()> {
     write_atomic(path, out.as_bytes())
 }
 
+/// Drop the runs with these ids from a JSON-lines log; every other line
+/// (also one this version can't read) stays.
+fn remove_runs(path: &Path, ids: &[String]) -> StorageResult<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err("Can't read the run log", e)),
+    };
+    let id_of = |l: &str| {
+        serde_json::from_str::<serde_json::Value>(l)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from))
+    };
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !id_of(l).is_some_and(|id| ids.contains(&id)))
+        .collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    write_atomic(path, out.as_bytes())
+}
+
 /// A relative path that stays inside the folder it's joined to (no `..`,
 /// no root): what a shared file may point at.
 fn inside_workspace(path: &Path) -> bool {
@@ -634,6 +658,10 @@ impl TestRepository for FileTestRepository {
         let line = serde_json::to_string(run).map_err(|e| err("Can't encode test run", e))?;
         append_kept(&self.runs_file, &line, keep)
     }
+
+    fn delete_runs(&self, ids: &[String]) -> StorageResult<()> {
+        remove_runs(&self.runs_file, ids)
+    }
 }
 
 // ------------------------------------------------------------ load tests
@@ -774,6 +802,14 @@ impl LoadRepository for FileLoadRepository {
             if name.ends_with(".csv") && !kept.contains(&name) {
                 let _ = fs::remove_file(entry.path());
             }
+        }
+        Ok(())
+    }
+
+    fn delete_runs(&self, ids: &[String]) -> StorageResult<()> {
+        remove_runs(&self.runs_file, ids)?;
+        for id in ids {
+            let _ = fs::remove_file(self.calls_dir().join(format!("{id}.csv")));
         }
         Ok(())
     }
@@ -1419,6 +1455,27 @@ mod tests {
         append_kept(&log, "{\"id\":\"c\"}", 3).unwrap();
         let text = fs::read_to_string(&log).unwrap();
         assert_eq!(text, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "the newest 3");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleting_reports_removes_them_and_their_call_logs_only() {
+        let base = std::env::temp_dir().join(format!("funnel-del-{}", CollectionId::new()));
+        fs::create_dir_all(base.join("load_calls")).unwrap();
+        let log = base.join("load_runs.jsonl");
+        fs::write(&log, "{\"id\":\"a\"}\nnot json from a newer version\n{\"id\":\"b\"}\n").unwrap();
+        for id in ["a", "b"] {
+            fs::write(base.join("load_calls").join(format!("{id}.csv")), "time_ms\n").unwrap();
+        }
+        let repo = FileLoadRepository::new(base.join("ws"), log.clone());
+        repo.delete_runs(&["a".into()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "not json from a newer version\n{\"id\":\"b\"}\n"
+        );
+        assert!(!base.join("load_calls/a.csv").exists() && base.join("load_calls/b.csv").exists());
+        repo.delete_runs(&["b".into(), "gone".into()]).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "not json from a newer version\n");
         let _ = fs::remove_dir_all(base);
     }
 

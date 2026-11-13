@@ -70,6 +70,7 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.add_space(8.0);
                     }
+                    quick_look_button(ui, state, out);
                     env_chip(ui, state, out);
                     ui.label(RichText::new("Environment").font(font::sans(font::BODY)).color(c::DIM));
                 });
@@ -145,13 +146,39 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
     }
 }
 
+/// 👁: Quick look at the active environment's values (E3). Its rect is kept
+/// so the popover opens under it.
+fn quick_look_button(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let open = state.env_view.quick_look;
+    let border = if open { c::ACCENT } else { c::LINE_STRONG };
+    let fill = if resp.hovered() {
+        c::INPUT
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect(rect, 4, fill, stroke(1.0, border), StrokeKind::Inside);
+    let color = if open { c::ACCENT } else { c::SOFT };
+    crate::ui::kit::icons::paint(ui.painter(), crate::ui::kit::icons::Icon::Eye, rect.center(), color);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quick look variables"));
+    let resp = resp
+        .on_hover_text("Quick look variables")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(super::quick_look::ANCHOR), rect));
+    if resp.clicked() {
+        out.push(Action::ToggleQuickLook);
+    }
+}
+
 /// Coloured dot + name (rule: Staging = accent, protected = danger).
 fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let popup = ui.make_persistent_id("env_popup");
     let active = state.envs.active_env();
     let (label, color) = match active {
         Some(e) if e.protected => (e.name.clone(), c::ERR),
-        Some(e) => (e.name.clone(), c::ACCENT),
+        Some(e) => (e.name.clone(), crate::ui::theme::env_color(&e.color)),
         None => ("No environment".to_string(), c::MUTED),
     };
     let galley = ui.painter().layout_no_wrap(label, font::strong(font::BODY), c::TEXT);
@@ -191,13 +218,7 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.set_min_width(220.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         for env in &state.envs.environments {
-            let dot = if env.protected {
-                c::ERR
-            } else if Some(env.id) == state.envs.active {
-                c::ACCENT
-            } else {
-                c::MUTED
-            };
+            let dot = crate::ui::theme::env_dot(env, Some(env.id) == state.envs.active);
             let (r, resp) = ui.allocate_exact_size(vec2(220.0, 28.0), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(r, 3, c::INPUT);
@@ -214,7 +235,7 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 crate::ui::kit::icons::mark(ui.painter(), r.right_center() - vec2(14.0, 0.0), true, c::ACCENT);
             }
             if resp.clicked() {
-                out.push(Action::SetActiveEnv(Some(env.id)));
+                out.push(Action::UseEnv(Some(env.id)));
             }
         }
         if state.envs.active.is_some() {
@@ -230,7 +251,7 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 c::MUTED,
             );
             if resp.clicked() {
-                out.push(Action::SetActiveEnv(None));
+                out.push(Action::UseEnv(None));
             }
         }
         ui.add_space(6.0);

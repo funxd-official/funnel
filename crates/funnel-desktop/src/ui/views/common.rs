@@ -295,14 +295,29 @@ pub fn auth_editor(
                 changed |= if password.contains("{{") {
                     input_with_vars(ui, password, field_w, "", font::BODY).changed()
                 } else {
-                    ui.add(
+                    // 👁 shows the typed password until clicked again.
+                    let shown_id = ui.id().with("basic_password_shown");
+                    let shown = ui.data(|d| d.get_temp::<bool>(shown_id).unwrap_or(false));
+                    // Room on the right of the text for the 👁 inside the field.
+                    let field = ui.add(
                         egui::TextEdit::singleline(password)
-                            .password(true)
+                            .password(!shown)
                             .font(font::mono(font::BODY))
-                            .desired_width(field_w)
-                            .margin(Margin::symmetric(10, 6)),
-                    )
-                    .changed()
+                            // Same outer width as Username: the extra right margin comes out of the text.
+                            .desired_width(field_w - 26.0)
+                            .margin(Margin {
+                                left: 10,
+                                right: 36,
+                                top: 6,
+                                bottom: 6,
+                            }),
+                    );
+                    // The response rect leaves out the margins: the 👁 sits in the right one.
+                    let eye = Rect::from_center_size(field.rect.right_center() + vec2(22.0, 0.0), vec2(28.0, 24.0));
+                    if eye_button(ui, eye, shown).clicked() {
+                        ui.data_mut(|d| d.insert_temp(shown_id, !shown));
+                    }
+                    field.changed()
                 }
             });
         }
@@ -592,6 +607,28 @@ pub fn kv_json_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &mut Vec
         }
     }
     changed
+}
+
+/// A 👁 button inside a password field that shows or hides it; struck
+/// through while shown.
+fn eye_button(ui: &mut Ui, rect: Rect, shown: bool) -> egui::Response {
+    let label = if shown { "Hide password" } else { "Show password" };
+    let resp = ui.interact(rect, ui.id().with("password_eye"), Sense::click());
+    let color = if resp.hovered() || shown { c::TEXT } else { c::MUTED };
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4, c::INPUT);
+    }
+    crate::ui::kit::icons::paint(ui.painter(), crate::ui::kit::icons::Icon::Eye, rect.center(), color);
+    if shown {
+        let d = egui::vec2(7.0, 7.0);
+        ui.painter().line_segment(
+            [rect.center() - d, rect.center() + d],
+            crate::ui::theme::stroke(1.4, color),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

@@ -45,6 +45,19 @@ pub enum Dialog {
     CloseExample(TabId),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
+    /// + New environment (B2).
+    NewEnvironment(NewEnvironmentDialog),
+}
+
+/// The New environment dialog: name (Dev / UAT / Prod / SIT chips), an optional
+/// server address saved as `{{host}}`, colour, protection and "use right away".
+pub struct NewEnvironmentDialog {
+    pub name: String,
+    pub host: String,
+    pub color: String,
+    pub protected: bool,
+    pub use_now: bool,
+    pub error: Option<String>,
 }
 
 /// Save one value of a response into a variable of the active environment.
@@ -458,13 +471,23 @@ pub struct ServerImport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
-    Request { collection: CollectionId, id: RequestId },
-    Folder { collection: CollectionId, id: FolderId },
+    Request {
+        collection: CollectionId,
+        id: RequestId,
+    },
+    Folder {
+        collection: CollectionId,
+        id: FolderId,
+    },
     Collection(CollectionId),
     Environment(EnvironmentId),
     Variable(String),
     TestSuite(SuiteId),
     LoadTest(funnel_domain::loadtest::LoadTestId),
+    /// One report under Recent runs.
+    Report(crate::actions::ReportRun),
+    /// Every report under Recent runs.
+    AllReports,
 }
 
 pub struct DeleteDialog {
@@ -473,6 +496,8 @@ pub struct DeleteDialog {
     pub body: String,
     pub impact: Vec<String>,
     pub not_affected: String,
+    /// Deleting a test that has reports: also delete them (ticked by hand).
+    pub also_reports: Option<bool>,
     pub confirm: String,
 }
 

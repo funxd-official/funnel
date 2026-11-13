@@ -205,8 +205,8 @@ CASES = [
     Case("74 Once Env has it, the Basic password variable is found",
          "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
          lambda h, s: field(s, "auth_missing") == "[]"),
-    Case("65 Delete an environment from its column header",
-         "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
+    Case("65 Delete an environment from its sidebar row's menu",
+         "sample,env,x,rclick:130:304,x,hover:208:443,click:208:443,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
@@ -813,7 +813,7 @@ def design_cases(tmp, platform=None):
         return ("D22%s.%d " % (tag, n)) + text
 
     s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
-                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,envform:name:New environment,createenv,x,git,gitrefresh,"
                    "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
     results.append((name(5, "A new environment reads as one change with its variables (names only)"),
                     "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
@@ -2034,8 +2034,8 @@ def pointer_cases(tmp):
     run one at a time, so no other app window takes the mouse meanwhile."""
     home = os.path.join(tmp, "64")
     # The row's ⋯ menu must stay open while the pointer moves into it.
-    s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
-                      "click:1095:416,x,confirm,x,dump")
+    s = run_app(home, "sample,env,x,hover:1100:308,x,click:1238:308,x,hover:1180:340,hover:1096:365,x,"
+                      "click:1096:365,x,confirm,x,dump")
     results = [("64 Delete a variable from its row menu",
                 field(s, "variables") == '["host", "api", "token"]', s, home)]
     # The pointer on a request inside an open folder lines that folder up.
@@ -2748,10 +2748,12 @@ def edge_cases(tmp, platform=None):
         ("23 Deleted collection leaves no file", "sample,deletecol:Shop Backend,x,confirm,x,x,x,x,x,x,x,x,x,x,x,dump",
          lambda h, s: "tree Shop Backend" not in s and yaml_in(h) == ""),
         # --- Environments
-        ("24 New environment gets a unique name", "sample,env,newenv,close,newenv,close,x,dump",
-         lambda h, s: len(set(json_list(field(s, "envs")))) == len(json_list(field(s, "envs")))),
-        ("25 Rename an environment to a taken name is refused", "sample,env,newenv,renameto:staging,x,dump",
-         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "New environment"]'
+        ("24 New environment refuses a taken name (any case) and stays open", "sample,env,newenv,envform:name:staging,createenv,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production"]'
+         and "There's already an environment called Staging." in field(s, "dialog")),
+        ("25 Rename an environment to a taken name is refused",
+         "sample,env,newenv,envform:name:QA,createenv,x,renameenv:QA,renameto:staging,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "QA"]'
          and "already called" in field(s, "toasts")),
         ("26 Production: cancel doesn't send", "sample,tab:2,envname:Production,send,x,close,x,dump",
          lambda h, s: field(s, "history") == "0" and field(s, "dialog") == "none"),
@@ -2956,6 +2958,195 @@ def stability_cases(tmp):
     results.append(("ST6 Edge: run, Stop, run again, Stop: both runs are kept, nothing still running",
                     "running=false" in s and "#1 Stopped" in field(s, "load_runs")
                     and "#2 Stopped" in field(s, "load_runs"), s, h))
+    return results
+
+
+def env_page_cases(tmp):
+    """Environments, one per view (E1–E4, B1–B3): viewing vs using, Globals
+    (the environment wins a clash), To fill, the switch toast, the New
+    environment dialog, + Variable with its name rules, Quick look, Used in,
+    Capture's auto mark, where values and names are stored, and dragging tabs."""
+    results = []
+    d = os.path.join(tmp, "envpage")
+    base, got = capture_server()
+
+    def app(home, script, env=None):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def ev(s):
+        return field(s, "env_view")
+
+    def env_json(home):
+        return read(os.path.join(d, home, "environments.json"))
+
+    def env_yaml(home):
+        p = os.path.join(d, home, "workspace", "environments.yaml")
+        return read(p) if os.path.exists(p) else ""
+
+    # --- Viewing vs using (E1, E2)
+    s = app("v1", "sample,env,viewenv:Production,x,dump")
+    add("EN1 Clicking an environment views it; the active one stays (one value column)",
+        ev(s).startswith('Production active=Some("Staging")') and field(s, "env") == 'Some("Staging")'
+        and "toasts=[]" in s, s, "v1")
+    s = app("v2", "sample,env,viewenv:Production,x,dump")
+    add("EN2 Edge: viewing a protected environment that isn't active shows its own To fill",
+        "banner_shown=true" in ev(s) and "Production:1" in ev(s), s, "v2")
+    s = app("v3", "sample,env,viewenv:Production,x,useenv:Production,x,dump")
+    add("EN3 Use this environment makes it active and says what to fill",
+        field(s, "env") == 'Some("Production")'
+        and "Now using Production — 1 to fill · Requests that use them will fail." in field(s, "toasts")
+        and field(s, "toast_links") == '[["Fill in", "Undo"]]', s, "v3")
+    s = app("v4", "sample,env,useenv:Production,x,toastlink:Undo,x,dump")
+    add("EN4 The toast's Undo goes back, without another toast",
+        field(s, "env") == 'Some("Staging")' and "Now using" not in field(s, "toasts"), s, "v4")
+    s = app("v5", "sample,tab:1,useenv:Production,x,toastlink:Fill in,x,dump")
+    add("EN5 The toast's Fill in opens that environment with the empty value focused",
+        field(s, "section") == "Env" and ev(s).startswith("Production") and "Now using" not in field(s, "toasts"),
+        s, "v5")
+    s = app("v6", "sample,tab:1,x,key:cmd+E,x,dump")
+    add("EN6 ⌘E switches with the same toast",
+        field(s, "env") == 'Some("Production")' and "Now using Production" in field(s, "toasts"), s, "v6")
+    s = app("v7", "sample,env,useenv:Local,x,dump")
+    add("EN7 Edge: switching to an environment with nothing to fill offers only Undo",
+        "Now using Local" in field(s, "toasts") and "to fill" not in field(s, "toasts")
+        and field(s, "toast_links") == '[["Undo"]]', s, "v7")
+    s = app("v8", "sample,env,useenv:Staging,x,dump")
+    add("EN8 Negative: choosing the environment already active says nothing",
+        "Now using" not in field(s, "toasts"), s, "v8")
+
+    # --- Globals
+    s = app("g1", "sample,env,viewenv:Globals,newvar,varform:name:timeout,varform:value:30s,addvar,x,"
+                  "tab:1,seturl:%s/{{timeout}},send,x,x,dump" % base)
+    add("EN9 A Globals variable is used by requests in any environment",
+        "timeout" in field(s, "variables")
+        and any(p == "/30s" for _, p, _ in got), s, "g1")
+    s = app("g2", "sample,env,setvalue:api=%s/env,viewenv:Globals,newvar,varform:name:api,varform:value:%s/glob,"
+                  "addvar,x,tab:1,seturl:{{api}}/clash,send,x,x,dump" % (base, base))
+    add("EN10 Name clash: the active environment's value wins over Globals",
+        any(p == "/env/clash" for _, p, _ in got) and not any(p == "/glob/clash" for _, p, _ in got), s, "g2")
+    s = app("g3", "sample,envname:Local,env,setvalue:api=,viewenv:Globals,newvar,varform:name:api,"
+                  "varform:value:%s/fallback,addvar,x,tab:1,seturl:{{api}}/x,send,x,x,dump" % base)
+    add("EN11 Edge: an environment with no value of its own falls back to Globals",
+        any(p == "/fallback/x" for _, p, _ in got), s, "g3")
+    s = app("g4", "sample,env,viewenv:Globals,newvar,varform:name:channel,addvar,x,dump")
+    add("EN12 A Globals variable with no value is counted in Globals only",
+        "Globals:1" in ev(s) and "Staging:0" in ev(s) and "banner_shown=true" in ev(s), s, "g4")
+    s = app("g5", "sample,env,viewenv:Globals,newvar,varform:name:gkey,varform:value:s3cr3t-g,"
+                  "varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN13 A secret Globals value stays out of the files",
+        "gkey=•••• (secret)" in ev(s) and "s3cr3t-g" not in env_json("g5") and "s3cr3t-g" not in env_yaml("g5"),
+        s, "g5")
+
+    # --- To fill
+    s = app("f1", "sample,env,viewenv:Production,setvalue:token=p-1,x,dump")
+    add("EN14 Filling the last empty value: badge and banner go away at 0",
+        "Production:0" in ev(s) and "banner_shown=false" in ev(s), s, "f1")
+    s = app("f2", "sample,env,viewenv:Production,bannerclose,x,dump:closed,newvar,varform:name:extra,addvar,x,dump")
+    closed = read(os.path.join(d, "f2", "state-closed.txt"))
+    add("EN15 × hides the banner until the count changes",
+        "banner_shown=false" in ev(closed) and "banner_shown=true" in ev(s) and "Production:2" in ev(s), s, "f2")
+    s = app("f3", "sample,env,newvar,varform:name:only_here,varform:value:v,addvar,x,dump")
+    add("EN16 A new variable is to fill in every other environment",
+        "Local:1" in ev(s) and "Production:2" in ev(s) and "Staging:0" in ev(s), s, "f3")
+
+    # --- New environment (B2)
+    s = app("b1", "sample,env,newenv,envform:name:UAT,envform:host:briva-uat:50051,envform:color:cyan,"
+                  "envform:protected:on,createenv,x,dump")
+    add("EN17 New environment: name, server address as {{host}}, colour, protected, used right away",
+        field(s, "env") == 'Some("UAT")' and "UAT:cyan" in ev(s) and '"UAT"' in ev(s).split("protected=")[-1]
+        and ev(s).startswith("UAT") and "host=briva-uat:50051" in ev(s) and "Now using UAT" in field(s, "toasts"),
+        s, "b1")
+    s = app("b2", "sample,env,newenv,envform:name:SIT,envform:usenow:off,createenv,x,dump")
+    add("EN18 Without Use right away it's viewed, not active",
+        field(s, "env") == 'Some("Staging")' and ev(s).startswith("SIT") and "Created SIT" in field(s, "toasts")
+        and "SIT:4" in ev(s), s, "b2")
+    s = app("b3", "sample,env,newenv,envform:name:   ,createenv,x,dump")
+    add("EN19 Negative: an empty name is refused with a message",
+        "Give the environment a name." in field(s, "dialog") and field(s, "envs").count('"') == 6, s, "b3")
+    s = app("b4", "deleteallenvs,env,x,dump:empty,newenv,envform:name:Dev,createenv,x,dump")
+    empty = read(os.path.join(d, "b4", "state-empty.txt"))
+    add("EN20 Edge: with no environments the page shows the empty state and Globals; creating one works",
+        ev(empty).startswith("Globals") and field(empty, "envs") == "[]" and field(s, "env") == 'Some("Dev")', s, "b4")
+
+    # --- + Variable (B3)
+    s = app("n1", "sample,env,newvar,varform:name:user_token,varform:value:abc,addvar,x,x,x,x,dump")
+    add("EN21 + Variable saves name and value; the name goes to the shared file, the value doesn't",
+        "user_token=abc" in ev(s) and "user_token" in env_yaml("n1") and "abc" not in env_yaml("n1")
+        and "abc" in env_json("n1"), s, "n1")
+    s = app("n2", "sample,env,newvar,varform:name:api_password,varform:value:x,addvar,x,dump")
+    add("EN22 Secret is never guessed from the name",
+        "api_password=x" in ev(s) and "api_password=x (secret)" not in ev(s), s, "n2")
+    s = app("n3", "sample,env,newvar,varform:name:pin,varform:value:4321,varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN23 A ticked Secret is •••• and stays out of the files",
+        "pin=•••• (secret)" in ev(s) and "4321" not in env_json("n3") and "4321" not in env_yaml("n3"), s, "n3")
+    for i, (name, msg) in enumerate([
+        ("user token", "Use _ instead of a space: user_token"),
+        ("user-token", "Use letters, digits and _ only."),
+        ("host", "host already exists."),
+        ("", "Give the variable a name."),
+    ]):
+        h = "n4%d" % i
+        s = app(h, "sample,env,newvar,varform:name:%s,addvar,x,dump" % name)
+        add("EN24.%d Negative: %r is refused: %s" % (i + 1, name, msg),
+            msg in ev(s) and field(s, "variables").count('"') == 8, s, h)
+    s = app("n5", "sample,env,newvar,varform:name:tmp,cancelvar,x,dump")
+    add("EN25 Cancel leaves no variable", "tmp" not in field(s, "variables") and "new_var=None" in ev(s), s, "n5")
+
+    # --- Search, Used in, Capture
+    s = app("u1", "sample,env,envsearch:zzz,x,dump")
+    add("EN26 Edge: a search with no result matches nothing (the page offers + Variable)",
+        "matches=0" in ev(s), s, "u1")
+    s = app("u2", "sample,env,selectvar:api,x,dump")
+    add("EN27 Used in follows the selected row",
+        "selected=api" in ev(s) and "Get user" in ev(s).split("used_in=")[1], s, "u2")
+    s = app("u3", "sample,tab:1,seturl:{{ ws_host }}/x,x,env,selectvar:ws_host,x,dump")
+    add("EN28 Used in reads {{ name }} with spaces and an unsaved edit in a tab",
+        "Get user" in ev(s).split("used_in=")[1], s, "u3")
+    eb = edge_server()
+    s = app("u4", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,x,dump" % eb)
+    add("EN29 A value Capture wrote is marked auto, with the request it came from",
+        "token=•••• (secret) (auto from Get user)" in ev(s), s, "u4")
+    s = app("u5", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,setvalue:token=typed,x,dump" % eb)
+    add("EN30 Typing over it clears the auto mark", "(auto" not in ev(s), s, "u5")
+
+    # --- Quick look
+    s = app("q1", "sample,tab:1,x,quicklook,x,x,dump:open,key:Escape,x,dump")
+    opened = read(os.path.join(d, "q1", "state-open.txt"))
+    add("EN31 Quick look opens from a request and closes with Esc",
+        "quick_look=true" in opened and "quick_look=false" in s, s, "q1")
+    s = app("q2", "sample,history,x,quicklook,x,x,click:300:700,x,dump")
+    add("EN32 Quick look opens from History and closes on a click outside", "quick_look=false" in s, s, "q2")
+    s = app("q3", "sample,envname:Production,tab:1,x,quicklook,x,click:1055:231,x,typetext:p-tok,x,dump")
+    add("EN33 Quick look fills an empty value in place (it stays open)",
+        "Production:0" in ev(s) and "quick_look=true" in s, s, "q3")
+
+    # --- Shared file
+    s = app("y1", "sample,env,newenv,envform:name:UAT,envform:color:green,createenv,x,viewenv:Globals,newvar,"
+                  "varform:name:timeout,varform:value:30s,addvar,x,x,x,x,dump")
+    y = env_yaml("y1")
+    add("EN34 environments.yaml keeps Globals and the colour, never values",
+        "globals:" in y and "timeout" in y and "color: green" in y and "30s" not in y, s + "\n" + y, "y1")
+
+    # --- Tabs left and right
+    s = app("t1", "sample,tab:0,tab:1,tab:2,x,dragtab:0:2,x,x,dump")
+    add("EN35 Drag a tab to the right with the mouse",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t1", "x,dump")
+    add("EN36 The new order is kept after a restart",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t2", "sample,tab:0,tab:1,tab:2,x,dragtab:2:0,x,x,dump")
+    add("EN37 Drag the last tab to the front",
+        field(s, "tabs") == '["Create session", "SayHello", "Get user"]', s, "t2")
+    s = app("t3", "sample,tab:0,tab:1,x,dragtab:1:1,x,x,dump")
+    add("EN38 Edge: a drag that ends on itself changes nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t3")
+    s = app("t4", "sample,tab:0,tab:1,tab:2,x,movetab:0:1,movetab:2:5,x,dump")
+    add("EN39 Move right from the menu; a move past the end puts it last",
+        field(s, "tabs") == '["Get user", "SayHello", "Create session"]', s, "t4")
+    s = app("t5", "sample,tab:0,tab:1,x,movetab:9:0,x,dump")
+    add("EN40 Negative: moving a tab that isn't there does nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t5")
     return results
 
 
@@ -3276,6 +3467,8 @@ def main():
     if not args.k or args.k.lower() in ("git", "race"):
         results += group("race", lambda: race_cases(tmp))
         results += group("race (windows)", lambda: race_cases(tmp, "windows"))
+    if not args.k or args.k.lower() in ("envpage", "env", "globals", "tabs", "edge", "negative"):
+        results += group("env_page", lambda: env_page_cases(tmp))
     if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
         results += group("stability", lambda: stability_cases(tmp))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):

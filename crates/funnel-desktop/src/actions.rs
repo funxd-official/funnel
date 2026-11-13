@@ -77,6 +77,11 @@ pub enum Action {
         preview: bool,
     },
     ActivateTab(usize),
+    /// Drag a tab left or right: from index, to index (in the list without it).
+    MoveTab {
+        from: usize,
+        to: usize,
+    },
     CloseTab(usize),
     CloseOtherTabs(usize),
     CloseSavedTabs,
@@ -90,8 +95,28 @@ pub enum Action {
     NewCollection,
     /// Fold (true) or open every collection in the sidebar.
     CollapseCollections(bool),
+    /// Opens the New environment dialog (B2).
     NewEnvironment,
+    /// Create the environment the dialog describes.
+    CreateEnvironment,
+    /// The + Variable row under the table (B3), in the viewed environment or Globals.
     NewVariable,
+    SaveNewVariable,
+    CancelNewVariable,
+    /// Show Globals or an environment on the Env page; the active one stays.
+    ViewEnv(crate::state::EnvView),
+    /// Make an environment active and say so (dropdown, ⌘E, Use this environment).
+    UseEnv(Option<EnvironmentId>),
+    /// The switch toast's Undo: back to the one before, without another toast.
+    UndoEnvSwitch(Option<EnvironmentId>),
+    /// Open an environment with its first empty value focused.
+    FillIn(EnvironmentId),
+    /// 👁 in the title bar.
+    ToggleQuickLook,
+    /// A variable's ⋯ › Mark as (not) secret.
+    ToggleSecret(String),
+    /// Import .env with no environment yet (B1): one named after the file.
+    ImportDotEnvNew,
     /// From a tree row's menu: create right there (folder `None` = top level).
     NewIn {
         collection: CollectionId,

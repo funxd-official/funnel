@@ -23,6 +23,9 @@ impl EnvironmentService {
                     var.values.insert(*env, value);
                 }
             }
+            if let Some(value) = self.secrets.get(&global_key(&var.name)) {
+                var.global = value;
+            }
         }
         set
     }
@@ -40,6 +43,13 @@ impl EnvironmentService {
                 // Keep the key so the matrix knows a value exists elsewhere.
                 var.values.insert(env, String::new());
             }
+            // A secret's Globals value goes to the keychain as well.
+            let global = std::mem::take(&mut var.global);
+            if global.is_empty() {
+                self.secrets.delete(&global_key(&var.name));
+            } else {
+                self.secrets.set(&global_key(&var.name), &global)?;
+            }
         }
         self.repo.save(&public)
     }
@@ -47,6 +57,10 @@ impl EnvironmentService {
 
 fn secret_key(variable: &str, env: EnvironmentId) -> String {
     format!("{env}/{variable}")
+}
+
+fn global_key(variable: &str) -> String {
+    format!("globals/{variable}")
 }
 
 #[cfg(test)]
@@ -98,5 +112,23 @@ mod tests {
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].value_in(env), "");
         assert_eq!(service.load().variables[0].value_in(env), "hunter2");
+    }
+
+    #[test]
+    fn a_secret_globals_value_goes_to_the_keychain_too() {
+        let repo = Arc::new(MemRepo::default());
+        let service = EnvironmentService::new(repo.clone(), Arc::new(MemSecrets::default()));
+        let mut set = EnvironmentSet::default();
+        set.add_environment("Testing");
+        set.variables.push(Variable {
+            name: "api_key".into(),
+            secret: true,
+            in_globals: true,
+            global: "k-123".into(),
+            ..Default::default()
+        });
+        service.save(&set).unwrap();
+        assert_eq!(repo.0.lock().unwrap().variables[0].global, "");
+        assert_eq!(service.load().variables[0].global, "k-123");
     }
 }

@@ -243,8 +243,13 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             });
             d.also_reports = also;
         }
-        Some(Dialog::ConfirmProduction { tab, method, env }) => {
-            let (tab, method, env) = (*tab, method.clone(), env.clone());
+        Some(Dialog::ConfirmProduction {
+            tab,
+            method,
+            env,
+            scripts,
+        }) => {
+            let (tab, method, env, scripts) = (*tab, method.clone(), env.clone(), *scripts);
             close = modal(
                 ctx,
                 "prod",
@@ -260,7 +265,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                         |_| {},
                         |ui| {
                             if danger_button(ui, "Send anyway").clicked() {
-                                out.push(Action::ConfirmedSend(tab));
+                                out.push(Action::ConfirmedSend { tab, scripts });
                             }
                             if secondary_button(ui, "Cancel").clicked() {
                                 out.push(Action::CloseDialog);

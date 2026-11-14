@@ -32,19 +32,9 @@ impl Controller {
                 self.ws_connect(state, tab_id)
             };
         }
-        if !confirmed && state.settings.confirm_production && tab.draft.is_mutating() {
-            if let Some(env) = state.envs.active_env().filter(|e| e.protected) {
-                let method = match &tab.draft.kind {
-                    RequestKind::Http(h) => h.method.as_str().to_string(),
-                    _ => "this call".into(),
-                };
-                state.dialog = Some(Dialog::ConfirmProduction {
-                    tab: tab_id,
-                    method,
-                    env: env.name.clone(),
-                });
-                return;
-            }
+        let draft = tab.draft.clone();
+        if !confirmed && ask_production(state, tab_id, &draft, scripts) {
+            return;
         }
 
         // Before request: it may set values (used below), change this send or stop it.
@@ -72,7 +62,12 @@ impl Controller {
         };
         let mut request = tab.draft.clone();
         if let Some(to) = &changes {
-            super::scripts::change_request(&mut request, to);
+            to.apply_to(&mut request);
+            // A script that turned a GET into a POST is asked about like any POST
+            // (once confirmed, the script runs again and makes the same change).
+            if !confirmed && ask_production(state, tab_id, &request, scripts) {
+                return;
+            }
         }
         let name = request.name.clone();
         let mut scope = state.envs.scope();
@@ -428,13 +423,35 @@ pub(super) fn on_finished(
     if scripts {
         if let Some(RunState::Done(r)) = state.tab_mut(tab).map(|t| &t.view.run) {
             let r = r.clone();
-            super::scripts::run_after(runner, state, tab, &r);
+            super::scripts::run_after(runner, state, tab, &r, env);
         }
     }
 }
 
 /// Write what the request's Capture rules found into `env`, and say so.
 /// The values are marked `auto`, from the request `from`, with the time.
+/// A change sent to a protected environment asks first: shows the dialog and
+/// returns true when it does.
+fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Request, scripts: bool) -> bool {
+    if !state.settings.confirm_production || !request.is_mutating() {
+        return false;
+    }
+    let Some(env) = state.envs.active_env().filter(|e| e.protected) else {
+        return false;
+    };
+    let method = match &request.kind {
+        RequestKind::Http(h) => h.method.as_str().to_string(),
+        _ => "this call".into(),
+    };
+    state.dialog = Some(Dialog::ConfirmProduction {
+        tab,
+        method,
+        env: env.name.clone(),
+        scripts,
+    });
+    true
+}
+
 pub(super) fn apply_captures(
     state: &mut AppState,
     saves: Vec<SaveOutcome>,

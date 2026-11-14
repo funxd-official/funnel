@@ -88,6 +88,13 @@ impl Screenshot {
         {
             return;
         }
+        // `testwait` holds it while a functional test runs, up to 60 s.
+        if step == "testwait"
+            && state.tests.running.is_some()
+            && started.elapsed() < Duration::from_secs(60 + self.next_step as u64)
+        {
+            return;
+        }
         // `branchwait` holds it while Open from Git lists branches, up to 20 s.
         if step == "branchwait"
             && matches!(&state.dialog, Some(crate::state::Dialog::GitConnect(d))
@@ -467,6 +474,15 @@ impl Screenshot {
                 }
             }
             "sendraw" => out.extend(state.active_tab().map(|t| Action::SendWithoutScripts(t.id))),
+            // The Production dialog's "Send anyway".
+            "sendanyway" => {
+                if let Some(crate::state::Dialog::ConfirmProduction { tab, scripts, .. }) = &state.dialog {
+                    out.push(Action::ConfirmedSend {
+                        tab: *tab,
+                        scripts: *scripts,
+                    });
+                }
+            }
             // fillscriptvar — the S1 banner's "Fill …" button.
             "fillscriptvar" => out.extend(
                 state
@@ -558,6 +574,30 @@ impl Screenshot {
                 let v: Vec<usize> = s[8..].split(':').filter_map(|n| n.parse().ok()).collect();
                 if let [from, to] = v[..] {
                     out.push(Action::MoveTab { from, to });
+                }
+            }
+            // dbltab — a real double-click on the active tab.
+            "dbltab" => {
+                let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+                if let Some(r) = rects.zip(state.active).and_then(|(r, i)| r.get(i).copied()) {
+                    let pos = r.center() - egui::vec2(20.0, 0.0);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for _ in 0..2 {
+                        self.frames.push_back(vec![button(true)]);
+                        self.frames.push_back(vec![button(false)]);
+                    }
+                }
+            }
+            // seltab:N — the ⋯ list's pick of the Nth open tab.
+            s if s.starts_with("seltab:") => {
+                if let Ok(i) = s[7..].parse::<usize>() {
+                    out.push(Action::ActivateTab(i));
                 }
             }
             s if s.starts_with("dragtab:") => {
@@ -1725,6 +1765,33 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .iter()
             .map(|c| format!("{}#{} {:?} {}", c.step, c.iteration, c.outcome, c.status))
             .collect::<Vec<_>>())
+    ));
+    lines.push(format!("active_tab_visible={}", {
+        let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+        let strip = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("tab_strip")));
+        match (rects.zip(state.active).and_then(|(r, i)| r.get(i).copied()), strip) {
+            (Some(r), Some(s)) => r.left() >= s.left() - 1.0 && r.right() <= s.right() + 1.0,
+            _ => false,
+        }
+    }));
+    lines.push(format!(
+        "run_checks={:?}",
+        state.tests.runs.first().map(|r| r
+            .cases
+            .iter()
+            .flat_map(|c| c
+                .assertions
+                .iter()
+                .map(move |a| format!("{}: {} {} {}", c.step, a.description, a.passed, a.actual)))
+            .collect::<Vec<_>>())
+    ));
+    lines.push(format!(
+        "run_errors={:?}",
+        state
+            .tests
+            .runs
+            .first()
+            .map(|r| r.cases.iter().filter_map(|c| c.error.clone()).collect::<Vec<_>>())
     ));
     lines.push(format!(
         "save_rules={:?}",

@@ -11,6 +11,8 @@ pub enum Dialog {
         tab: TabId,
         method: String,
         env: String,
+        /// Send without scripts asks too, and keeps them off once confirmed.
+        scripts: bool,
     },
     Palette(PaletteState),
     Rename(RenameDialog),

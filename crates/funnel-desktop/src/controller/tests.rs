@@ -111,6 +111,11 @@ impl Controller {
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
+        let globals = state
+            .envs
+            .global_variables()
+            .map(|v| (v.name.clone(), v.global.clone()))
+            .collect();
         let number = state.tests.next_number(id);
         let job = state.next_job_id();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -120,6 +125,7 @@ impl Controller {
             cancel: cancel.clone(),
             total: suite.steps.len() * suite.iterations.max(1) as usize,
             partial: None,
+            env: state.envs.active,
         });
         state.tests.selected = Some(id);
         state.tests.report = None;
@@ -134,10 +140,18 @@ impl Controller {
                     job,
                     run: run.clone(),
                     done: false,
+                    writes: Default::default(),
                 })
             };
-            let run = service.run(suite, requests, ctx, number, progress, cancel).await;
-            emitter.emit(AppEvent::TestProgress { job, run, done: true });
+            let (run, writes) = service
+                .run(suite, requests, ctx, globals, number, progress, cancel)
+                .await;
+            emitter.emit(AppEvent::TestProgress {
+                job,
+                run,
+                done: true,
+                writes,
+            });
         });
     }
 
@@ -148,7 +162,14 @@ impl Controller {
         }
     }
 
-    pub(super) fn on_test_progress(&mut self, state: &mut AppState, job: u64, run: TestRun, done: bool) {
+    pub(super) fn on_test_progress(
+        &mut self,
+        state: &mut AppState,
+        job: u64,
+        run: TestRun,
+        done: bool,
+        writes: funnel_application::services::tests::ScriptWrites,
+    ) {
         let Some(running) = state.tests.running.as_mut().filter(|r| r.job == job) else {
             return;
         };
@@ -156,7 +177,17 @@ impl Controller {
             running.partial = Some(run);
             return;
         }
+        let env = running.env;
         state.tests.running = None;
+        // Saved like a send from the editor: into the run's environment, marked auto.
+        if !writes.env.is_empty() || !writes.globals.is_empty() {
+            let out = funnel_domain::script::ScriptOutput {
+                sets: writes.env,
+                global_sets: writes.globals,
+                ..Default::default()
+            };
+            super::scripts::save_sets(state, &out, &run.suite_name, env);
+        }
         if let Err(e) = self.services.tests.save_run(&run) {
             state.toast_error(format!("The report couldn't be saved: {e}"));
         }

@@ -24,23 +24,27 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         .show(ctx, |ui| {
             ui.set_max_width(WIDTH);
             ui.spacing_mut().item_spacing.y = 8.0;
-            for toast in state.toasts.iter().rev().take(4) {
-                Frame::new()
-                    .fill(c::PANEL)
-                    .stroke(stroke(1.0, c::LINE_STRONG))
-                    .corner_radius(6)
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(WIDTH);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        body(ui, toast, out);
-                        if !toast.links.is_empty() {
-                            links(ui, toast, out);
-                        }
-                        if toast.undo.is_some() {
-                            countdown(ui, toast);
-                        }
-                    });
+            for (i, toast) in state.toasts.iter().enumerate().rev().take(4) {
+                // Two toasts can share a title ("Report saved"): their buttons
+                // get ids from their place, not their text.
+                ui.push_id(("toast", i), |ui| {
+                    Frame::new()
+                        .fill(c::PANEL)
+                        .stroke(stroke(1.0, c::LINE_STRONG))
+                        .corner_radius(6)
+                        .shadow(ctx.style().visuals.popup_shadow)
+                        .show(ui, |ui| {
+                            ui.set_width(WIDTH);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            body(ui, toast, out);
+                            if !toast.links.is_empty() {
+                                links(ui, toast, out);
+                            }
+                            if toast.undo.is_some() {
+                                countdown(ui, toast);
+                            }
+                        });
+                });
             }
         });
 }

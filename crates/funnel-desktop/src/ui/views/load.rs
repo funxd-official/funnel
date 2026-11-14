@@ -248,6 +248,11 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
     let last = state.tests.load.last_run(id).map(|r| (r.id, r.number));
     let busy = state.tests.load.running.is_some();
     let requests = load_requests(state);
+    let scripted = state
+        .collections
+        .iter()
+        .flat_map(|c| c.requests())
+        .any(|r| r.id == test.request && !r.scripts.is_empty());
 
     header(
         ui,
@@ -310,7 +315,7 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
                     ui.set_width(w);
                     ui.set_max_width(w);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    form_body(ui, &mut test, &preview, &requests, env.as_deref(), out);
+                    form_body(ui, &mut test, &preview, &requests, scripted, env.as_deref(), out);
                 });
         });
     let foot = Rect::from_min_max(pos2(left.min.x, left.max.y - footer_h), left.max);
@@ -434,6 +439,7 @@ fn form_body(
     test: &mut LoadTest,
     preview: &LoadPreview,
     requests: &[(funnel_domain::CollectionId, funnel_domain::RequestId, String)],
+    scripted: bool,
     env: Option<&str>,
     out: &mut Vec<Action>,
 ) {
@@ -491,6 +497,12 @@ fn form_body(
             ui.data_mut(|d| d.remove::<String>(search_id));
         }
     });
+    if scripted {
+        muted(
+            ui,
+            "This request has scripts. They don't run in a load test, so calls that need one may fail.",
+        );
+    }
 
     rule(ui);
     section(ui, "Stop when");

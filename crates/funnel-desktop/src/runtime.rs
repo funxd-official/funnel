@@ -33,6 +33,8 @@ pub enum AppEvent {
         job: u64,
         run: funnel_domain::TestRun,
         done: bool,
+        /// What the steps' scripts set, to save once the run is done.
+        writes: funnel_application::services::tests::ScriptWrites,
     },
     /// The repository was read again (job id of the refresh).
     GitSnapshot {

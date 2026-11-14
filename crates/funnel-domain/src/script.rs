@@ -2,6 +2,8 @@
 //! it) and after its response (tests, saving values). The engine lives in
 //! infrastructure; this is what goes in and what comes out.
 
+use crate::request::{BodyKind, HttpMethod, KeyValue, Request, RequestKind};
+use crate::response::{Response, ResponseStatus};
 use serde::{Deserialize, Serialize};
 
 /// A request's own scripts, saved with it (and shared through Git).
@@ -62,6 +64,101 @@ pub struct ScriptRequest {
     pub headers: Vec<(String, String)>,
 }
 
+impl ScriptRequest {
+    /// `request` as a script sees it: as written, `{{variables}}` unresolved
+    /// (`funnel.variables.replaceIn()` resolves them), enabled headers only.
+    pub fn of(request: &Request) -> Self {
+        let enabled = |list: &[KeyValue]| {
+            list.iter()
+                .filter(|h| h.enabled && !h.key.trim().is_empty())
+                .map(|h| (h.key.clone(), h.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (method, url, body, headers) = match &request.kind {
+            RequestKind::Http(h) => {
+                let body = match h.body.kind {
+                    BodyKind::Json => h.body.json.clone(),
+                    BodyKind::Raw => h.body.raw.clone(),
+                    _ => String::new(),
+                };
+                (h.method.as_str().to_string(), h.url.clone(), body, enabled(&h.headers))
+            }
+            RequestKind::Grpc(g) => (
+                "RPC".to_string(),
+                format!("{}/{}/{}", g.address, g.service, g.method),
+                g.message.clone(),
+                enabled(&g.metadata),
+            ),
+            RequestKind::WebSocket(w) => ("WS".to_string(), w.url.clone(), String::new(), enabled(&w.headers)),
+        };
+        Self {
+            name: request.name.clone(),
+            method,
+            url,
+            body,
+            headers,
+        }
+    }
+
+    /// What a Before request script changed, put into `request` (the copy
+    /// being sent, never the saved one).
+    pub fn apply_to(&self, request: &mut Request) {
+        let headers = |list: &mut Vec<KeyValue>| {
+            // Turned-off rows stay as they are; the enabled ones are what the script saw.
+            list.retain(|h| !h.enabled);
+            list.extend(self.headers.iter().map(|(k, v)| KeyValue::new(k, v)));
+        };
+        match &mut request.kind {
+            RequestKind::Http(h) => {
+                if let Some(m) = HttpMethod::ALL
+                    .into_iter()
+                    .find(|m| m.as_str().eq_ignore_ascii_case(&self.method))
+                {
+                    h.method = m;
+                }
+                h.url = self.url.clone();
+                match h.body.kind {
+                    BodyKind::Json => h.body.json = self.body.clone(),
+                    BodyKind::Raw => h.body.raw = self.body.clone(),
+                    BodyKind::None if !self.body.is_empty() => {
+                        h.body.kind = BodyKind::Raw;
+                        h.body.raw = self.body.clone();
+                    }
+                    _ => {}
+                }
+                headers(&mut h.headers);
+            }
+            RequestKind::Grpc(g) => {
+                g.message = self.body.clone();
+                headers(&mut g.metadata);
+            }
+            RequestKind::WebSocket(_) => {}
+        }
+    }
+}
+
+impl ScriptResponse {
+    /// gRPC: the code and its name, trailers as headers.
+    pub fn of(r: &Response) -> Self {
+        let (status, status_text) = match &r.status {
+            ResponseStatus::Http { code, reason } => (*code as i64, reason.clone()),
+            ResponseStatus::Grpc { code, name, .. } => (*code as i64, name.clone()),
+        };
+        Self {
+            status,
+            status_text,
+            body: r.body.clone(),
+            headers: if matches!(r.status, ResponseStatus::Grpc { .. }) {
+                r.trailers.clone()
+            } else {
+                r.headers.clone()
+            },
+            time_ms: r.timing.total_ms,
+            size: r.size_bytes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptResponse {
     /// HTTP status, or the gRPC code (0 = OK).
@@ -108,4 +205,44 @@ pub struct ScriptTest {
 pub struct ScriptError {
     pub message: String,
     pub line: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::HttpRequest;
+
+    #[test]
+    fn script_changes_go_to_the_copy_being_sent() {
+        let mut r = Request::new(
+            "Login",
+            RequestKind::Http(HttpRequest {
+                url: "{{api}}/token".into(),
+                headers: vec![KeyValue::new("Accept", "application/json"), {
+                    let mut off = KeyValue::new("X-Debug", "1");
+                    off.enabled = false;
+                    off
+                }],
+                ..Default::default()
+            }),
+        );
+        ScriptRequest {
+            name: "Login".into(),
+            method: "post".into(),
+            url: "{{api}}/token?v=2".into(),
+            body: "{\"a\":1}".into(),
+            headers: vec![("X-Signature".into(), "abc".into())],
+        }
+        .apply_to(&mut r);
+        let RequestKind::Http(h) = &r.kind else { unreachable!() };
+        assert_eq!(h.method.as_str(), "POST");
+        assert_eq!(h.url, "{{api}}/token?v=2");
+        assert_eq!((h.body.kind, h.body.raw.as_str()), (BodyKind::Raw, "{\"a\":1}"));
+        let keys: Vec<_> = h.headers.iter().map(|k| (k.key.as_str(), k.enabled)).collect();
+        assert_eq!(
+            keys,
+            [("X-Debug", false), ("X-Signature", true)],
+            "a turned-off row stays"
+        );
+    }
 }

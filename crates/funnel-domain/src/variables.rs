@@ -56,6 +56,11 @@ impl VariableScope {
         self.values.insert(name.into(), value);
     }
 
+    /// Every name and value, empty ones included (what a script sees).
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str).filter(|v| !v.is_empty())
     }

@@ -1191,73 +1191,49 @@ def audit_cases(tmp, online):
 
 
 def method_search_cases(tmp):
-    """gRPC method picker: the search box (Enter picks the first match) and
-    the methods of this schema sent last, read from History."""
-    import datetime
-    import uuid
+    """gRPC method picker type-ahead: with the picker open, typing narrows
+    the list and marks the first match; Enter picks it, Backspace takes a
+    letter back. Each open starts with an empty search."""
     d = os.path.join(tmp, "method_search")
     os.makedirs(d, exist_ok=True)
-    now = datetime.datetime.now(datetime.timezone.utc)
 
-    def history(home, targets):
-        # Oldest first, as the app writes it; the last line is the newest send.
-        os.makedirs(home, exist_ok=True)
-        with open(os.path.join(home, "history.jsonl"), "w", encoding="utf-8", newline="") as f:
-            for i, (protocol, target) in enumerate(targets):
-                at = (now - datetime.timedelta(minutes=len(targets) - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                f.write(json.dumps({"id": str(uuid.uuid4()), "at": at, "name": "sent %d" % i, "protocol": protocol,
-                                    "badge": "RPC", "sent": {"target": target, "headers": [], "body": ""},
-                                    "outcome": {"Failed": "Cancelled"}, "duration_ms": 1.0}) + "\n")
-
-    def typed(home, text):
-        path = os.path.join(home, "search.txt")
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
-        return "pastetext:%s,x," % path
-
-    def pick(name, tab=0, search=None, sent=None, middle=""):
+    def pick(name, tab=0, typed=""):
         home = os.path.join(d, name)
         os.makedirs(home, exist_ok=True)
-        if sent is not None:
-            history(home, sent)
-        q = typed(home, search) if search is not None else ""
-        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,%s%skey:Enter,x,x,dump"
-                    % (fx("shop.proto"), tab, q, middle))
+        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,%skey:Enter,x,x,dump"
+                    % (fx("shop.proto"), tab, typed))
         return home, s
 
     method = lambda s: field(s, "grpc_method")
     cart, users = "shop.v1.CartService", "shop.v1.UserService"
-    at = "localhost:50051/"
     results = []
     add = lambda name, ok, s, home: results.append((name, ok, s, home))
 
-    home, s = pick("g1", search="remove")
-    add("G1 Search by method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
-    home2, s = pick("g2", search="userservice")
-    add("G2 Search by service name: Enter picks that service's first method",
+    home, s = pick("g1", typed="typetext:remove,x,")
+    add("G1 Type a method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    home2, s = pick("g2", typed="typetext:userservice,x,")
+    add("G2 Type a service name: Enter picks that service's first method",
         method(s) == 'Some("%s/GetUser")' % users, s, home2)
-    home3, s = pick("g3", search="  GETCART ")
-    add("G3 Edge: search ignores case and spaces around it", method(s) == 'Some("%s/GetCart")' % cart, s, home3)
-    home4, s = pick("g4", tab=3, search="nothing-like-this")
-    add("G4 Negative: a search with no match changes nothing on Enter",
+    home3, s = pick("g3", typed="typetext:  GETCART ,x,")
+    add("G3 Edge: typing ignores case and spaces around it", method(s) == 'Some("%s/GetCart")' % cart, s, home3)
+    home4, s = pick("g4", tab=3, typed="typetext:nothing-like-this,x,")
+    add("G4 Negative: typing with no match changes nothing on Enter",
         method(s) == 'Some("%s/GetUser")' % users, s, home4)
-    home5, s = pick("g5", sent=[("Grpc", at + cart + "/GetCart"), ("Grpc", at + users + "/ListUsers")])
-    add("G5 Recent: with an empty search Enter picks the method sent last",
-        method(s) == 'Some("%s/ListUsers")' % users, s, home5)
-    home6, s = pick("g6", tab=2, sent=[("Grpc", at + cart + "/Gone"), ("Http", "GET https://x/" + users + "/ListUsers"),
-                                       ("Grpc", at + "orders.v1.OrderService/GetOrder")])
-    add("G6 Edge: Recent leaves out other schemas, removed methods and HTTP sends",
-        method(s) == 'Some("%s/AddItem")' % cart, s, home6)
-    home7, s = pick("g7", tab=3, search="cart", sent=[("Grpc", at + users + "/ListUsers")])
-    add("G7 Edge: while searching, Enter takes the first match, not the recent method",
+    home5, s = pick("g5", tab=3)
+    add("G5 Edge: Enter with nothing typed keeps the method",
+        method(s) == 'Some("%s/GetUser")' % users, s, home5)
+    home6, s = pick("g6", tab=3, typed="typetext:removex,x,key:Backspace,x,")
+    add("G6 Backspace takes a letter back: \"removex\" then Backspace picks RemoveItem",
+        method(s) == 'Some("%s/RemoveItem")' % cart, s, home6)
+    home7, s = pick("g7", tab=3, typed="typetext:cart,x,")
+    add("G7 Edge: several matches, Enter takes the first in the list",
         method(s) == 'Some("%s/AddItem")' % cart, s, home7)
     home8 = os.path.join(d, "g8")
     os.makedirs(home8, exist_ok=True)
-    q = typed(home8, "remove")
-    s = run_app(home8, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,%sclick:1000:600,x,x,"
-                "clickon:grpc-method,x,x,key:Enter,x,x,dump" % (fx("shop.proto"), q))
-    add("G8 Edge: closing the picker clears its search; opened again, Enter doesn't use the old text",
-        method(s) == 'Some("%s/AddItem")' % cart, s, home8)
+    s = run_app(home8, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,typetext:remove,x,click:1000:600,x,x,"
+                "clickon:grpc-method,x,x,key:Enter,x,x,dump" % fx("shop.proto"))
+    add("G8 Edge: closing the picker clears what was typed; opened again, Enter doesn't use the old text",
+        method(s) == 'Some("%s/GetUser")' % users, s, home8)
     s = run_app(home, "closeall,x,tab:0,x,dump")
     add("G9 The picked method is saved: after a restart the request still uses it",
         method(s) == 'Some("%s/RemoveItem")' % cart, s, home)

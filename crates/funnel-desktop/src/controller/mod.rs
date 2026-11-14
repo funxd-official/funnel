@@ -807,7 +807,7 @@ impl Controller {
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
-            AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+            AppEvent::TestProgress { job, run, done, writes } => self.on_test_progress(state, job, run, done, writes),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
             AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),

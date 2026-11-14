@@ -1,5 +1,5 @@
 use crate::actions::Action;
-use crate::state::AppState;
+use crate::state::{AppState, RenameTarget};
 use crate::ui::kit::elided_job;
 use crate::ui::shell::menu;
 use crate::ui::theme::{badge_color, c, font, stroke};
@@ -32,6 +32,9 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
 
     let actions_w = 84.0;
     let tabs_rect = Rect::from_min_max(bar.min, pos2(bar.max.x - actions_w, bar.max.y));
+    // The visible strip: whether a tab is in sight (and the e2e runs' check of it).
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("tab_strip"), tabs_rect));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect));
     egui::ScrollArea::horizontal()
         .id_salt("tab_scroll")
@@ -74,6 +77,15 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         tab.is_dirty(),
                         tab.preview,
                     );
+                    // A tab that just became active (from the sidebar, the ⋯ list,
+                    // a new request) scrolls into sight.
+                    if state.active == Some(i) {
+                        let seen = egui::Id::new("tab_seen_active");
+                        if ui.ctx().data(|d| d.get_temp::<u64>(seen)) != Some(tab.id.0) {
+                            ui.ctx().data_mut(|d| d.insert_temp(seen, tab.id.0));
+                            resp.scroll_to_me(None);
+                        }
+                    }
                     if resp.drag_started() {
                         // Where the press was, not where the drag was noticed.
                         if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(pointer) {
@@ -139,7 +151,46 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         if menu::item(ui, "Close all", "", true) {
             out.push(Action::CloseAllTabs);
         }
+        // Every open tab, also the ones scrolled out of sight.
+        if !state.tabs.is_empty() {
+            ui.separator();
+            for (i, tab) in state.tabs.iter().enumerate() {
+                let mark = if state.active == Some(i) { "✓" } else { "" };
+                if menu::item(ui, &format!("{}  {}", tab.badge(), tab.draft.name), mark, true) {
+                    out.push(Action::ActivateTab(i));
+                }
+            }
+        }
     });
+}
+
+/// Double-click or the menu's Rename…: the same Rename dialog as the
+/// sidebar's, and a preview tab is kept.
+fn rename(state: &AppState, i: usize, out: &mut Vec<Action>) {
+    let Some(tab) = state.tabs.get(i) else {
+        return;
+    };
+    out.push(Action::ActivateTab(i));
+    let target = match &tab.example {
+        Some(e) => RenameTarget::Example {
+            request: e.request,
+            id: e.editor.draft.id.clone(),
+        },
+        None => {
+            if tab.preview {
+                out.push(Action::OpenRequest {
+                    collection: tab.collection,
+                    request: tab.request_id,
+                    preview: false,
+                });
+            }
+            RenameTarget::Request {
+                collection: tab.collection,
+                id: tab.request_id,
+            }
+        }
+    };
+    out.push(Action::AskRename(target));
 }
 
 /// The lifted tab: its index, left edge (the pointer, kept inside the
@@ -288,11 +339,16 @@ fn tab_button(
 
     if resp.middle_clicked() {
         out.push(Action::CloseTab(i));
+    } else if resp.double_clicked() {
+        rename(state, i, out);
     } else if resp.clicked() {
         out.push(Action::ActivateTab(i));
     }
     resp.context_menu(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        if menu::item(ui, "Rename…", "", true) {
+            rename(state, i, out);
+        }
         if menu::item(ui, "Close", "", true) {
             out.push(Action::CloseTab(i));
         }

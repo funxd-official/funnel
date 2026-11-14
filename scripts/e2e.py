@@ -219,10 +219,10 @@ CASES = [
     # ---- history & tests
     Case("28 History resend", "sample,tab:1,send,x,x,history,resend,x,x,dump",
          lambda h, s: field(s, "history") == "2", online=True),
-    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,x,x,x,x,x,dump",
+    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,testwait,x,dump",
          lambda h, s: "all passed" in field(s, "runs") and yaml_in(h, "tests")
          and os.path.exists(os.path.join(h, "test_runs.jsonl")), online=True),
-    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,x,x,x,x,dump",
+    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,testwait,x,dump",
          lambda h, s: "1 failed" in field(s, "runs"), online=True),
 ]
 
@@ -1273,6 +1273,25 @@ def tab_cases(tmp):
     s = app("t6", "x,dump")
     add("T6 Turned off in Settings, Funnel starts with no tabs",
         "reopen_tabs=false" in s and field(s, "tabs") == "[]", s, "t6")
+
+    s = app("t7", "sample,tab:1,x,x,dbltab,x,x,dump:dialog,key:cmd+A,typetext:Profile,key:Enter,x,x,dump")
+    dialog = read(os.path.join(d, "t7", "state-dialog.txt"))
+    add("T7 Double-click a tab to rename its request",
+        field(dialog, "dialog") == 'rename "Get user"' and "Profile" in field(s, "tabs")
+        and "Get user" not in field(s, "tabs") and field(s, "dialog") == "none", s + dialog, "t7")
+
+    many = "sample," + "new,x," * 14
+    s = app("t8", many + "x,dump")
+    add("T8 With many tabs the newest, active one is scrolled into sight",
+        field(s, "tabs").count('"') >= 28 and field(s, "active_tab_visible") == "true", s, "t8")
+    s = app("t9", many + "seltab:0,x,x,dump")
+    add("T9 Picking a tab out of sight (the ⋯ list) scrolls back to it",
+        field(s, "active_tab_visible") == "true" and field(s, "tabs").count('"') >= 28, s, "t9")
+    s = app("t10", "sample,closeall,x,dump:before,dbltab,x,x,dump")
+    add("T10 Edge: double-click with no tab open does nothing",
+        field(s, "dialog") == "none" and field(s, "tabs") == "[]"
+        and field(read(os.path.join(d, "t10", "state-before.txt")), "tabs") == "[]",
+        s, "t10")
     return results
 
 
@@ -3330,6 +3349,27 @@ def script_cases(tmp):
     s2 = app("y1", "tab:1,x,send,x,x,dump")
     add("SC21 Scripts are saved in the collection file and still run after a restart",
         "scripts:" in y and "before: funnel.env.set('ts', 1);" in y and "after Pass t |" in field(s2, "console"), s2 + "\n" + y[:400], "y1")
+    # --- Scripts run in Tests too, like from the editor
+    sign = "funnel.env.set('sig', 'S-' + 'ok');"
+    check = "funnel.test('status is 200', () => funnel.response.to.have.status(200));"
+    s = app("t1", setup("t1", before=sign, after=check, path="t1/{{sig}}") + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC24 A test step runs its request's scripts: Before signs it, After tests become checks",
+        [g[1] for g in hits("/t1/")] == ["/t1/S-ok"]
+        and "0: Script: status is 200 true" in field(s, "run_checks")
+        and "all passed" in field(s, "runs")
+        and "sig=S-ok" in field(s, "variables_values"), s, "t1")
+
+    wrong = "funnel.test('two is one', () => funnel.expect(2).to.equal(1));"
+    s = app("t2", setup("t2", after=wrong) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC25 Negative: a failing funnel.test fails the step, with its message",
+        "0#1 Failed 200" in field(s, "run_cases") and "0: Script: two is one false" in field(s, "run_checks")
+        and "1 failed" in field(s, "runs"), s, "t2")
+
+    s = app("t3", setup("t3", before=secret) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC26 Negative: a Before script that throws fails the step without sending it",
+        hits("/t3") == [] and "0#1 Failed" in field(s, "run_cases")
+        and "Before request script failed: Error: client_secret is empty (before.js:4)" in field(s, "run_errors"), s, "t3")
+
     # --- Production protection still holds with scripts in the way
     post = "funnel.request.method = 'POST';"
     s = app("p1", setup("p1", before=post) + "envname:Production,x,send,x,x,dump")

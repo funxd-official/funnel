@@ -62,7 +62,7 @@ impl Controller {
         };
         let mut request = tab.draft.clone();
         if let Some(to) = &changes {
-            super::scripts::change_request(&mut request, to);
+            to.apply_to(&mut request);
             // A script that turned a GET into a POST is asked about like any POST
             // (once confirmed, the script runs again and makes the same change).
             if !confirmed && ask_production(state, tab_id, &request, scripts) {

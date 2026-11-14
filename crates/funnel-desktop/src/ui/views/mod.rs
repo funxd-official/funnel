@@ -13,6 +13,7 @@ pub mod merge;
 pub mod report_export;
 pub mod response;
 pub mod save_env;
+pub mod scripts;
 pub mod settings;
 pub mod tests;
 pub mod welcome;
@@ -29,8 +30,6 @@ use funnel_domain::{EnvironmentSet, RequestKind, Settings};
 pub struct Cx<'a> {
     pub envs: &'a EnvironmentSet,
     pub settings: &'a Settings,
-    /// Newest first; the gRPC method picker lists recently sent methods.
-    pub history: &'a [funnel_domain::HistoryEntry],
 }
 
 pub fn central(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
@@ -50,14 +49,9 @@ pub fn central(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>)
                         active,
                         envs,
                         settings,
-                        history,
                         ..
                     } = state;
-                    let cx = Cx {
-                        envs,
-                        settings,
-                        history: &history.entries,
-                    };
+                    let cx = Cx { envs, settings };
                     if let Some(tab) = active.and_then(|i| tabs.get_mut(i)) {
                         match tab.draft.kind {
                             RequestKind::Http(_) => http::show(ui, tab, &cx, out),

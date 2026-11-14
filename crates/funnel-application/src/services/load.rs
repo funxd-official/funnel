@@ -66,6 +66,12 @@ impl LoadService {
         self.repo.delete_test(id)
     }
 
+    /// Delete these reports and their call logs for good.
+    pub fn delete_runs(&self, ids: &[funnel_domain::loadtest::LoadRunId]) -> StorageResult<()> {
+        self.repo
+            .delete_runs(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
     /// Newest first.
     pub fn load_runs(&self) -> Vec<LoadRun> {
         let mut runs = self.repo.load_runs().unwrap_or_default();
@@ -132,6 +138,7 @@ impl LoadService {
             summary: Default::default(),
             cancelled: false,
             error: None,
+            not_saved: None,
         };
         run.command = self.command(&test, &request, &ctx).unwrap_or_default();
         let target = match self.connect(&test, &request, &ctx).await {
@@ -257,9 +264,12 @@ impl LoadService {
             .expect("load stats")
             .summary(started.elapsed().as_secs_f64() * 1000.0);
         run.cancelled = cancel.load(Ordering::Relaxed);
-        let _ = self.repo.append_run(&run, KEEP_RUNS);
         let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
-        let _ = self.repo.save_calls(run.id, &csv);
+        let saved = self
+            .repo
+            .append_run(&run, KEEP_RUNS)
+            .and_then(|()| self.repo.save_calls(run.id, &csv));
+        run.not_saved = saved.err().map(|e| e.0);
         run
     }
 
@@ -437,6 +447,54 @@ mod load_tests {
         fn read_data_file(&self, _: &str) -> StorageResult<String> {
             Ok("user\nana\nbo\n".into())
         }
+    }
+
+    /// Every write fails, as on a full disk.
+    struct FullDisk;
+    impl LoadRepository for FullDisk {
+        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
+            Ok(vec![])
+        }
+        fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete_test(&self, _: LoadTestId) -> StorageResult<()> {
+            Ok(())
+        }
+        fn load_runs(&self) -> StorageResult<Vec<LoadRun>> {
+            Ok(vec![])
+        }
+        fn append_run(&self, _: &LoadRun, _: usize) -> StorageResult<()> {
+            Err(crate::ports::StorageError("disk full".into()))
+        }
+        fn read_data_file(&self, _: &str) -> StorageResult<String> {
+            Ok("user\nana\nbo\n".into())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_report_that_cant_be_saved_says_so() {
+        let service = LoadService::new(Arc::new(FakeTransport), Arc::new(NoProtos), Arc::new(FullDisk));
+        let request = Request::new(
+            "Get user",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/users/{{user}}".into(),
+                ..Default::default()
+            }),
+        );
+        let mut test = LoadTest::new("Get user · load", Default::default(), request.id);
+        test.stop = StopWhen::Requests(5);
+        test.data_file = Some("users.csv".into());
+        let ctx = SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: None,
+        };
+        let run = service
+            .run(test, request, ctx, 1, Arc::new(AtomicBool::new(false)), |_| {})
+            .await;
+        assert_eq!(run.summary.count, 5);
+        assert_eq!(run.not_saved.as_deref(), Some("disk full"));
     }
 
     struct NoProtos;

@@ -5,7 +5,7 @@ use crate::actions::Action;
 use crate::controller::Controller;
 use crate::state::{AppState, Dialog, ImportTarget};
 use crate::ui::kit::{
-    caption, dashed_rect, field_label, input_with_vars, primary_button, secondary_button, small_link,
+    caption, dashed_rect, field_label, input_with_vars, primary_button_enabled, secondary_button, small_link,
 };
 use crate::ui::theme::{c, font, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense};
@@ -209,7 +209,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     ui.label(RichText::new(&summary).font(font::sans(12.0)).color(c::SOFT));
                 },
                 |ui| {
-                    let resp = primary_button(ui, "Import all");
+                    let resp = primary_button_enabled(ui, "Import all", can_import);
                     if resp.clicked() && can_import {
                         out.push(Action::ApplyImport);
                     }

@@ -65,6 +65,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
     }
 }
 
+/// Write `target`, then drop the item's other files (left by a rename). In
+/// that order, so a failed write never leaves the item with no file at all.
+fn replace_by_id(target: &Path, olds: Vec<PathBuf>, bytes: &[u8]) -> StorageResult<()> {
+    write_atomic(target, bytes)?;
+    for old in olds.into_iter().filter(|o| o != target) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
+}
+
 /// A blank line before every request, folder and test step but the first in
 /// its list, so a long file reads in blocks. YAML ignores blank lines, and
 /// text inside block scalars (bodies, messages) is left alone.
@@ -247,18 +257,15 @@ impl CollectionRepository for YamlCollectionRepository {
     }
 
     fn save(&self, collection: &Collection) -> StorageResult<()> {
-        let target = self.file_for(collection);
-        // A rename changes the file name; drop the old one.
-        for old in self.files_with_id(collection.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let mut portable = collection.clone();
         self.make_portable(&mut portable)?;
         let yaml = spaced(&serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?);
         let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
-        write_atomic(&target, format!("{header}{yaml}").as_bytes())
+        replace_by_id(
+            &self.file_for(collection),
+            self.files_with_id(collection.id),
+            format!("{header}{yaml}").as_bytes(),
+        )
     }
 
     fn delete(&self, id: CollectionId) -> StorageResult<()> {
@@ -392,6 +399,30 @@ fn append_kept(path: &Path, line: &str, keep: usize) -> StorageResult<()> {
     lines.push(line);
     let mut out = lines[lines.len().saturating_sub(keep)..].join("\n");
     out.push('\n');
+    write_atomic(path, out.as_bytes())
+}
+
+/// Drop the runs with these ids from a JSON-lines log; every other line
+/// (also one this version can't read) stays.
+fn remove_runs(path: &Path, ids: &[String]) -> StorageResult<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err("Can't read the run log", e)),
+    };
+    let id_of = |l: &str| {
+        serde_json::from_str::<serde_json::Value>(l)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from))
+    };
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !id_of(l).is_some_and(|id| ids.contains(&id)))
+        .collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
     write_atomic(path, out.as_bytes())
 }
 
@@ -606,13 +637,12 @@ impl TestRepository for FileTestRepository {
         let target = self
             .suites_dir
             .join(format!("{}.{}.yaml", slug(&suite.name), short_id(suite.id)));
-        for old in self.files_with_id(suite.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
-        write_atomic(&target, format!("# Funnel test suite.\n{yaml}").as_bytes())
+        replace_by_id(
+            &target,
+            self.files_with_id(suite.id),
+            format!("# Funnel test suite.\n{yaml}").as_bytes(),
+        )
     }
 
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()> {
@@ -633,6 +663,10 @@ impl TestRepository for FileTestRepository {
     fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()> {
         let line = serde_json::to_string(run).map_err(|e| err("Can't encode test run", e))?;
         append_kept(&self.runs_file, &line, keep)
+    }
+
+    fn delete_runs(&self, ids: &[String]) -> StorageResult<()> {
+        remove_runs(&self.runs_file, ids)
     }
 }
 
@@ -720,17 +754,13 @@ impl LoadRepository for FileLoadRepository {
         let target = self
             .dir()
             .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
-        for old in self.files_with_id(test.id) {
-            if old != target {
-                let _ = fs::remove_file(old);
-            }
-        }
         let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
         let text = format!("# Funnel load test.\n{yaml}");
-        if fs::read_to_string(&target).is_ok_and(|old| old == text) {
+        let olds = self.files_with_id(test.id);
+        if olds == [target.clone()] && fs::read_to_string(&target).is_ok_and(|old| old == text) {
             return Ok(());
         }
-        write_atomic(&target, text.as_bytes())
+        replace_by_id(&target, olds, text.as_bytes())
     }
 
     fn delete_test(&self, id: LoadTestId) -> StorageResult<()> {
@@ -774,6 +804,14 @@ impl LoadRepository for FileLoadRepository {
             if name.ends_with(".csv") && !kept.contains(&name) {
                 let _ = fs::remove_file(entry.path());
             }
+        }
+        Ok(())
+    }
+
+    fn delete_runs(&self, ids: &[String]) -> StorageResult<()> {
+        remove_runs(&self.runs_file, ids)?;
+        for id in ids {
+            let _ = fs::remove_file(self.calls_dir().join(format!("{id}.csv")));
         }
         Ok(())
     }
@@ -1133,6 +1171,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_that_cant_be_written_keeps_the_old_file() {
+        let root = std::env::temp_dir().join(format!("funnel-test-{}", CollectionId::new()));
+        let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
+        let mut c = Collection::new("Shop Backend");
+        repo.save(&c).unwrap();
+        c.name = "Shop API".into();
+        // A folder where the new file should go: the write fails.
+        fs::create_dir_all(repo.file_for(&c).join("blocked")).unwrap();
+        assert!(repo.save(&c).is_err());
+        fs::remove_dir_all(repo.file_for(&c)).unwrap();
+        let loaded = repo.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Shop Backend");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn items_made_in_the_same_minute_keep_their_own_files() {
         let root = std::env::temp_dir().join(format!("funnel-same-{}", CollectionId::new()));
         let repo = YamlCollectionRepository::new(root.join("ws"), root.join("local-paths.json"));
@@ -1419,6 +1474,27 @@ mod tests {
         append_kept(&log, "{\"id\":\"c\"}", 3).unwrap();
         let text = fs::read_to_string(&log).unwrap();
         assert_eq!(text, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "the newest 3");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleting_reports_removes_them_and_their_call_logs_only() {
+        let base = std::env::temp_dir().join(format!("funnel-del-{}", CollectionId::new()));
+        fs::create_dir_all(base.join("load_calls")).unwrap();
+        let log = base.join("load_runs.jsonl");
+        fs::write(&log, "{\"id\":\"a\"}\nnot json from a newer version\n{\"id\":\"b\"}\n").unwrap();
+        for id in ["a", "b"] {
+            fs::write(base.join("load_calls").join(format!("{id}.csv")), "time_ms\n").unwrap();
+        }
+        let repo = FileLoadRepository::new(base.join("ws"), log.clone());
+        repo.delete_runs(&["a".into()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "not json from a newer version\n{\"id\":\"b\"}\n"
+        );
+        assert!(!base.join("load_calls/a.csv").exists() && base.join("load_calls/b.csv").exists());
+        repo.delete_runs(&["b".into(), "gone".into()]).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "not json from a newer version\n");
         let _ = fs::remove_dir_all(base);
     }
 

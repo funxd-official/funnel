@@ -33,6 +33,45 @@ pub enum ResponsePane {
     Body,
     Headers,
     Timing,
+    /// What the scripts logged, set and tested on the last send.
+    Console,
+}
+
+/// One line of the Console tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleLine {
+    /// `before`, `request` or `after`.
+    pub phase: &'static str,
+    pub kind: ConsoleKind,
+    pub text: String,
+    /// Shown dim after the text: where a value went, a test's reason, `before.js:4`.
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleKind {
+    Log,
+    Set,
+    /// The script changed the request for this send.
+    Change,
+    Pass,
+    Fail,
+    Skip,
+    Error,
+    NotSent,
+    /// Sent without scripts.
+    Note,
+}
+
+/// The Before request script threw: the request wasn't sent (S1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptFailure {
+    pub message: String,
+    pub line: Option<u32>,
+    /// A variable the script found empty: what to fill.
+    pub fill: Option<String>,
+    /// The environment it was run with.
+    pub env: String,
 }
 
 pub enum RunState {
@@ -45,6 +84,8 @@ pub enum RunState {
         env: Option<funnel_domain::EnvironmentId>,
         phases: Vec<Phase>,
         handle: tokio::task::JoinHandle<()>,
+        /// Run the After response script when it answers.
+        scripts: bool,
     },
     Done(Response),
     Failed(RequestError),
@@ -70,6 +111,9 @@ pub struct RequestView {
     pub methods_from: Option<Vec<std::path::PathBuf>>,
     /// Headers / metadata shown as JSON instead of the table (`None`: table).
     pub kv_json: Option<KvJson>,
+    /// The last send's script lines (Console tab); only the last run is kept.
+    pub console: Vec<ConsoleLine>,
+    pub script_failed: Option<ScriptFailure>,
 }
 
 /// Key–value rows being edited as a JSON object.
@@ -98,6 +142,8 @@ impl Default for RequestView {
             methods: Vec::new(),
             methods_from: None,
             kv_json: None,
+            console: Vec::new(),
+            script_failed: None,
         }
     }
 }

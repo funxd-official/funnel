@@ -15,12 +15,12 @@ pub fn danger_item(ui: &mut Ui, label: &str, keys: &str) -> bool {
     row(ui, label, keys, true, c::ERR)
 }
 
-/// An environment's menu (Env columns, the sidebar list, their ⋯ buttons).
+/// An environment's menu (the sidebar list and its ⋯ buttons).
 pub fn env_menu(ui: &mut Ui, id: funnel_domain::EnvironmentId, active: bool, out: &mut Vec<Action>) {
     use crate::state::{DeleteTarget, RenameTarget};
     ui.spacing_mut().item_spacing.y = 0.0;
-    if item(ui, "Set active", "", !active) {
-        out.push(Action::SetActiveEnv(Some(id)));
+    if item(ui, "Use this environment", "", !active) {
+        out.push(Action::UseEnv(Some(id)));
     }
     if item(ui, "Rename", "", true) {
         out.push(Action::AskRename(RenameTarget::Environment(id)));

@@ -1170,6 +1170,7 @@ mod tests {
             },
             cancelled: false,
             error: None,
+            not_saved: None,
         }
     }
 

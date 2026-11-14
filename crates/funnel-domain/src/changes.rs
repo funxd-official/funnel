@@ -229,6 +229,15 @@ fn request_fields(r: &Request) -> Vec<Field> {
     if !saves.is_empty() {
         fields.push(field("save", "Capture", saves.join("\n")));
     }
+    // Scripts run code on a teammate's computer: shown in full, line by line.
+    for (id, title, code) in [
+        ("script_before", "Before request script", &r.scripts.before),
+        ("script_after", "After response script", &r.scripts.after),
+    ] {
+        if !code.trim().is_empty() {
+            fields.push(field(id, title, code.trim_end()));
+        }
+    }
     fields
 }
 
@@ -848,6 +857,9 @@ fn variable_line(v: &crate::environment::TemplateVariable) -> String {
     if v.secret {
         s.push_str(SECRET_MARK);
     }
+    if v.global {
+        s.push_str("  (Globals)");
+    }
     if !v.description.is_empty() {
         s.push_str(&format!("  # {}", v.description));
     }
@@ -1018,10 +1030,12 @@ mod tests {
             name: n.into(),
             description: String::new(),
             secret,
+            global: false,
         };
         let env = |n: &str| TemplateEnvironment {
             name: n.into(),
             protected: false,
+            color: String::new(),
         };
         let new = EnvironmentTemplate {
             environments: vec![env("Local dev")],
@@ -1076,6 +1090,23 @@ mod tests {
                 (LineKind::Same, "c"),
                 (LineKind::Added, "d"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_changed_script_shows_up_in_the_request_change() {
+        let mut old = Collection::new("Shop");
+        old.nodes.push(Node::Request(http("Login", HttpMethod::Post)));
+        let mut new = old.clone();
+        if let Some(Node::Request(r)) = new.nodes.first_mut() {
+            r.scripts.before = "funnel.env.set('ts', Date.now());\n".into();
+        }
+        let changes = diff_collections(&[old], &[new]);
+        assert_eq!(changes.len(), 1);
+        assert!(
+            changes[0].summary.contains("Before request script"),
+            "{}",
+            changes[0].summary
         );
     }
 
@@ -1161,11 +1192,13 @@ mod tests {
         new.environments.push(crate::environment::TemplateEnvironment {
             name: "Staging".into(),
             protected: false,
+            color: String::new(),
         });
         new.variables.push(crate::environment::TemplateVariable {
             name: "token".into(),
             description: String::new(),
             secret: true,
+            global: false,
         });
         let c = diff_env_template(Some(&old), Some(&new));
         assert_eq!(c.len(), 1, "the new environment lists the new variable");

@@ -14,6 +14,11 @@ use std::time::Instant;
 
 impl Controller {
     pub(super) fn send(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool) {
+        self.send_with(state, tab_id, confirmed, true);
+    }
+
+    /// Send, running the request's scripts unless `scripts` is false.
+    pub(super) fn send_with(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool, scripts: bool) {
         let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
@@ -27,25 +32,50 @@ impl Controller {
                 self.ws_connect(state, tab_id)
             };
         }
-        if !confirmed && state.settings.confirm_production && tab.draft.is_mutating() {
-            if let Some(env) = state.envs.active_env().filter(|e| e.protected) {
-                let method = match &tab.draft.kind {
-                    RequestKind::Http(h) => h.method.as_str().to_string(),
-                    _ => "this call".into(),
-                };
-                state.dialog = Some(Dialog::ConfirmProduction {
-                    tab: tab_id,
-                    method,
-                    env: env.name.clone(),
-                });
+        let draft = tab.draft.clone();
+        if !confirmed && ask_production(state, tab_id, &draft, scripts) {
+            return;
+        }
+
+        // Before request: it may set values (used below), change this send or stop it.
+        let (changes, local) = if scripts {
+            match self.run_before(state, tab_id) {
+                super::scripts::Before::Send { request, local } => (request, local),
+                super::scripts::Before::Stop => return,
+            }
+        } else {
+            (None, Vec::new())
+        };
+        if !scripts {
+            if let Some(t) = state.tab_mut(tab_id) {
+                t.view.console = vec![crate::state::ConsoleLine {
+                    phase: "request",
+                    kind: crate::state::ConsoleKind::Note,
+                    text: "Sent without scripts".into(),
+                    detail: String::new(),
+                }];
+                t.view.script_failed = None;
+            }
+        }
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut request = tab.draft.clone();
+        if let Some(to) = &changes {
+            to.apply_to(&mut request);
+            // A script that turned a GET into a POST is asked about like any POST
+            // (once confirmed, the script runs again and makes the same change).
+            if !confirmed && ask_production(state, tab_id, &request, scripts) {
                 return;
             }
         }
-
-        let request = tab.draft.clone();
         let name = request.name.clone();
+        let mut scope = state.envs.scope();
+        for (k, v) in local {
+            scope.insert(k, v, false);
+        }
         let ctx = SendContext {
-            scope: state.envs.scope(),
+            scope,
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
@@ -80,6 +110,7 @@ impl Controller {
                 env,
                 phases: Vec::new(),
                 handle,
+                scripts,
             };
         }
         state.set_status(format!("Sending {name}…"), StatusKind::Busy);
@@ -352,12 +383,20 @@ pub(super) fn on_progress(state: &mut AppState, tab: TabId, job: u64, phase: Pha
     }
 }
 
-pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Result<Response, RequestError>) {
+pub(super) fn on_finished(
+    state: &mut AppState,
+    tab: TabId,
+    job: u64,
+    result: Result<Response, RequestError>,
+    runner: &dyn funnel_application::ports::ScriptRunner,
+) {
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    let env = match &t.view.run {
-        RunState::Sending { job: j, env, .. } if *j == job => *env,
+    let (env, scripts) = match &t.view.run {
+        RunState::Sending {
+            job: j, env, scripts, ..
+        } if *j == job => (*env, *scripts),
         _ => return,
     };
     let failed = match &result {
@@ -368,6 +407,7 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
         Ok(r) => env_save::run(&t.draft.captures, r),
         Err(_) => Vec::new(),
     };
+    let from = t.draft.name.clone();
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
@@ -379,11 +419,45 @@ pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Re
     } else {
         state.set_status("Ready", StatusKind::Normal);
     }
-    apply_captures(state, saves, env);
+    apply_captures(state, saves, env, &from);
+    if scripts {
+        if let Some(RunState::Done(r)) = state.tab_mut(tab).map(|t| &t.view.run) {
+            let r = r.clone();
+            super::scripts::run_after(runner, state, tab, &r, env);
+        }
+    }
 }
 
 /// Write what the request's Capture rules found into `env`, and say so.
-pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env: Option<funnel_domain::EnvironmentId>) {
+/// The values are marked `auto`, from the request `from`, with the time.
+/// A change sent to a protected environment asks first: shows the dialog and
+/// returns true when it does.
+fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Request, scripts: bool) -> bool {
+    if !state.settings.confirm_production || !request.is_mutating() {
+        return false;
+    }
+    let Some(env) = state.envs.active_env().filter(|e| e.protected) else {
+        return false;
+    };
+    let method = match &request.kind {
+        RequestKind::Http(h) => h.method.as_str().to_string(),
+        _ => "this call".into(),
+    };
+    state.dialog = Some(Dialog::ConfirmProduction {
+        tab,
+        method,
+        env: env.name.clone(),
+        scripts,
+    });
+    true
+}
+
+pub(super) fn apply_captures(
+    state: &mut AppState,
+    saves: Vec<SaveOutcome>,
+    env: Option<funnel_domain::EnvironmentId>,
+    from: &str,
+) {
     if saves.is_empty() {
         return;
     }
@@ -411,6 +485,15 @@ pub(super) fn apply_captures(state: &mut AppState, saves: Vec<SaveOutcome>, env:
                     continue;
                 }
                 state.envs.set_value(env.0, &variable, &value);
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == variable) {
+                    v.auto.insert(
+                        env.0,
+                        funnel_domain::environment::AutoSource {
+                            from: from.to_string(),
+                            at: chrono::Utc::now(),
+                        },
+                    );
+                }
                 if !saved.contains(&variable) {
                     saved.push(variable);
                 }

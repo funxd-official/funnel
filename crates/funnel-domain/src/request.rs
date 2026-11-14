@@ -629,6 +629,9 @@ pub struct Request {
     /// response (Capture tab).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<crate::env_save::EnvSave>,
+    /// Before request / After response scripts (Scripts tab).
+    #[serde(default, skip_serializing_if = "crate::script::Scripts::is_empty")]
+    pub scripts: crate::script::Scripts,
 }
 
 impl Request {
@@ -638,6 +641,7 @@ impl Request {
             name: name.into(),
             kind,
             captures: Vec::new(),
+            scripts: Default::default(),
         }
     }
 

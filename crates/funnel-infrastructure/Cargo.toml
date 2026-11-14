@@ -29,6 +29,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "linux-
 directories = "5"
 ed25519-dalek = "2"
 sha2 = "0.10"
+# Request scripts (Before request / After response): a small, embedded JS engine.
+rquickjs = "0.9"
 base64 = "0.22"
 getrandom = "0.2"
 argon2 = "0.5"

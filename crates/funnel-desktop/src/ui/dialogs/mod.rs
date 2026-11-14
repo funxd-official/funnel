@@ -4,6 +4,7 @@ mod env_files;
 mod git_connect;
 mod git_flow;
 pub mod import;
+mod new_env;
 pub mod palette;
 mod save_variable;
 pub mod toasts;
@@ -79,8 +80,14 @@ pub fn footer(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut U
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controller, out: &mut Vec<Action>) {
     let mut close = false;
+    if matches!(state.dialog, Some(Dialog::NewEnvironment(_))) {
+        if new_env::show(ctx, state, out) {
+            out.push(Action::CloseDialog);
+        }
+        return;
+    }
     match &mut state.dialog {
-        None => {}
+        None | Some(Dialog::NewEnvironment(_)) => {}
         Some(Dialog::SwitchWorkspace(d)) => {
             close = workspace::show(ctx, d, out);
         }
@@ -183,6 +190,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 d.not_affected.clone(),
                 d.confirm.clone(),
             );
+            let mut also = d.also_reports;
             close = modal(ctx, "delete", 460.0, &title, Some(&body), |ui| {
                 Frame::new()
                     .inner_margin(Margin {
@@ -207,6 +215,17 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                     }
                                 });
                         }
+                        // Deleting a test: its reports stay unless ticked here.
+                        if let Some(on) = &mut also {
+                            ui.horizontal(|ui| {
+                                crate::ui::kit::checkbox(ui, on);
+                                ui.label(
+                                    RichText::new("Also delete its reports (can't be undone)")
+                                        .font(font::sans(12.5))
+                                        .color(c::TEXT),
+                                );
+                            });
+                        }
                         muted(ui, &not_affected);
                     });
                 footer(
@@ -222,9 +241,15 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     },
                 );
             });
+            d.also_reports = also;
         }
-        Some(Dialog::ConfirmProduction { tab, method, env }) => {
-            let (tab, method, env) = (*tab, method.clone(), env.clone());
+        Some(Dialog::ConfirmProduction {
+            tab,
+            method,
+            env,
+            scripts,
+        }) => {
+            let (tab, method, env, scripts) = (*tab, method.clone(), env.clone(), *scripts);
             close = modal(
                 ctx,
                 "prod",
@@ -240,7 +265,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                         |_| {},
                         |ui| {
                             if danger_button(ui, "Send anyway").clicked() {
-                                out.push(Action::ConfirmedSend(tab));
+                                out.push(Action::ConfirmedSend { tab, scripts });
                             }
                             if secondary_button(ui, "Cancel").clicked() {
                                 out.push(Action::CloseDialog);

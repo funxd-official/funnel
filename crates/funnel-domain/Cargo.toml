@@ -12,3 +12,6 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 semver = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+serde_yaml.workspace = true

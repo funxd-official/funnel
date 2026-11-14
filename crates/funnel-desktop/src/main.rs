@@ -91,6 +91,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             tests: Arc::new(TestService::new(
                 Arc::new(FileTestRepository::new(dir.to_path_buf(), runs.clone())),
                 requests.clone(),
+                Arc::new(funnel_infrastructure::QuickJsRunner),
             )),
             load: Arc::new(LoadService::new(
                 load_transport.clone(),
@@ -131,6 +132,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
                 .to_string(),
         }),
         sealer: Arc::new(funnel_infrastructure::PasswordSealer),
+        scripts: Arc::new(funnel_infrastructure::QuickJsRunner),
         updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,
         open_workspace,

@@ -199,6 +199,15 @@ pub trait CollectionRepository: Send + Sync {
     fn root(&self) -> &Path;
 }
 
+/// Runs a request's Before request or After response script.
+pub trait ScriptRunner: Send + Sync {
+    fn run(
+        &self,
+        phase: funnel_domain::script::Phase,
+        input: &funnel_domain::script::ScriptInput,
+    ) -> funnel_domain::script::ScriptOutput;
+}
+
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
     fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;
@@ -208,6 +217,10 @@ pub trait TestRepository: Send + Sync {
     fn load_runs(&self) -> StorageResult<Vec<TestRun>>;
     /// Keeps at most `keep` runs.
     fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()>;
+    /// Remove these runs (by id) from the log.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 /// Environment names and non-secret values. Secret values never land here.
@@ -607,6 +620,10 @@ pub trait LoadRepository: Send + Sync {
     }
     fn load_calls(&self, _run: funnel_domain::loadtest::LoadRunId) -> StorageResult<Option<String>> {
         Ok(None)
+    }
+    /// Remove these reports (by id) and their call logs.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
     }
 }
 

@@ -205,8 +205,8 @@ CASES = [
     Case("74 Once Env has it, the Basic password variable is found",
          "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
          lambda h, s: field(s, "auth_missing") == "[]"),
-    Case("65 Delete an environment from its column header",
-         "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
+    Case("65 Delete an environment from its sidebar row's menu",
+         "sample,env,x,rclick:130:304,x,hover:208:443,click:208:443,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
@@ -219,10 +219,10 @@ CASES = [
     # ---- history & tests
     Case("28 History resend", "sample,tab:1,send,x,x,history,resend,x,x,dump",
          lambda h, s: field(s, "history") == "2", online=True),
-    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,x,x,x,x,x,dump",
+    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,testwait,x,dump",
          lambda h, s: "all passed" in field(s, "runs") and yaml_in(h, "tests")
          and os.path.exists(os.path.join(h, "test_runs.jsonl")), online=True),
-    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,x,x,x,x,dump",
+    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,testwait,x,dump",
          lambda h, s: "1 failed" in field(s, "runs"), online=True),
 ]
 
@@ -813,7 +813,7 @@ def design_cases(tmp, platform=None):
         return ("D22%s.%d " % (tag, n)) + text
 
     s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
-                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,envform:name:New environment,createenv,x,git,gitrefresh,"
                    "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
     results.append((name(5, "A new environment reads as one change with its variables (names only)"),
                     "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
@@ -1347,6 +1347,25 @@ def tab_cases(tmp):
     s = app("t6", "x,dump")
     add("T6 Turned off in Settings, Funnel starts with no tabs",
         "reopen_tabs=false" in s and field(s, "tabs") == "[]", s, "t6")
+
+    s = app("t7", "sample,tab:1,x,x,dbltab,x,x,dump:dialog,key:cmd+A,typetext:Profile,key:Enter,x,x,dump")
+    dialog = read(os.path.join(d, "t7", "state-dialog.txt"))
+    add("T7 Double-click a tab to rename its request",
+        field(dialog, "dialog") == 'rename "Get user"' and "Profile" in field(s, "tabs")
+        and "Get user" not in field(s, "tabs") and field(s, "dialog") == "none", s + dialog, "t7")
+
+    many = "sample," + "new,x," * 14
+    s = app("t8", many + "x,dump")
+    add("T8 With many tabs the newest, active one is scrolled into sight",
+        field(s, "tabs").count('"') >= 28 and field(s, "active_tab_visible") == "true", s, "t8")
+    s = app("t9", many + "seltab:0,x,x,dump")
+    add("T9 Picking a tab out of sight (the ⋯ list) scrolls back to it",
+        field(s, "active_tab_visible") == "true" and field(s, "tabs").count('"') >= 28, s, "t9")
+    s = app("t10", "sample,closeall,x,dump:before,dbltab,x,x,dump")
+    add("T10 Edge: double-click with no tab open does nothing",
+        field(s, "dialog") == "none" and field(s, "tabs") == "[]"
+        and field(read(os.path.join(d, "t10", "state-before.txt")), "tabs") == "[]",
+        s, "t10")
     return results
 
 
@@ -2108,8 +2127,8 @@ def pointer_cases(tmp):
     run one at a time, so no other app window takes the mouse meanwhile."""
     home = os.path.join(tmp, "64")
     # The row's ⋯ menu must stay open while the pointer moves into it.
-    s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
-                      "click:1095:416,x,confirm,x,dump")
+    s = run_app(home, "sample,env,x,hover:1100:308,x,click:1238:308,x,hover:1180:340,hover:1096:365,x,"
+                      "click:1096:365,x,confirm,x,dump")
     results = [("64 Delete a variable from its row menu",
                 field(s, "variables") == '["host", "api", "token"]', s, home)]
     # The pointer on a request inside an open folder lines that folder up.
@@ -2822,10 +2841,12 @@ def edge_cases(tmp, platform=None):
         ("23 Deleted collection leaves no file", "sample,deletecol:Shop Backend,x,confirm,x,x,x,x,x,x,x,x,x,x,x,dump",
          lambda h, s: "tree Shop Backend" not in s and yaml_in(h) == ""),
         # --- Environments
-        ("24 New environment gets a unique name", "sample,env,newenv,close,newenv,close,x,dump",
-         lambda h, s: len(set(json_list(field(s, "envs")))) == len(json_list(field(s, "envs")))),
-        ("25 Rename an environment to a taken name is refused", "sample,env,newenv,renameto:staging,x,dump",
-         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "New environment"]'
+        ("24 New environment refuses a taken name (any case) and stays open", "sample,env,newenv,envform:name:staging,createenv,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production"]'
+         and "There's already an environment called Staging." in field(s, "dialog")),
+        ("25 Rename an environment to a taken name is refused",
+         "sample,env,newenv,envform:name:QA,createenv,x,renameenv:QA,renameto:staging,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "QA"]'
          and "already called" in field(s, "toasts")),
         ("26 Production: cancel doesn't send", "sample,tab:2,envname:Production,send,x,close,x,dump",
          lambda h, s: field(s, "history") == "0" and field(s, "dialog") == "none"),
@@ -3030,6 +3051,418 @@ def stability_cases(tmp):
     results.append(("ST6 Edge: run, Stop, run again, Stop: both runs are kept, nothing still running",
                     "running=false" in s and "#1 Stopped" in field(s, "load_runs")
                     and "#2 Stopped" in field(s, "load_runs"), s, h))
+    return results
+
+
+def env_page_cases(tmp):
+    """Environments, one per view (E1–E4, B1–B3): viewing vs using, Globals
+    (the environment wins a clash), To fill, the switch toast, the New
+    environment dialog, + Variable with its name rules, Quick look, Used in,
+    Capture's auto mark, where values and names are stored, and dragging tabs."""
+    results = []
+    d = os.path.join(tmp, "envpage")
+    base, got = capture_server()
+
+    def app(home, script, env=None):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def ev(s):
+        return field(s, "env_view")
+
+    def env_json(home):
+        return read(os.path.join(d, home, "environments.json"))
+
+    def env_yaml(home):
+        p = os.path.join(d, home, "workspace", "environments.yaml")
+        return read(p) if os.path.exists(p) else ""
+
+    # --- Viewing vs using (E1, E2)
+    s = app("v1", "sample,env,viewenv:Production,x,dump")
+    add("EN1 Clicking an environment views it; the active one stays (one value column)",
+        ev(s).startswith('Production active=Some("Staging")') and field(s, "env") == 'Some("Staging")'
+        and "Now using" not in field(s, "toasts"), s, "v1")
+    s = app("v2", "sample,env,viewenv:Production,x,dump")
+    add("EN2 Edge: viewing a protected environment that isn't active shows its own To fill",
+        "banner_shown=true" in ev(s) and "Production:1" in ev(s), s, "v2")
+    s = app("v3", "sample,env,viewenv:Production,x,useenv:Production,x,dump")
+    add("EN3 Use this environment makes it active and says what to fill",
+        field(s, "env") == 'Some("Production")'
+        and "Now using Production — 1 to fill · Requests that use them will fail." in field(s, "toasts")
+        and field(s, "toast_links").endswith('["Fill in", "Undo"]]'), s, "v3")
+    s = app("v4", "sample,env,useenv:Production,x,toastlink:Undo,x,dump")
+    add("EN4 The toast's Undo goes back, without another toast",
+        field(s, "env") == 'Some("Staging")' and "Now using" not in field(s, "toasts"), s, "v4")
+    s = app("v5", "sample,tab:1,useenv:Production,x,toastlink:Fill in,x,dump")
+    add("EN5 The toast's Fill in opens that environment with the empty value focused",
+        field(s, "section") == "Env" and ev(s).startswith("Production") and "Now using" not in field(s, "toasts"),
+        s, "v5")
+    s = app("v6", "sample,tab:1,x,key:cmd+E,x,dump")
+    add("EN6 ⌘E switches with the same toast",
+        field(s, "env") == 'Some("Production")' and "Now using Production" in field(s, "toasts"), s, "v6")
+    s = app("v7", "sample,env,useenv:Local,x,dump")
+    add("EN7 Edge: switching to an environment with nothing to fill offers only Undo",
+        "Now using Local" in field(s, "toasts") and "to fill" not in field(s, "toasts")
+        and field(s, "toast_links").endswith('["Undo"]]'), s, "v7")
+    s = app("v8", "sample,env,useenv:Staging,x,dump")
+    add("EN8 Negative: choosing the environment already active says nothing",
+        "Now using" not in field(s, "toasts"), s, "v8")
+
+    # --- Globals
+    s = app("g1", "sample,env,viewenv:Globals,newvar,varform:name:timeout,varform:value:30s,addvar,x,"
+                  "tab:1,seturl:%s/{{timeout}},send,x,x,dump" % base)
+    add("EN9 A Globals variable is used by requests in any environment",
+        "timeout" in field(s, "variables")
+        and any(p == "/30s" for _, p, _ in got), s, "g1")
+    s = app("g2", "sample,env,setvalue:api=%s/env,viewenv:Globals,newvar,varform:name:api,varform:value:%s/glob,"
+                  "addvar,x,tab:1,seturl:{{api}}/clash,send,x,x,dump" % (base, base))
+    add("EN10 Name clash: the active environment's value wins over Globals",
+        any(p == "/env/clash" for _, p, _ in got) and not any(p == "/glob/clash" for _, p, _ in got), s, "g2")
+    s = app("g3", "sample,envname:Local,env,setvalue:api=,viewenv:Globals,newvar,varform:name:api,"
+                  "varform:value:%s/fallback,addvar,x,tab:1,seturl:{{api}}/x,send,x,x,dump" % base)
+    add("EN11 Edge: an environment with no value of its own falls back to Globals",
+        any(p == "/fallback/x" for _, p, _ in got), s, "g3")
+    s = app("g4", "sample,env,viewenv:Globals,newvar,varform:name:channel,addvar,x,dump")
+    add("EN12 A Globals variable with no value is counted in Globals only",
+        "Globals:1" in ev(s) and "Staging:0" in ev(s) and "banner_shown=true" in ev(s), s, "g4")
+    s = app("g5", "sample,env,viewenv:Globals,newvar,varform:name:gkey,varform:value:s3cr3t-g,"
+                  "varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN13 A secret Globals value stays out of the files",
+        "gkey=•••• (secret)" in ev(s) and "s3cr3t-g" not in env_json("g5") and "s3cr3t-g" not in env_yaml("g5"),
+        s, "g5")
+
+    # --- To fill
+    s = app("f1", "sample,env,viewenv:Production,setvalue:token=p-1,x,dump")
+    add("EN14 Filling the last empty value: badge and banner go away at 0",
+        "Production:0" in ev(s) and "banner_shown=false" in ev(s), s, "f1")
+    s = app("f2", "sample,env,viewenv:Production,bannerclose,x,dump:closed,newvar,varform:name:extra,addvar,x,dump")
+    closed = read(os.path.join(d, "f2", "state-closed.txt"))
+    add("EN15 × hides the banner until the count changes",
+        "banner_shown=false" in ev(closed) and "banner_shown=true" in ev(s) and "Production:2" in ev(s), s, "f2")
+    s = app("f3", "sample,env,newvar,varform:name:only_here,varform:value:v,addvar,x,dump")
+    add("EN16 A new variable is to fill in every other environment",
+        "Local:1" in ev(s) and "Production:2" in ev(s) and "Staging:0" in ev(s), s, "f3")
+
+    # --- New environment (B2)
+    s = app("b1", "sample,env,newenv,envform:name:UAT,envform:color:cyan,envform:protected:on,createenv,x,dump")
+    add("EN17 New environment: name, colour, protected, used right away; existing variables come along empty",
+        field(s, "env") == 'Some("UAT")' and "UAT:cyan" in ev(s) and '"UAT"' in ev(s).split("protected=")[-1]
+        and ev(s).startswith("UAT") and '"host="' in ev(s) and "Now using UAT" in field(s, "toasts"),
+        s, "b1")
+    s = app("b2", "sample,env,newenv,envform:name:SIT,envform:usenow:off,createenv,x,dump")
+    add("EN18 Without Use right away it's viewed, not active",
+        field(s, "env") == 'Some("Staging")' and ev(s).startswith("SIT") and "Created SIT" in field(s, "toasts")
+        and "SIT:4" in ev(s), s, "b2")
+    s = app("b3", "sample,env,newenv,envform:name:   ,createenv,x,dump")
+    add("EN19 Negative: an empty name is refused with a message",
+        "Give the environment a name." in field(s, "dialog") and field(s, "envs").count('"') == 6, s, "b3")
+    s = app("b4", "deleteallenvs,env,x,dump:empty,newenv,envform:name:Dev,createenv,x,dump")
+    empty = read(os.path.join(d, "b4", "state-empty.txt"))
+    add("EN20 Edge: with no environments the page shows the empty state and Globals; creating one works",
+        ev(empty).startswith("Globals") and field(empty, "envs") == "[]" and field(s, "env") == 'Some("Dev")', s, "b4")
+
+    # Real clicks on the dialog's option cards (the whole card switches it, once).
+    card, switch, use_now = "click:641:486", "click:831:486", "click:641:552"
+    s = app("c1", "sample,env,newenv,x,%s,x,dump" % card)
+    add("EN41 Clicking the Protected card turns protection on", "protected=true" in field(s, "dialog"), s, "c1")
+    s = app("c2", "sample,env,newenv,x,%s,x,dump" % switch)
+    add("EN42 Edge: clicking the switch inside the card flips it once, not twice",
+        "protected=true" in field(s, "dialog"), s, "c2")
+    s = app("c3", "sample,env,newenv,x,%s,x,%s,x,dump" % (card, card))
+    add("EN43 Edge: a second click on the card turns it off again", "protected=false" in field(s, "dialog"), s, "c3")
+    s = app("c4", "sample,env,newenv,x,%s,x,envform:name:QA,createenv,x,dump" % use_now)
+    add("EN44 Turning Use it right away off by clicking its card: created but not active",
+        field(s, "env") == 'Some("Staging")' and "QA" in field(s, "envs") and "Created QA" in field(s, "toasts"), s, "c4")
+
+    # --- + Variable (B3)
+    s = app("n1", "sample,env,newvar,varform:name:user_token,varform:value:abc,addvar,x,x,x,x,dump")
+    add("EN21 + Variable saves name and value; the name goes to the shared file, the value doesn't",
+        "user_token=abc" in ev(s) and "user_token" in env_yaml("n1") and "abc" not in env_yaml("n1")
+        and "abc" in env_json("n1"), s, "n1")
+    s = app("n2", "sample,env,newvar,varform:name:api_password,varform:value:x,addvar,x,dump")
+    add("EN22 Secret is never guessed from the name",
+        "api_password=x" in ev(s) and "api_password=x (secret)" not in ev(s), s, "n2")
+    s = app("n3", "sample,env,newvar,varform:name:pin,varform:value:4321,varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN23 A ticked Secret is •••• and stays out of the files",
+        "pin=•••• (secret)" in ev(s) and "4321" not in env_json("n3") and "4321" not in env_yaml("n3"), s, "n3")
+    for i, (name, msg) in enumerate([
+        ("user token", "Use _ instead of a space: user_token"),
+        ("user-token", "Use letters, digits and _ only."),
+        ("host", "host already exists."),
+        ("", "Give the variable a name."),
+    ]):
+        h = "n4%d" % i
+        s = app(h, "sample,env,newvar,varform:name:%s,addvar,x,dump" % name)
+        add("EN24.%d Negative: %r is refused: %s" % (i + 1, name, msg),
+            msg in ev(s) and field(s, "variables").count('"') == 8, s, h)
+    s = app("n5", "sample,env,newvar,varform:name:tmp,cancelvar,x,dump")
+    add("EN25 Cancel leaves no variable", "tmp" not in field(s, "variables") and "new_var=None" in ev(s), s, "n5")
+
+    # --- Search, Used in, Capture
+    s = app("u1", "sample,env,envsearch:zzz,x,dump")
+    add("EN26 Edge: a search with no result matches nothing (the page offers + Variable)",
+        "matches=0" in ev(s), s, "u1")
+    s = app("u2", "sample,env,selectvar:api,x,dump")
+    add("EN27 Used in follows the selected row",
+        "selected=api" in ev(s) and "Get user" in ev(s).split("used_in=")[1], s, "u2")
+    s = app("u3", "sample,tab:1,seturl:{{ ws_host }}/x,x,env,selectvar:ws_host,x,dump")
+    add("EN28 Used in reads {{ name }} with spaces and an unsaved edit in a tab",
+        "Get user" in ev(s).split("used_in=")[1], s, "u3")
+    eb = edge_server()
+    s = app("u4", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,x,dump" % eb)
+    add("EN29 A value Capture wrote is marked auto, with the request it came from",
+        "token=•••• (secret) (auto from Get user)" in ev(s), s, "u4")
+    s = app("u5", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,setvalue:token=typed,x,dump" % eb)
+    add("EN30 Typing over it clears the auto mark", "(auto" not in ev(s), s, "u5")
+
+    # --- Quick look
+    s = app("q1", "sample,tab:1,x,quicklook,x,x,dump:open,key:Escape,x,dump")
+    opened = read(os.path.join(d, "q1", "state-open.txt"))
+    add("EN31 Quick look opens from a request and closes with Esc",
+        "quick_look=true" in opened and "quick_look=false" in s, s, "q1")
+    s = app("q2", "sample,history,x,quicklook,x,x,click:300:700,x,dump")
+    add("EN32 Quick look opens from History and closes on a click outside", "quick_look=false" in s, s, "q2")
+    s = app("q3", "sample,envname:Production,tab:1,x,quicklook,x,click:1055:231,x,typetext:p-tok,x,dump")
+    add("EN33 Quick look fills an empty value in place (it stays open)",
+        "Production:0" in ev(s) and "quick_look=true" in s, s, "q3")
+
+    # --- Shared file
+    s = app("y1", "sample,env,newenv,envform:name:UAT,envform:color:green,createenv,x,viewenv:Globals,newvar,"
+                  "varform:name:timeout,varform:value:30s,addvar,x,x,x,x,dump")
+    y = env_yaml("y1")
+    add("EN34 environments.yaml keeps Globals and the colour, never values",
+        "globals:" in y and "timeout" in y and "color: green" in y and "30s" not in y, s + "\n" + y, "y1")
+
+    # --- Tabs left and right
+    s = app("t1", "sample,tab:0,tab:1,tab:2,x,dragtab:0:2,x,x,dump")
+    add("EN35 Drag a tab to the right with the mouse",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t1", "x,dump")
+    add("EN36 The new order is kept after a restart",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t2", "sample,tab:0,tab:1,tab:2,x,dragtab:2:0,x,x,dump")
+    add("EN37 Drag the last tab to the front",
+        field(s, "tabs") == '["Create session", "SayHello", "Get user"]', s, "t2")
+    s = app("t3", "sample,tab:0,tab:1,x,dragtab:1:1,x,x,dump")
+    add("EN38 Edge: a drag that ends on itself changes nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t3")
+    s = app("t4", "sample,tab:0,tab:1,tab:2,x,movetab:0:1,movetab:2:5,x,dump")
+    add("EN39 Move right from the menu; a move past the end puts it last",
+        field(s, "tabs") == '["Get user", "SayHello", "Create session"]', s, "t4")
+    s = app("t5", "sample,tab:0,tab:1,x,movetab:9:0,x,dump")
+    add("EN40 Negative: moving a tab that isn't there does nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t5")
+    return results
+
+
+def header_server():
+    """A local server that answers JSON and keeps what it got, headers
+    included: (method, path, headers, body). /status/N answers with N."""
+    import threading
+    got = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            got.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()},
+                        self.rfile.read(n) if n else b""))
+            code = int(self.path.split("/status/")[1].split("?")[0]) if "/status/" in self.path else 200
+            body = b'{"ok":true,"data":{"token":"t-77","items":[1,2,3]}}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def script_cases(tmp):
+    """Request scripts (funnel.*, what Postman's pm offers): Before request
+    changes, skips or stops a send; After response tests and saves; the
+    Console, the S1 failure state, secrets, limits and where scripts are saved."""
+    import hashlib
+    import hmac as hmac_mod
+    results = []
+    d = os.path.join(tmp, "scripts")
+    js = os.path.join(d, "js")
+    os.makedirs(js, exist_ok=True)
+    base, got = header_server()
+
+    def script(name, code):
+        path = os.path.join(js, name + ".js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        return path
+
+    def app(home, steps, wait=800):
+        return run_app(os.path.join(d, home), steps, wait)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def hits(tag):
+        return [g for g in got if tag in g[1]]
+
+    def setup(tag, before=None, after=None, path=None):
+        steps = "sample,tab:1,seturl:%s/%s," % (base, path or tag)
+        if before:
+            steps += "scriptfile:before:%s," % script(tag + "-before", before)
+        if after:
+            steps += "scriptfile:after:%s," % script(tag + "-after", after)
+        return steps
+
+    # --- Before request
+    s = app("b1", setup("b1", before="funnel.env.set('ts', 'T-42');", path="b1/{{ts}}") + "x,send,x,x,dump")
+    add("SC1 A Before request script sets a value the request then uses",
+        [g[1] for g in hits("/b1/")] == ["/b1/T-42"] and "before Set {{ts}} = T-42 | → Staging" in field(s, "console"), s, "b1")
+
+    secret = "const ts = Date.now();\nconst s = funnel.env.get('client_secret');\nif (!s) {\n  throw new Error('client_secret is empty');\n}\n"
+    s = app("b2", setup("b2", before=secret) + "x,send,x,x,dump")
+    add("SC2 Negative: a Before request script that throws stops the request (S1)",
+        hits("/b2") == [] and "before Error Error: client_secret is empty | before.js:4" in field(s, "console")
+        and "request NotSent Not sent" in field(s, "console")
+        and field(s, "status") == "Last request not sent"
+        and "Some((\"Error: client_secret is empty\", Some(4), Some(\"client_secret\")))" in s
+        and "(Capture, Console)" in field(s, "panes"), s, "b2")
+
+    s = app("b3", setup("b3", before=secret) + "x,send,x,x,sendraw,x,x,dump")
+    add("SC3 Send without scripts sends it anyway",
+        len(hits("/b3")) == 1 and "request Note Sent without scripts" in field(s, "console") and "script_failed=None" in s, s, "b3")
+
+    s = app("b4", setup("b4", before=secret) + "x,send,x,x,fillscriptvar,x,dump")
+    add("SC4 Fill client_secret opens Env with that value focused",
+        field(s, "section") == "Env" and field(s, "env_view").startswith("Staging active=Some(\"Staging\")"), s, "b4")
+
+    s = app("b5", setup("b5", before="funnel.execution.skipRequest();") + "x,send,x,x,dump")
+    add("SC5 skipRequest: not sent, no error",
+        hits("/b5") == [] and "request NotSent Skipped by the script" in field(s, "console") and "script_failed=None" in s
+        and field(s, "status") == "Request skipped by its script", s, "b5")
+
+    sign = ("const sig = funnel.crypto.hmacSha256('k', 'b6');\n"
+            "funnel.request.headers.upsert({ key: 'X-Signature', value: sig });\n"
+            "funnel.request.headers.add('X-Trace: 7');\n"
+            "funnel.request.headers.remove('x-client');\n"
+            "funnel.variables.set('nonce', 'n-1');\n"
+            "funnel.request.url = funnel.request.url + '?nonce={{nonce}}';\n")
+    s = app("b6", setup("b6", before=sign) + "x,send,x,x,dump")
+    want = hmac_mod.new(b"k", b"b6", hashlib.sha256).hexdigest()
+    h6 = hits("/b6")
+    add("SC6 A Before request script changes this send: signature header, removed header, URL with a send-only variable",
+        len(h6) == 1 and h6[0][1] == "/b6?nonce=n-1" and h6[0][2].get("x-signature") == want
+        and h6[0][2].get("x-trace") == "7" and "x-client" not in h6[0][2], s, "b6")
+    add("SC7 Edge: the request in the tab stays as written; the send-only variable isn't saved",
+        "%s/b6 |" % base in field(s, "req") and "X-Client=funnel" in field(s, "req")
+        and "nonce" not in field(s, "variables"), s, "b6")
+
+    # --- After response
+    tests = ("const b = funnel.response.json();\n"
+             "funnel.env.set('token', b.data.token);\n"
+             "funnel.test('status 200', () => funnel.response.to.have.status(200));\n"
+             "funnel.test('three items', () => funnel.expect(b.data.items).to.have.lengthOf(3));\n"
+             "funnel.test('wrong', () => {\n  funnel.expect(b.ok).to.equal(false);\n});\n"
+             "funnel.test.skip('later', () => {});\n")
+    s = app("a1", setup("a1", after=tests) + "x,send,x,x,x,env,x,dump")
+    c = field(s, "console")
+    add("SC8 After response: passing, failing (with its line) and skipped tests in the Console",
+        "after Pass status 200" in c and "after Pass three items" in c
+        and "after Fail wrong | expected true to equal false (line 6)" in c and "after Skip later | skipped" in c, s, "a1")
+    add("SC9 The value it saved is marked auto, from the request",
+        "token=•••• (secret) (auto from Get user)" in field(s, "env_view"), s, "a1")
+    s = app("a2", setup("a2", after=tests) + "x,send,x,x,x,dump")
+    add("SC10 A failing test opens the Console; the response is still there",
+        "(Capture, Console)" in field(s, "panes") and field(s, "response").startswith("200"), s, "a2")
+    s = app("a3", setup("a3", after="funnel.test('fine', () => funnel.response.to.be.ok);") + "x,send,x,x,x,dump")
+    add("SC11 Edge: when every test passes the response body stays in front",
+        "after Pass fine" in field(s, "console") and "Body)" in field(s, "panes"), s, "a3")
+    s = app("a4", setup("a4", after="funnel.test('server error', () => funnel.response.to.have.status(500));",
+                        path="status/500") + "x,send,x,x,x,dump")
+    add("SC12 Edge: After response runs on an error status too",
+        "after Pass server error" in field(s, "console") and field(s, "response").startswith("500"), s, "a4")
+    s = app("a5", "sample,tab:1,seturl:http://127.0.0.1:9/x,scriptfile:after:%s,x,send,x,x,x,x,dump"
+            % script("a5", "console.log('ran');"))
+    add("SC13 Negative: no After response when nothing answered",
+        "ran" not in field(s, "console") and field(s, "error") != "", s, "a5")
+    s = app("a6", setup("a6", after="funnel.request.url = 'x';") + "x,send,x,x,x,dump")
+    add("SC14 Negative: changing the request after the response is refused; the response stays",
+        "TypeError: 'url' is read-only" in field(s, "console") and field(s, "response").startswith("200"), s, "a6")
+
+    # --- Variables, secrets, limits
+    s = app("v1", setup("v1", before="funnel.globals.set('region', 'id');\nconsole.log(funnel.env.get('missing'));") + "x,send,x,x,env,viewenv:Globals,x,dump")
+    add("SC15 globals.set saves to Globals; a missing variable reads as undefined",
+        "region=id" in field(s, "env_view") and "before Log undefined" in field(s, "console"), s, "v1")
+    s = app("v2", setup("v2", before="console.log('token is', funnel.env.get('token'));") + "envname:Staging,env,setvalue:token=tok-SECRET-9,x,tab:1,x,send,x,x,dump")
+    add("SC16 A secret logged by a script shows as •••• in the Console",
+        "tok-SECRET-9" not in field(s, "console") and "token is" in field(s, "console"), s, "v2")
+    s = app("v3", setup("v3", before="while (true) {}") + "x,send,x,x,x,x,dump")
+    add("SC17 Negative: an endless loop is stopped and nothing is sent",
+        hits("/v3") == [] and "Stopped: the script ran longer than 2 s." in field(s, "console"), s, "v3")
+    s = app("v4", setup("v4", before="funnel.env.set('a', ;") + "x,send,x,x,dump")
+    add("SC18 Negative: a syntax error stops the request and says so",
+        hits("/v4") == [] and "SyntaxError" in field(s, "console"), s, "v4")
+    s = app("v5", "sample,tab:1,seturl:%s/v5,x,send,x,x,dump" % base)
+    add("SC19 Edge: without scripts the Console stays empty and the send is unchanged",
+        len(hits("/v5")) == 1 and field(s, "console").startswith("[]"), s, "v5")
+    s = app("v6", setup("v6", before="console.log(funnel.crypto.sha256('abc'), funnel.crypto.base64Decode(funnel.crypto.base64Encode('hé')), funnel.info.requestName, funnel.info.environment);") + "x,send,x,x,dump")
+    add("SC20 crypto and info: sha256, base64 round trip with unicode, request and environment names",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad hé Get user Staging" in field(s, "console"), s, "v6")
+
+    # --- Saved with the request
+    s = app("y1", setup("y1", before="funnel.env.set('ts', 1);", after="funnel.test('t', () => {});") + "x,x,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "y1"))
+    s2 = app("y1", "tab:1,x,send,x,x,dump")
+    add("SC21 Scripts are saved in the collection file and still run after a restart",
+        "scripts:" in y and "before: funnel.env.set('ts', 1);" in y and "after Pass t |" in field(s2, "console"), s2 + "\n" + y[:400], "y1")
+    # --- Scripts run in Tests too, like from the editor
+    sign = "funnel.env.set('sig', 'S-' + 'ok');"
+    check = "funnel.test('status is 200', () => funnel.response.to.have.status(200));"
+    s = app("t1", setup("t1", before=sign, after=check, path="t1/{{sig}}") + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC24 A test step runs its request's scripts: Before signs it, After tests become checks",
+        [g[1] for g in hits("/t1/")] == ["/t1/S-ok"]
+        and "0: Script: status is 200 true" in field(s, "run_checks")
+        and "all passed" in field(s, "runs")
+        and "sig=S-ok" in field(s, "variables_values"), s, "t1")
+
+    wrong = "funnel.test('two is one', () => funnel.expect(2).to.equal(1));"
+    s = app("t2", setup("t2", after=wrong) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC25 Negative: a failing funnel.test fails the step, with its message",
+        "0#1 Failed 200" in field(s, "run_cases") and "0: Script: two is one false" in field(s, "run_checks")
+        and "1 failed" in field(s, "runs"), s, "t2")
+
+    s = app("t3", setup("t3", before=secret) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC26 Negative: a Before script that throws fails the step without sending it",
+        hits("/t3") == [] and "0#1 Failed" in field(s, "run_cases")
+        and "Before request script failed: Error: client_secret is empty (before.js:4)" in field(s, "run_errors"), s, "t3")
+
+    # --- Production protection still holds with scripts in the way
+    post = "funnel.request.method = 'POST';"
+    s = app("p1", setup("p1", before=post) + "envname:Production,x,send,x,x,dump")
+    asked_first = hits("/p1") == []
+    s2 = app("p1b", setup("p1", before=post) + "envname:Production,x,send,x,x,sendanyway,x,x,dump")
+    add("SC22 Negative: a script that turns GET into POST still asks before sending to Production",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and [g[0] for g in hits("/p1")] == ["POST"], s + s2, "p1")
+
+    # Create session needs {{token}}, empty in Production until filled here.
+    steps = "sample,env,viewenv:Production,setvalue:token=t-1,tab:2,seturl:%s/p2,scriptfile:before:%s,envname:Production,x," % (
+        base, script("p2-before", secret))
+    s = app("p2", steps + "send,x,sendanyway,x,x,sendraw,x,x,dump")
+    asked_first = hits("/p2") == []
+    s2 = app("p2b", steps + "send,x,sendanyway,x,x,sendraw,x,sendanyway,x,x,dump")
+    add("SC23 Negative: Send without scripts asks before a POST to Production too",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and len(hits("/p2")) == 1 and "request Note Sent without scripts" in field(s2, "console"), s + s2, "p2")
+
     return results
 
 
@@ -3352,6 +3785,10 @@ def main():
     if not args.k or args.k.lower() in ("git", "race"):
         results += group("race", lambda: race_cases(tmp))
         results += group("race (windows)", lambda: race_cases(tmp, "windows"))
+    if not args.k or args.k.lower() in ("envpage", "env", "globals", "tabs", "edge", "negative"):
+        results += group("env_page", lambda: env_page_cases(tmp))
+    if not args.k or args.k.lower() in ("scripts", "script", "edge", "negative"):
+        results += group("scripts", lambda: script_cases(tmp))
     if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
         results += group("stability", lambda: stability_cases(tmp))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):

@@ -10,7 +10,13 @@ pub struct Environment {
     /// Production protection: ask before POST/PUT/DELETE.
     #[serde(default)]
     pub protected: bool,
+    /// One of [`ENV_COLORS`]; empty is the accent (amber).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
 }
+
+/// Colours an environment can have (the New environment dialog).
+pub const ENV_COLORS: [&str; 4] = ["green", "cyan", "amber", "red"];
 
 impl Environment {
     pub fn new(name: impl Into<String>) -> Self {
@@ -18,8 +24,17 @@ impl Environment {
             id: EnvironmentId::new(),
             name: name.into(),
             protected: false,
+            color: String::new(),
         }
     }
+}
+
+/// Who wrote a value last when it wasn't typed in: Capture after a
+/// response (`from Login · 10:02`). Typing a value clears it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoSource {
+    pub from: String,
+    pub at: chrono::DateTime<chrono::Utc>,
 }
 
 /// One row of the variable matrix. Values are keyed by environment;
@@ -33,8 +48,16 @@ pub struct Variable {
     pub secret: bool,
     #[serde(default)]
     pub values: BTreeMap<EnvironmentId, String>,
+    /// The Globals value: used by every environment that has none of its own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub global: String,
+    /// Made in Globals: one value for all environments, so it isn't listed
+    /// (or counted as to fill) under each environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_globals: bool,
+    /// Values written by Capture, per environment, with where they came from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto: BTreeMap<EnvironmentId, AutoSource>,
 }
 
 impl Variable {
@@ -92,6 +115,9 @@ struct TemplateFile {
     /// Only when there's no environment to put them under (and from older files).
     #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
     variables: TemplateVars,
+    /// Variables with one value for every environment (Globals).
+    #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
+    globals: TemplateVars,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +125,8 @@ struct TemplateFileEnvironment {
     name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     protected: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    color: String,
     #[serde(default, skip_serializing_if = "TemplateVars::is_empty")]
     variables: TemplateVars,
 }
@@ -161,6 +189,7 @@ impl<'de> Deserialize<'de> for TemplateVars {
                         name,
                         description: description.to_string(),
                         secret,
+                        global: false,
                     });
                 }
                 Ok(TemplateVars(out))
@@ -181,6 +210,7 @@ impl<'de> Deserialize<'de> for TemplateVars {
 impl Serialize for EnvironmentTemplate {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let nested = !self.environments.is_empty();
+        let (globals, own): (Vec<_>, Vec<_>) = self.variables.iter().cloned().partition(|v| v.global);
         TemplateFile {
             environments: self
                 .environments
@@ -188,10 +218,12 @@ impl Serialize for EnvironmentTemplate {
                 .map(|e| TemplateFileEnvironment {
                     name: e.name.clone(),
                     protected: e.protected,
-                    variables: TemplateVars(self.variables.clone()),
+                    color: e.color.clone(),
+                    variables: TemplateVars(own.clone()),
                 })
                 .collect(),
-            variables: TemplateVars(if nested { Vec::new() } else { self.variables.clone() }),
+            variables: TemplateVars(if nested { Vec::new() } else { own }),
+            globals: TemplateVars(globals),
         }
         .serialize(s)
     }
@@ -205,9 +237,17 @@ impl<'de> Deserialize<'de> for EnvironmentTemplate {
             .variables
             .0
             .into_iter()
-            .chain(file.environments.iter().flat_map(|e| e.variables.0.iter().cloned()));
+            .chain(file.environments.iter().flat_map(|e| e.variables.0.iter().cloned()))
+            .chain(
+                file.globals
+                    .0
+                    .into_iter()
+                    .map(|v| TemplateVariable { global: true, ..v }),
+            );
         for v in all {
             match variables.iter_mut().find(|x| x.name == v.name) {
+                // Listed under the environments and in Globals: an
+                // environment variable with a Globals value as well.
                 Some(x) => {
                     x.secret |= v.secret;
                     if x.description.is_empty() {
@@ -224,6 +264,7 @@ impl<'de> Deserialize<'de> for EnvironmentTemplate {
                 .map(|e| TemplateEnvironment {
                     name: e.name,
                     protected: e.protected,
+                    color: e.color,
                 })
                 .collect(),
             variables,
@@ -236,6 +277,8 @@ pub struct TemplateEnvironment {
     pub name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub protected: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,6 +288,9 @@ pub struct TemplateVariable {
     pub description: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
+    /// In Globals rather than under each environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
 }
 
 /// What [`EnvironmentSet::merge_template`] added.
@@ -278,6 +324,48 @@ impl EnvironmentSet {
         self.environments.iter().find(|e| e.id == id)
     }
 
+    /// Variables listed under each environment (not made in Globals).
+    pub fn env_variables(&self) -> impl Iterator<Item = &Variable> {
+        self.variables.iter().filter(|v| !v.in_globals)
+    }
+
+    /// Variables in Globals: made there, or given a Globals value.
+    pub fn global_variables(&self) -> impl Iterator<Item = &Variable> {
+        self.variables.iter().filter(|v| v.in_globals || !v.global.is_empty())
+    }
+
+    /// Variables with no value in `env`, its own or from Globals: requests
+    /// that use them fail there.
+    pub fn to_fill(&self, env: EnvironmentId) -> Vec<&str> {
+        self.env_variables()
+            .filter(|v| v.effective(Some(env)).is_empty())
+            .map(|v| v.name.as_str())
+            .collect()
+    }
+
+    /// Globals with no value yet.
+    pub fn globals_to_fill(&self) -> Vec<&str> {
+        self.variables
+            .iter()
+            .filter(|v| v.in_globals && v.global.is_empty())
+            .map(|v| v.name.as_str())
+            .collect()
+    }
+
+    /// Type a value (in an environment, or Globals for `None`): it's no
+    /// longer one Capture wrote.
+    pub fn type_value(&mut self, env: Option<EnvironmentId>, name: &str, value: &str) {
+        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name) {
+            match env {
+                Some(e) => {
+                    v.values.insert(e, value.to_string());
+                    v.auto.remove(&e);
+                }
+                None => v.global = value.to_string(),
+            }
+        }
+    }
+
     pub fn scope(&self) -> VariableScope {
         let mut scope = VariableScope::new();
         for v in &self.variables {
@@ -288,7 +376,7 @@ impl EnvironmentSet {
 
     pub fn missing_values(&self) -> Vec<MissingValue> {
         let mut out = Vec::new();
-        for v in self.variables.iter().filter(|v| v.global.is_empty()) {
+        for v in self.env_variables().filter(|v| v.global.is_empty()) {
             let filled = self
                 .environments
                 .iter()
@@ -311,10 +399,7 @@ impl EnvironmentSet {
 
     /// Variables with no value in `env` (its own or the global one).
     pub fn empty_in(&self, env: EnvironmentId) -> usize {
-        self.variables
-            .iter()
-            .filter(|v| v.effective(Some(env)).is_empty())
-            .count()
+        self.to_fill(env).len()
     }
 
     pub fn missing_count(&self, env: EnvironmentId) -> usize {
@@ -325,8 +410,7 @@ impl EnvironmentSet {
     /// fresh from the team's template. Unlike [`missing_values`](Self::missing_values)
     /// (set elsewhere, empty here) these simply haven't been filled in yet.
     pub fn unfilled(&self) -> Vec<&str> {
-        self.variables
-            .iter()
+        self.env_variables()
             .filter(|v| v.global.is_empty() && v.values.values().all(String::is_empty))
             .map(|v| v.name.as_str())
             .collect()
@@ -341,6 +425,7 @@ impl EnvironmentSet {
                 .map(|e| TemplateEnvironment {
                     name: e.name.clone(),
                     protected: e.protected,
+                    color: e.color.clone(),
                 })
                 .collect(),
             variables: self
@@ -350,6 +435,7 @@ impl EnvironmentSet {
                     name: v.name.clone(),
                     description: v.description.clone(),
                     secret: v.secret,
+                    global: v.in_globals,
                 })
                 .collect(),
         }
@@ -363,11 +449,17 @@ impl EnvironmentSet {
         let mut added = TemplateMerge::default();
         for t in &template.environments {
             match self.environments.iter_mut().find(|e| e.name == t.name) {
-                Some(e) => e.protected |= t.protected,
+                Some(e) => {
+                    e.protected |= t.protected;
+                    if e.color.is_empty() {
+                        e.color = t.color.clone();
+                    }
+                }
                 None => {
                     let id = self.add_environment(&t.name);
                     if let Some(e) = self.environments.iter_mut().find(|e| e.id == id) {
                         e.protected = t.protected;
+                        e.color = t.color.clone();
                     }
                     added.environments.push(t.name.clone());
                 }
@@ -377,6 +469,7 @@ impl EnvironmentSet {
             match self.variables.iter_mut().find(|v| v.name == t.name) {
                 Some(v) => {
                     v.secret |= t.secret;
+                    v.in_globals |= t.global;
                     if v.description.is_empty() {
                         v.description = t.description.clone();
                     }
@@ -386,6 +479,7 @@ impl EnvironmentSet {
                         name: t.name.clone(),
                         description: t.description.clone(),
                         secret: t.secret,
+                        in_globals: t.global,
                         ..Default::default()
                     });
                     added.variables.push(t.name.clone());
@@ -681,6 +775,26 @@ impl EnvironmentSet {
 }
 
 /// `TOKEN`, `api_key`, `DB_PASSWORD`, `clientSecret` → true.
+/// Why `name` can't be a new variable (B3), or `None` when it can: letters,
+/// digits and `_`, no spaces, not taken.
+pub fn variable_name_problem(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("Give the variable a name.".into());
+    }
+    if name.contains(char::is_whitespace) {
+        let fixed: String = name.split_whitespace().collect::<Vec<_>>().join("_");
+        return Some(format!("Use _ instead of a space: {fixed}"));
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Some("Use letters, digits and _ only.".into());
+    }
+    if taken(name) {
+        return Some(format!("{name} already exists."));
+    }
+    None
+}
+
 pub fn looks_secret(name: &str) -> bool {
     let n = name.to_ascii_lowercase().replace(['-', '_'], "");
     [
@@ -700,6 +814,125 @@ pub fn looks_secret(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_variable_names_say_what_to_fix() {
+        let taken = |n: &str| n == "TokenAuth";
+        assert_eq!(variable_name_problem("", taken).unwrap(), "Give the variable a name.");
+        assert_eq!(
+            variable_name_problem("user token", taken).unwrap(),
+            "Use _ instead of a space: user_token"
+        );
+        assert_eq!(
+            variable_name_problem("a-b", taken).unwrap(),
+            "Use letters, digits and _ only."
+        );
+        assert_eq!(
+            variable_name_problem("TokenAuth", taken).unwrap(),
+            "TokenAuth already exists."
+        );
+        assert_eq!(variable_name_problem("user_token2", taken), None);
+    }
+
+    #[test]
+    fn globals_apply_everywhere_and_the_environment_wins_a_clash() {
+        let mut set = EnvironmentSet::default();
+        let testing = set.add_environment("Testing");
+        let bl = set.add_environment("Business-Logic-v2");
+        set.set_value(testing, "token", "t-1");
+        set.variables.push(Variable {
+            name: "timeout".into(),
+            global: "30s".into(),
+            in_globals: true,
+            ..Default::default()
+        });
+        // `token` also gets a Globals value: Testing's own value wins.
+        set.variables[0].global = "from-globals".into();
+        set.active = Some(testing);
+        let scope = set.scope();
+        assert_eq!(scope.get("token"), Some("t-1"));
+        assert_eq!(scope.get("timeout"), Some("30s"));
+        set.active = Some(bl);
+        assert_eq!(set.scope().get("token"), Some("from-globals"));
+        assert_eq!(
+            set.env_variables().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            ["token"]
+        );
+        assert_eq!(
+            set.global_variables().count(),
+            2,
+            "made in Globals, or with a Globals value"
+        );
+    }
+
+    #[test]
+    fn to_fill_counts_one_environment_and_skips_globals() {
+        let mut set = EnvironmentSet::default();
+        let testing = set.add_environment("Testing");
+        let bl = set.add_environment("Business-Logic-v2");
+        for name in ["TokenAuth", "InquiryPassword", "PasswordBrifast", "new_variable"] {
+            set.variables.push(Variable::new(name));
+        }
+        set.set_value(testing, "TokenAuth", "eyJ");
+        set.set_value(testing, "InquiryPassword", "pw");
+        set.set_value(testing, "new_variable", "BRI-0001");
+        set.variables.push(Variable {
+            name: "channel".into(),
+            in_globals: true,
+            ..Default::default()
+        });
+        assert_eq!(set.to_fill(testing), ["PasswordBrifast"]);
+        assert_eq!(set.to_fill(bl).len(), 4, "the other environment has its own count");
+        assert_eq!(set.globals_to_fill(), ["channel"]);
+        set.type_value(Some(testing), "PasswordBrifast", "x");
+        assert!(set.to_fill(testing).is_empty(), "0 when every value is there");
+    }
+
+    #[test]
+    fn typing_a_value_clears_where_capture_put_it() {
+        let mut set = EnvironmentSet::default();
+        let e = set.add_environment("Testing");
+        set.set_value(e, "token", "a");
+        set.variables[0].auto.insert(
+            e,
+            AutoSource {
+                from: "Login".into(),
+                at: chrono::Utc::now(),
+            },
+        );
+        set.type_value(Some(e), "token", "typed");
+        assert!(set.variables[0].auto.is_empty());
+        assert_eq!(set.variables[0].value_in(e), "typed");
+    }
+
+    #[test]
+    fn globals_and_colours_go_through_the_shared_file() {
+        let mut set = EnvironmentSet::default();
+        let e = set.add_environment("Testing");
+        set.environments[0].color = "cyan".into();
+        set.set_value(e, "token", "secret-value");
+        set.variables.push(Variable {
+            name: "timeout".into(),
+            description: "Seconds".into(),
+            global: "30s".into(),
+            in_globals: true,
+            ..Default::default()
+        });
+        let yaml = serde_yaml::to_string(&set.template()).unwrap();
+        assert!(yaml.contains("globals:\n  timeout: Seconds"), "{yaml}");
+        assert!(yaml.contains("color: cyan"), "{yaml}");
+        assert!(
+            !yaml.contains("30s") && !yaml.contains("secret-value"),
+            "names only: {yaml}"
+        );
+        let read: EnvironmentTemplate = serde_yaml::from_str(&yaml).unwrap();
+        let mut other = EnvironmentSet::default();
+        other.merge_template(&read);
+        assert_eq!(other.environments[0].color, "cyan");
+        let timeout = other.variables.iter().find(|v| v.name == "timeout").unwrap();
+        assert!(timeout.in_globals);
+        assert!(!other.variables.iter().find(|v| v.name == "token").unwrap().in_globals);
+    }
+
     use super::*;
 
     #[test]

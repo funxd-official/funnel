@@ -5,6 +5,7 @@
 mod accounts;
 mod data;
 mod env_files;
+mod env_page;
 mod git;
 mod git_message;
 mod load;
@@ -12,11 +13,13 @@ mod report;
 mod requests;
 mod save_env;
 mod schema_reload;
+mod scripts;
 mod tests;
 mod update;
 mod workspace;
 
-pub use data::variable_users;
+pub use data::{variable_users, variable_uses};
+pub use env_page::{environment_name_problem, viewed as viewed_env};
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
 pub use schema_reload::ReloadFrom;
@@ -165,6 +168,7 @@ impl Controller {
                     state.tree.selected = Some(state.tabs[i].request_id);
                 }
             }
+            Action::MoveTab { from, to } => move_tab(state, from, to),
             Action::CloseTab(i) => match state.tabs.get(i) {
                 Some(t) if t.example.is_some() && t.is_dirty() => {
                     state.dialog = Some(Dialog::CloseExample(t.id));
@@ -176,9 +180,11 @@ impl Controller {
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
 
             Action::Send(tab) => self.send(state, tab, false),
-            Action::ConfirmedSend(tab) => {
+            Action::SendWithoutScripts(tab) => self.send_with(state, tab, false, false),
+            Action::FillVariable(name) => env_page::fill_variable(state, &name),
+            Action::ConfirmedSend { tab, scripts } => {
                 state.dialog = None;
-                self.send(state, tab, true)
+                self.send_with(state, tab, true, scripts)
             }
             Action::Cancel(tab) => self.cancel(state, tab),
             Action::RetryWithTimeout(tab, secs) => self.retry_with_timeout(state, tab, secs),
@@ -201,8 +207,23 @@ impl Controller {
                     state.set_folder_collapsed(id, collapsed);
                 }
             }
-            Action::NewEnvironment => self.new_environment(state),
-            Action::NewVariable => self.new_variable(state),
+            Action::NewEnvironment => env_page::open_new_environment(state),
+            Action::CreateEnvironment => env_page::create_environment(state),
+            Action::NewVariable => env_page::start_new_variable(state),
+            Action::SaveNewVariable => env_page::save_new_variable(state),
+            Action::CancelNewVariable => state.env_view.new_var = None,
+            Action::ViewEnv(view) => env_page::view(state, view),
+            Action::UseEnv(id) => env_page::use_env(state, id),
+            Action::UndoEnvSwitch(id) => env_page::undo_switch(state, id),
+            Action::FillIn(id) => env_page::fill_in(state, id),
+            Action::ToggleQuickLook => state.env_view.quick_look = !state.env_view.quick_look,
+            Action::ToggleSecret(name) => {
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == name) {
+                    v.secret = !v.secret;
+                    state.mark_envs_dirty();
+                }
+            }
+            Action::ImportDotEnvNew => self.import_dotenv_new(state),
 
             Action::OpenImport(files) => self.open_import(state, files),
             Action::BrowseImportFiles => self.browse_import(state),
@@ -771,7 +792,9 @@ impl Controller {
     fn apply_event(&mut self, state: &mut AppState, event: AppEvent) {
         match event {
             AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
-            AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
+            AppEvent::Finished { tab, job, result } => {
+                requests::on_finished(state, tab, job, result, self.services.scripts.as_ref())
+            }
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),
@@ -784,7 +807,7 @@ impl Controller {
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
-            AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+            AppEvent::TestProgress { job, run, done, writes } => self.on_test_progress(state, job, run, done, writes),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
             AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),
@@ -918,12 +941,7 @@ impl Controller {
             Some(i) => envs[(i + 1) % envs.len()].id,
             None => envs[0].id,
         };
-        state.envs.active = Some(next);
-        if let Some(e) = state.envs.active_env() {
-            let name = e.name.clone();
-            state.toast(format!("Environment: {name}"));
-        }
-        state.mark_envs_dirty();
+        env_page::use_env(state, Some(next));
     }
 }
 
@@ -965,3 +983,14 @@ pub fn elapsed_label(since: Instant) -> String {
 }
 
 pub const UNDO_WINDOW: Duration = Duration::from_secs(10);
+
+/// Move the tab at `from` so it ends up at `to`; the same tab stays active.
+fn move_tab(state: &mut AppState, from: usize, to: usize) {
+    if from >= state.tabs.len() || from == to {
+        return;
+    }
+    let active = state.active_tab().map(|t| t.id);
+    let tab = state.tabs.remove(from);
+    state.tabs.insert(to.min(state.tabs.len()), tab);
+    state.active = active.and_then(|id| state.tabs.iter().position(|t| t.id == id));
+}

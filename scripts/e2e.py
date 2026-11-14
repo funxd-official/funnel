@@ -1190,6 +1190,51 @@ def audit_cases(tmp, online):
     return results
 
 
+def method_search_cases(tmp):
+    """gRPC method picker, type-ahead: typing while it's open narrows the list
+    and marks the first match, Enter picks it, Backspace takes a letter back."""
+    d = os.path.join(tmp, "method_search")
+    os.makedirs(d, exist_ok=True)
+
+    def pick(name, tab=0, typed="", middle=""):
+        home = os.path.join(d, name)
+        # Real key presses: one Text event per step, as a keyboard sends them.
+        keys = "".join("typetext:%s,x," % t for t in typed.split("|") if t) if typed else ""
+        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,x,%s%skey:Enter,x,x,dump"
+                    % (fx("shop.proto"), tab, keys, middle))
+        return home, s
+
+    method = lambda s: field(s, "grpc_method")
+    cart, users = "shop.v1.CartService", "shop.v1.UserService"
+    results = []
+    add = lambda name, ok, s, home: results.append((name, ok, s, home))
+
+    home, s = pick("g1", typed="remove")
+    add("G1 Typing a method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    h, s = pick("g2", typed="userservice")
+    add("G2 Typing a service name: Enter picks that service's first method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g3", typed=" GET|CART ")
+    add("G3 Edge: typing ignores case and spaces around it, over several key presses",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h, s = pick("g4", tab=3, typed="nothing-like-this")
+    add("G4 Negative: with no match, Enter changes nothing", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g5", tab=3)
+    add("G5 Edge: Enter with nothing typed keeps the method", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g6", typed="getu", middle="key:Backspace,x,")
+    add("G6 Edge: Backspace takes a letter back (getu -> get picks GetCart, not GetUser)",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h = os.path.join(d, "g7")
+    s = run_app(h, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,x,typetext:remove,x,click:1000:600,x,x,"
+                "clickon:grpc-method,x,x,key:Enter,x,x,dump" % fx("shop.proto"))
+    add("G7 Edge: closing the picker forgets what was typed; opened again, Enter keeps the method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
+    s = run_app(home, "closeall,x,tab:0,x,dump")
+    add("G8 The picked method is saved: after a restart the request still uses it",
+        method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    return results
+
+
 def minimize_cases(tmp):
     """Minimized, the window has no size on Windows: the app must not draw
     into that. A panic fails the run by itself (see CRASHES)."""
@@ -3153,6 +3198,12 @@ def env_page_cases(tmp):
     s = app("q3", "sample,envname:Production,tab:1,x,quicklook,x,click:1055:231,x,typetext:p-tok,x,dump")
     add("EN33 Quick look fills an empty value in place (it stays open)",
         "Production:0" in ev(s) and "quick_look=true" in s, s, "q3")
+    # A real click on a value cell of the Environments page, then typing: the
+    # box opens focused (a focus on a box not drawn yet crashed AccessKit).
+    s = app("q4", "sample,env,x,x,click:800:259,x,x,typetext:/v2,x,x,dump")
+    vals = read(os.path.join(d, "q4", "environments.json")) if os.path.exists(os.path.join(d, "q4", "environments.json")) else ""
+    add("EN33b A click on a value opens it for typing; the typed text is kept",
+        "httpbin.org/v2" in vals or "/v2https://httpbin.org" in vals, s, "q4")
 
     # --- Shared file
     s = app("y1", "sample,env,newenv,envform:name:UAT,envform:color:green,createenv,x,viewenv:Globals,newvar,"
@@ -3662,6 +3713,8 @@ def main():
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += group("layout", lambda: layout_cases(tmp))
         results += group("minimize", lambda: minimize_cases(tmp))
+    if not args.k or args.k.lower() in ("grpc", "method", "picker", "edge", "negative"):
+        results += group("method_search", lambda: method_search_cases(tmp))
     if not args.k or args.k.lower() in ("instance", "windows", "race"):
         results += group("instance", lambda: instance_cases(tmp))
     if not args.k or args.k.lower() in ("reopen", "tabs", "race"):

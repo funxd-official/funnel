@@ -157,6 +157,8 @@ fn method_picker(
     let mut picked = None;
     let popup = ui.make_persistent_id("grpc_method");
     let resp = ui.interact(rect, popup.with("field"), Sense::click());
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "grpc-method", rect);
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect.shrink(2.0), 2, c::LINE.gamma_multiply(0.6));

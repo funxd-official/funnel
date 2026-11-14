@@ -177,7 +177,11 @@ fn row(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, name: &str
         pos2(rect.max.x, rect.max.y - 4.0),
     );
     let id = ui.id().with(("ql", name, env));
-    if ui.memory(|m| m.has_focus(id)) {
+    // Opened by a click last frame: drawn now, then focused (see the value
+    // cells on the Environments page: no focus on a box that isn't drawn).
+    let open_id = id.with("open");
+    let opening = ui.data_mut(|d| d.remove_temp::<bool>(open_id)).is_some();
+    if opening || ui.memory(|m| m.has_focus(id)) {
         let mut text = value.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
         let r = child.add(
@@ -188,6 +192,9 @@ fn row(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, name: &str
                 .margin(Margin::symmetric(6, 3))
                 .desired_width(cell.width()),
         );
+        if opening {
+            r.request_focus();
+        }
         if r.changed() {
             state.envs.type_value(env, name, &text);
             state.mark_envs_dirty();
@@ -228,6 +235,7 @@ fn row(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, name: &str
         ui.painter().galley(pos2(cell.min.x, y - g.size().y / 2.0), g, c::TEXT);
     }
     if resp.clicked() {
-        ui.memory_mut(|m| m.request_focus(id));
+        ui.data_mut(|d| d.insert_temp(open_id, true));
+        ui.ctx().request_repaint();
     }
 }

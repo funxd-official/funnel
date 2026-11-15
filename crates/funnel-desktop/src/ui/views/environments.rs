@@ -438,7 +438,12 @@ fn name_cell(ui: &mut Ui, state: &mut AppState, row: &Row, cell: Rect) {
 /// secret shows •••• with Show; a long one is cut with … (full in the tooltip).
 fn value_cell(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, row: &Row, cell: Rect, focus: bool) {
     let id = ui.id().with(("vcell", &row.name, env));
-    let editing = focus || ui.memory(|m| m.has_focus(id));
+    // A click opens the box on the next frame and focuses it once it's drawn:
+    // focus on a box not drawn yet points accessibility (AccessKit: Narrator,
+    // VoiceOver) at nothing, and egui 0.31 panics on that.
+    let open_id = id.with("open");
+    let opening = ui.data_mut(|d| d.remove_temp::<bool>(open_id)).is_some();
+    let editing = focus || opening || ui.memory(|m| m.has_focus(id));
     let shown = state.env_view.shown.contains(&row.name);
     let line_y = if row.auto.is_some() {
         cell.min.y + 16.0
@@ -462,7 +467,7 @@ fn value_cell(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, row
                 .desired_width(text_rect.width())
                 .hint_text(RichText::new(hint(env, row, state)).color(c::DIM)),
         );
-        if focus {
+        if focus || opening {
             r.request_focus();
         }
         if r.changed() {
@@ -504,7 +509,8 @@ fn value_cell(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, row
             }
         }
         if resp.clicked() {
-            ui.memory_mut(|m| m.request_focus(id));
+            ui.data_mut(|d| d.insert_temp(open_id, true));
+            ui.ctx().request_repaint();
             state.env_view.selected = Some(row.name.clone());
         }
     }

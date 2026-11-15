@@ -1191,17 +1191,17 @@ def audit_cases(tmp, online):
 
 
 def method_search_cases(tmp):
-    """gRPC method picker type-ahead: with the picker open, typing narrows
-    the list and marks the first match; Enter picks it, Backspace takes a
-    letter back. Each open starts with an empty search."""
+    """gRPC method picker, type-ahead: typing while it's open narrows the list
+    and marks the first match, Enter picks it, Backspace takes a letter back."""
     d = os.path.join(tmp, "method_search")
     os.makedirs(d, exist_ok=True)
 
-    def pick(name, tab=0, typed=""):
+    def pick(name, tab=0, typed="", middle=""):
         home = os.path.join(d, name)
-        os.makedirs(home, exist_ok=True)
-        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,%skey:Enter,x,x,dump"
-                    % (fx("shop.proto"), tab, typed))
+        # Real key presses: one Text event per step, as a keyboard sends them.
+        keys = "".join("typetext:%s,x," % t for t in typed.split("|") if t) if typed else ""
+        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,x,%s%skey:Enter,x,x,dump"
+                    % (fx("shop.proto"), tab, keys, middle))
         return home, s
 
     method = lambda s: field(s, "grpc_method")
@@ -1209,33 +1209,28 @@ def method_search_cases(tmp):
     results = []
     add = lambda name, ok, s, home: results.append((name, ok, s, home))
 
-    home, s = pick("g1", typed="typetext:remove,x,")
-    add("G1 Type a method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
-    home2, s = pick("g2", typed="typetext:userservice,x,")
-    add("G2 Type a service name: Enter picks that service's first method",
-        method(s) == 'Some("%s/GetUser")' % users, s, home2)
-    home3, s = pick("g3", typed="typetext:  GETCART ,x,")
-    add("G3 Edge: typing ignores case and spaces around it", method(s) == 'Some("%s/GetCart")' % cart, s, home3)
-    home4, s = pick("g4", tab=3, typed="typetext:nothing-like-this,x,")
-    add("G4 Negative: typing with no match changes nothing on Enter",
-        method(s) == 'Some("%s/GetUser")' % users, s, home4)
-    home5, s = pick("g5", tab=3)
-    add("G5 Edge: Enter with nothing typed keeps the method",
-        method(s) == 'Some("%s/GetUser")' % users, s, home5)
-    home6, s = pick("g6", tab=3, typed="typetext:removex,x,key:Backspace,x,")
-    add("G6 Backspace takes a letter back: \"removex\" then Backspace picks RemoveItem",
-        method(s) == 'Some("%s/RemoveItem")' % cart, s, home6)
-    home7, s = pick("g7", tab=3, typed="typetext:cart,x,")
-    add("G7 Edge: several matches, Enter takes the first in the list",
-        method(s) == 'Some("%s/AddItem")' % cart, s, home7)
-    home8 = os.path.join(d, "g8")
-    os.makedirs(home8, exist_ok=True)
-    s = run_app(home8, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,typetext:remove,x,click:1000:600,x,x,"
+    home, s = pick("g1", typed="remove")
+    add("G1 Typing a method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    h, s = pick("g2", typed="userservice")
+    add("G2 Typing a service name: Enter picks that service's first method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g3", typed=" GET|CART ")
+    add("G3 Edge: typing ignores case and spaces around it, over several key presses",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h, s = pick("g4", tab=3, typed="nothing-like-this")
+    add("G4 Negative: with no match, Enter changes nothing", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g5", tab=3)
+    add("G5 Edge: Enter with nothing typed keeps the method", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g6", typed="getu", middle="key:Backspace,x,")
+    add("G6 Edge: Backspace takes a letter back (getu -> get picks GetCart, not GetUser)",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h = os.path.join(d, "g7")
+    s = run_app(h, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,x,typetext:remove,x,click:1000:600,x,x,"
                 "clickon:grpc-method,x,x,key:Enter,x,x,dump" % fx("shop.proto"))
-    add("G8 Edge: closing the picker clears what was typed; opened again, Enter doesn't use the old text",
-        method(s) == 'Some("%s/GetUser")' % users, s, home8)
+    add("G7 Edge: closing the picker forgets what was typed; opened again, Enter keeps the method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
     s = run_app(home, "closeall,x,tab:0,x,dump")
-    add("G9 The picked method is saved: after a restart the request still uses it",
+    add("G8 The picked method is saved: after a restart the request still uses it",
         method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
     return results
 
@@ -3203,6 +3198,12 @@ def env_page_cases(tmp):
     s = app("q3", "sample,envname:Production,tab:1,x,quicklook,x,click:1055:231,x,typetext:p-tok,x,dump")
     add("EN33 Quick look fills an empty value in place (it stays open)",
         "Production:0" in ev(s) and "quick_look=true" in s, s, "q3")
+    # A real click on a value cell of the Environments page, then typing: the
+    # box opens focused (a focus on a box not drawn yet crashed AccessKit).
+    s = app("q4", "sample,env,x,x,click:800:259,x,x,typetext:/v2,x,x,dump")
+    vals = read(os.path.join(d, "q4", "environments.json")) if os.path.exists(os.path.join(d, "q4", "environments.json")) else ""
+    add("EN33b A click on a value opens it for typing; the typed text is kept",
+        "httpbin.org/v2" in vals or "/v2https://httpbin.org" in vals, s, "q4")
 
     # --- Shared file
     s = app("y1", "sample,env,newenv,envform:name:UAT,envform:color:green,createenv,x,viewenv:Globals,newvar,"

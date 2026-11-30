@@ -2305,7 +2305,7 @@ fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
     };
     let copied: Option<String> = ctx.data(|d| d.get_temp(egui::Id::new("tool_copied")));
     [
-        format!("tool={:?} busy={}", t.tool, t.is_busy()),
+        format!("tool={:?} busy={} split={:?}", t.tool, t.is_busy(), t.split),
         format!(
             "tool_mode={:?} auto={} ignore_order={}",
             t.diff.mode, t.diff.auto_format, t.diff.ignore_order

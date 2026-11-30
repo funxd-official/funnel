@@ -266,15 +266,10 @@ impl Controller {
             }
             ToolAction::CopyResult => {
                 if let Some(text) = copied(state) {
-                    // Scripted runs (e2e) can't read the clipboard: keep a copy too.
-                    #[cfg(feature = "screenshot")]
-                    self.runtime
-                        .ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("tool_copied"), text.clone()));
-                    self.runtime.ctx().copy_text(text);
-                    state.toast("Copied to clipboard");
+                    self.copy(state, text);
                 }
             }
+            ToolAction::CopyText(text) => self.copy(state, text),
             ToolAction::Browse(slot) => {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                     self.open_tool_file(state, slot, path);
@@ -391,6 +386,15 @@ impl Controller {
         }
     }
 
+    fn copy(&mut self, state: &mut AppState, text: String) {
+        let ctx = self.runtime.ctx();
+        // Scripted runs (e2e) can't read the clipboard: keep a copy too.
+        #[cfg(feature = "screenshot")]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("tool_copied"), text.clone()));
+        ctx.copy_text(text);
+        state.toast("Copied to clipboard");
+    }
+
     /// Replace a slot's text; what was there can be brought back.
     fn put(&mut self, state: &mut AppState, slot: Slot, text: String, name: String) {
         let limit = limit_of(state, slot);
@@ -435,6 +439,10 @@ impl Controller {
     }
 
     fn changed(&mut self, state: &mut AppState, slot: Slot) {
+        // Emptied by hand: it no longer comes from anywhere.
+        if let Some(input) = state.tools.input_mut(slot).filter(|i| i.text.is_empty()) {
+            input.name.clear();
+        }
         match slot {
             // A comparison under way is about the old text.
             Slot::Left | Slot::Right => state.tools.diff.busy = None,

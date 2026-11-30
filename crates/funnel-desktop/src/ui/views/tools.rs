@@ -1,7 +1,7 @@
 //! Tools (screens 45–48): Text Diff, Base64 text, Base64 to file
 //! and File to Base64.
 
-use super::common::{pane_header, split, Side, PAD};
+use super::common::{pane_header, split_resizable, Side, PAD};
 use crate::actions::Action;
 use crate::state::{
     AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Note, Slot, Tool,
@@ -9,10 +9,11 @@ use crate::state::{
 };
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{
-    banner, caret, checkbox, code_view, dashed_rect, field_label, highlight, hline, input, muted, numbered_editor,
-    plural, primary_button, primary_button_enabled, secondary_button, segmented, small_link, wrapped_editor,
-    BannerKind, Lang, Place, LINE_HEIGHT,
+    banner, caret, checkbox, code_view, code_view_menu, dashed_rect, field_label, highlight, hline, input, muted,
+    numbered_editor, plural, primary_button, primary_button_enabled, secondary_button, segmented, small_link,
+    wrapped_editor, BannerKind, Lang, Place, LINE_HEIGHT,
 };
+use crate::ui::shell::menu;
 use crate::ui::theme::{c, font, shortcut, stroke, tint, FILL_8};
 use egui::{pos2, vec2, Align, Align2, Color32, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui};
 use funnel_domain::response::format_bytes;
@@ -239,17 +240,19 @@ fn editor(
     if go_to.is_some() {
         tools.focus = None;
     }
+    let base64 = slot == Slot::Decode || (slot == Slot::Codec && tools.codec.decode);
     let Some(input) = tools.input_mut(slot) else {
         return;
     };
     if let Some(note) = &input.note {
         note_banner(ui, note, out);
     } else {
-        ui.add_space(8.0);
+        // A wrapping editor has this room inside it.
+        ui.add_space(if wrap { 0.0 } else { 8.0 });
     }
     if input.text.len() > EDIT_LIMIT {
         Frame::new().inner_margin(Margin::symmetric(PAD, 0)).show(ui, |ui| {
-            if wrap {
+            if base64 {
                 long_text(ui, &input.text);
             } else {
                 muted(ui, "Large text can't be edited here.");
@@ -266,7 +269,11 @@ fn editor(
     let height = ui.available_height();
     let salt = ("tool", slot as u8);
     let shown = if wrap {
-        wrapped_editor(ui, salt, &mut input.text, lang, height, place)
+        // In line with the heading and with the result next to it.
+        Frame::new()
+            .inner_margin(Margin::symmetric(PAD - 10, 0))
+            .show(ui, |ui| wrapped_editor(ui, salt, &mut input.text, lang, height, place))
+            .inner
     } else {
         numbered_editor(ui, salt, &mut input.text, lang, height, place)
     };
@@ -292,8 +299,30 @@ fn editor(
     }
 }
 
+/// A result to read, select and right-click.
+fn result_text(ui: &mut Ui, id: &str, text: &str, base64: bool, items: &mut dyn FnMut(&mut Ui)) {
+    if base64 && text.len() > EDIT_LIMIT {
+        long_text(ui, text).context_menu(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            items(ui);
+        });
+        return;
+    }
+    let mut menu = |ui: &mut Ui, _line: usize| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        items(ui);
+    };
+    code_view_menu(ui, id, text, Lang::Plain, Some(&mut menu));
+}
+
+fn copy_all(ui: &mut Ui, label: &str, out: &mut Vec<ToolAction>) {
+    if menu::item(ui, label, &crate::platform::shift_shortcut("R"), true) {
+        out.push(ToolAction::CopyResult);
+    }
+}
+
 /// The start of a long Base64 text.
-fn long_text(ui: &mut Ui, text: &str) {
+fn long_text(ui: &mut Ui, text: &str) -> egui::Response {
     let mut end = SHOWN.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -310,8 +339,9 @@ fn long_text(ui: &mut Ui, text: &str) {
             );
             job.wrap.break_anywhere = true;
             ui.add_space(8.0);
-            ui.add(Label::new(job).selectable(true));
-        });
+            ui.add(Label::new(job).selectable(true))
+        })
+        .inner
 }
 
 /// `24,558 characters`, and how much of them is drawn.
@@ -352,7 +382,10 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         ui.ctx().request_repaint_after(Busy::QUIET);
     }
     if tools.diff.result.is_some() {
-        diff_result(ui, &mut tools.diff, out);
+        let saved = tools.split;
+        if let Some(share) = diff_result(ui, &mut tools.diff, saved, out) {
+            tools.split = share;
+        }
         return;
     }
     let (lang, what) = match tools.diff.mode {
@@ -361,7 +394,7 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         DiffMode::Text => (Lang::Plain, "text"),
     };
     let body = format!("Paste or type {what} here, or drop a file.");
-    split(ui, 0.5, |ui, side| {
+    let moved = split_resizable(ui, 0.5, tools.split, false, |ui, side| {
         let (slot, name, empty) = match side {
             Side::Left => (
                 Slot::Left,
@@ -378,6 +411,9 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         side_header(ui, name, &from, |ui| header_links(ui, slot, has_text, out));
         editor(ui, tools, slot, lang, false, empty, out);
     });
+    if let Some(share) = moved {
+        tools.split = share;
+    }
 }
 
 /// `Left  orders.json` and, on the right, the actions, which keep their room.
@@ -454,10 +490,9 @@ fn diff_bar(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
     });
 }
 
-fn diff_result(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
-    let Some(result) = &mut diff.result else {
-        return;
-    };
+/// Returns where the divider was dragged to, as `split_resizable` does.
+fn diff_result(ui: &mut Ui, diff: &mut DiffTool, saved: Option<f32>, out: &mut Vec<ToolAction>) -> Option<Option<f32>> {
+    let result = diff.result.as_mut()?;
     if let Some((sentence, as_text)) = result.same {
         Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
             let action = as_text.then_some("Compare as text");
@@ -483,22 +518,37 @@ fn diff_result(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
             hline(ui);
         }
     }
-    let half = (ui.available_width() / 2.0).round();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (name, input) in [("Left", &diff.left), ("Right", &diff.right)] {
-            ui.allocate_ui(vec2(half, 37.0), |ui| {
-                ui.set_width(half);
-                side_header(ui, name, &input.name, |_| {});
-            });
-        }
-    });
     let lang = match diff.mode {
         DiffMode::Json => Lang::Json,
         DiffMode::Sql => Lang::Sql,
         DiffMode::Text => Lang::Plain,
     };
-    rows(ui, result, lang);
+    let whole = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    // The rows run across both sides, so the left pane draws all of it.
+    split_resizable(ui, 0.5, saved, false, |ui, side| {
+        if side == Side::Right {
+            return;
+        }
+        let half = ui.max_rect().width();
+        let mut all = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(whole)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        all.set_clip_rect(whole.intersect(clip));
+        all.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let sides = [("Left", &diff.left, half), ("Right", &diff.right, whole.width() - half)];
+            for (name, input, width) in sides {
+                ui.allocate_ui(vec2(width, 37.0), |ui| {
+                    ui.set_width(width);
+                    side_header(ui, name, &input.name, |_| {});
+                });
+            }
+        });
+        rows(&mut all, result, half, lang, out);
+    })
 }
 
 fn summary(ui: &mut Ui, result: &mut DiffResult, out: &mut Vec<ToolAction>) {
@@ -550,9 +600,8 @@ fn summary(ui: &mut Ui, result: &mut DiffResult, out: &mut Vec<ToolAction>) {
 const LINE_SHOWN: usize = 2000;
 const GUTTER: f32 = 50.0;
 
-fn rows(ui: &mut Ui, result: &mut DiffResult, lang: Lang) {
+fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut Vec<ToolAction>) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    let half = (ui.available_width() / 2.0).round();
     let view = ui.available_rect_before_wrap();
     let stop = result.stops.get(result.at).copied();
     let mut area = ScrollArea::vertical().id_salt("tool_rows").auto_shrink([false, false]);
@@ -612,7 +661,20 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, lang: Lang) {
                         result.x,
                         lang,
                     );
-                    widest = widest.max(w1).max(w2);
+                    // How far each side still has to go to show its end.
+                    let room = GUTTER + 20.0;
+                    widest = widest.max(w1 + room - left.width()).max(w2 + room - right.width());
+                    resp.context_menu(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (label, cell) in [("Copy left line", &row.left), ("Copy right line", &row.right)] {
+                            let Some(cell) = cell else { continue };
+                            if menu::item(ui, label, "", true) {
+                                out.push(ToolAction::CopyText(cell.text.clone()));
+                            }
+                        }
+                        menu::sep(ui);
+                        copy_all(ui, "Copy result", out);
+                    });
                     if stop == Some(i) {
                         let bar = Rect::from_min_size(left.min, vec2(2.0, LINE_HEIGHT));
                         ui.painter().rect_filled(bar, 0, c::ACCENT);
@@ -623,7 +685,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, lang: Lang) {
     });
     ui.painter()
         .vline(view.left() + half, view.y_range(), stroke(1.0, c::LINE));
-    result.x = result.x.clamp(0.0, (widest + GUTTER + 20.0 - half).max(0.0));
+    result.x = result.x.clamp(0.0, widest.max(0.0));
     if let Some(first) = opened {
         result.opened.insert(first);
         result.fold();
@@ -708,7 +770,7 @@ fn codec(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         });
     });
     let decode = tools.codec.decode;
-    split(ui, 0.5, |ui, side| match side {
+    let moved = split_resizable(ui, 0.5, tools.split, false, |ui, side| match side {
         Side::Left => {
             let input = &tools.codec.input;
             let (has_text, from) = (!input.text.is_empty(), input.name.clone());
@@ -731,12 +793,15 @@ fn codec(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             with_footer(
                 ui,
                 has_text,
-                |ui| editor(ui, tools, Slot::Codec, Lang::Plain, decode, empty, out),
+                |ui| editor(ui, tools, Slot::Codec, Lang::Plain, true, empty, out),
                 |ui| dim(ui, &size),
             );
         }
         Side::Right => codec_result(ui, tools, out),
     });
+    if let Some(share) = moved {
+        tools.split = share;
+    }
 }
 
 fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
@@ -760,11 +825,13 @@ fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
             });
         } else {
             Frame::new().inner_margin(Margin::symmetric(PAD, 8)).show(ui, |ui| {
-                if codec.decode {
-                    code_view(ui, "tool_codec_text", &codec.output, Lang::Plain);
-                } else {
-                    long_text(ui, &codec.output);
-                }
+                let mut items = |ui: &mut Ui| {
+                    copy_all(ui, "Copy all", out);
+                    if menu::item(ui, "Use as input", "F6", true) {
+                        out.push(ToolAction::Swap);
+                    }
+                };
+                result_text(ui, "tool_codec_result", &codec.output, !codec.decode, &mut items);
             });
         }
     };
@@ -773,7 +840,7 @@ fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
         let keys = crate::platform::shift_shortcut("R");
         copy = primary_button_enabled(ui, &format!("Copy {keys}"), ready).clicked() && ready;
         if ready {
-            dim(ui, &text_size(&codec.output, (!codec.decode).then_some(SHOWN)));
+            dim(ui, &text_size(&codec.output, (!codec.decode).then_some(EDIT_LIMIT)));
         }
     });
     if copy {
@@ -784,7 +851,7 @@ fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
 // ---------------------------------------------------------------- Base64 to file
 
 fn decode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
-    split(ui, 0.5, |ui, side| match side {
+    let moved = split_resizable(ui, 0.5, tools.split, false, |ui, side| match side {
         Side::Left => {
             let input = &tools.decode.input;
             let (has_text, from) = (!input.text.is_empty(), input.name.clone());
@@ -807,6 +874,9 @@ fn decode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             decoded(ui, &mut tools.decode, out);
         }
     });
+    if let Some(share) = moved {
+        tools.split = share;
+    }
 }
 
 fn decoded(ui: &mut Ui, tool: &mut DecodeTool, out: &mut Vec<ToolAction>) {
@@ -994,10 +1064,13 @@ fn encode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         .iter()
         .find(|(s, _)| *s == Slot::Encode)
         .map(|(_, b)| b.clone());
-    split(ui, 0.5, |ui, side| match side {
+    let moved = split_resizable(ui, 0.5, tools.split, false, |ui, side| match side {
         Side::Left => file_side(ui, &tools.encode, reading.as_ref(), out),
         Side::Right => encoded(ui, &mut tools.encode, out),
     });
+    if let Some(share) = moved {
+        tools.split = share;
+    }
 }
 
 fn file_side(ui: &mut Ui, tool: &EncodeTool, reading: Option<&Busy>, out: &mut Vec<ToolAction>) {
@@ -1091,25 +1164,28 @@ fn encoded(ui: &mut Ui, tool: &mut EncodeTool, out: &mut Vec<ToolAction>) {
         });
         return;
     }
+    let mut copy = false;
     with_footer(
         ui,
         true,
         |ui| {
-            Frame::new()
-                .inner_margin(Margin::symmetric(PAD, 0))
-                .show(ui, |ui| long_text(ui, &tool.output));
+            Frame::new().inner_margin(Margin::symmetric(PAD, 8)).show(ui, |ui| {
+                let mut items = |ui: &mut Ui| copy_all(ui, "Copy all", out);
+                result_text(ui, "tool_encode_result", &tool.output, true, &mut items);
+            });
         },
         |ui| {
             let keys = crate::platform::shift_shortcut("R");
-            if primary_button(ui, &format!("Copy {keys}")).clicked() {
-                out.push(ToolAction::CopyResult);
-            }
-            if tool.output.len() > SHOWN {
+            copy = primary_button(ui, &format!("Copy {keys}")).clicked();
+            if tool.output.len() > EDIT_LIMIT {
                 let first = format_bytes(SHOWN);
                 dim(ui, &format!("Showing the first {first}. Copy takes all of it."));
             }
         },
     );
+    if copy {
+        out.push(ToolAction::CopyResult);
+    }
 }
 
 #[cfg(test)]
@@ -1190,5 +1266,62 @@ mod tests {
             matches!(out[..], [Action::Tool(ToolAction::Put(Slot::Decode, ..))]),
             "{out:?}"
         );
+    }
+
+    fn press(at: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// Text Diff with a result, and Base64 text with one.
+    fn with_results() -> [(egui::Context, AppState); 2] {
+        let diff = start(Tool::TextDiff);
+        let mut codec = start(Tool::Codec);
+        let (ctx, mut state) = diff;
+        let found = funnel_domain::tools::compare("left one\nsame", "left two\nsame");
+        state.tools.diff.result = Some(DiffResult::new(found, None));
+        codec.1.tools.codec.input.text = "hi".into();
+        codec.1.tools.codec.output = "aGk=".into();
+        [(ctx, state), codec]
+    }
+
+    #[test]
+    fn the_divider_can_be_dragged_over_a_result_too() {
+        use egui::PointerButton::Primary;
+        for (ctx, mut state) in with_results() {
+            let (from, to) = (pos2(512.0, 300.0), pos2(640.0, 300.0));
+            frame(&ctx, &mut state, vec![Event::PointerMoved(from)]);
+            frame(&ctx, &mut state, vec![press(from, Primary, true)]);
+            frame(&ctx, &mut state, vec![Event::PointerMoved(to)]);
+            frame(&ctx, &mut state, vec![press(to, Primary, false)]);
+            assert_eq!(state.tools.split, Some(0.625), "{:?}", state.tools.tool);
+        }
+    }
+
+    #[test]
+    fn a_result_has_a_menu() {
+        use egui::PointerButton::{Primary, Secondary};
+        let wanted: [fn(&ToolAction) -> bool; 2] = [
+            |a| matches!(a, ToolAction::CopyText(t) if t == "left one"),
+            |a| matches!(a, ToolAction::CopyResult),
+        ];
+        // On the first line of each result, then on the menu's first row.
+        let places = [pos2(200.0, 132.0), pos2(560.0, 106.0)];
+        for (((ctx, mut state), at), wanted) in with_results().into_iter().zip(places).zip(wanted) {
+            let tool = state.tools.tool;
+            frame(&ctx, &mut state, vec![Event::PointerMoved(at)]);
+            frame(&ctx, &mut state, vec![press(at, Secondary, true)]);
+            frame(&ctx, &mut state, vec![press(at, Secondary, false)]);
+            frame(&ctx, &mut state, vec![]);
+            let row = at + vec2(40.0, 20.0);
+            frame(&ctx, &mut state, vec![Event::PointerMoved(row)]);
+            frame(&ctx, &mut state, vec![press(row, Primary, true)]);
+            let out = frame(&ctx, &mut state, vec![press(row, Primary, false)]);
+            assert!(matches!(&out[..], [Action::Tool(a)] if wanted(a)), "{tool:?}: {out:?}");
+        }
     }
 }

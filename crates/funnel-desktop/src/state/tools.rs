@@ -71,6 +71,7 @@ pub enum ToolAction {
     /// The next (1) or previous (-1) difference.
     Step(isize),
     CopyResult,
+    CopyText(String),
     /// Choose a file for this slot.
     Browse(Slot),
     OpenFile(Slot, PathBuf),
@@ -361,6 +362,8 @@ pub struct ToolsState {
     pub encode: EncodeTool,
     /// Files being read.
     pub reading: Vec<(Slot, Busy)>,
+    /// Where the divider was dragged to (`None`: the middle).
+    pub split: Option<f32>,
     /// Put the cursor here on the next frame.
     pub focus: Option<(Slot, usize)>,
     /// The clipboard was asked for, to go here.

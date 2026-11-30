@@ -4011,6 +4011,25 @@ def tool_cases(tmp, platform=None):
         field(kept("c10", "cleared"), "tool_codec") == '""' and out(kept("c10", "cleared")) == '""'
         and field(s, "tool_codec") == rust_text(words) and out(s) == rust_text(b64(words.encode())), s, "c10")
 
+    # The divider is in the middle of the work area, 284 px from the left.
+    s = app("c11", "tool:codec,x,toolpaste:codec:%s,x,x,drag:782:400:882:400,x,x,dump:moved,tool:left,x,dump:diff,"
+                   "tool:codec,x,dblclick:882:400,x,x,dump" % plain)
+    share = lambda st: float((re.search(r"split=Some\(([\d.]+)\)", field(st, "tool")) or [0, 0])[1])
+    add("T69a The divider can be dragged, is the same in every tool, and a double-click puts it back",
+        0.55 < share(kept("c11", "moved")) < 0.65 and share(kept("c11", "diff")) == share(kept("c11", "moved"))
+        and "split=None" in field(s, "tool"), s, "c11")
+    s = app("c12", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:860:150,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:860:150,x,clickon:Use as input,x,x,dump" % plain)
+    add("T69b Right-click on the result: Copy all, and Use as input swaps",
+        field(kept("c12", "copied"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_codec") == rust_text(b64(words.encode())) and out(s) == rust_text(words), s, "c12")
+    s = app("c13", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:782:500:882:500,x,x,dump:moved,rclick:400:180,x,"
+                             "clickon:Copy left line,x,"))
+    add("T69c The result of Text Diff: the divider moves over it, and a right-click copies a line",
+        0.55 < share(kept("c13", "moved")) < 0.65 and field(s, "tool_copied") == 'Some("{")', s, "c13")
+    s = app("c14", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump" % plain)
+    add("T69d An emptied side is no longer called Pasted", field(s, "tool_codec_name") == '""', s, "c14")
+
     # ---- Base64 to file
     png = tiny_png(3, 2)
     book = io.BytesIO()

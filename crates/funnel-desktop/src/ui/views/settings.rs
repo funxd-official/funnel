@@ -384,6 +384,11 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         ("F2".into(), "Rename selected request"),
         (crate::ui::theme::delete_key().into(), "Delete selected request"),
         (shortcut("Z"), "Undo delete"),
+        (shortcut("↵"), "Tools: compare, or back to editing"),
+        ("F7".into(), "Tools: next difference (Shift: previous)"),
+        ("F6".into(), "Tools: swap sides"),
+        (crate::platform::shift_shortcut("F"), "Tools: format both sides"),
+        (crate::platform::shift_shortcut("R"), "Tools: copy the result"),
         (shortcut(","), "Settings"),
         ("?".into(), "Show shortcuts"),
     ]

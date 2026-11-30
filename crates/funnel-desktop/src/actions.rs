@@ -40,6 +40,8 @@ pub enum Action {
     // Navigation
     Section(Section),
     OpenSettings(SettingsPage),
+    /// Anything in Tools.
+    Tool(crate::state::ToolAction),
     /// The request/response divider was dragged (`None` = back to default).
     SetPaneSplit(Option<f32>),
     /// The response under the request (true) or next to it.

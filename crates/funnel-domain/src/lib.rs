@@ -21,6 +21,7 @@ pub mod response;
 pub mod script;
 pub mod settings;
 pub mod testing;
+pub mod tools;
 pub mod update;
 pub mod url;
 pub mod variables;

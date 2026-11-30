@@ -147,6 +147,7 @@ impl Screenshot {
             s if s.starts_with("icons:") => write_icons(std::path::Path::new(&s[6..])),
             "tests" => out.push(Action::Section(Section::Tests)),
             "git" => out.push(Action::Section(Section::Git)),
+            "tools" => out.push(Action::Section(Section::Tools)),
             "palette" => out.push(Action::OpenPalette),
             "import" => out.push(Action::OpenImport(Vec::new())),
             "new" => out.push(Action::NewHttp),

@@ -1,0 +1,782 @@
+//! Tools: what their buttons do. Comparing, decoding and reading files run
+//! in the background; a result that arrives after Cancel is dropped.
+
+use super::Controller;
+use crate::actions::Action;
+use crate::runtime::AppEvent;
+use crate::state::{
+    AppState, Busy, CodecTool, DiffMode, DiffResult, Input, Loaded, Note, Section, Slot, Toast, Tool, ToolAction,
+    EDIT_LIMIT,
+};
+use funnel_domain::response::format_bytes;
+use funnel_domain::tools::{self, FileType, Problem};
+use funnel_domain::Settings;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const TEXT_LIMIT: usize = Settings::DISPLAY_LIMIT_BYTES;
+
+/// Something the background finished.
+pub enum ToolEvent {
+    Compared(u64, Box<Compared>),
+    Read(u64, Slot, PathBuf, Result<Vec<u8>, ReadError>),
+    Decoded(u64, Result<Opened, Problem>),
+    Encoded(u64, Slot, String, Box<Opened>),
+}
+
+pub enum Compared {
+    /// Why a side can't be read in this mode.
+    Refused(Option<Problem>, Option<Problem>),
+    Done {
+        /// The texts tidied up, to put back into the editors.
+        left: Option<String>,
+        right: Option<String>,
+        comparison: tools::Comparison,
+        same: Option<(&'static str, bool)>,
+    },
+}
+
+pub enum ReadError {
+    TooLarge(u64),
+    Failed(String),
+}
+
+/// Bytes and what they turned out to be, before the preview is a texture.
+pub struct Opened {
+    bytes: Vec<u8>,
+    kind: Option<FileType>,
+    size: Option<(u32, u32)>,
+    preview: Option<egui::ColorImage>,
+}
+
+impl Opened {
+    fn new(bytes: Vec<u8>) -> Self {
+        let kind = FileType::detect(&bytes);
+        let (size, preview) = match kind {
+            Some(FileType::Png | FileType::Jpg) => preview(&bytes),
+            _ => (None, None),
+        };
+        Self {
+            bytes,
+            kind,
+            size,
+            preview,
+        }
+    }
+
+    fn load(self, ctx: &egui::Context) -> Loaded {
+        Loaded {
+            bytes: Arc::new(self.bytes),
+            kind: self.kind,
+            size: self.size,
+            preview: self
+                .preview
+                .map(|image| ctx.load_texture("tool_preview", image, egui::TextureOptions::LINEAR)),
+        }
+    }
+}
+
+/// Dimensions, and a copy small enough to show. A file that claims to be
+/// enormous keeps its dimensions and has no preview.
+fn preview(bytes: &[u8]) -> (Option<(u32, u32)>, Option<egui::ColorImage>) {
+    const SHOWN: u32 = 1024;
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let size = reader().ok().and_then(|r| r.into_dimensions().ok());
+    let image = reader().ok().and_then(|mut r| {
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        r.limits(limits);
+        r.decode().ok()
+    });
+    let shown = image.map(|i| {
+        let i = if i.width().max(i.height()) > SHOWN {
+            i.thumbnail(SHOWN, SHOWN)
+        } else {
+            i
+        };
+        let rgba = i.to_rgba8();
+        egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+    });
+    (size, shown)
+}
+
+fn tidy(mode: DiffMode, text: &str) -> Result<String, Problem> {
+    match mode {
+        DiffMode::Json => tools::format_json(text, false),
+        DiffMode::Sql => tools::format_sql(text),
+        DiffMode::Text => Ok(text.to_string()),
+    }
+}
+
+fn compare(mode: DiffMode, auto: bool, ignore_order: bool, left: &str, right: &str) -> Compared {
+    let ignore_order = ignore_order && mode == DiffMode::Json;
+    let pair = |l: Result<String, Problem>, r: Result<String, Problem>| match (l, r) {
+        (Ok(l), Ok(r)) => Ok((l, r)),
+        (l, r) => Err(Compared::Refused(l.err(), r.err())),
+    };
+    let tidied = match auto || ignore_order {
+        true => match pair(tidy(mode, left), tidy(mode, right)) {
+            Ok(both) => Some(both),
+            Err(refused) => return refused,
+        },
+        false => None,
+    };
+    let (a, b) = match &tidied {
+        Some((l, r)) => (l.as_str(), r.as_str()),
+        None => (left, right),
+    };
+    let comparison = match ignore_order {
+        true => match pair(tools::format_json(a, true), tools::format_json(b, true)) {
+            Ok((l, r)) => tools::compare(&l, &r),
+            Err(refused) => return refused,
+        },
+        false => tools::compare(a, b),
+    };
+    let same = comparison.is_same().then(|| {
+        if left == right {
+            ("Both sides are the same.", false)
+        } else if left.lines().eq(right.lines()) {
+            ("Only line endings differ.", false)
+        } else if a != b {
+            ("Only spacing and key order differ.", true)
+        } else if mode == DiffMode::Sql {
+            ("Only spacing and keyword case differ.", true)
+        } else {
+            ("Only spacing differs.", true)
+        }
+    });
+    let (left, right) = tidied.filter(|_| auto && mode != DiffMode::Text).unzip();
+    Compared::Done {
+        left,
+        right,
+        comparison,
+        same,
+    }
+}
+
+/// Work out the other side of Encode / decode.
+fn recode(codec: &mut CodecTool, from: Slot) {
+    let CodecTool { text, base64, result } = codec;
+    let (source, target) = match from {
+        Slot::Base64 => (&mut *base64, &mut *text),
+        _ => (&mut *text, &mut *base64),
+    };
+    source.note = None;
+    target.note = None;
+    target.name.clear();
+    target.text.clear();
+    if source.text.is_empty() {
+        *result = None;
+        return;
+    }
+    if from != Slot::Base64 {
+        target.text = tools::encode(source.text.as_bytes());
+        *result = Some(Slot::Base64);
+        return;
+    }
+    *result = Some(Slot::Text);
+    match tools::decode(&source.text) {
+        Ok(bytes) => match tools::as_text(&bytes) {
+            Some(decoded) => target.text = decoded.to_string(),
+            None => {
+                let what = match FileType::detect(&bytes) {
+                    Some(kind) => format!("These bytes look like {}.", kind.label()),
+                    None => "These bytes aren't text.".into(),
+                };
+                target.note = Some(Note::warning("Not text", what).action("Open as file", ToolAction::OpenAsFile));
+            }
+        },
+        Err(p) => source.note = Some(problem_note(p, Slot::Base64)),
+    }
+}
+
+fn problem_note(p: Problem, slot: Slot) -> Note {
+    let mut note = Note::error(p.label, p.message);
+    if p.label == "Not Base64" {
+        note = note.action("Go to it", ToolAction::GoTo(slot, p.at));
+    }
+    note.at = Some(p.at);
+    note
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+impl Controller {
+    pub(super) fn tool(&mut self, state: &mut AppState, action: ToolAction) {
+        match action {
+            ToolAction::Show(tool) => {
+                state.section = Section::Tools;
+                state.tools.tool = tool;
+                let typing = tool != Tool::Encode && !(tool == Tool::TextDiff && state.tools.diff.result.is_some());
+                if typing {
+                    state.tools.focus = Some((state.tools.open_slot(), 0));
+                }
+            }
+            ToolAction::Compare => self.compare(state),
+            ToolAction::Edit => {
+                state.tools.diff.result = None;
+                state.tools.focus = Some((Slot::Left, 0));
+            }
+            ToolAction::AsText => {
+                let diff = &mut state.tools.diff;
+                diff.mode = DiffMode::Text;
+                diff.left.note = None;
+                diff.right.note = None;
+                diff.result = None;
+                diff.busy = None;
+                self.compare(state);
+            }
+            ToolAction::Swap => {
+                let diff = &mut state.tools.diff;
+                std::mem::swap(&mut diff.left, &mut diff.right);
+                diff.busy = None;
+                if diff.result.take().is_some() {
+                    self.compare(state);
+                }
+            }
+            ToolAction::Format => {
+                state.tools.diff.busy = None;
+                for slot in [Slot::Left, Slot::Right] {
+                    format_side(state, slot);
+                }
+            }
+            ToolAction::Step(by) => {
+                if let Some(r) = &mut state.tools.diff.result {
+                    r.step(by);
+                }
+            }
+            ToolAction::CopyResult => {
+                if let Some(text) = copied(state) {
+                    self.runtime.ctx().copy_text(text);
+                    state.toast("Copied to clipboard");
+                }
+            }
+            ToolAction::CopySide(slot) => {
+                if let Some(input) = state.tools.input_mut(slot) {
+                    self.runtime.ctx().copy_text(input.text.clone());
+                    state.toast("Copied to clipboard");
+                }
+            }
+            ToolAction::Browse(slot) => {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.open_tool_file(state, slot, path);
+                }
+            }
+            ToolAction::OpenFile(slot, path) => {
+                state.tools.tool = match slot {
+                    Slot::Left | Slot::Right => Tool::TextDiff,
+                    Slot::Text | Slot::Base64 => Tool::Codec,
+                    Slot::Decode => Tool::Decode,
+                    Slot::Encode => Tool::Encode,
+                };
+                self.open_tool_file(state, slot, path);
+            }
+            ToolAction::Drop(paths) => {
+                let mut paths = paths.into_iter();
+                if let Some(first) = paths.next() {
+                    let slot = state.tools.open_slot();
+                    self.open_tool_file(state, slot, first);
+                    // Two files at once: one for each side.
+                    if let (Slot::Left, Some(second)) = (slot, paths.next()) {
+                        self.open_tool_file(state, Slot::Right, second);
+                    }
+                }
+            }
+            ToolAction::Paste(slot) => {
+                state.tools.pasting = Some(slot);
+                self.runtime
+                    .ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            ToolAction::Put(slot, text, name) => self.put(state, slot, text, name),
+            ToolAction::Pasted(slot) => {
+                let diff = &state.tools.diff;
+                if matches!(slot, Slot::Left | Slot::Right) && diff.auto_format {
+                    format_side(state, slot);
+                }
+                self.changed(state, slot);
+            }
+            ToolAction::Changed(slot) => self.changed(state, slot),
+            ToolAction::Clear(slot) => {
+                if slot == Slot::Encode {
+                    state.tools.encode.loaded = None;
+                    state.tools.encode.output.clear();
+                    state.tools.encode.note = None;
+                } else {
+                    self.put(state, slot, String::new(), String::new());
+                }
+            }
+            ToolAction::Restore(slot, text, name) => {
+                state.tools.diff.result = None;
+                if let Some(input) = state.tools.input_mut(slot) {
+                    *input = Input { text, name, note: None };
+                }
+                self.changed(state, slot);
+            }
+            ToolAction::GoTo(slot, at) => state.tools.focus = Some((slot, at)),
+            ToolAction::Cancel => {
+                let tools = &mut state.tools;
+                match tools.tool {
+                    Tool::TextDiff => {
+                        tools.diff.busy = None;
+                        tools.reading.retain(|(s, _)| !matches!(s, Slot::Left | Slot::Right));
+                    }
+                    Tool::Codec => tools.reading.retain(|(s, _)| !matches!(s, Slot::Text | Slot::Base64)),
+                    Tool::Decode => {
+                        tools.decode.busy = None;
+                        tools.reading.retain(|(s, _)| *s != Slot::Decode);
+                    }
+                    Tool::Encode => tools.reading.retain(|(s, _)| *s != Slot::Encode),
+                }
+            }
+            ToolAction::SetKind(kind) => {
+                state.tools.decode.kind = kind;
+                state.tools.decode.name_after_kind();
+            }
+            ToolAction::Save => self.save_decoded(state),
+            ToolAction::EncodeOptions => encode_output(state),
+            ToolAction::DiffBody(text, name, cut) => {
+                state.section = Section::Tools;
+                state.tools.tool = Tool::TextDiff;
+                state.tools.diff.result = None;
+                let slot = state.tools.open_slot();
+                self.put(state, slot, text, name);
+                if let Some(input) = state.tools.input_mut(slot).filter(|i| cut && !i.blocked()) {
+                    let first = format_bytes(TEXT_LIMIT);
+                    input.note = Some(Note::warning(
+                        "Large",
+                        format!("Only the first {first} of this response is here."),
+                    ));
+                }
+                if state.tools.diff.can_compare() {
+                    self.compare(state);
+                }
+            }
+            ToolAction::DecodeValue(value) => {
+                let is_text = tools::decode(&value).is_ok_and(|b| tools::as_text(&b).is_some());
+                let (tool, slot) = match is_text {
+                    true => (Tool::Codec, Slot::Base64),
+                    false => (Tool::Decode, Slot::Decode),
+                };
+                state.section = Section::Tools;
+                state.tools.tool = tool;
+                self.put(state, slot, value, String::new());
+            }
+            ToolAction::OpenAsFile => {
+                let value = state.tools.codec.base64.text.clone();
+                state.tools.tool = Tool::Decode;
+                self.put(state, Slot::Decode, value, String::new());
+            }
+        }
+    }
+
+    /// Replace a slot's text; what was there can be brought back.
+    fn put(&mut self, state: &mut AppState, slot: Slot, text: String, name: String) {
+        let limit = match slot {
+            Slot::Base64 | Slot::Decode => tools::BASE64_LIMIT,
+            _ => TEXT_LIMIT,
+        };
+        let Some(input) = state.tools.input_mut(slot) else {
+            return;
+        };
+        if text.len() > limit {
+            input.note = Some(Note::error(
+                "Too large",
+                format!(
+                    "The text is {}. The limit is {}.",
+                    format_bytes(text.len()),
+                    format_bytes(limit)
+                ),
+            ));
+            return;
+        }
+        let cleared = text.is_empty();
+        let old = std::mem::replace(input, Input { text, name, note: None });
+        if !old.text.is_empty() {
+            state.toasts.push(Toast {
+                title: format!("{} {}", slot.name(), if cleared { "cleared" } else { "replaced" }),
+                detail: None,
+                undo: None,
+                action: Some((
+                    "Undo".into(),
+                    Action::Tool(ToolAction::Restore(slot, old.text, old.name)),
+                )),
+                created: Instant::now(),
+                ttl: Duration::from_secs(8),
+                error: false,
+                links: Vec::new(),
+            });
+        }
+        if matches!(slot, Slot::Left | Slot::Right) {
+            state.tools.diff.result = None;
+            if state.tools.diff.auto_format && !cleared {
+                format_side(state, slot);
+            }
+        }
+        self.changed(state, slot);
+    }
+
+    fn changed(&mut self, state: &mut AppState, slot: Slot) {
+        match slot {
+            // A comparison under way is about the old text.
+            Slot::Left | Slot::Right => state.tools.diff.busy = None,
+            Slot::Encode => {}
+            Slot::Text | Slot::Base64 => recode(&mut state.tools.codec, slot),
+            Slot::Decode => self.decode(state),
+        }
+    }
+
+    fn compare(&mut self, state: &mut AppState) {
+        if !state.tools.diff.can_compare() {
+            return;
+        }
+        let job = state.next_job_id();
+        let diff = &mut state.tools.diff;
+        let (left, right) = (diff.left.text.clone(), diff.right.text.clone());
+        let (mode, auto, order) = (diff.mode, diff.auto_format, diff.ignore_order);
+        let lines = left.lines().count() + right.lines().count();
+        diff.busy = Some(Busy::new(job, format!("Comparing {lines} lines…")));
+        let emit = self.runtime.emitter();
+        self.runtime.spawn_blocking(move || {
+            let done = compare(mode, auto, order, &left, &right);
+            emit.emit(AppEvent::Tool(ToolEvent::Compared(job, Box::new(done))));
+        });
+    }
+
+    fn decode(&mut self, state: &mut AppState) {
+        let job = state.next_job_id();
+        let decode = &mut state.tools.decode;
+        decode.busy = None;
+        decode.loaded = None;
+        decode.input.note = None;
+        if decode.input.text.trim().is_empty() {
+            return;
+        }
+        decode.busy = Some(Busy::new(job, "Decoding…"));
+        let text = decode.input.text.clone();
+        let emit = self.runtime.emitter();
+        self.runtime.spawn_blocking(move || {
+            let result = tools::decode(&text).map(Opened::new);
+            emit.emit(AppEvent::Tool(ToolEvent::Decoded(job, result)));
+        });
+    }
+
+    fn open_tool_file(&mut self, state: &mut AppState, slot: Slot, path: PathBuf) {
+        let limit = match slot {
+            Slot::Decode | Slot::Base64 => tools::BASE64_LIMIT,
+            Slot::Encode => tools::FILE_LIMIT,
+            _ => TEXT_LIMIT,
+        } as u64;
+        let job = state.next_job_id();
+        state.tools.reading.retain(|(s, _)| *s != slot);
+        let busy = Busy::new(job, format!("Reading {}…", file_name(&path)));
+        state.tools.reading.push((slot, busy));
+        let emit = self.runtime.emitter();
+        self.runtime.spawn_blocking(move || {
+            let read = || {
+                let failed = |e: std::io::Error| ReadError::Failed(e.to_string());
+                let size = std::fs::metadata(&path).map_err(failed)?.len();
+                if size > limit {
+                    return Err(ReadError::TooLarge(size));
+                }
+                // Never more than the limit, whatever the size said.
+                let mut bytes = Vec::new();
+                let file = std::fs::File::open(&path).map_err(failed)?;
+                std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).map_err(failed)?;
+                if bytes.len() as u64 > limit {
+                    return Err(ReadError::TooLarge(bytes.len() as u64));
+                }
+                Ok(bytes)
+            };
+            emit.emit(AppEvent::Tool(match (slot, read()) {
+                (Slot::Encode, Ok(bytes)) => {
+                    ToolEvent::Encoded(job, slot, file_name(&path), Box::new(Opened::new(bytes)))
+                }
+                (_, result) => ToolEvent::Read(job, slot, path, result),
+            }));
+        });
+    }
+
+    fn save_decoded(&mut self, state: &mut AppState) {
+        let decode = &state.tools.decode;
+        let Some(loaded) = &decode.loaded else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new().set_file_name(&decode.name);
+        if let Some(folder) = funnel_infrastructure::paths::downloads_dir() {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        match std::fs::write(&path, loaded.bytes.as_slice()) {
+            Ok(()) => state.toasts.push(Toast {
+                title: format!("Saved to {}", path.display()),
+                detail: None,
+                undo: None,
+                action: Some((crate::platform::show_file_label().into(), Action::RevealPath(path))),
+                created: Instant::now(),
+                ttl: Duration::from_secs(8),
+                error: false,
+                links: Vec::new(),
+            }),
+            Err(e) => state.toast_error(format!("Couldn't save: {e}")),
+        }
+    }
+
+    pub(super) fn on_tool_event(&mut self, state: &mut AppState, event: ToolEvent) {
+        match event {
+            ToolEvent::Compared(job, done) => {
+                let tools = &mut state.tools;
+                let diff = &mut tools.diff;
+                if diff.busy.as_ref().is_none_or(|b| b.job != job) {
+                    return;
+                }
+                diff.busy = None;
+                match *done {
+                    Compared::Refused(left, right) => {
+                        let place = match (&left, &right) {
+                            (Some(p), _) => Some((Slot::Left, p.at)),
+                            (_, Some(p)) => Some((Slot::Right, p.at)),
+                            _ => None,
+                        };
+                        let note =
+                            |p: Problem| problem_note(p, Slot::Left).action("Compare as text", ToolAction::AsText);
+                        diff.left.note = left.map(note);
+                        diff.right.note = right.map(note);
+                        tools.focus = place;
+                    }
+                    Compared::Done {
+                        left,
+                        right,
+                        comparison,
+                        same,
+                    } => {
+                        for (input, text) in [(&mut diff.left, left), (&mut diff.right, right)] {
+                            if let Some(text) = text {
+                                input.text = text;
+                            }
+                        }
+                        diff.result = Some(DiffResult::new(comparison, same));
+                    }
+                }
+            }
+            ToolEvent::Decoded(job, result) => {
+                let ctx = self.runtime.ctx();
+                let decode = &mut state.tools.decode;
+                if decode.busy.as_ref().is_none_or(|b| b.job != job) {
+                    return;
+                }
+                decode.busy = None;
+                match result {
+                    Ok(opened) => {
+                        decode.loaded = Some(opened.load(ctx));
+                        decode.name_after_kind();
+                    }
+                    Err(p) => decode.input.note = Some(problem_note(p, Slot::Decode)),
+                }
+            }
+            ToolEvent::Encoded(job, slot, name, opened) => {
+                if !finished_reading(state, job, slot) {
+                    return;
+                }
+                let loaded = opened.load(self.runtime.ctx());
+                let encode = &mut state.tools.encode;
+                encode.name = name;
+                encode.note = None;
+                encode.loaded = Some(loaded);
+                encode_output(state);
+            }
+            ToolEvent::Read(job, slot, path, result) => {
+                if finished_reading(state, job, slot) {
+                    self.file_read(state, slot, path, result);
+                }
+            }
+        }
+    }
+
+    fn file_read(&mut self, state: &mut AppState, slot: Slot, path: PathBuf, result: Result<Vec<u8>, ReadError>) {
+        let name = file_name(&path);
+        let note = match result {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
+                    self.put(state, slot, text, name);
+                    return;
+                }
+                Err(_) => Note::error("Not text", format!("{name} isn't UTF-8 text.")),
+            },
+            Err(ReadError::TooLarge(size)) => {
+                let size = format_bytes(size as usize);
+                let limit = match slot {
+                    Slot::Encode => format!("The limit is {}.", format_bytes(tools::FILE_LIMIT)),
+                    Slot::Decode | Slot::Base64 => format!("The limit is {}.", format_bytes(tools::BASE64_LIMIT)),
+                    Slot::Text => format!("The limit for text is {}.", format_bytes(TEXT_LIMIT)),
+                    _ => format!("Text Diff opens files up to {}.", format_bytes(TEXT_LIMIT)),
+                };
+                Note::error("Too large", format!("{name} is {size}. {limit}"))
+            }
+            Err(ReadError::Failed(e)) => {
+                state.toast_error(format!("Couldn't open: {e}"));
+                return;
+            }
+        };
+        let note = match slot {
+            Slot::Text => note.action("Use File to Base64", ToolAction::OpenFile(Slot::Encode, path)),
+            _ => note.action("Choose another…", ToolAction::Browse(slot)),
+        };
+        match state.tools.input_mut(slot) {
+            Some(input) => input.note = Some(note),
+            None => state.tools.encode.note = Some(note),
+        }
+    }
+}
+
+/// Whether this read is still wanted.
+fn finished_reading(state: &mut AppState, job: u64, slot: Slot) -> bool {
+    let before = state.tools.reading.len();
+    state.tools.reading.retain(|(s, b)| !(*s == slot && b.job == job));
+    state.tools.reading.len() < before
+}
+
+/// Tidy one side in place, or say why it can't be. Very large text waits for
+/// Compare, which does it in the background.
+fn format_side(state: &mut AppState, slot: Slot) {
+    let mode = state.tools.diff.mode;
+    let Some(input) = state.tools.input_mut(slot) else {
+        return;
+    };
+    if mode == DiffMode::Text || input.text.trim().is_empty() || input.text.len() > EDIT_LIMIT {
+        return;
+    }
+    match tidy(mode, &input.text) {
+        Ok(text) => {
+            input.text = text;
+            input.note = None;
+        }
+        Err(p) => input.note = Some(problem_note(p, slot).action("Compare as text", ToolAction::AsText)),
+    }
+}
+
+fn encode_output(state: &mut AppState) {
+    let encode = &mut state.tools.encode;
+    let Some(loaded) = &encode.loaded else {
+        return;
+    };
+    let mut body = tools::encode(&loaded.bytes);
+    if encode.wrap > 0 {
+        body = tools::wrap_base64(&body, encode.wrap);
+    }
+    encode.output = match encode.plain {
+        true => body,
+        false => format!("data:{};base64,{body}", loaded.kind.unwrap_or(FileType::Other).mime()),
+    };
+}
+
+/// What ⇧⌘R copies in the tool on screen.
+fn copied(state: &AppState) -> Option<String> {
+    let tools = &state.tools;
+    let text = match tools.tool {
+        Tool::TextDiff => tools.diff.result.as_ref()?.comparison.to_text(),
+        Tool::Codec => match tools.codec.result? {
+            Slot::Base64 => tools.codec.base64.text.clone(),
+            _ => tools.codec.text.text.clone(),
+        },
+        Tool::Decode => return None,
+        Tool::Encode => tools.encode.output.clone(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done(c: Compared) -> (tools::Comparison, Option<(&'static str, bool)>) {
+        match c {
+            Compared::Done { comparison, same, .. } => (comparison, same),
+            Compared::Refused(..) => panic!("refused"),
+        }
+    }
+
+    #[test]
+    fn says_what_is_the_same() {
+        use DiffMode::*;
+        let says = |mode, auto, order, l: &str, r: &str| done(compare(mode, auto, order, l, r)).1;
+        assert_eq!(
+            says(Json, true, true, "{}", "{}"),
+            Some(("Both sides are the same.", false))
+        );
+        assert_eq!(
+            says(Json, true, true, "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}"),
+            Some(("Only spacing and key order differ.", true))
+        );
+        assert_eq!(says(Json, true, false, "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}"), None);
+        assert_eq!(
+            says(Json, false, true, "[1]", "[ 1 ]"),
+            Some(("Only spacing differs.", true))
+        );
+        assert_eq!(
+            says(Sql, true, true, "select 1", "SELECT\n1"),
+            Some(("Only spacing and keyword case differ.", true))
+        );
+        assert_eq!(
+            says(Text, true, true, "a\r\n", "a\n"),
+            Some(("Only line endings differ.", false))
+        );
+        assert_eq!(says(Text, true, true, "a", "b"), None);
+    }
+
+    #[test]
+    fn a_broken_side_is_refused_and_left_alone() {
+        let Compared::Refused(left, right) = compare(DiffMode::Json, true, true, "{", "{}") else {
+            panic!("compared");
+        };
+        assert!(left.is_some() && right.is_none());
+        // Text mode takes anything.
+        assert_eq!(done(compare(DiffMode::Text, true, true, "{", "{}")).0.changed, 1);
+    }
+
+    #[test]
+    fn either_side_of_encode_and_decode_fills_the_other() {
+        let mut c = CodecTool::default();
+        c.text.text = "hi ☕".into();
+        recode(&mut c, Slot::Text);
+        assert_eq!((c.base64.text.as_str(), c.result), ("aGkg4piV", Some(Slot::Base64)));
+        c.text.text.clear();
+        recode(&mut c, Slot::Base64);
+        assert_eq!((c.text.text.as_str(), c.result), ("hi ☕", Some(Slot::Text)));
+        // A wrong character empties the old result.
+        c.base64.text.push('%');
+        recode(&mut c, Slot::Base64);
+        assert!(c.text.text.is_empty() && c.base64.blocked());
+        c.base64.text = "iVBORw0KGgo=".into();
+        recode(&mut c, Slot::Base64);
+        assert_eq!(
+            c.text.note.as_ref().map(|n| n.sentence.as_str()),
+            Some("These bytes look like PNG.")
+        );
+        c.base64.text.clear();
+        recode(&mut c, Slot::Base64);
+        assert_eq!(c.result, None);
+    }
+
+    #[test]
+    fn previews_are_small_and_broken_images_have_none() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2000, 10)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let opened = Opened::new(png.into_inner());
+        assert_eq!(opened.size, Some((2000, 10)));
+        assert!(opened.preview.unwrap().width() <= 1024);
+        let broken = Opened::new(b"\x89PNG\r\n\x1a\nnope".to_vec());
+        assert_eq!((broken.kind, broken.size), (Some(FileType::Png), None));
+        assert!(broken.preview.is_none());
+    }
+}

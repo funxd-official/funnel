@@ -15,6 +15,7 @@ mod save_env;
 mod schema_reload;
 mod scripts;
 mod tests;
+mod tools;
 mod update;
 mod workspace;
 
@@ -23,6 +24,7 @@ pub use env_page::{environment_name_problem, viewed as viewed_env};
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
 pub use schema_reload::ReloadFrom;
+pub use tools::ToolEvent;
 pub use update::update_jobs;
 
 use crate::actions::Action;
@@ -70,7 +72,11 @@ impl Controller {
                     }
                 }
                 state.section = s;
+                if s == Section::Tools {
+                    self.tool(state, crate::state::ToolAction::Show(state.tools.tool));
+                }
             }
+            Action::Tool(action) => self.tool(state, action),
             Action::OpenSettings(page) => {
                 state.section = Section::Settings;
                 state.settings_page = page;
@@ -448,7 +454,7 @@ impl Controller {
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
             Action::FocusSearch => {
-                if matches!(state.section, Section::Git | Section::Settings) {
+                if matches!(state.section, Section::Git | Section::Tools | Section::Settings) {
                     state.section = Section::Collections;
                 }
                 crate::ui::kit::focus_search(ctx);
@@ -804,6 +810,7 @@ impl Controller {
                 tls,
                 result,
             } => self.on_reflected(state, job, address, tls, result),
+            AppEvent::Tool(event) => self.on_tool_event(state, event),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),

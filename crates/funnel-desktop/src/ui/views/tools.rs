@@ -1,0 +1,1131 @@
+//! Tools (screens 45–48): Text Diff, Base64 encode / decode, Base64 to file
+//! and File to Base64.
+
+use super::common::{pane_header, split, Side, PAD};
+use crate::actions::Action;
+use crate::state::{
+    AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Note, Slot, Tool,
+    ToolAction, ToolsState, EDIT_LIMIT,
+};
+use crate::ui::kit::icons::{self, Icon};
+use crate::ui::kit::{
+    banner, caret, checkbox, code_view, dashed_rect, field_label, highlight, hline, input, muted, numbered_editor,
+    plural, primary_button, primary_button_enabled, secondary_button, segmented, small_link, wrapped_editor,
+    BannerKind, Lang, Place, LINE_HEIGHT,
+};
+use crate::ui::theme::{c, font, shortcut, stroke, tint, FILL_8};
+use egui::{pos2, vec2, Align, Align2, Color32, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui};
+use funnel_domain::response::format_bytes;
+use funnel_domain::tools::{Cell, FileType, RowKind};
+
+/// How much of a long Base64 text is drawn; all of it is used and copied.
+const SHOWN: usize = 4 * 1024;
+const FOOTER_H: f32 = 48.0;
+
+pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
+    let mut tool_out = Vec::new();
+    let tools = &mut state.tools;
+    if state.dialog.is_none() {
+        stray_paste(ui, tools, &mut tool_out);
+    }
+    match tools.tool {
+        Tool::TextDiff => text_diff(ui, tools, &mut tool_out),
+        Tool::Codec => codec(ui, tools, &mut tool_out),
+        Tool::Decode => decode(ui, tools, &mut tool_out),
+        Tool::Encode => encode(ui, tools, &mut tool_out),
+    }
+    out.extend(tool_out.into_iter().map(Action::Tool));
+}
+
+/// The Paste links, and ⌘V while nothing has the cursor.
+fn stray_paste(ui: &Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
+    let idle = ui.ctx().memory(|m| m.focused().is_none());
+    if tools.pasting.is_none() && !idle {
+        return;
+    }
+    let pasted = ui.input_mut(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::Paste(_)))?;
+        match i.events.remove(at) {
+            egui::Event::Paste(text) => Some(text),
+            _ => None,
+        }
+    });
+    if let Some(text) = pasted {
+        let slot = tools.pasting.take().unwrap_or_else(|| tools.open_slot());
+        out.push(ToolAction::Put(slot, text, "Pasted".into()));
+    }
+}
+
+// ---------------------------------------------------------------- pieces
+
+/// The rest of the panel, with a bar at its bottom while `show`. The body
+/// sits in the same child either way, so an editor in it keeps the keyboard.
+fn with_footer(ui: &mut Ui, show: bool, body: impl FnOnce(&mut Ui), footer: impl FnOnce(&mut Ui)) {
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.max.y - if show { FOOTER_H } else { 0.0 };
+    let mut top = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(rect.min, pos2(rect.max.x, y)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    top.set_clip_rect(top.max_rect().intersect(ui.clip_rect()));
+    body(&mut top);
+    if !show {
+        ui.allocate_rect(rect, Sense::hover());
+        return;
+    }
+    ui.painter().hline(rect.x_range(), y, stroke(1.0, c::LINE));
+    let bar = Rect::from_min_max(
+        pos2(rect.min.x + PAD as f32, y),
+        pos2(rect.max.x - PAD as f32, rect.max.y),
+    );
+    let mut bottom = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bar)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    footer(&mut bottom);
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.add(Label::new(RichText::new(text).font(font::strong(font::BODY)).color(c::TEXT)).selectable(false));
+}
+
+fn dim(ui: &mut Ui, text: &str) {
+    ui.add(
+        Label::new(RichText::new(text).font(font::sans(font::BODY)).color(c::MUTED))
+            .truncate()
+            .selectable(false),
+    );
+}
+
+/// Text in the middle of a pane with nothing in it yet.
+fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let area = ui.max_rect().intersect(ui.clip_rect());
+    let size = vec2(340.0_f32.min(area.width() - 24.0), 170.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_center_size(area.center(), size))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    child.spacing_mut().item_spacing.y = 6.0;
+    add(&mut child);
+}
+
+fn hint(ui: &mut Ui, icon: Option<Icon>, heading: &str, body: &str) {
+    if let Some(icon) = icon {
+        icons::tile(ui, icon, 56.0);
+        ui.add_space(4.0);
+    }
+    ui.add(Label::new(RichText::new(heading).font(font::strong(13.5)).color(c::TEXT)).selectable(false));
+    ui.add(
+        Label::new(RichText::new(body).font(font::sans(font::BODY)).color(c::MUTED))
+            .wrap()
+            .selectable(false),
+    );
+}
+
+fn spinner(ui: &mut Ui, busy: &Busy, out: &mut Vec<ToolAction>) {
+    // It appears by itself once the work takes a while.
+    ui.ctx().request_repaint_after(Busy::QUIET);
+    if busy.visible() {
+        centered(ui, |ui| {
+            ui.add_space(40.0);
+            ui.add(egui::Spinner::new().size(16.0).color(c::ACCENT));
+            ui.label(RichText::new(&busy.label).font(font::sans(font::BODY)).color(c::SOFT));
+            if secondary_button(ui, "Cancel Esc").clicked() {
+                out.push(ToolAction::Cancel);
+            }
+        });
+    }
+}
+
+fn note_banner(ui: &mut Ui, note: &Note, out: &mut Vec<ToolAction>) {
+    let kind = if note.error {
+        BannerKind::Error
+    } else {
+        BannerKind::Warning
+    };
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAD,
+            right: PAD,
+            top: PAD,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            let action = note.action.as_ref();
+            let o = banner(
+                ui,
+                kind,
+                note.label,
+                &note.sentence,
+                None,
+                action.map(|(l, _)| *l),
+                false,
+            );
+            if let Some((_, action)) = action.filter(|_| o.action) {
+                out.push(action.clone());
+            }
+        });
+}
+
+fn check(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
+    let mut changed = checkbox(ui, on).changed();
+    ui.spacing_mut().item_spacing.x = 7.0;
+    let text = Label::new(RichText::new(label).font(font::sans(font::BODY)).color(c::SOFT)).sense(Sense::click());
+    if ui.add(text).clicked() {
+        *on = !*on;
+        changed = true;
+    }
+    changed
+}
+
+/// Open file…, Paste, Copy, Clear at the right of a pane's header.
+fn header_links(ui: &mut Ui, slot: Slot, has_text: bool, open: bool, copy: bool, out: &mut Vec<ToolAction>) {
+    if has_text && small_link(ui, "Clear", c::SOFT).clicked() {
+        out.push(ToolAction::Clear(slot));
+    }
+    if has_text && copy && small_link(ui, "Copy", c::SOFT).clicked() {
+        out.push(ToolAction::CopySide(slot));
+    }
+    if small_link(ui, "Paste", c::SOFT).clicked() {
+        out.push(ToolAction::Paste(slot));
+    }
+    if open && small_link(ui, "Open file…", c::SOFT).clicked() {
+        out.push(ToolAction::Browse(slot));
+    }
+}
+
+/// One slot's text: an editor, or a read-only view when it is very large.
+/// Says what it needs while empty.
+fn editor(
+    ui: &mut Ui,
+    tools: &mut ToolsState,
+    slot: Slot,
+    lang: Lang,
+    wrap: bool,
+    (icon, heading, body): (Icon, &str, &str),
+    out: &mut Vec<ToolAction>,
+) {
+    let reading = tools.reading.iter().find(|(s, _)| *s == slot).map(|(_, b)| b.clone());
+    if let Some(busy) = reading {
+        spinner(ui, &busy, out);
+        return;
+    }
+    let go_to = tools.focus.filter(|(s, _)| *s == slot).map(|(_, at)| at);
+    if go_to.is_some() {
+        tools.focus = None;
+    }
+    let Some(input) = tools.input_mut(slot) else {
+        return;
+    };
+    if let Some(note) = &input.note {
+        note_banner(ui, note, out);
+    } else {
+        ui.add_space(8.0);
+    }
+    if input.text.len() > EDIT_LIMIT {
+        Frame::new().inner_margin(Margin::symmetric(PAD, 0)).show(ui, |ui| {
+            if wrap {
+                long_text(ui, &input.text);
+            } else {
+                muted(ui, "Large text can't be edited here.");
+                code_view(ui, ("tool_view", slot as u8), &input.text, lang);
+            }
+        });
+        return;
+    }
+    let place = Place {
+        go_to,
+        wrong: input.note.as_ref().filter(|n| n.error).and_then(|n| n.at),
+    };
+    let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    let height = ui.available_height();
+    let salt = ("tool", slot as u8);
+    let shown = if wrap {
+        wrapped_editor(ui, salt, &mut input.text, lang, height, place)
+    } else {
+        numbered_editor(ui, salt, &mut input.text, lang, height, place)
+    };
+    if shown.response.changed() {
+        input.note = None;
+        if pasted {
+            input.name = "Pasted".into();
+        }
+        out.push(if pasted {
+            ToolAction::Pasted(slot)
+        } else {
+            ToolAction::Changed(slot)
+        });
+    }
+    if input.text.is_empty() && input.note.is_none() {
+        let can_open = slot != Slot::Base64;
+        centered(ui, |ui| {
+            hint(ui, Some(icon), heading, body);
+            if can_open {
+                ui.add_space(6.0);
+                if secondary_button(ui, "Open file…").clicked() {
+                    out.push(ToolAction::Browse(slot));
+                }
+            }
+        });
+    }
+}
+
+/// The start of a long Base64 text.
+fn long_text(ui: &mut Ui, text: &str) {
+    let mut end = SHOWN.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    ScrollArea::vertical()
+        .id_salt("tool_long")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut job = egui::text::LayoutJob::simple(
+                text[..end].to_owned(),
+                font::mono(font::BODY),
+                c::SOFT,
+                ui.available_width(),
+            );
+            job.wrap.break_anywhere = true;
+            ui.add_space(8.0);
+            ui.add(Label::new(job).selectable(true));
+        });
+}
+
+fn count_label(text: &str) -> String {
+    // Counting the characters of a long text on every frame takes too long.
+    let long = text.len() > EDIT_LIMIT;
+    let count = thousands(if long { text.len() } else { text.chars().count() });
+    match long {
+        true => format!("{count} characters · showing the first {}", format_bytes(SHOWN)),
+        false => format!("{count} characters"),
+    }
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let groups: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .filter_map(|g| std::str::from_utf8(g).ok())
+        .collect();
+    groups.join(",")
+}
+
+// ---------------------------------------------------------------- Text Diff
+
+fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
+    diff_bar(ui, &mut tools.diff, out);
+    if let Some(busy) = tools.diff.busy.clone().filter(Busy::visible) {
+        let rect = ui.available_rect_before_wrap();
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        spinner(&mut child, &busy, out);
+        return;
+    }
+    if tools.diff.busy.is_some() {
+        ui.ctx().request_repaint_after(Busy::QUIET);
+    }
+    if tools.diff.result.is_some() {
+        diff_result(ui, &mut tools.diff, out);
+        return;
+    }
+    let (lang, what) = match tools.diff.mode {
+        DiffMode::Json => (Lang::Json, "JSON"),
+        DiffMode::Sql => (Lang::Sql, "SQL"),
+        DiffMode::Text => (Lang::Plain, "text"),
+    };
+    let body = format!("Paste or type {what} here, or drop a file.");
+    split(ui, 0.5, |ui, side| {
+        let (slot, name, empty) = match side {
+            Side::Left => (
+                Slot::Left,
+                "Left",
+                (Icon::Tools, "Nothing to compare yet", body.as_str()),
+            ),
+            Side::Right => (Slot::Right, "Right", (Icon::File, "Add the other side", body.as_str())),
+        };
+        let input = match side {
+            Side::Left => &tools.diff.left,
+            Side::Right => &tools.diff.right,
+        };
+        let (from, has_text) = (input.name.clone(), !input.text.is_empty());
+        side_header(ui, name, &from, |ui| header_links(ui, slot, has_text, true, false, out));
+        editor(ui, tools, slot, lang, false, empty, out);
+    });
+}
+
+/// `Left  orders.json` and, on the right, the actions, which keep their room.
+fn side_header(ui: &mut Ui, name: &str, from: &str, actions: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let inner = rect.shrink2(vec2(PAD as f32, 0.0));
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 16.0;
+    actions(&mut right);
+    right.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        title(ui, name);
+        if !from.is_empty() {
+            dim(ui, from);
+        }
+    });
+}
+
+fn diff_bar(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let ui = &mut bar;
+    ui.spacing_mut().item_spacing.x = 14.0;
+    let modes = [
+        (DiffMode::Json, "JSON"),
+        (DiffMode::Sql, "SQL"),
+        (DiffMode::Text, "Text"),
+    ];
+    let mut changed = segmented(ui, &mut diff.mode, &modes);
+    if changed {
+        // What was wrong as JSON may be fine as SQL.
+        for input in [&mut diff.left, &mut diff.right] {
+            input.note = input.note.take().filter(|n| n.at.is_none());
+        }
+    }
+    if diff.mode != DiffMode::Text {
+        changed |= ui
+            .horizontal(|ui| check(ui, &mut diff.auto_format, "Auto format"))
+            .inner;
+    }
+    if diff.mode == DiffMode::Json {
+        changed |= ui
+            .horizontal(|ui| check(ui, &mut diff.ignore_order, "Ignore key order"))
+            .inner;
+    }
+    if changed {
+        diff.busy = None;
+        if diff.result.take().is_some() {
+            out.push(ToolAction::Compare);
+        }
+    }
+    let enter = shortcut("↵");
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if diff.result.is_some() {
+            if secondary_button(ui, &format!("Edit {enter}")).clicked() {
+                out.push(ToolAction::Edit);
+            }
+        } else if primary_button_enabled(ui, &format!("Compare {enter}"), diff.can_compare()).clicked()
+            && diff.can_compare()
+        {
+            out.push(ToolAction::Compare);
+        }
+        if secondary_button(ui, "Swap sides").on_hover_text("F6").clicked() {
+            out.push(ToolAction::Swap);
+        }
+    });
+}
+
+fn diff_result(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
+    let Some(result) = &mut diff.result else {
+        return;
+    };
+    if let Some((sentence, as_text)) = result.same {
+        Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+            let action = as_text.then_some("Compare as text");
+            if banner(ui, BannerKind::Ok, "No differences", sentence, None, action, false).action {
+                out.push(ToolAction::AsText);
+            }
+        });
+        hline(ui);
+    } else {
+        summary(ui, result, out);
+        if !result.comparison.is_aligned() {
+            Frame::new().inner_margin(Margin::symmetric(PAD, 10)).show(ui, |ui| {
+                banner(
+                    ui,
+                    BannerKind::Warning,
+                    "Not aligned",
+                    "Too many different lines to match up. Showing left as removed, right as added.",
+                    None,
+                    None,
+                    false,
+                );
+            });
+            hline(ui);
+        }
+    }
+    let half = (ui.available_width() / 2.0).round();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (name, input) in [("Left", &diff.left), ("Right", &diff.right)] {
+            ui.allocate_ui(vec2(half, 37.0), |ui| {
+                ui.set_width(half);
+                side_header(ui, name, &input.name, |_| {});
+            });
+        }
+    });
+    let lang = match diff.mode {
+        DiffMode::Json => Lang::Json,
+        DiffMode::Sql => Lang::Sql,
+        DiffMode::Text => Lang::Plain,
+    };
+    rows(ui, result, lang);
+}
+
+fn summary(ui: &mut Ui, result: &mut DiffResult, out: &mut Vec<ToolAction>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0, c::PANEL);
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let ui = &mut bar;
+    ui.spacing_mut().item_spacing.x = 14.0;
+    let found = &result.comparison;
+    for (text, color) in [
+        (format!("{} changed", found.changed), c::ACCENT),
+        (format!("+ {} added", found.added), c::OK),
+        (format!("− {} removed", found.removed), c::ERR),
+    ] {
+        ui.label(RichText::new(text).font(font::sans(font::BODY)).color(color));
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for (arrow, tip, by) in [
+            ("↓", "Next difference · F7", 1),
+            ("↑", "Previous difference · Shift+F7", -1),
+        ] {
+            let resp = secondary_button(ui, arrow).on_hover_text(tip);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+            if resp.clicked() {
+                result.step(by);
+            }
+        }
+        ui.label(
+            RichText::new(format!("{} of {}", result.at + 1, result.stops.len()))
+                .font(font::mono(11.5))
+                .color(c::MUTED),
+        );
+        if small_link(ui, "Copy result", c::SOFT).clicked() {
+            out.push(ToolAction::CopyResult);
+        }
+    });
+}
+
+/// Longest line drawn.
+/// shortcut: the rest of a longer line isn't shown (it is compared and copied); wrap rows if that bites.
+const LINE_SHOWN: usize = 2000;
+const GUTTER: f32 = 50.0;
+
+fn rows(ui: &mut Ui, result: &mut DiffResult, lang: Lang) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let half = (ui.available_width() / 2.0).round();
+    let view = ui.available_rect_before_wrap();
+    let stop = result.stops.get(result.at).copied();
+    let mut area = ScrollArea::vertical().id_salt("tool_rows").auto_shrink([false, false]);
+    if result.scroll {
+        result.scroll = false;
+        let line = result
+            .items
+            .iter()
+            .position(|i| Some(*i) == stop.map(DiffItem::Row))
+            .unwrap_or(0);
+        area = area.vertical_scroll_offset((line as f32 * LINE_HEIGHT - view.height() / 3.0).max(0.0));
+    }
+    // Both sides move sideways together.
+    if ui.rect_contains_pointer(view) {
+        result.x -= ui.input(|i| i.smooth_scroll_delta.x);
+    }
+    let mut widest: f32 = 0.0;
+    let mut opened = None;
+    area.show_rows(ui, LINE_HEIGHT, result.items.len(), |ui, range| {
+        for item in &result.items[range] {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click());
+            let (left, right) = rect.split_left_right_at_x(view.left() + half);
+            match *item {
+                DiffItem::Fold(first, count) => {
+                    ui.painter().rect_filled(rect, 0, c::PANEL);
+                    let color = if resp.hovered() { c::SOFT } else { c::DIM };
+                    for side in [left, right] {
+                        ui.painter().text(
+                            side.left_center() + vec2(GUTTER, 0.0),
+                            Align2::LEFT_CENTER,
+                            format!("⋯ {}", plural(count, "unchanged line")),
+                            font::sans(11.0),
+                            color,
+                        );
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        opened = Some(first);
+                    }
+                }
+                DiffItem::Row(i) => {
+                    let row = &result.comparison.rows[i];
+                    let changed = row.kind != RowKind::Same;
+                    let w1 = cell(
+                        ui,
+                        left,
+                        row.left.as_ref(),
+                        changed.then_some(("−", c::ERR)),
+                        result.x,
+                        lang,
+                    );
+                    let w2 = cell(
+                        ui,
+                        right,
+                        row.right.as_ref(),
+                        changed.then_some(("+", c::OK)),
+                        result.x,
+                        lang,
+                    );
+                    widest = widest.max(w1).max(w2);
+                    if stop == Some(i) {
+                        let bar = Rect::from_min_size(left.min, vec2(2.0, LINE_HEIGHT));
+                        ui.painter().rect_filled(bar, 0, c::ACCENT);
+                    }
+                }
+            }
+        }
+    });
+    ui.painter()
+        .vline(view.left() + half, view.y_range(), stroke(1.0, c::LINE));
+    result.x = result.x.clamp(0.0, (widest + GUTTER + 20.0 - half).max(0.0));
+    if let Some(first) = opened {
+        result.opened.insert(first);
+        result.fold();
+    }
+}
+
+/// One side of a row; returns how wide its text is.
+fn cell(ui: &Ui, rect: Rect, cell: Option<&Cell>, sign: Option<(&str, Color32)>, x: f32, lang: Lang) -> f32 {
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let Some(cell) = cell else {
+        painter.rect_filled(rect, 0, c::PANEL);
+        return 0.0;
+    };
+    if let Some((_, color)) = sign {
+        painter.rect_filled(rect, 0, tint(color, FILL_8));
+    }
+    let shown: String = match cell.text.char_indices().nth(LINE_SHOWN) {
+        Some((end, _)) => format!("{}…", &cell.text[..end]),
+        None => cell.text.clone(),
+    };
+    let galley = ui.fonts(|f| f.layout_job(highlight(&shown, lang, &font::mono(font::BODY))));
+    let text_rect = Rect::from_min_max(pos2(rect.min.x + GUTTER, rect.min.y), rect.max);
+    let text = painter.with_clip_rect(text_rect.intersect(painter.clip_rect()));
+    // A row's line height leaves its extra room under the letters.
+    let origin = pos2(text_rect.min.x - x, rect.center().y - galley.size().y / 2.0 + 2.5);
+    if let Some((_, color)) = sign {
+        for mark in &cell.marks {
+            let at = |i: usize| {
+                let cursor = egui::text::CCursor::new(i.min(LINE_SHOWN));
+                origin.x + galley.pos_from_ccursor(cursor).min.x
+            };
+            let r = Rect::from_x_y_ranges(at(mark.start)..=at(mark.end), rect.y_range().shrink(2.0));
+            text.rect_filled(r, 2, tint(color, 75));
+        }
+    }
+    let width = galley.size().x;
+    text.galley(origin, galley, c::TEXT);
+    painter.text(
+        pos2(rect.min.x + 28.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        cell.number.to_string(),
+        font::mono(11.5),
+        c::DIM,
+    );
+    if let Some((sign, color)) = sign {
+        painter.text(
+            pos2(rect.min.x + 36.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            sign,
+            font::mono(font::BODY),
+            color,
+        );
+    }
+    width
+}
+
+// ---------------------------------------------------------------- Encode / decode
+
+fn codec(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
+    split(ui, 0.5, |ui, side| {
+        let (slot, name) = match side {
+            Side::Left => (Slot::Text, "Text"),
+            Side::Right => (Slot::Base64, "Base64"),
+        };
+        let computed = tools.codec.result == Some(slot);
+        let input = match side {
+            Side::Left => &tools.codec.text,
+            Side::Right => &tools.codec.base64,
+        };
+        let has_text = !input.text.is_empty();
+        let from = if computed { "Result" } else { input.name.as_str() }.to_string();
+        let count = match side {
+            Side::Left => format!(
+                "{} characters · {}",
+                thousands(input.text.chars().count()),
+                format_bytes(input.text.len())
+            ),
+            Side::Right => count_label(&input.text),
+        };
+        side_header(ui, name, &from, |ui| {
+            header_links(ui, slot, has_text, side == Side::Left, true, out)
+        });
+        let blocked = computed && !has_text && tools.codec.base64.blocked();
+        let body = |ui: &mut Ui| {
+            if blocked {
+                centered(ui, |ui| {
+                    ui.add_space(70.0);
+                    dim(ui, "Nothing to show until the Base64 is valid.");
+                });
+                return;
+            }
+            let (lang, empty) = match side {
+                Side::Left => (
+                    Lang::Plain,
+                    (Icon::Swap, "Type text to encode", "Or paste it, or drop a text file."),
+                ),
+                Side::Right => (
+                    Lang::Plain,
+                    (Icon::Swap, "Paste Base64 to decode", "The text shows up on the left."),
+                ),
+            };
+            editor(ui, tools, slot, lang, side == Side::Right, empty, out);
+        };
+        with_footer(ui, has_text, body, |ui| dim(ui, &count));
+    });
+}
+
+// ---------------------------------------------------------------- Base64 to file
+
+fn decode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
+    split(ui, 0.5, |ui, side| match side {
+        Side::Left => {
+            let input = &tools.decode.input;
+            let (has_text, from) = (!input.text.is_empty(), input.name.clone());
+            let count = count_label(&input.text);
+            side_header(ui, "Base64 or data URL", if has_text { &from } else { "" }, |ui| {
+                header_links(ui, Slot::Decode, has_text, true, false, out)
+            });
+            let body = |ui: &mut Ui| {
+                let empty = (
+                    Icon::File,
+                    "Paste Base64 here",
+                    "Plain Base64 or a data URL. You can also drop a text file.",
+                );
+                editor(ui, tools, Slot::Decode, Lang::Plain, true, empty, out);
+            };
+            with_footer(ui, has_text, body, |ui| dim(ui, &count));
+        }
+        Side::Right => {
+            side_header(ui, "File", "", |_| {});
+            decoded(ui, &mut tools.decode, out);
+        }
+    });
+}
+
+fn decoded(ui: &mut Ui, tool: &mut DecodeTool, out: &mut Vec<ToolAction>) {
+    if let Some(busy) = &tool.busy {
+        spinner(ui, busy, out);
+        return;
+    }
+    let Some(loaded) = &tool.loaded else {
+        centered(ui, |ui| {
+            ui.add_space(60.0);
+            if tool.input.text.is_empty() {
+                let body = "Funnel finds out what it is once there is Base64 on the left.";
+                hint(ui, None, "No file yet", body);
+            } else {
+                dim(ui, "Nothing to show until the text is valid.");
+            }
+        });
+        return;
+    };
+    let (detected, size, bytes) = (loaded.kind, loaded.size, loaded.bytes.len());
+    let chosen = tool.kind;
+    let mut name = std::mem::take(&mut tool.name);
+    let mut save = false;
+    with_footer(
+        ui,
+        true,
+        |ui| {
+            match (detected, chosen) {
+                (Some(d), Some(k)) if d != k && k != FileType::Other => {
+                    let note = Note::warning(
+                        "Type",
+                        format!(
+                            "These bytes look like {}, not {}. Saving as .{} won't convert them.",
+                            d.label(),
+                            k.label(),
+                            k.extension()
+                        ),
+                    )
+                    .action(use_label(d), ToolAction::SetKind(None));
+                    note_banner(ui, &note, out);
+                }
+                (None, None) => {
+                    let note = Note::warning("Unknown", "No known file type. It will be saved as .bin.");
+                    note_banner(ui, &note, out);
+                }
+                _ => {}
+            }
+            let fields = 124.0;
+            let rect = ui.available_rect_before_wrap();
+            let top = Rect::from_min_max(
+                rect.min + vec2(14.0, 14.0),
+                pos2(rect.max.x - 14.0, rect.max.y - fields),
+            );
+            preview(ui, top, loaded);
+            let below = Rect::from_min_max(pos2(top.min.x, top.max.y + 14.0), pos2(top.max.x, rect.max.y));
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(below)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let ui = &mut child;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let third = (below.width() - 28.0) / 3.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                column(ui, third, "Type", |ui| {
+                    let auto = format!("Auto · {}", detected.unwrap_or(FileType::Other).label());
+                    let selected = chosen.map_or(auto.clone(), |k| k.label().to_string());
+                    egui::ComboBox::from_id_salt("tool_type")
+                        .icon(caret)
+                        .width(third.min(130.0))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(chosen.is_none(), auto).clicked() {
+                                out.push(ToolAction::SetKind(None));
+                            }
+                            for kind in FileType::ALL {
+                                if ui.selectable_label(chosen == Some(kind), kind.label()).clicked() {
+                                    out.push(ToolAction::SetKind(Some(kind)));
+                                }
+                            }
+                        });
+                });
+                column(ui, third, "Size", |ui| value(ui, &format_bytes(bytes)));
+                if let Some((w, h)) = size {
+                    column(ui, third, "Dimensions", |ui| value(ui, &format!("{w} × {h}")));
+                } else if let Some(d) = detected.filter(|_| chosen.is_some()) {
+                    column(ui, third, "Detected", |ui| value(ui, d.label()));
+                }
+            });
+            ui.add_space(6.0);
+            field_label(ui, "File name");
+            input(ui, &mut name, below.width() - 20.0, true, "decoded");
+        },
+        |ui| {
+            if primary_button(ui, &format!("Save as… {}", shortcut("S"))).clicked() {
+                save = true;
+            }
+        },
+    );
+    if save {
+        out.push(ToolAction::Save);
+    }
+    tool.name = name;
+}
+
+/// `Use PDF`.
+fn use_label(kind: FileType) -> &'static str {
+    match kind {
+        FileType::Png => "Use PNG",
+        FileType::Jpg => "Use JPG",
+        FileType::Gif => "Use GIF",
+        FileType::Webp => "Use WebP",
+        FileType::Pdf => "Use PDF",
+        FileType::Xlsx => "Use XLSX",
+        FileType::Xls => "Use XLS",
+        FileType::Other => "Use Auto",
+    }
+}
+
+fn column(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(width, 46.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        field_label(ui, label);
+        add(ui);
+    });
+}
+
+fn value(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(font::mono(font::BODY)).color(c::TEXT));
+}
+
+/// The image on a checkerboard, or what the file is.
+fn preview(ui: &mut Ui, rect: Rect, loaded: &Loaded) {
+    if rect.height() < 24.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 4, c::CHROME);
+    if let Some(texture) = &loaded.preview {
+        let square = 8.0;
+        let (cols, rows) = (
+            (rect.width() / square) as usize + 1,
+            (rect.height() / square) as usize + 1,
+        );
+        for (x, y) in (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))) {
+            if (x + y) % 2 == 0 {
+                let min = rect.min + vec2(x as f32, y as f32) * square;
+                painter.rect_filled(Rect::from_min_size(min, vec2(square, square)), 0, c::PANEL);
+            }
+        }
+        let size = texture.size_vec2();
+        let room = (rect.size() - vec2(24.0, 24.0)).max(vec2(8.0, 8.0));
+        let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
+        let at = Rect::from_center_size(rect.center(), size * scale);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(texture.id(), at, uv, Color32::WHITE);
+    } else {
+        let (what, why) = match loaded.kind {
+            Some(FileType::Png | FileType::Jpg) => ("Image", "It can't be shown. It can still be saved."),
+            Some(FileType::Gif | FileType::Webp) => ("Image", "No preview for this type. Save it to open it."),
+            Some(FileType::Pdf) => ("PDF document", "No preview for this type. Save it to open it."),
+            Some(FileType::Xlsx | FileType::Xls) => ("Excel workbook", "No preview for this type. Save it to open it."),
+            _ => ("File", "No preview for this type. Save it to open it."),
+        };
+        if rect.height() > 120.0 {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            centered(&mut child, |ui| {
+                ui.add_space(20.0);
+                hint(ui, Some(Icon::File), what, why);
+            });
+        }
+    }
+    painter.rect_stroke(rect, 4, stroke(1.0, c::LINE), egui::StrokeKind::Inside);
+}
+
+// ---------------------------------------------------------------- File to Base64
+
+fn encode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
+    let reading = tools
+        .reading
+        .iter()
+        .find(|(s, _)| *s == Slot::Encode)
+        .map(|(_, b)| b.clone());
+    split(ui, 0.5, |ui, side| match side {
+        Side::Left => file_side(ui, &tools.encode, reading.as_ref(), out),
+        Side::Right => encoded(ui, &mut tools.encode, out),
+    });
+}
+
+fn file_side(ui: &mut Ui, tool: &EncodeTool, reading: Option<&Busy>, out: &mut Vec<ToolAction>) {
+    let has_file = tool.loaded.is_some();
+    side_header(ui, "File", if has_file { &tool.name } else { "" }, |ui| {
+        if has_file {
+            if small_link(ui, "Clear", c::SOFT).clicked() {
+                out.push(ToolAction::Clear(Slot::Encode));
+            }
+            if small_link(ui, "Choose another…", c::SOFT).clicked() {
+                out.push(ToolAction::Browse(Slot::Encode));
+            }
+        }
+    });
+    if let Some(busy) = reading {
+        spinner(ui, busy, out);
+        return;
+    }
+    if let Some(note) = &tool.note {
+        note_banner(ui, note, out);
+    }
+    let rect = ui.available_rect_before_wrap().shrink(14.0);
+    if let Some(loaded) = &tool.loaded {
+        let top = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - 50.0));
+        preview(ui, top, loaded);
+        let below = Rect::from_min_max(pos2(rect.min.x, top.max.y + 14.0), rect.max);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(below)
+                .layout(Layout::left_to_right(Align::Min)),
+        );
+        let third = (below.width() - 28.0) / 3.0;
+        child.spacing_mut().item_spacing.x = 14.0;
+        let kind = loaded.kind.unwrap_or(FileType::Other);
+        column(&mut child, third, "Type", |ui| value(ui, kind.label()));
+        column(&mut child, third, "Size", |ui| {
+            value(ui, &format_bytes(loaded.bytes.len()))
+        });
+        if let Some((w, h)) = loaded.size {
+            column(&mut child, third, "Dimensions", |ui| value(ui, &format!("{w} × {h}")));
+        }
+        return;
+    }
+    let over = ui.input(|i| !i.raw.hovered_files.is_empty());
+    if over {
+        ui.painter().rect_filled(rect, 4, tint(c::ACCENT, FILL_8));
+    }
+    dashed_rect(ui, rect, if over { c::ACCENT } else { c::LINE_STRONG });
+    centered(ui, |ui| {
+        if over {
+            hint(ui, Some(Icon::Upload), "Drop to encode", "");
+            return;
+        }
+        let body = "Image, PDF, Excel or any file up to 20 MB.";
+        hint(ui, Some(Icon::Upload), "Drop a file here", body);
+        ui.add_space(6.0);
+        if primary_button(ui, "Choose file…").clicked() {
+            out.push(ToolAction::Browse(Slot::Encode));
+        }
+    });
+}
+
+fn encoded(ui: &mut Ui, tool: &mut EncodeTool, out: &mut Vec<ToolAction>) {
+    let has_output = !tool.output.is_empty();
+    pane_header(
+        ui,
+        |ui| {
+            title(ui, "Base64");
+            if has_output {
+                muted(ui, format!("{} characters", thousands(tool.output.len())));
+            }
+        },
+        |_| {},
+    );
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 12.0;
+    dim(&mut bar, "Wrap lines");
+    let mut changed = segmented(&mut bar, &mut tool.wrap, &[(0, "Off"), (64, "64"), (76, "76")]);
+    let mut data_url = !tool.plain;
+    if bar.horizontal(|ui| check(ui, &mut data_url, "Data URL")).inner {
+        tool.plain = !data_url;
+        changed = true;
+    }
+    if changed {
+        out.push(ToolAction::EncodeOptions);
+    }
+    if !has_output {
+        centered(ui, |ui| {
+            ui.add_space(60.0);
+            hint(ui, None, "No Base64 yet", "Choose a file on the left.");
+        });
+        return;
+    }
+    with_footer(
+        ui,
+        true,
+        |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(PAD, 0))
+                .show(ui, |ui| long_text(ui, &tool.output));
+        },
+        |ui| {
+            let keys = crate::platform::shift_shortcut("R");
+            if primary_button(ui, &format!("Copy {keys}")).clicked() {
+                out.push(ToolAction::CopyResult);
+            }
+            if tool.output.len() > SHOWN {
+                let first = format_bytes(SHOWN);
+                dim(ui, &format!("Showing the first {first}. Copy takes all of it."));
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Section;
+    use egui::Event;
+
+    fn frame(ctx: &egui::Context, state: &mut AppState, events: Vec<Event>) -> Vec<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run(input, |ctx| crate::ui::views::central(ctx, state, &mut out));
+        out
+    }
+
+    fn start(tool: Tool) -> (egui::Context, AppState) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), String::new());
+        state.section = Section::Tools;
+        state.tools.tool = tool;
+        (ctx, state)
+    }
+
+    #[test]
+    fn counts_read_in_groups() {
+        assert_eq!(
+            [0, 999, 1000, 24558, 1204812].map(thousands).join(" "),
+            "0 999 1,000 24,558 1,204,812"
+        );
+    }
+
+    #[test]
+    fn typing_keeps_the_keyboard_while_banners_and_footers_come_and_go() {
+        let (ctx, mut state) = start(Tool::Codec);
+        state.tools.focus = Some((Slot::Base64, 0));
+        frame(&ctx, &mut state, vec![]);
+        for ch in ["a", "G", "%", "k", "="] {
+            frame(&ctx, &mut state, vec![Event::Text(ch.into())]);
+            let codec = &mut state.tools.codec;
+            codec.base64.note = (ch == "%").then(|| Note::error("Not Base64", "x"));
+            codec.result = Some(Slot::Text);
+        }
+        assert_eq!(state.tools.codec.base64.text, "aG%k=");
+        assert!(state.tools.codec.base64.note.is_none());
+    }
+
+    #[test]
+    fn a_paste_lands_where_it_was_asked_for() {
+        let paste = || vec![Event::Paste("[1]".into())];
+        let (ctx, mut state) = start(Tool::TextDiff);
+        state.tools.focus = Some((Slot::Left, 0));
+        frame(&ctx, &mut state, vec![]);
+        // In the editor that has the cursor.
+        let out = frame(&ctx, &mut state, paste());
+        assert!(
+            matches!(out[..], [Action::Tool(ToolAction::Pasted(Slot::Left))]),
+            "{out:?}"
+        );
+        // The Paste link of the other side.
+        state.tools.pasting = Some(Slot::Right);
+        let out = frame(&ctx, &mut state, paste());
+        assert!(
+            matches!(out[..], [Action::Tool(ToolAction::Put(Slot::Right, ..))]),
+            "{out:?}"
+        );
+        assert_eq!(state.tools.diff.left.text, "[1]");
+        // Nothing has the cursor.
+        let (ctx, mut state) = start(Tool::Decode);
+        frame(&ctx, &mut state, vec![]);
+        let out = frame(&ctx, &mut state, paste());
+        assert!(
+            matches!(out[..], [Action::Tool(ToolAction::Put(Slot::Decode, ..))]),
+            "{out:?}"
+        );
+    }
+}

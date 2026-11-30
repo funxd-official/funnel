@@ -208,59 +208,109 @@ fn write_json(value: &Json, sort: bool, depth: usize, out: &mut String) {
 pub fn format_sql(text: &str) -> Result<String, Problem> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // `\'` is an escape in some dialects and a plain backslash in others.
-    if let (Some(problem), Some(_)) = (unclosed_sql(text, false), unclosed_sql(text, true)) {
-        return Err(problem);
+    let spans = sql_literals(text, false).or_else(|p| sql_literals(text, true).map_err(|_| p))?;
+    // The formatter never sees what is quoted: it doesn't know every
+    // dialect's quotes and would put spaces inside them.
+    let mut mark = "funnel_q".to_string();
+    while text.contains(&mark) {
+        mark.push('q');
     }
+    let chars: Vec<char> = text.chars().collect();
+    let mut hidden = String::with_capacity(text.len());
+    let mut at = 0;
+    for (n, span) in spans.iter().enumerate() {
+        hidden.extend(&chars[at..span.start]);
+        hidden.push_str(&format!("{mark}{n}_"));
+        at = span.end;
+    }
+    hidden.extend(&chars[at..]);
     let options = sqlformat::FormatOptions {
         uppercase: Some(true),
         ..Default::default()
     };
     // A bug in the formatter must not take the app down with it.
-    std::panic::catch_unwind(|| sqlformat::format(text, &sqlformat::QueryParams::None, &options))
-        .or_else(|_| Ok(text.to_string()))
+    let Ok(tidy) = std::panic::catch_unwind(|| sqlformat::format(&hidden, &sqlformat::QueryParams::None, &options))
+    else {
+        return Ok(text.to_string());
+    };
+    let mut out = String::with_capacity(tidy.len());
+    let mut rest = tidy.as_str();
+    for (n, span) in spans.iter().enumerate() {
+        let name = format!("{mark}{n}_");
+        let Some((before, after)) = rest.split_once(&name) else {
+            return Ok(text.to_string());
+        };
+        out.push_str(before);
+        out.extend(&chars[span.clone()]);
+        rest = after;
+    }
+    out.push_str(rest);
+    // Only spacing and keyword case may differ; otherwise keep the text.
+    let bare = |t: &str| {
+        t.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    Ok(if bare(&out) == bare(text) {
+        out
+    } else {
+        text.to_string()
+    })
 }
 
-fn unclosed_sql(text: &str, backslash: bool) -> Option<Problem> {
+/// The parts of SQL to leave alone, as char ranges: quoted text and names,
+/// `$$ … $$` and `{{variables}}`. An error when something never closes.
+fn sql_literals(text: &str, backslash: bool) -> Result<Vec<Range<usize>>, Problem> {
     let chars: Vec<char> = text.chars().collect();
     let problem = |what: &'static str, label: &'static str, at: usize| {
         let (line, column) = line_column(text, at);
-        Some(Problem {
+        Problem {
             label,
             message: format!("Line {line}, column {column}: this {what} never closes."),
             at,
-        })
+        }
     };
     let find = |from: usize, needle: &[char]| (from..chars.len()).find(|&i| chars[i..].starts_with(needle));
+    let mut spans = Vec::new();
     let mut open = Vec::new();
     let mut i = 0;
     while i < chars.len() {
+        let start = i;
         match chars[i] {
             q @ ('\'' | '"' | '`') => {
-                let start = i;
                 i += 1;
                 loop {
                     match chars.get(i) {
-                        None => return problem("quote", "Unclosed quote", start),
+                        None => return Err(problem("quote", "Unclosed quote", start)),
                         Some('\\') if backslash => i += 2,
                         // A doubled quote is the quote itself: it closes and reopens.
                         Some(c) if *c == q => break,
                         Some(_) => i += 1,
                     }
                 }
+                spans.push(start..i + 1);
             }
             '-' if chars.get(i + 1) == Some(&'-') => i = find(i, &['\n']).unwrap_or(chars.len()),
             '/' if chars.get(i + 1) == Some(&'*') => match find(i + 2, &['*', '/']) {
                 Some(end) => i = end + 1,
-                None => return problem("comment", "Unclosed comment", i),
+                None => return Err(problem("comment", "Unclosed comment", i)),
             },
+            '{' if chars.get(i + 1) == Some(&'{') => {
+                if let Some(end) = find(i + 2, &['}', '}']) {
+                    i = end + 1;
+                    spans.push(start..end + 2);
+                }
+            }
             // PostgreSQL: $$ … $$ and $tag$ … $tag$.
             '$' => {
                 let end = (i + 1..chars.len()).find(|&k| !(chars[k].is_alphanumeric() || chars[k] == '_'));
                 if let Some(end) = end.filter(|&k| chars[k] == '$' && !chars[i + 1].is_ascii_digit()) {
                     match find(end + 1, &chars[i..=end]) {
                         Some(close) => i = close + (end - i),
-                        None => return problem("quote", "Unclosed quote", i),
+                        None => return Err(problem("quote", "Unclosed quote", i)),
                     }
+                    spans.push(start..i + 1);
                 }
             }
             '(' => open.push(i),
@@ -271,7 +321,10 @@ fn unclosed_sql(text: &str, backslash: bool) -> Option<Problem> {
         }
         i += 1;
     }
-    open.pop().and_then(|at| problem("bracket", "Unclosed bracket", at))
+    match open.pop() {
+        Some(at) => Err(problem("bracket", "Unclosed bracket", at)),
+        None => Ok(spans),
+    }
 }
 
 // ---------------------------------------------------------------- diff
@@ -758,6 +811,25 @@ mod tests {
         ] {
             assert!(format_sql(fine).is_ok(), "{fine}");
         }
+        // What is quoted comes out exactly as it went in.
+        let odd = "select $$it's  a$$, 'it''s', 'C:\\', \"a'b\", N'x' , {{id}}, funnel_q from t -- it's";
+        let tidy = format_sql(odd).unwrap();
+        for part in [
+            "$$it's  a$$",
+            "'it''s'",
+            "'C:\\'",
+            "\"a'b\"",
+            "N'x'",
+            "{{id}}",
+            "funnel_q",
+            "-- it's",
+            "FROM\n  t",
+        ] {
+            assert!(tidy.contains(part), "{part}: {tidy}");
+        }
+        let many: Vec<String> = (0..25).map(|i| format!("'v{i}'")).collect();
+        let tidy = format_sql(&format!("select {}", many.join(","))).unwrap();
+        assert!(many.iter().all(|v| tidy.contains(v)), "{tidy}");
     }
 
     #[test]

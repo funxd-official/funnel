@@ -252,6 +252,11 @@ impl Controller {
             }
             ToolAction::CopyResult => {
                 if let Some(text) = copied(state) {
+                    // Scripted runs (e2e) can't read the clipboard: keep a copy too.
+                    #[cfg(feature = "screenshot")]
+                    self.runtime
+                        .ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("tool_copied"), text.clone()));
                     self.runtime.ctx().copy_text(text);
                     state.toast("Copied to clipboard");
                 }
@@ -507,12 +512,18 @@ impl Controller {
         let Some(loaded) = &decode.loaded else {
             return;
         };
-        let mut dialog = rfd::FileDialog::new().set_file_name(&decode.name);
-        if let Some(folder) = funnel_infrastructure::paths::downloads_dir() {
-            dialog = dialog.set_directory(folder);
-        }
-        let Some(path) = dialog.save_file() else {
-            return;
+        let path = match super::report::scripted_report_dir() {
+            Some(dir) => dir.join(&decode.name),
+            None => {
+                let mut dialog = rfd::FileDialog::new().set_file_name(&decode.name);
+                if let Some(folder) = funnel_infrastructure::paths::downloads_dir() {
+                    dialog = dialog.set_directory(folder);
+                }
+                match dialog.save_file() {
+                    Some(path) => path,
+                    None => return, // cancelled
+                }
+            }
         };
         match std::fs::write(&path, loaded.bytes.as_slice()) {
             Ok(()) => state.toasts.push(Toast {

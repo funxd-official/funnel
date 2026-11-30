@@ -9,7 +9,7 @@
 //! Coordinates in `click:`/`hover:` steps are points, not pixels.
 
 use crate::actions::Action;
-use crate::state::{AppState, DeleteTarget, Section, SettingsPage};
+use crate::state::{AppState, DeleteTarget, Section, SettingsPage, ToolAction};
 use funnel_application::services::git::SwitchMode;
 use funnel_domain::accounts::Provider;
 use funnel_domain::merge::Choice;
@@ -30,6 +30,8 @@ pub struct Screenshot {
     pending: Vec<egui::Event>,
     /// Multi-frame gestures (drag): one batch of events per frame.
     frames: std::collections::VecDeque<Vec<egui::Event>>,
+    /// Files dropped on the window (`drop:`).
+    drops: Vec<PathBuf>,
 }
 
 fn mark_id(name: &str) -> egui::Id {
@@ -57,6 +59,7 @@ impl Screenshot {
             requested: false,
             pending: Vec::new(),
             frames: Default::default(),
+            drops: Vec::new(),
         }
     }
 
@@ -123,6 +126,13 @@ impl Screenshot {
                 return;
             }
         }
+        // `toolwait` holds it while a tool compares, decodes or reads, up to 30 s.
+        if step == "toolwait"
+            && state.tools.is_busy()
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitidle` also waits for the quiet check the Git page starts by
         // itself, for steps that would be refused while it runs.
         if step == "gitidle"
@@ -148,6 +158,55 @@ impl Screenshot {
             "tests" => out.push(Action::Section(Section::Tests)),
             "git" => out.push(Action::Section(Section::Git)),
             "tools" => out.push(Action::Section(Section::Tools)),
+            // tool:SLOT — the tool that holds it, as from the sidebar.
+            s if s.starts_with("tool:") => {
+                out.extend(tool_slot(&s[5..]).map(|slot| tool_action(ToolAction::Show(tool_of(slot)))))
+            }
+            // toolfile:SLOT:PATH — Open file… without the dialog.
+            s if s.starts_with("toolfile:") => {
+                if let Some((slot, path)) = s[9..].split_once(':') {
+                    out.extend(
+                        tool_slot(slot).map(|slot| tool_action(ToolAction::OpenFile(slot, PathBuf::from(path)))),
+                    );
+                }
+            }
+            // toolpaste:SLOT:PATH — the Paste link, with the file's text as the clipboard.
+            s if s.starts_with("toolpaste:") => {
+                if let Some((slot, path)) = s[10..].split_once(':') {
+                    state.tools.pasting = tool_slot(slot);
+                    let text = std::fs::read_to_string(path).unwrap_or_default();
+                    self.pending.push(egui::Event::Paste(text));
+                }
+            }
+            // toolclear:SLOT — the Clear link.
+            s if s.starts_with("toolclear:") => {
+                out.extend(tool_slot(&s[10..]).map(|slot| tool_action(ToolAction::Clear(slot))))
+            }
+            // toolfocus:SLOT — put the cursor in that editor.
+            s if s.starts_with("toolfocus:") => state.tools.focus = tool_slot(&s[10..]).map(|slot| (slot, 0)),
+            // tooltype:EXT|auto — pick a type in Base64 to file.
+            s if s.starts_with("tooltype:") => {
+                let kind = funnel_domain::tools::FileType::ALL
+                    .into_iter()
+                    .find(|k| k.extension() == &s[9..]);
+                out.push(tool_action(ToolAction::SetKind(kind)));
+            }
+            // toolname:NAME — type the file name.
+            s if s.starts_with("toolname:") => state.tools.decode.name = s[9..].to_string(),
+            // toolbanner:SLOT — the link in that slot's banner.
+            s if s.starts_with("toolbanner:") => {
+                let note = tool_slot(&s[11..]).and_then(|slot| match slot {
+                    crate::state::Slot::Encode => state.tools.encode.note.clone(),
+                    slot => state.tools.input_mut(slot).and_then(|i| i.note.clone()),
+                });
+                out.extend(note.and_then(|n| n.action).map(|(_, a)| tool_action(a)));
+            }
+            // toolastext — Compare as text under "No differences".
+            "toolastext" => out.push(tool_action(ToolAction::AsText)),
+            // drop:A;B — files dropped on the window.
+            s if s.starts_with("drop:") => self.drops = s[5..].split(';').map(PathBuf::from).collect(),
+            // toastaction — the button on the newest toast (Undo after Clear).
+            "toastaction" => out.extend(state.toasts.last().and_then(|t| t.action.clone()).map(|(_, a)| a)),
             "palette" => out.push(Action::OpenPalette),
             "import" => out.push(Action::OpenImport(Vec::new())),
             "new" => out.push(Action::NewHttp),
@@ -1195,13 +1254,16 @@ impl Screenshot {
             s if s.starts_with("typetext:") => self.pending.push(egui::Event::Text(s[9..].to_string())),
             s if s.starts_with("key:") => {
                 let spec = &s[4..];
-                let (mods, name) = if let Some(rest) = spec.strip_prefix("cmd+") {
-                    (egui::Modifiers::COMMAND, rest)
-                } else if let Some(rest) = spec.strip_prefix("alt+") {
-                    (egui::Modifiers::ALT, rest)
-                } else {
-                    (egui::Modifiers::NONE, spec)
-                };
+                let (mut mods, mut name) = (egui::Modifiers::NONE, spec);
+                while let Some((prefix, rest)) = name.split_once('+').filter(|(_, rest)| !rest.is_empty()) {
+                    mods |= match prefix {
+                        "cmd" => egui::Modifiers::COMMAND,
+                        "alt" => egui::Modifiers::ALT,
+                        "shift" => egui::Modifiers::SHIFT,
+                        _ => break,
+                    };
+                    name = rest;
+                }
                 if let Some(key) = egui::Key::from_name(name) {
                     for pressed in [true, false] {
                         self.pending.push(egui::Event::Key {
@@ -1316,6 +1378,11 @@ impl Screenshot {
         // editor), and a run would depend on which window happens to be on top.
         raw.focused = true;
         raw.events.append(&mut self.pending);
+        raw.dropped_files
+            .extend(self.drops.drain(..).map(|path| egui::DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            }));
         if let Some(batch) = self.frames.pop_front() {
             raw.events.extend(batch);
         }
@@ -1526,6 +1593,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                 .collect::<Vec<_>>()
         ),
         env_page_lines(state, ctx),
+        tool_lines(state, ctx),
         format!(
             "panes={:?}",
             state.active_tab().map(|t| (t.view.http_pane, t.view.response_pane))
@@ -2160,4 +2228,111 @@ fn env_page_lines(state: &AppState, ctx: &egui::Context) -> String {
         colors,
         state.envs.environments.iter().filter(|e| e.protected).map(|e| e.name.clone()).collect::<Vec<_>>(),
     )
+}
+
+fn tool_action(action: ToolAction) -> Action {
+    Action::Tool(action)
+}
+
+fn tool_slot(name: &str) -> Option<crate::state::Slot> {
+    use crate::state::Slot;
+    Some(match name {
+        "left" => Slot::Left,
+        "right" => Slot::Right,
+        "text" => Slot::Text,
+        "base64" => Slot::Base64,
+        "decode" => Slot::Decode,
+        "encode" => Slot::Encode,
+        _ => return None,
+    })
+}
+
+fn tool_of(slot: crate::state::Slot) -> crate::state::Tool {
+    use crate::state::{Slot, Tool};
+    match slot {
+        Slot::Left | Slot::Right => Tool::TextDiff,
+        Slot::Text | Slot::Base64 => Tool::Codec,
+        Slot::Decode => Tool::Decode,
+        Slot::Encode => Tool::Encode,
+    }
+}
+
+/// Tools: each text (its start, when long), its name and banner, and what came of it.
+fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
+    use crate::state::{DiffItem, Input, Note};
+    let t = &state.tools;
+    let start = |s: &str| s.chars().take(400).collect::<String>();
+    let note = |n: &Option<Note>| {
+        n.as_ref().map(|n| {
+            let link = n.action.as_ref().map_or("", |(l, _)| *l);
+            format!("{}: {} [{link}]", n.label, n.sentence)
+        })
+    };
+    let input = |name: &str, i: &Input| {
+        format!(
+            "tool_{name}={:?}\ntool_{name}_len={}\ntool_{name}_name={:?}\ntool_{name}_note={:?}",
+            start(&i.text),
+            i.text.len(),
+            i.name,
+            note(&i.note)
+        )
+    };
+    let result = t.diff.result.as_ref().map(|r| {
+        format!(
+            "changed={} added={} removed={} at={}/{} aligned={} folds={} rows={} same={:?}",
+            r.comparison.changed,
+            r.comparison.added,
+            r.comparison.removed,
+            r.at + 1,
+            r.stops.len(),
+            r.comparison.is_aligned(),
+            r.items.iter().filter(|i| matches!(i, DiffItem::Fold(..))).count(),
+            r.comparison.rows.len(),
+            r.same
+        )
+    });
+    let found = t.diff.result.as_ref().map(|r| start(&r.comparison.to_text()));
+    let loaded = |l: &Option<crate::state::Loaded>| {
+        l.as_ref().map(|l| {
+            format!(
+                "{:?} bytes={} size={:?} preview={}",
+                l.kind,
+                l.bytes.len(),
+                l.size,
+                l.preview.is_some()
+            )
+        })
+    };
+    let copied: Option<String> = ctx.data(|d| d.get_temp(egui::Id::new("tool_copied")));
+    [
+        format!("tool={:?} busy={}", t.tool, t.is_busy()),
+        format!(
+            "tool_mode={:?} auto={} ignore_order={}",
+            t.diff.mode, t.diff.auto_format, t.diff.ignore_order
+        ),
+        input("left", &t.diff.left),
+        input("right", &t.diff.right),
+        format!("tool_result={result:?}"),
+        format!("tool_found={found:?}"),
+        input("text", &t.codec.text),
+        input("base64", &t.codec.base64),
+        format!("tool_codec_result={:?}", t.codec.result),
+        input("decode", &t.decode.input),
+        format!("tool_decoded={:?}", loaded(&t.decode.loaded)),
+        format!("tool_decoded_as={:?} name={:?}", t.decode.kind(), t.decode.name),
+        format!(
+            "tool_encoded={:?} name={:?} note={:?}",
+            loaded(&t.encode.loaded),
+            t.encode.name,
+            note(&t.encode.note)
+        ),
+        format!(
+            "tool_output={:?} len={} lines={}",
+            start(&t.encode.output),
+            t.encode.output.len(),
+            t.encode.output.lines().count()
+        ),
+        format!("tool_copied={copied:?}"),
+    ]
+    .join("\n")
 }

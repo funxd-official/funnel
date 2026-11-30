@@ -88,6 +88,14 @@ fn with_footer(ui: &mut Ui, show: bool, body: impl FnOnce(&mut Ui), footer: impl
     ui.allocate_rect(rect, Sense::hover());
 }
 
+/// Where a control is, for the scripted runs (`clickon:`).
+fn mark(ui: &Ui, name: &str, rect: Rect) {
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), name, rect);
+    #[cfg(not(feature = "screenshot"))]
+    let _ = (ui, name, rect);
+}
+
 fn title(ui: &mut Ui, text: &str) {
     ui.add(Label::new(RichText::new(text).font(font::strong(font::BODY)).color(c::TEXT)).selectable(false));
 }
@@ -175,7 +183,9 @@ fn check(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
     let mut changed = checkbox(ui, on).changed();
     ui.spacing_mut().item_spacing.x = 7.0;
     let text = Label::new(RichText::new(label).font(font::sans(font::BODY)).color(c::SOFT)).sense(Sense::click());
-    if ui.add(text).clicked() {
+    let text = ui.add(text);
+    mark(ui, label, text.rect);
+    if text.clicked() {
         *on = !*on;
         changed = true;
     }
@@ -423,13 +433,17 @@ fn diff_bar(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
     let enter = shortcut("↵");
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if diff.result.is_some() {
-            if secondary_button(ui, &format!("Edit {enter}")).clicked() {
+            let edit = secondary_button(ui, &format!("Edit {enter}"));
+            mark(ui, "tool-edit", edit.rect);
+            if edit.clicked() {
                 out.push(ToolAction::Edit);
             }
-        } else if primary_button_enabled(ui, &format!("Compare {enter}"), diff.can_compare()).clicked()
-            && diff.can_compare()
-        {
-            out.push(ToolAction::Compare);
+        } else {
+            let compare = primary_button_enabled(ui, &format!("Compare {enter}"), diff.can_compare());
+            mark(ui, "tool-compare", compare.rect);
+            if compare.clicked() && diff.can_compare() {
+                out.push(ToolAction::Compare);
+            }
         }
         if secondary_button(ui, "Swap sides").on_hover_text("F6").clicked() {
             out.push(ToolAction::Swap);
@@ -511,6 +525,7 @@ fn summary(ui: &mut Ui, result: &mut DiffResult, out: &mut Vec<ToolAction>) {
             ("↑", "Previous difference · Shift+F7", -1),
         ] {
             let resp = secondary_button(ui, arrow).on_hover_text(tip);
+            mark(ui, if by > 0 { "tool-next" } else { "tool-previous" }, resp.rect);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
             if resp.clicked() {
                 result.step(by);
@@ -559,6 +574,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, lang: Lang) {
             let (left, right) = rect.split_left_right_at_x(view.left() + half);
             match *item {
                 DiffItem::Fold(first, count) => {
+                    mark(ui, "tool-fold", left);
                     ui.painter().rect_filled(rect, 0, c::PANEL);
                     let color = if resp.hovered() { c::SOFT } else { c::DIM };
                     for side in [left, right] {

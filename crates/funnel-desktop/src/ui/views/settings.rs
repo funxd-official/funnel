@@ -386,7 +386,7 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         (shortcut("Z"), "Undo delete"),
         (shortcut("↵"), "Tools: compare, or back to editing"),
         ("F7".into(), "Tools: next difference (Shift: previous)"),
-        ("F6".into(), "Tools: swap sides"),
+        ("F6".into(), "Tools: swap"),
         (crate::platform::shift_shortcut("F"), "Tools: format both sides"),
         (crate::platform::shift_shortcut("R"), "Tools: copy the result"),
         (shortcut(","), "Settings"),

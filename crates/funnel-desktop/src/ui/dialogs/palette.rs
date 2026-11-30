@@ -39,7 +39,7 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Go to Tools", Action::Section(Section::Tools)),
         cmd("Tools: Text Diff", Action::Tool(ToolAction::Show(Tool::TextDiff))),
         cmd(
-            "Tools: Encode or decode Base64",
+            "Tools: Base64 text (encode, decode)",
             Action::Tool(ToolAction::Show(Tool::Codec)),
         ),
         cmd("Tools: Base64 to file", Action::Tool(ToolAction::Show(Tool::Decode))),

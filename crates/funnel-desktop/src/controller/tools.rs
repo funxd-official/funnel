@@ -155,39 +155,41 @@ fn compare(mode: DiffMode, auto: bool, ignore_order: bool, left: &str, right: &s
     }
 }
 
-/// Work out the other side of Encode / decode.
-fn recode(codec: &mut CodecTool, from: Slot) {
-    let CodecTool { text, base64, result } = codec;
-    let (source, target) = match from {
-        Slot::Base64 => (&mut *base64, &mut *text),
-        _ => (&mut *text, &mut *base64),
-    };
-    source.note = None;
-    target.note = None;
-    target.name.clear();
-    target.text.clear();
-    if source.text.is_empty() {
-        *result = None;
+/// Work out the result of Base64 text.
+fn recode(codec: &mut CodecTool) {
+    codec.output.clear();
+    codec.note = None;
+    codec.input.note = None;
+    let text = &codec.input.text;
+    if text.is_empty() {
         return;
     }
-    if from != Slot::Base64 {
-        target.text = tools::encode(source.text.as_bytes());
-        *result = Some(Slot::Base64);
+    if !codec.decode {
+        codec.output = tools::encode(text.as_bytes());
         return;
     }
-    *result = Some(Slot::Text);
-    match tools::decode(&source.text) {
+    match tools::decode(text) {
         Ok(bytes) => match tools::as_text(&bytes) {
-            Some(decoded) => target.text = decoded.to_string(),
+            Some(decoded) => codec.output = decoded.to_string(),
             None => {
                 let what = match FileType::detect(&bytes) {
                     Some(kind) => format!("These bytes look like {}.", kind.label()),
                     None => "These bytes aren't text.".into(),
                 };
-                target.note = Some(Note::warning("Not text", what).action("Open as file", ToolAction::OpenAsFile));
+                codec.note = Some(Note::warning("Not text", what).action("Open as file", ToolAction::OpenAsFile));
             }
         },
-        Err(p) => source.note = Some(problem_note(p, Slot::Base64)),
+        Err(p) => codec.input.note = Some(problem_note(p, Slot::Codec)),
+    }
+}
+
+/// How much text a slot takes.
+fn limit_of(state: &AppState, slot: Slot) -> usize {
+    match slot {
+        Slot::Decode => tools::BASE64_LIMIT,
+        Slot::Codec if state.tools.codec.decode => tools::BASE64_LIMIT,
+        Slot::Encode => tools::FILE_LIMIT,
+        _ => TEXT_LIMIT,
     }
 }
 
@@ -231,6 +233,18 @@ impl Controller {
                 diff.busy = None;
                 self.compare(state);
             }
+            ToolAction::Swap if state.tools.tool == Tool::Codec => {
+                let codec = &mut state.tools.codec;
+                if !codec.output.is_empty() {
+                    codec.input = Input {
+                        text: std::mem::take(&mut codec.output),
+                        ..Default::default()
+                    };
+                    codec.decode = !codec.decode;
+                    recode(codec);
+                }
+            }
+            ToolAction::Recode => recode(&mut state.tools.codec),
             ToolAction::Swap => {
                 let diff = &mut state.tools.diff;
                 std::mem::swap(&mut diff.left, &mut diff.right);
@@ -261,12 +275,6 @@ impl Controller {
                     state.toast("Copied to clipboard");
                 }
             }
-            ToolAction::CopySide(slot) => {
-                if let Some(input) = state.tools.input_mut(slot) {
-                    self.runtime.ctx().copy_text(input.text.clone());
-                    state.toast("Copied to clipboard");
-                }
-            }
             ToolAction::Browse(slot) => {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                     self.open_tool_file(state, slot, path);
@@ -275,7 +283,7 @@ impl Controller {
             ToolAction::OpenFile(slot, path) => {
                 state.tools.tool = match slot {
                     Slot::Left | Slot::Right => Tool::TextDiff,
-                    Slot::Text | Slot::Base64 => Tool::Codec,
+                    Slot::Codec => Tool::Codec,
                     Slot::Decode => Tool::Decode,
                     Slot::Encode => Tool::Encode,
                 };
@@ -331,7 +339,7 @@ impl Controller {
                         tools.diff.busy = None;
                         tools.reading.retain(|(s, _)| !matches!(s, Slot::Left | Slot::Right));
                     }
-                    Tool::Codec => tools.reading.retain(|(s, _)| !matches!(s, Slot::Text | Slot::Base64)),
+                    Tool::Codec => tools.reading.retain(|(s, _)| *s != Slot::Codec),
                     Tool::Decode => {
                         tools.decode.busy = None;
                         tools.reading.retain(|(s, _)| *s != Slot::Decode);
@@ -365,15 +373,18 @@ impl Controller {
             ToolAction::DecodeValue(value) => {
                 let is_text = tools::decode(&value).is_ok_and(|b| tools::as_text(&b).is_some());
                 let (tool, slot) = match is_text {
-                    true => (Tool::Codec, Slot::Base64),
+                    true => (Tool::Codec, Slot::Codec),
                     false => (Tool::Decode, Slot::Decode),
                 };
                 state.section = Section::Tools;
                 state.tools.tool = tool;
+                if is_text {
+                    state.tools.codec.decode = true;
+                }
                 self.put(state, slot, value, String::new());
             }
             ToolAction::OpenAsFile => {
-                let value = state.tools.codec.base64.text.clone();
+                let value = state.tools.codec.input.text.clone();
                 state.tools.tool = Tool::Decode;
                 self.put(state, Slot::Decode, value, String::new());
             }
@@ -382,10 +393,7 @@ impl Controller {
 
     /// Replace a slot's text; what was there can be brought back.
     fn put(&mut self, state: &mut AppState, slot: Slot, text: String, name: String) {
-        let limit = match slot {
-            Slot::Base64 | Slot::Decode => tools::BASE64_LIMIT,
-            _ => TEXT_LIMIT,
-        };
+        let limit = limit_of(state, slot);
         let Some(input) = state.tools.input_mut(slot) else {
             return;
         };
@@ -431,7 +439,7 @@ impl Controller {
             // A comparison under way is about the old text.
             Slot::Left | Slot::Right => state.tools.diff.busy = None,
             Slot::Encode => {}
-            Slot::Text | Slot::Base64 => recode(&mut state.tools.codec, slot),
+            Slot::Codec => recode(&mut state.tools.codec),
             Slot::Decode => self.decode(state),
         }
     }
@@ -472,11 +480,7 @@ impl Controller {
     }
 
     fn open_tool_file(&mut self, state: &mut AppState, slot: Slot, path: PathBuf) {
-        let limit = match slot {
-            Slot::Decode | Slot::Base64 => tools::BASE64_LIMIT,
-            Slot::Encode => tools::FILE_LIMIT,
-            _ => TEXT_LIMIT,
-        } as u64;
+        let limit = limit_of(state, slot) as u64;
         let job = state.next_job_id();
         state.tools.reading.retain(|(s, _)| *s != slot);
         let busy = Busy::new(job, format!("Reading {}…", file_name(&path)));
@@ -624,11 +628,11 @@ impl Controller {
             },
             Err(ReadError::TooLarge(size)) => {
                 let size = format_bytes(size as usize);
+                let most = format_bytes(limit_of(state, slot));
                 let limit = match slot {
-                    Slot::Encode => format!("The limit is {}.", format_bytes(tools::FILE_LIMIT)),
-                    Slot::Decode | Slot::Base64 => format!("The limit is {}.", format_bytes(tools::BASE64_LIMIT)),
-                    Slot::Text => format!("The limit for text is {}.", format_bytes(TEXT_LIMIT)),
-                    _ => format!("Text Diff opens files up to {}.", format_bytes(TEXT_LIMIT)),
+                    Slot::Left | Slot::Right => format!("Text Diff opens files up to {most}."),
+                    Slot::Codec => format!("The limit for text is {most}."),
+                    _ => format!("The limit is {most}."),
                 };
                 Note::error("Too large", format!("{name} is {size}. {limit}"))
             }
@@ -638,7 +642,9 @@ impl Controller {
             }
         };
         let note = match slot {
-            Slot::Text => note.action("Use File to Base64", ToolAction::OpenFile(Slot::Encode, path)),
+            Slot::Codec if !state.tools.codec.decode => {
+                note.action("Use File to Base64", ToolAction::OpenFile(Slot::Encode, path))
+            }
             _ => note.action("Choose another…", ToolAction::Browse(slot)),
         };
         match state.tools.input_mut(slot) {
@@ -694,10 +700,7 @@ fn copied(state: &AppState) -> Option<String> {
     let tools = &state.tools;
     let text = match tools.tool {
         Tool::TextDiff => tools.diff.result.as_ref()?.comparison.to_text(),
-        Tool::Codec => match tools.codec.result? {
-            Slot::Base64 => tools.codec.base64.text.clone(),
-            _ => tools.codec.text.text.clone(),
-        },
+        Tool::Codec => tools.codec.output.clone(),
         Tool::Decode => return None,
         Tool::Encode => tools.encode.output.clone(),
     };
@@ -754,27 +757,29 @@ mod tests {
     }
 
     #[test]
-    fn either_side_of_encode_and_decode_fills_the_other() {
+    fn base64_text_works_both_ways() {
         let mut c = CodecTool::default();
-        c.text.text = "hi ☕".into();
-        recode(&mut c, Slot::Text);
-        assert_eq!((c.base64.text.as_str(), c.result), ("aGkg4piV", Some(Slot::Base64)));
-        c.text.text.clear();
-        recode(&mut c, Slot::Base64);
-        assert_eq!((c.text.text.as_str(), c.result), ("hi ☕", Some(Slot::Text)));
+        c.input.text = "hi ☕".into();
+        recode(&mut c);
+        assert_eq!(c.output, "aGkg4piV");
+        c.decode = true;
+        c.input.text = "aGkg4piV".into();
+        recode(&mut c);
+        assert_eq!(c.output, "hi ☕");
         // A wrong character empties the old result.
-        c.base64.text.push('%');
-        recode(&mut c, Slot::Base64);
-        assert!(c.text.text.is_empty() && c.base64.blocked());
-        c.base64.text = "iVBORw0KGgo=".into();
-        recode(&mut c, Slot::Base64);
+        c.input.text.push('%');
+        recode(&mut c);
+        assert!(c.output.is_empty() && c.input.blocked());
+        c.input.text = "iVBORw0KGgo=".into();
+        recode(&mut c);
         assert_eq!(
-            c.text.note.as_ref().map(|n| n.sentence.as_str()),
+            c.note.as_ref().map(|n| n.sentence.as_str()),
             Some("These bytes look like PNG.")
         );
-        c.base64.text.clear();
-        recode(&mut c, Slot::Base64);
-        assert_eq!(c.result, None);
+        // The same text in the other direction is fine again.
+        c.decode = false;
+        recode(&mut c);
+        assert!(c.note.is_none() && !c.input.blocked() && !c.output.is_empty());
     }
 
     #[test]

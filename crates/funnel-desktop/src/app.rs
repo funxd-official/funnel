@@ -253,12 +253,12 @@ fn tool_shortcuts(i: &mut egui::InputState, tools: &ToolsState, out: &mut Vec<Ac
         if i.consume_shortcut(&plain(Key::F7)) {
             push(ToolAction::Step(1));
         }
-        if i.consume_shortcut(&plain(Key::F6)) {
-            push(ToolAction::Swap);
-        }
         if i.consume_shortcut(&shift(Key::F)) && tools.diff.result.is_none() {
             push(ToolAction::Format);
         }
+    }
+    if (diff || tools.tool == Tool::Codec) && i.consume_shortcut(&plain(Key::F6)) {
+        push(ToolAction::Swap);
     }
     if tools.tool == Tool::Decode && tools.decode.loaded.is_some() && i.consume_shortcut(&cmd(Key::S)) {
         push(ToolAction::Save);

@@ -1,4 +1,4 @@
-//! Tools: Text Diff, Base64 encode / decode, Base64 to file, File to Base64.
+//! Tools: Text Diff, Base64 text, Base64 to file, File to Base64.
 //! Everything here stays in memory and is gone when Funnel closes.
 
 use funnel_domain::tools::{Comparison, FileType, RowKind};
@@ -24,7 +24,7 @@ impl Tool {
     pub fn title(self) -> &'static str {
         match self {
             Tool::TextDiff => "Text Diff",
-            Tool::Codec => "Encode / decode",
+            Tool::Codec => "Base64 text",
             Tool::Decode => "Base64 to file",
             Tool::Encode => "File to Base64",
         }
@@ -36,9 +36,8 @@ impl Tool {
 pub enum Slot {
     Left,
     Right,
-    /// Encode / decode: the text and the Base64 side.
-    Text,
-    Base64,
+    /// Base64 text: what is encoded or decoded.
+    Codec,
     /// Base64 to file.
     Decode,
     /// File to Base64.
@@ -50,8 +49,8 @@ impl Slot {
         match self {
             Slot::Left => "Left side",
             Slot::Right => "Right side",
-            Slot::Text => "Text",
-            Slot::Base64 | Slot::Decode => "Base64",
+            Slot::Codec => "Text",
+            Slot::Decode => "Base64",
             Slot::Encode => "File",
         }
     }
@@ -64,12 +63,14 @@ pub enum ToolAction {
     /// Back from the result to the two editors.
     Edit,
     AsText,
+    /// Text Diff: the sides. Base64 text: the result becomes the input.
     Swap,
+    /// Encode or Decode was picked.
+    Recode,
     Format,
     /// The next (1) or previous (-1) difference.
     Step(isize),
     CopyResult,
-    CopySide(Slot),
     /// Choose a file for this slot.
     Browse(Slot),
     OpenFile(Slot, PathBuf),
@@ -94,7 +95,7 @@ pub enum ToolAction {
     DiffBody(String, String, bool),
     /// Right-click › Decode Base64.
     DecodeValue(String),
-    /// Encode / decode found a file: continue in Base64 to file.
+    /// Base64 text found a file: continue in Base64 to file.
     OpenAsFile,
 }
 
@@ -298,10 +299,11 @@ impl DiffTool {
 
 #[derive(Default)]
 pub struct CodecTool {
-    pub text: Input,
-    pub base64: Input,
-    /// The side that was worked out from the other one.
-    pub result: Option<Slot>,
+    pub decode: bool,
+    pub input: Input,
+    pub output: String,
+    /// Why there is no output to show.
+    pub note: Option<Note>,
 }
 
 /// A decoded (or opened) file.
@@ -371,8 +373,7 @@ impl ToolsState {
         Some(match slot {
             Slot::Left => &mut self.diff.left,
             Slot::Right => &mut self.diff.right,
-            Slot::Text => &mut self.codec.text,
-            Slot::Base64 => &mut self.codec.base64,
+            Slot::Codec => &mut self.codec.input,
             Slot::Decode => &mut self.decode.input,
             Slot::Encode => return None,
         })
@@ -383,7 +384,7 @@ impl ToolsState {
         match self.tool {
             Tool::TextDiff if self.diff.left.text.is_empty() => Slot::Left,
             Tool::TextDiff => Slot::Right,
-            Tool::Codec => Slot::Text,
+            Tool::Codec => Slot::Codec,
             Tool::Decode => Slot::Decode,
             Tool::Encode => Slot::Encode,
         }
@@ -392,7 +393,7 @@ impl ToolsState {
     pub fn is_busy(&self) -> bool {
         match self.tool {
             Tool::TextDiff => self.diff.busy.is_some() || self.is_reading(&[Slot::Left, Slot::Right]),
-            Tool::Codec => self.is_reading(&[Slot::Text, Slot::Base64]),
+            Tool::Codec => self.is_reading(&[Slot::Codec]),
             Tool::Decode => self.decode.busy.is_some() || self.is_reading(&[Slot::Decode]),
             Tool::Encode => self.is_reading(&[Slot::Encode]),
         }

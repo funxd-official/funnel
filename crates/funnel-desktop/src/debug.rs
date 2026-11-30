@@ -197,6 +197,7 @@ impl Screenshot {
             s if s.starts_with("toolbanner:") => {
                 let note = tool_slot(&s[11..]).and_then(|slot| match slot {
                     crate::state::Slot::Encode => state.tools.encode.note.clone(),
+                    crate::state::Slot::Codec if state.tools.codec.note.is_some() => state.tools.codec.note.clone(),
                     slot => state.tools.input_mut(slot).and_then(|i| i.note.clone()),
                 });
                 out.extend(note.and_then(|n| n.action).map(|(_, a)| tool_action(a)));
@@ -2239,8 +2240,7 @@ fn tool_slot(name: &str) -> Option<crate::state::Slot> {
     Some(match name {
         "left" => Slot::Left,
         "right" => Slot::Right,
-        "text" => Slot::Text,
-        "base64" => Slot::Base64,
+        "codec" => Slot::Codec,
         "decode" => Slot::Decode,
         "encode" => Slot::Encode,
         _ => return None,
@@ -2251,7 +2251,7 @@ fn tool_of(slot: crate::state::Slot) -> crate::state::Tool {
     use crate::state::{Slot, Tool};
     match slot {
         Slot::Left | Slot::Right => Tool::TextDiff,
-        Slot::Text | Slot::Base64 => Tool::Codec,
+        Slot::Codec => Tool::Codec,
         Slot::Decode => Tool::Decode,
         Slot::Encode => Tool::Encode,
     }
@@ -2314,9 +2314,13 @@ fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
         input("right", &t.diff.right),
         format!("tool_result={result:?}"),
         format!("tool_found={found:?}"),
-        input("text", &t.codec.text),
-        input("base64", &t.codec.base64),
-        format!("tool_codec_result={:?}", t.codec.result),
+        input("codec", &t.codec.input),
+        format!(
+            "tool_codec_output={:?}\ntool_codec_decode={}\ntool_codec_result={:?}",
+            start(&t.codec.output),
+            t.codec.decode,
+            note(&t.codec.note)
+        ),
         input("decode", &t.decode.input),
         format!("tool_decoded={:?}", loaded(&t.decode.loaded)),
         format!("tool_decoded_as={:?} name={:?}", t.decode.kind(), t.decode.name),

@@ -3722,7 +3722,7 @@ def rust_text(text):
 
 
 def tool_cases(tmp, platform=None):
-    """Tools: Text Diff (JSON, SQL, text), Encode / decode, Base64 to file and
+    """Tools: Text Diff (JSON, SQL, text), Base64 text, Base64 to file and
     File to Base64; every way in, limits, wrong input, and that nothing is saved."""
     import base64
     import io
@@ -3779,7 +3779,7 @@ def tool_cases(tmp, platform=None):
     # ---- ways in
     s = app("i1", "sample,click:32:378,x,x,dump")
     add("T1 The Tools icon opens Text Diff", field(s, "section") == "Tools" and field(s, "tool").startswith("TextDiff"), s, "i1")
-    s = app("i2", "tools,x,clickon:Encode / decode,x,dump:codec,clickon:Base64 to file,x,dump:decode,"
+    s = app("i2", "tools,x,clickon:Base64 text,x,dump:codec,clickon:Base64 to file,x,dump:decode,"
                   "clickon:File to Base64,x,dump:encode,clickon:Text Diff,x,dump")
     add("T2 The sidebar switches between the four tools",
         field(kept("i2", "codec"), "tool").startswith("Codec") and field(kept("i2", "decode"), "tool").startswith("Decode")
@@ -3791,7 +3791,7 @@ def tool_cases(tmp, platform=None):
     add("T4 Tools opens on the tool used last", 
         field(kept("i4", "away"), "section") == "Collections" and field(s, "section") == "Tools"
         and field(s, "tool").startswith("Decode"), s, "i4")
-    s = app("i5", "sample,tab:1,seturl:%s/never-sent,tools,x,key:cmd+Enter,x,x,tool:text,x,key:cmd+Enter,x,x,dump" % base)
+    s = app("i5", "sample,tab:1,seturl:%s/never-sent,tools,x,key:cmd+Enter,x,x,tool:codec,x,key:cmd+Enter,x,x,dump" % base)
     add("T5 Cmd+Enter in Tools never sends the request behind it", "/never-sent" not in got, s, "i5")
     s = app("i6", "sample,tab:1,seturl:%s/slow,send,tools,key:Escape,x,x,x,x,x,x,dump" % base)
     add("T6 Esc in Tools doesn't cancel a request being sent", field(s, "response").startswith("200"), s, "i6")
@@ -3957,51 +3957,59 @@ def tool_cases(tmp, platform=None):
     s = app("l7", two(deep, B, "x,"))
     add("T56 Edge: JSON nested 5,000 deep is refused, not a crash", "nested too deeply" in field(s, "tool_left_note"), s, "l7")
 
-    # ---- Encode / decode
+    # ---- Base64 text
     words = '{"user":"dina"}\nKirim ☕'
     plain = file("plain.txt", words)
-    s = app("c1", "tool:text,x,toolpaste:text:%s,x,x,key:cmd+shift+R,x,dump" % plain)
-    add("T60 Text is encoded as it comes in; Shift+Cmd+R copies the Base64",
-        field(s, "tool_base64") == rust_text(b64(words.encode())) and field(s, "tool_codec_result") == "Some(Base64)"
+    out = lambda s: field(s, "tool_codec_output")
+    to_decode = "tool:codec,x,clickon:seg-Decode,x,"
+    s = app("c1", "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+shift+R,x,dump" % plain)
+    add("T60 Encode: text on the left becomes Base64 on the right; Shift+Cmd+R copies it",
+        out(s) == rust_text(b64(words.encode())) and field(s, "tool_codec_decode") == "false"
         and field(s, "tool_copied") == 'Some("%s")' % b64(words.encode()), s, "c1")
     coded = file("coded.txt", b64(words.encode()))
-    s = app("c2", "tool:text,x,toolpaste:base64:%s,x,x,dump" % coded)
-    add("T61 Base64 is decoded as it comes in, Unicode included",
-        field(s, "tool_text") == rust_text(words) and field(s, "tool_codec_result") == "Some(Text)", s, "c2")
-    s = app("c3", "tool:text,x,x,typetext:h,x,typetext:i,x,dump:hi,toolfocus:base64,x,typetext:aGk,x,dump")
-    add("T62 Typing on either side updates the other",
-        field(kept("c3", "hi"), "tool_base64") == '"aGk="' and field(s, "tool_codec_result") == "Some(Text)", s, "c3")
+    s = app("c2", to_decode + "toolpaste:codec:%s,x,x,dump" % coded)
+    add("T61 Decode: Base64 on the left becomes text on the right, Unicode included",
+        out(s) == rust_text(words) and field(s, "tool_codec_decode") == "true", s, "c2")
+    s = app("c3", "tool:codec,x,x,typetext:h,x,typetext:i,x,dump:hi,key:F6,x,dump:swapped,clickon:tool-swap,x,dump")
+    hi, swapped = kept("c3", "hi"), kept("c3", "swapped")
+    add("T62 Typing works at once; F6 and Swap turn the result into the input and back",
+        out(hi) == '"aGk="' and field(swapped, "tool_codec") == '"aGk="' and out(swapped) == '"hi"'
+        and field(swapped, "tool_codec_decode") == "true"
+        and field(s, "tool_codec") == '"hi"' and out(s) == '"aGk="', s + hi + swapped, "c3")
     for i, (what, text, want) in enumerate([
             ("URL-safe", "Pj4_Pz8-", ">>???>"), ("a data URL", "data:text/plain;base64,aGk=", "hi"),
             ("wrapped lines", "aG\r\nVs\n bG8=", "hello"), ("no padding", "aGVsbG8", "hello")]):
         f = file("form%d.txt" % i, text)
-        s = app("c4%d" % i, "tool:text,x,toolpaste:base64:%s,x,x,dump" % f)
-        add("T63 Decode takes " + what, field(s, "tool_text") == rust_text(want), s, "c4%d" % i)
+        s = app("c4%d" % i, to_decode + "toolpaste:codec:%s,x,x,dump" % f)
+        add("T63 Decode takes " + what, out(s) == rust_text(want), s, "c4%d" % i)
     wrong = file("wrong.txt", "YWJj\nYW%j")
-    s = app("c5", "tool:text,x,toolpaste:base64:%s,x,x,toolbanner:base64,x,x,typetext:Z,x,dump:typed,"
-                  "toolpaste:base64:%s,x,x,dump" % (wrong, wrong))
+    s = app("c5", to_decode + "toolpaste:codec:%s,x,x,toolbanner:codec,x,x,typetext:Z,x,dump:typed,"
+                              "toolpaste:codec:%s,x,x,dump" % (wrong, wrong))
     add("T64 Negative: a wrong character is placed, and Go to it puts the cursor before it",
-        "Not Base64: Character 8 (line 2, column 3): \\\"%\\\" isn't allowed. [Go to it]" in field(s, "tool_base64_note")
-        and field(kept("c5", "typed"), "tool_base64") == rust_text("YWJj\nYWZ%j"), s, "c5")
-    s = app("c6", "tool:text,x,toolpaste:base64:%s,x,x,dump:ok,toolfocus:base64,x,typetext:%%,x,dump" % coded)
-    add("T65 Negative: an error empties the old result",
-        field(kept("c6", "ok"), "tool_text") == rust_text(words) and field(s, "tool_text") == '""', s, "c6")
+        "Not Base64: Character 8 (line 2, column 3): \\\"%\\\" isn't allowed. [Go to it]" in field(s, "tool_codec_note")
+        and field(kept("c5", "typed"), "tool_codec") == rust_text("YWJj\nYWZ%j"), s, "c5")
+    s = app("c6", to_decode + "toolpaste:codec:%s,x,x,dump:ok,toolfocus:codec,x,typetext:%%,x,key:F6,x,dump" % coded)
+    add("T65 Negative: an error empties the old result, and there is nothing to swap",
+        out(kept("c6", "ok")) == rust_text(words) and out(s) == '""'
+        and field(s, "tool_codec_decode") == "true" and field(s, "tool_codec").startswith('"%'), s, "c6")
     cut = file("cut.txt", "YWJjY")
-    s = app("c7", "tool:text,x,toolpaste:base64:%s,x,x,dump" % cut)
-    add("T66 Negative: Base64 that stops early says so", "Cut short" in field(s, "tool_base64_note"), s, "c7")
+    s = app("c7", to_decode + "toolpaste:codec:%s,x,x,dump:cut,clickon:seg-Encode,x,x,dump" % cut)
+    add("T66 Negative: Base64 that stops early says so; picking Encode keeps the text and works it out again",
+        "Cut short" in field(kept("c7", "cut"), "tool_codec_note") and field(s, "tool_codec") == '"YWJjY"'
+        and field(s, "tool_codec_note") == "None" and out(s) == rust_text(b64(b"YWJjY")), s, "c7")
     image = file("image.b64", b64(tiny_png(3, 2)))
-    s = app("c8", "tool:text,x,toolpaste:base64:%s,x,x,dump:note,toolbanner:text,x,toolwait,x,dump" % image)
+    s = app("c8", to_decode + "toolpaste:codec:%s,x,x,dump:note,toolbanner:codec,x,toolwait,x,dump" % image)
     add("T67 Bytes that aren't text say what they are, and Open as file takes them along",
-        "Not text: These bytes look like PNG. [Open as file]" in field(kept("c8", "note"), "tool_text_note")
+        "Not text: These bytes look like PNG. [Open as file]" in field(kept("c8", "note"), "tool_codec_result")
         and field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "c8")
-    s = app("c9", "tool:text,x,toolfile:text:%s,x,toolwait,x,dump:big,toolbanner:text,x,toolwait,x,dump" % big)
+    s = app("c9", "tool:codec,x,toolfile:codec:%s,x,toolwait,x,dump:big,toolbanner:codec,x,toolwait,x,dump" % big)
     add("T68 Text over 5 MB is refused; its banner opens it in File to Base64",
-        "[Use File to Base64]" in field(kept("c9", "big"), "tool_text_note") and field(s, "tool").startswith("Encode")
+        "[Use File to Base64]" in field(kept("c9", "big"), "tool_codec_note") and field(s, "tool").startswith("Encode")
         and "bytes=5242881" in field(s, "tool_encoded"), s, "c9")
-    s = app("c10", "tool:text,x,toolpaste:text:%s,x,x,toolclear:base64,x,dump:cleared,toastaction,x,dump" % plain)
-    add("T69 Clear empties both sides, and Undo works them out again",
-        field(kept("c10", "cleared"), "tool_text") == '""' and field(s, "tool_base64") == rust_text(b64(words.encode()))
-        and field(s, "tool_text") == rust_text(words), s, "c10")
+    s = app("c10", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump:cleared,toastaction,x,dump" % plain)
+    add("T69 Clear empties both sides, and Undo works the result out again",
+        field(kept("c10", "cleared"), "tool_codec") == '""' and out(kept("c10", "cleared")) == '""'
+        and field(s, "tool_codec") == rust_text(words) and out(s) == rust_text(b64(words.encode())), s, "c10")
 
     # ---- Base64 to file
     png = tiny_png(3, 2)
@@ -4080,9 +4088,10 @@ def tool_cases(tmp, platform=None):
     # ---- from a response (line 2 of the body is at y 295, as in the capture cases)
     ask = "sample,tab:1,seturl:%s%s,send,x,x,rclick:%d:%d,x,"
     s = app("r1", ask % (base, "/values", 940, 295) + "clickon:Decode Base64,x,x,dump")
-    add("T90 Right-click a Base64 text value: Decode Base64 opens it as text",
+    add("T90 Right-click a Base64 text value: Decode Base64 opens it as text, in the Decode direction",
         field(s, "section") == "Tools" and field(s, "tool").startswith("Codec")
-        and field(s, "tool_text") == rust_text('{"user":"dina"}'), s, "r1")
+        and field(s, "tool_codec_decode") == "true"
+        and field(s, "tool_codec_output") == rust_text('{"user":"dina"}'), s, "r1")
     s = app("r2", ask % (base, "/values", 940, 339) + "clickon:Decode Base64,x,toolwait,x,dump")
     add("T91 Right-click a Base64 image: Decode Base64 opens it as a file",
         field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "r2")
@@ -4110,7 +4119,7 @@ def tool_cases(tmp, platform=None):
     secret = file("secret.json", '{"token":"tool-secret-9f2c"}')
     home = os.path.join(d, "p1")
     s = app("p1", "sample,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
-                  "tool:text,x,toolpaste:text:%s,x,x,key:cmd+S,x,x,x,dump" % (secret, B, secret))
+                  "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+S,x,x,x,dump" % (secret, B, secret))
     found = []
     for root, _, files in os.walk(home):
         for name in files:
@@ -4121,11 +4130,11 @@ def tool_cases(tmp, platform=None):
             if b"tool-secret" in data or b64(b'{"token":"tool-secret')[:20].encode() in data:
                 found.append(name)
     add("T100 Nothing put into Tools is written to disk",
-        "tool-secret" in field(s, "tool_text") and not found, s + "\n".join(found), "p1")
+        "tool-secret" in field(s, "tool_codec") and not found, s + "\n".join(found), "p1")
     s = app("p1", "tools,x,dump")
-    add("T101 After a restart Tools is empty", field(s, "tool_left") == '""' and field(s, "tool_text") == '""', s, "p1")
+    add("T101 After a restart Tools is empty", field(s, "tool_left") == '""' and field(s, "tool_codec") == '""', s, "p1")
     s = app("p2", "sample,winsize:1024:640,x,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
-                  "key:cmd+Enter,x,tool:text,x,toolpaste:text:%s,x,tool:decode,x,toolpaste:decode:%s,x,toolwait,x,"
+                  "key:cmd+Enter,x,tool:codec,x,toolpaste:codec:%s,x,clickon:seg-Decode,x,clickon:seg-Encode,x,key:F6,x,tool:decode,x,toolpaste:decode:%s,x,toolwait,x,"
                   "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % (bad, B, plain, image, logo))
     add("T102 Every tool draws at the minimum window size",
         field(s, "tool").startswith("Encode") and "Png" in field(s, "tool_decoded"), s, "p2")

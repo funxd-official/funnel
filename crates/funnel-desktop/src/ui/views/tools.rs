@@ -1,4 +1,4 @@
-//! Tools (screens 45–48): Text Diff, Base64 encode / decode, Base64 to file
+//! Tools (screens 45–48): Text Diff, Base64 text, Base64 to file
 //! and File to Base64.
 
 use super::common::{pane_header, split, Side, PAD};
@@ -94,6 +94,20 @@ fn mark(ui: &Ui, name: &str, rect: Rect) {
     crate::debug::mark(ui.ctx(), name, rect);
     #[cfg(not(feature = "screenshot"))]
     let _ = (ui, name, rect);
+}
+
+/// The bar over a tool's two panes.
+fn tool_bar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 14.0;
+    add(&mut bar);
 }
 
 fn title(ui: &mut Ui, text: &str) {
@@ -192,18 +206,15 @@ fn check(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
     changed
 }
 
-/// Open file…, Paste, Copy, Clear at the right of a pane's header.
-fn header_links(ui: &mut Ui, slot: Slot, has_text: bool, open: bool, copy: bool, out: &mut Vec<ToolAction>) {
+/// Open file…, Paste, Clear at the right of a pane's header.
+fn header_links(ui: &mut Ui, slot: Slot, has_text: bool, out: &mut Vec<ToolAction>) {
     if has_text && small_link(ui, "Clear", c::SOFT).clicked() {
         out.push(ToolAction::Clear(slot));
-    }
-    if has_text && copy && small_link(ui, "Copy", c::SOFT).clicked() {
-        out.push(ToolAction::CopySide(slot));
     }
     if small_link(ui, "Paste", c::SOFT).clicked() {
         out.push(ToolAction::Paste(slot));
     }
-    if open && small_link(ui, "Open file…", c::SOFT).clicked() {
+    if small_link(ui, "Open file…", c::SOFT).clicked() {
         out.push(ToolAction::Browse(slot));
     }
 }
@@ -271,14 +282,11 @@ fn editor(
         });
     }
     if input.text.is_empty() && input.note.is_none() {
-        let can_open = slot != Slot::Base64;
         centered(ui, |ui| {
             hint(ui, Some(icon), heading, body);
-            if can_open {
-                ui.add_space(6.0);
-                if secondary_button(ui, "Open file…").clicked() {
-                    out.push(ToolAction::Browse(slot));
-                }
+            ui.add_space(6.0);
+            if secondary_button(ui, "Open file…").clicked() {
+                out.push(ToolAction::Browse(slot));
             }
         });
     }
@@ -306,11 +314,14 @@ fn long_text(ui: &mut Ui, text: &str) {
         });
 }
 
-fn count_label(text: &str) -> String {
+/// `24,558 characters`, and how much of them is drawn.
+fn count_label(text: &str, drawn: usize) -> String {
     // Counting the characters of a long text on every frame takes too long.
-    let long = text.len() > EDIT_LIMIT;
-    let count = thousands(if long { text.len() } else { text.chars().count() });
-    match long {
+    let count = thousands(match text.len() > EDIT_LIMIT {
+        true => text.len(),
+        false => text.chars().count(),
+    });
+    match text.len() > drawn {
         true => format!("{count} characters · showing the first {}", format_bytes(SHOWN)),
         false => format!("{count} characters"),
     }
@@ -364,7 +375,7 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             Side::Right => &tools.diff.right,
         };
         let (from, has_text) = (input.name.clone(), !input.text.is_empty());
-        side_header(ui, name, &from, |ui| header_links(ui, slot, has_text, true, false, out));
+        side_header(ui, name, &from, |ui| header_links(ui, slot, has_text, out));
         editor(ui, tools, slot, lang, false, empty, out);
     });
 }
@@ -392,62 +403,54 @@ fn side_header(ui: &mut Ui, name: &str, from: &str, actions: impl FnOnce(&mut Ui
 }
 
 fn diff_bar(ui: &mut Ui, diff: &mut DiffTool, out: &mut Vec<ToolAction>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
-    let mut bar = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let ui = &mut bar;
-    ui.spacing_mut().item_spacing.x = 14.0;
-    let modes = [
-        (DiffMode::Json, "JSON"),
-        (DiffMode::Sql, "SQL"),
-        (DiffMode::Text, "Text"),
-    ];
-    let mut changed = segmented(ui, &mut diff.mode, &modes);
-    if changed {
-        // What was wrong as JSON may be fine as SQL.
-        for input in [&mut diff.left, &mut diff.right] {
-            input.note = input.note.take().filter(|n| n.at.is_none());
-        }
-    }
-    if diff.mode != DiffMode::Text {
-        changed |= ui
-            .horizontal(|ui| check(ui, &mut diff.auto_format, "Auto format"))
-            .inner;
-    }
-    if diff.mode == DiffMode::Json {
-        changed |= ui
-            .horizontal(|ui| check(ui, &mut diff.ignore_order, "Ignore key order"))
-            .inner;
-    }
-    if changed {
-        diff.busy = None;
-        if diff.result.take().is_some() {
-            out.push(ToolAction::Compare);
-        }
-    }
-    let enter = shortcut("↵");
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if diff.result.is_some() {
-            let edit = secondary_button(ui, &format!("Edit {enter}"));
-            mark(ui, "tool-edit", edit.rect);
-            if edit.clicked() {
-                out.push(ToolAction::Edit);
+    tool_bar(ui, |ui| {
+        let modes = [
+            (DiffMode::Json, "JSON"),
+            (DiffMode::Sql, "SQL"),
+            (DiffMode::Text, "Text"),
+        ];
+        let mut changed = segmented(ui, &mut diff.mode, &modes);
+        if changed {
+            // What was wrong as JSON may be fine as SQL.
+            for input in [&mut diff.left, &mut diff.right] {
+                input.note = input.note.take().filter(|n| n.at.is_none());
             }
-        } else {
-            let compare = primary_button_enabled(ui, &format!("Compare {enter}"), diff.can_compare());
-            mark(ui, "tool-compare", compare.rect);
-            if compare.clicked() && diff.can_compare() {
+        }
+        if diff.mode != DiffMode::Text {
+            changed |= ui
+                .horizontal(|ui| check(ui, &mut diff.auto_format, "Auto format"))
+                .inner;
+        }
+        if diff.mode == DiffMode::Json {
+            changed |= ui
+                .horizontal(|ui| check(ui, &mut diff.ignore_order, "Ignore key order"))
+                .inner;
+        }
+        if changed {
+            diff.busy = None;
+            if diff.result.take().is_some() {
                 out.push(ToolAction::Compare);
             }
         }
-        if secondary_button(ui, "Swap sides").on_hover_text("F6").clicked() {
-            out.push(ToolAction::Swap);
-        }
+        let enter = shortcut("↵");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if diff.result.is_some() {
+                let edit = secondary_button(ui, &format!("Edit {enter}"));
+                mark(ui, "tool-edit", edit.rect);
+                if edit.clicked() {
+                    out.push(ToolAction::Edit);
+                }
+            } else {
+                let compare = primary_button_enabled(ui, &format!("Compare {enter}"), diff.can_compare());
+                mark(ui, "tool-compare", compare.rect);
+                if compare.clicked() && diff.can_compare() {
+                    out.push(ToolAction::Compare);
+                }
+            }
+            if secondary_button(ui, "Swap sides").on_hover_text("F6").clicked() {
+                out.push(ToolAction::Swap);
+            }
+        });
     });
 }
 
@@ -677,55 +680,105 @@ fn cell(ui: &Ui, rect: Rect, cell: Option<&Cell>, sign: Option<(&str, Color32)>,
     width
 }
 
-// ---------------------------------------------------------------- Encode / decode
+// ---------------------------------------------------------------- Base64 text
+
+/// `70 characters · 72 B` for text; Base64 is one byte each.
+fn text_size(text: &str, base64: Option<usize>) -> String {
+    match base64 {
+        Some(drawn) => count_label(text, drawn),
+        None => format!("{} · {}", count_label(text, usize::MAX), format_bytes(text.len())),
+    }
+}
 
 fn codec(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
-    split(ui, 0.5, |ui, side| {
-        let (slot, name) = match side {
-            Side::Left => (Slot::Text, "Text"),
-            Side::Right => (Slot::Base64, "Base64"),
-        };
-        let computed = tools.codec.result == Some(slot);
-        let input = match side {
-            Side::Left => &tools.codec.text,
-            Side::Right => &tools.codec.base64,
-        };
-        let has_text = !input.text.is_empty();
-        let from = if computed { "Result" } else { input.name.as_str() }.to_string();
-        let count = match side {
-            Side::Left => format!(
-                "{} characters · {}",
-                thousands(input.text.chars().count()),
-                format_bytes(input.text.len())
-            ),
-            Side::Right => count_label(&input.text),
-        };
-        side_header(ui, name, &from, |ui| {
-            header_links(ui, slot, has_text, side == Side::Left, true, out)
-        });
-        let blocked = computed && !has_text && tools.codec.base64.blocked();
-        let body = |ui: &mut Ui| {
-            if blocked {
-                centered(ui, |ui| {
-                    ui.add_space(70.0);
-                    dim(ui, "Nothing to show until the Base64 is valid.");
-                });
-                return;
+    tool_bar(ui, |ui| {
+        let codec = &mut tools.codec;
+        if segmented(ui, &mut codec.decode, &[(false, "Encode"), (true, "Decode")]) {
+            out.push(ToolAction::Recode);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let swap = ui
+                .add_enabled_ui(!codec.output.is_empty(), |ui| secondary_button(ui, "Swap F6"))
+                .inner
+                .on_hover_text("Use the result as the input, the other way round");
+            mark(ui, "tool-swap", swap.rect);
+            if swap.clicked() {
+                out.push(ToolAction::Swap);
             }
-            let (lang, empty) = match side {
-                Side::Left => (
-                    Lang::Plain,
-                    (Icon::Swap, "Type text to encode", "Or paste it, or drop a text file."),
-                ),
-                Side::Right => (
-                    Lang::Plain,
-                    (Icon::Swap, "Paste Base64 to decode", "The text shows up on the left."),
+        });
+    });
+    let decode = tools.codec.decode;
+    split(ui, 0.5, |ui, side| match side {
+        Side::Left => {
+            let input = &tools.codec.input;
+            let (has_text, from) = (!input.text.is_empty(), input.name.clone());
+            let size = if has_text {
+                text_size(&input.text, decode.then_some(EDIT_LIMIT))
+            } else {
+                String::new()
+            };
+            side_header(ui, if decode { "Base64" } else { "Text" }, &from, |ui| {
+                header_links(ui, Slot::Codec, has_text, out)
+            });
+            let empty = match decode {
+                false => (Icon::Swap, "Type text to encode", "Or paste it, or drop a text file."),
+                true => (
+                    Icon::Swap,
+                    "Paste Base64 to decode",
+                    "Plain Base64 or a data URL. You can also drop a text file.",
                 ),
             };
-            editor(ui, tools, slot, lang, side == Side::Right, empty, out);
-        };
-        with_footer(ui, has_text, body, |ui| dim(ui, &count));
+            with_footer(
+                ui,
+                has_text,
+                |ui| editor(ui, tools, Slot::Codec, Lang::Plain, decode, empty, out),
+                |ui| dim(ui, &size),
+            );
+        }
+        Side::Right => codec_result(ui, tools, out),
     });
+}
+
+fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
+    let codec = &tools.codec;
+    side_header(ui, if codec.decode { "Text" } else { "Base64" }, "Result", |_| {});
+    let ready = !codec.output.is_empty();
+    let body = |ui: &mut Ui| {
+        if let Some(note) = &codec.note {
+            note_banner(ui, note, out);
+        } else if !ready {
+            centered(ui, |ui| {
+                ui.add_space(70.0);
+                dim(
+                    ui,
+                    match (codec.input.blocked(), codec.decode) {
+                        (true, _) => "Nothing to show until the Base64 is valid.",
+                        (_, true) => "The text shows up here.",
+                        (_, false) => "The Base64 shows up here.",
+                    },
+                );
+            });
+        } else {
+            Frame::new().inner_margin(Margin::symmetric(PAD, 8)).show(ui, |ui| {
+                if codec.decode {
+                    code_view(ui, "tool_codec_text", &codec.output, Lang::Plain);
+                } else {
+                    long_text(ui, &codec.output);
+                }
+            });
+        }
+    };
+    let mut copy = false;
+    with_footer(ui, !codec.input.text.is_empty(), body, |ui| {
+        let keys = crate::platform::shift_shortcut("R");
+        copy = primary_button_enabled(ui, &format!("Copy {keys}"), ready).clicked() && ready;
+        if ready {
+            dim(ui, &text_size(&codec.output, (!codec.decode).then_some(SHOWN)));
+        }
+    });
+    if copy {
+        out.push(ToolAction::CopyResult);
+    }
 }
 
 // ---------------------------------------------------------------- Base64 to file
@@ -735,9 +788,9 @@ fn decode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         Side::Left => {
             let input = &tools.decode.input;
             let (has_text, from) = (!input.text.is_empty(), input.name.clone());
-            let count = count_label(&input.text);
+            let count = count_label(&input.text, EDIT_LIMIT);
             side_header(ui, "Base64 or data URL", if has_text { &from } else { "" }, |ui| {
-                header_links(ui, Slot::Decode, has_text, true, false, out)
+                header_links(ui, Slot::Decode, has_text, out)
             });
             let body = |ui: &mut Ui| {
                 let empty = (
@@ -1019,25 +1072,18 @@ fn encoded(ui: &mut Ui, tool: &mut EncodeTool, out: &mut Vec<ToolAction>) {
         },
         |_| {},
     );
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
-    let mut bar = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(PAD as f32, 0.0)))
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    bar.spacing_mut().item_spacing.x = 12.0;
-    dim(&mut bar, "Wrap lines");
-    let mut changed = segmented(&mut bar, &mut tool.wrap, &[(0, "Off"), (64, "64"), (76, "76")]);
-    let mut data_url = !tool.plain;
-    if bar.horizontal(|ui| check(ui, &mut data_url, "Data URL")).inner {
-        tool.plain = !data_url;
-        changed = true;
-    }
-    if changed {
-        out.push(ToolAction::EncodeOptions);
-    }
+    tool_bar(ui, |ui| {
+        dim(ui, "Wrap lines");
+        let mut changed = segmented(ui, &mut tool.wrap, &[(0, "Off"), (64, "64"), (76, "76")]);
+        let mut data_url = !tool.plain;
+        if ui.horizontal(|ui| check(ui, &mut data_url, "Data URL")).inner {
+            tool.plain = !data_url;
+            changed = true;
+        }
+        if changed {
+            out.push(ToolAction::EncodeOptions);
+        }
+    });
     if !has_output {
         centered(ui, |ui| {
             ui.add_space(60.0);
@@ -1103,16 +1149,17 @@ mod tests {
     #[test]
     fn typing_keeps_the_keyboard_while_banners_and_footers_come_and_go() {
         let (ctx, mut state) = start(Tool::Codec);
-        state.tools.focus = Some((Slot::Base64, 0));
+        state.tools.codec.decode = true;
+        state.tools.focus = Some((Slot::Codec, 0));
         frame(&ctx, &mut state, vec![]);
         for ch in ["a", "G", "%", "k", "="] {
             frame(&ctx, &mut state, vec![Event::Text(ch.into())]);
             let codec = &mut state.tools.codec;
-            codec.base64.note = (ch == "%").then(|| Note::error("Not Base64", "x"));
-            codec.result = Some(Slot::Text);
+            codec.input.note = (ch == "%").then(|| Note::error("Not Base64", "x"));
+            codec.output = if ch == "=" { "hi".into() } else { String::new() };
         }
-        assert_eq!(state.tools.codec.base64.text, "aG%k=");
-        assert!(state.tools.codec.base64.note.is_none());
+        assert_eq!(state.tools.codec.input.text, "aG%k=");
+        assert!(state.tools.codec.input.note.is_none());
     }
 
     #[test]

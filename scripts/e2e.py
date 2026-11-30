@@ -4023,6 +4023,11 @@ def tool_cases(tmp, platform=None):
     add("T69b Right-click on the result: Copy all, and Use as input swaps",
         field(kept("c12", "copied"), "tool_copied") == 'Some("%s")' % b64(words.encode())
         and field(s, "tool_codec") == rust_text(b64(words.encode())) and out(s) == rust_text(words), s, "c12")
+    s = app("c12b", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:900:600,x,clickon:Copy all,x,dump:result,"
+                    "rclick:400:600,x,clickon:Copy all,x,dump" % plain)
+    add("T69b2 Right-click works on the empty space too: under the result and in the input",
+        field(kept("c12b", "result"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_copied") == "Some(%s)" % rust_text(words), s, "c12b")
     s = app("c13", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:782:500:882:500,x,x,dump:moved,rclick:400:180,x,"
                              "clickon:Copy left line,x,"))
     add("T69c The result of Text Diff: the divider moves over it, and a right-click copies a line",

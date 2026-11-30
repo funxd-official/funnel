@@ -288,6 +288,7 @@ fn editor(
             ToolAction::Changed(slot)
         });
     }
+    editor_menu(ui, &shown, &input.text, slot, out);
     if input.text.is_empty() && input.note.is_none() {
         centered(ui, |ui| {
             hint(ui, Some(icon), heading, body);
@@ -299,20 +300,68 @@ fn editor(
     }
 }
 
-/// A result to read, select and right-click.
+/// A result to read, select and right-click, anywhere in its pane.
 fn result_text(ui: &mut Ui, id: &str, text: &str, base64: bool, items: &mut dyn FnMut(&mut Ui)) {
-    if base64 && text.len() > EDIT_LIMIT {
-        long_text(ui, text).context_menu(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            items(ui);
-        });
-        return;
-    }
+    // The text only reaches as far down as its last line.
+    let pane = ui.interact(ui.available_rect_before_wrap(), ui.id().with(id), Sense::click());
     let mut menu = |ui: &mut Ui, _line: usize| {
         ui.spacing_mut().item_spacing.y = 0.0;
         items(ui);
     };
-    code_view_menu(ui, id, text, Lang::Plain, Some(&mut menu));
+    if base64 && text.len() > EDIT_LIMIT {
+        long_text(ui, text).context_menu(|ui| menu(ui, 0));
+    } else {
+        code_view_menu(ui, id, text, Lang::Plain, Some(&mut menu));
+    }
+    pane.context_menu(|ui| menu(ui, 0));
+}
+
+/// Right-click in an editor: what its header links do, and the selection.
+fn editor_menu(ui: &Ui, shown: &egui::text_edit::TextEditOutput, text: &str, slot: Slot, out: &mut Vec<ToolAction>) {
+    let resp = &shown.response;
+    // A right press moves the cursor: keep the selection for the menu.
+    let kept = resp.id.with("kept");
+    if resp.hovered() && ui.input(|i| i.pointer.secondary_pressed()) {
+        if let Some(range) = ui
+            .data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(kept))
+            .flatten()
+        {
+            let mut state = shown.state.clone();
+            state.cursor.set_char_range(Some(range));
+            state.store(ui.ctx(), resp.id);
+        }
+    } else {
+        let range = shown.state.cursor.char_range();
+        ui.data_mut(|d| d.insert_temp(kept, range));
+    }
+    resp.context_menu(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let range = egui::TextEdit::load_state(ui.ctx(), resp.id).and_then(|s| s.cursor.char_range());
+        let selected = range.map(|r| {
+            let (a, b) = (r.primary.index, r.secondary.index);
+            text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect::<String>()
+        });
+        if let Some(selected) = selected.filter(|s| !s.is_empty()) {
+            if menu::item(ui, "Copy selection", &shortcut("C"), true) {
+                out.push(ToolAction::CopyText(selected));
+            }
+        }
+        if menu::item(ui, "Copy all", "", !text.is_empty()) {
+            out.push(ToolAction::CopyText(text.to_string()));
+        }
+        if menu::item(ui, "Paste", &shortcut("V"), true) {
+            // Into the editor, at the cursor, as ⌘V does.
+            ui.memory_mut(|m| m.request_focus(resp.id));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        menu::sep(ui);
+        if menu::item(ui, "Open file…", "", true) {
+            out.push(ToolAction::Browse(slot));
+        }
+        if menu::item(ui, "Clear", "", !text.is_empty()) {
+            out.push(ToolAction::Clear(slot));
+        }
+    });
 }
 
 fn copy_all(ui: &mut Ui, label: &str, out: &mut Vec<ToolAction>) {
@@ -620,6 +669,8 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     }
     let mut widest: f32 = 0.0;
     let mut opened = None;
+    // Under the last row.
+    let blank = ui.interact(view, ui.id().with("tool_rows_blank"), Sense::click());
     area.show_rows(ui, LINE_HEIGHT, result.items.len(), |ui, range| {
         for item in &result.items[range] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click());
@@ -685,6 +736,10 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     });
     ui.painter()
         .vline(view.left() + half, view.y_range(), stroke(1.0, c::LINE));
+    blank.context_menu(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        copy_all(ui, "Copy result", out);
+    });
     result.x = result.x.clamp(0.0, widest.max(0.0));
     if let Some(first) = opened {
         result.opened.insert(first);
@@ -1302,26 +1357,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_result_has_a_menu() {
+    /// Right-click at a place, then click the menu's row (0 is the first).
+    fn pick(ctx: &egui::Context, state: &mut AppState, at: egui::Pos2, row: usize) -> Vec<Action> {
         use egui::PointerButton::{Primary, Secondary};
-        let wanted: [fn(&ToolAction) -> bool; 2] = [
-            |a| matches!(a, ToolAction::CopyText(t) if t == "left one"),
-            |a| matches!(a, ToolAction::CopyResult),
-        ];
-        // On the first line of each result, then on the menu's first row.
-        let places = [pos2(200.0, 132.0), pos2(560.0, 106.0)];
-        for (((ctx, mut state), at), wanted) in with_results().into_iter().zip(places).zip(wanted) {
-            let tool = state.tools.tool;
-            frame(&ctx, &mut state, vec![Event::PointerMoved(at)]);
-            frame(&ctx, &mut state, vec![press(at, Secondary, true)]);
-            frame(&ctx, &mut state, vec![press(at, Secondary, false)]);
-            frame(&ctx, &mut state, vec![]);
-            let row = at + vec2(40.0, 20.0);
-            frame(&ctx, &mut state, vec![Event::PointerMoved(row)]);
-            frame(&ctx, &mut state, vec![press(row, Primary, true)]);
-            let out = frame(&ctx, &mut state, vec![press(row, Primary, false)]);
-            assert!(matches!(&out[..], [Action::Tool(a)] if wanted(a)), "{tool:?}: {out:?}");
+        frame(ctx, state, vec![Event::PointerMoved(at)]);
+        frame(ctx, state, vec![press(at, Secondary, true)]);
+        frame(ctx, state, vec![press(at, Secondary, false)]);
+        frame(ctx, state, vec![]);
+        let row = at + vec2(40.0, 20.0 + 26.0 * row as f32);
+        frame(ctx, state, vec![Event::PointerMoved(row)]);
+        frame(ctx, state, vec![press(row, Primary, true)]);
+        frame(ctx, state, vec![press(row, Primary, false)])
+    }
+
+    #[test]
+    fn a_result_has_a_menu_on_its_text_and_on_the_empty_space_below() {
+        let copies_result = |a: &Action| matches!(a, Action::Tool(ToolAction::CopyResult));
+        let copies_line = |a: &Action| matches!(a, Action::Tool(ToolAction::CopyText(t)) if t == "left one");
+        for (tool, at, wanted) in [
+            (0, pos2(200.0, 132.0), &copies_line as &dyn Fn(&Action) -> bool),
+            (0, pos2(200.0, 450.0), &copies_result),
+            (1, pos2(560.0, 106.0), &copies_result),
+            (1, pos2(700.0, 406.0), &copies_result),
+        ] {
+            let (ctx, mut state) = with_results().into_iter().nth(tool).unwrap();
+            let out = pick(&ctx, &mut state, at, 0);
+            assert!(matches!(&out[..], [a] if wanted(a)), "{tool} {at:?}: {out:?}");
         }
+    }
+
+    #[test]
+    fn inputs_have_a_menu_that_keeps_the_selection() {
+        let (ctx, mut state) = with_results().into_iter().nth(1).unwrap();
+        // Anywhere in the pane.
+        let out = pick(&ctx, &mut state, pos2(100.0, 400.0), 0);
+        assert!(
+            matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "hi"),
+            "{out:?}"
+        );
+        // With everything selected the first row copies the selection.
+        state.tools.focus = Some((Slot::Codec, 0));
+        frame(&ctx, &mut state, vec![]);
+        let all = Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&ctx, &mut state, vec![all]);
+        frame(&ctx, &mut state, vec![]);
+        state.tools.codec.input.text.push_str(" more");
+        let out = pick(&ctx, &mut state, pos2(100.0, 400.0), 0);
+        assert!(
+            matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "hi"),
+            "{out:?}"
+        );
+        let out = pick(&ctx, &mut state, pos2(100.0, 400.0), 1);
+        assert!(
+            matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "hi more"),
+            "{out:?}"
+        );
     }
 }

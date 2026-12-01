@@ -371,3 +371,408 @@ fn crlf_from_a_teammate_conflicts_per_field() {
 fn uuid() -> String {
     funnel_domain::CollectionId::new().to_string()
 }
+
+/// Git writes `"\303\234ber.md"` for such a name unless told not to.
+#[test]
+fn a_conflict_in_a_file_with_a_non_ascii_name_can_be_settled() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+    let file = "Über.md";
+    let commit = |ws: &Path, text: &str| {
+        std::fs::write(ws.join(file), text).unwrap();
+        git.commit(ws, ws, text.trim()).unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, "start\n");
+    git.push(&a).unwrap();
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    commit(&b, "rina\n");
+    git.push(&b).unwrap();
+    commit(&a, "imam\n");
+
+    let PullOutcome::Conflicts(files) = git.pull(&a).unwrap() else {
+        panic!("a conflict");
+    };
+    assert_eq!(files, [file]);
+    let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&a, &merging).unwrap();
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&a, &merge).unwrap();
+    assert_eq!(std::fs::read_to_string(a.join(file)).unwrap().trim(), "rina");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A person's own Git settings don't change what Push, Pull and the raw diff do.
+#[test]
+fn personal_git_settings_do_not_get_in_the_way() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&remote, &["init", "--quiet", "--bare"]);
+    let url = remote.to_string_lossy().to_string();
+    let commit = |ws: &Path, file: &str| {
+        std::fs::write(ws.join(file), file).unwrap();
+        git.commit(ws, ws, file).unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, "start");
+    git.push(&a).unwrap();
+    // Another branch with a commit that isn't ready.
+    run(&a, &["checkout", "--quiet", "-b", "draft"]);
+    git.push(&a).unwrap();
+    commit(&a, "unfinished");
+    let on_remote = |branch: &str| run(&remote, &["log", "-1", "--format=%s", branch]);
+    run(&a, &["checkout", "--quiet", "main"]);
+    run(&a, &["config", "remote.pushDefault", "elsewhere"]);
+    run(&a, &["config", "merge.ff", "only"]);
+    run(&a, &["config", "diff.external", "git --version"]);
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    for setting in ["matching", "nothing"] {
+        run(&a, &["config", "push.default", setting]);
+        let file = format!("{setting}.md");
+        std::fs::write(a.join(&file), "new").unwrap();
+        assert!(git.raw_diff(&a, None, &file).unwrap().contains("+new"));
+        // Both have commits the other doesn't.
+        commit(&a, &file);
+        git.pull(&b).unwrap();
+        commit(&b, &format!("rina-{setting}"));
+        git.push(&b).unwrap();
+        assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Merged(1)));
+        git.push(&a).unwrap();
+        assert!(on_remote("main").starts_with("Merge"));
+        assert_eq!(on_remote("draft"), "start");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Odd names, and a rebase stopped in the terminal.
+#[test]
+fn only_the_named_file_and_branch_are_touched_and_conflicts_stay_out() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    run(&remote, &["init", "--quiet", "--bare"]);
+    let a = git
+        .connect(&base.join("a"), &remote.to_string_lossy(), "main", true)
+        .unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    let write = |file: &str, text: &str| std::fs::write(a.join(file), text).unwrap();
+    let read = |file: &str| std::fs::read_to_string(a.join(file)).unwrap();
+    let commit = |text: &str| {
+        write("ab.proto", text);
+        git.commit(&a, &a, text)
+    };
+    write("a[b].proto", "start");
+    commit("start").unwrap();
+    git.push(&a).unwrap();
+
+    write("a[b].proto", "edit");
+    write("ab.proto", "edit");
+    git.discard_file(&a, "a[b].proto").unwrap();
+    assert_eq!(
+        (read("a[b].proto").as_str(), read("ab.proto").as_str()),
+        ("start", "edit")
+    );
+    git.discard_file(&a, "ab.proto").unwrap();
+
+    // A tag with the branch's name.
+    run(&a, &["checkout", "--quiet", "-b", "v1"]);
+    run(&a, &["tag", "v1"]);
+    commit("on v1").unwrap();
+    git.push(&a).unwrap();
+    let current = || git.snapshot(&a, &[]).unwrap().unwrap().state.branch;
+    assert_eq!(current().as_deref(), Some("v1"));
+    git.switch(&a, "main", None).unwrap();
+    let names: Vec<String> = git.branches(&a).unwrap().into_iter().map(|b| b.name).collect();
+    assert_eq!(names, ["main", "v1"]);
+    git.switch(&a, "v1", None).unwrap();
+    assert_eq!(current().as_deref(), Some("v1"));
+    assert_eq!(read("ab.proto"), "on v1");
+
+    git.switch(&a, "main", None).unwrap();
+    commit("on main").unwrap();
+    assert!(!run(&a, &["rebase", "refs/heads/v1"]).0, "a conflict");
+    let e = git.commit(&a, &a, "oops").unwrap_err();
+    assert!(e.0.contains("ab.proto still has conflicts"), "{e:?}");
+    git.discard_file(&a, "ab.proto").unwrap();
+    assert_eq!(read("ab.proto"), "on v1");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Both gave the collection (so its file) another name.
+#[test]
+fn a_collection_two_people_renamed_can_be_settled() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    for choice in [Choice::Ours, Choice::Theirs] {
+        let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .current_dir(&remote)
+            .status()
+            .unwrap()
+            .success());
+        let url = remote.to_string_lossy().to_string();
+        let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+        git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+        let repo_a = repo(&a, &base, "a");
+        let mut c = Collection::new("Shop");
+        for i in 0..6 {
+            let request = RequestKind::Http(HttpRequest::default());
+            c.nodes.push(Node::Request(Request::new(format!("Req {i}"), request)));
+        }
+        repo_a.save(&c).unwrap();
+        git.commit(&a, &a, "base").unwrap();
+        git.push(&a).unwrap();
+        let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+        git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+        let rename = |ws: &Path, repo: &YamlCollectionRepository, name: &str, at: usize| {
+            let mut c = repo.load_all().unwrap().remove(0);
+            c.name = name.into();
+            if let Node::Request(r) = &mut c.nodes[at] {
+                r.name = format!("{} by {name}", r.name);
+            }
+            repo.save(&c).unwrap();
+            git.commit(ws, ws, name).unwrap();
+        };
+        rename(&b, &repo(&b, &base, "b"), "Toko", 1);
+        git.push(&b).unwrap();
+        rename(&a, &repo_a, "Store", 4);
+
+        let PullOutcome::Conflicts(files) = git.pull(&a).unwrap() else {
+            panic!("a conflict");
+        };
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (shown, problems) = repo_a.load_readable().unwrap();
+        assert!(
+            problems.is_empty() && shown.iter().any(|c| c.name == "Store"),
+            "{problems:?}"
+        );
+        let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+        let mut merge = git.merge_files(&a, &merging).unwrap();
+        assert_eq!(merge[0].total(), 1, "only the name");
+        merge[0].conflict_mut(0).unwrap().choice = Some(choice.clone());
+        git.finish_merge(&a, &merge).unwrap();
+        let merged = repo_a.load_all().unwrap();
+        assert_eq!(merged.len(), 1);
+        let name = if choice == Choice::Ours { "Store" } else { "Toko" };
+        assert_eq!((merged[0].name.as_str(), merged[0].id), (name, c.id));
+        let names: Vec<_> = merged[0].requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names[1], "Req 1 by Toko", "both edits are in it");
+        assert_eq!(names[4], "Req 4 by Store");
+        git.push(&a).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// What was left on a branch comes back there, so it counts too.
+#[test]
+fn changes_left_on_a_branch_are_checked_before_bringing_others() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    std::fs::create_dir_all(&base).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&base).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "--quiet"]);
+    run(&["checkout", "--quiet", "-b", "main"]);
+    git.set_identity(&base, "Imam", "imam@example.com").unwrap();
+    let write = |file: &str, text: &str| std::fs::write(base.join(file), text).unwrap();
+    let read = |file: &str| std::fs::read_to_string(base.join(file)).unwrap();
+    write("a.yaml", "base");
+    git.commit(&base, &base, "base").unwrap();
+    run(&["branch", "dev"]);
+    write("a.yaml", "left");
+    write("new é.yaml", "left");
+    git.switch_with(&base, &base, "dev", None, SwitchMode::Stash).unwrap();
+
+    let conflicts = || git.switch_conflicts(&base, &base, "main", None);
+    write("other.yaml", "mine");
+    assert!(conflicts().is_empty());
+    write("new é.yaml", "mine");
+    assert_eq!(conflicts(), ["new é.yaml"]);
+    write("a.yaml", "mine");
+    assert_eq!(conflicts(), ["a.yaml", "new é.yaml"]);
+    // Set aside instead: each side's come back whole.
+    assert!(git.switch_with(&base, &base, "main", None, SwitchMode::Stash).unwrap());
+    assert_eq!((read("a.yaml").as_str(), read("new é.yaml").as_str()), ("left", "left"));
+    git.switch_with(&base, &base, "dev", None, SwitchMode::Stash).unwrap();
+    assert_eq!((read("a.yaml").as_str(), read("new é.yaml").as_str()), ("mine", "mine"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Restore after a rename, what Changes says, and Discard.
+#[test]
+fn history_leaves_one_collection_and_says_what_changed() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&ws).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&["init", "--quiet"]);
+    git.set_identity(&ws, "Imam", "imam@example.com").unwrap();
+    let repo = repo(&ws, &base, "a");
+    let mut c = Collection::new("Shop");
+    for name in ["A", "B"] {
+        c.nodes
+            .push(Node::Request(Request::new(name, RequestKind::Http(Default::default()))));
+    }
+    repo.save(&c).unwrap();
+    git.commit(&ws, &ws, "one").unwrap();
+    let one = run(&["rev-parse", "HEAD"]);
+    let shop = c.clone();
+    c.name = "Toko".into();
+    repo.save(&c).unwrap();
+    git.commit(&ws, &ws, "renamed").unwrap();
+
+    let undo = git.restore_version(&ws, &ws, &one).unwrap();
+    assert_eq!(repo.load_readable().unwrap().0, [shop], "one, with its ids");
+    for (path, bytes) in undo {
+        match bytes {
+            Some(b) => std::fs::write(path, b).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    assert_eq!(repo.load_readable().unwrap().0, [c.clone()], "Undo");
+    assert_eq!(run(&["status", "--porcelain"]), "");
+
+    let summary = |c: &Collection| {
+        let changes = git.snapshot(&ws, std::slice::from_ref(c)).unwrap().unwrap().changes;
+        assert_eq!(changes.len(), 1);
+        changes[0].item.summary.clone()
+    };
+    c.nodes.reverse();
+    repo.save(&c).unwrap();
+    assert_eq!(summary(&c), "Order or hidden details changed");
+    c.nodes.reverse();
+    repo.save(&c).unwrap();
+    let file = std::fs::read_dir(ws.join("collections"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    std::fs::write(file.path(), format!("{text}\n# a note\n")).unwrap();
+    assert_eq!(summary(&c), "Reformatted · nothing in it changed");
+
+    // Staged, as after a commit that failed.
+    std::fs::write(ws.join("new.yaml"), "new").unwrap();
+    run(&["add", "--all"]);
+    run(&["branch", "other"]);
+    git.switch_with(&ws, &ws, "other", None, SwitchMode::Discard).unwrap();
+    assert!(!ws.join("new.yaml").exists());
+    assert_eq!(run(&["status", "--porcelain"]), "");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Two people reload a server's schema: the same `.binpb` on both sides.
+#[test]
+fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+    let file = "protos/x.binpb";
+    let commit = |ws: &Path, bytes: &[u8]| {
+        std::fs::create_dir_all(ws.join("protos")).unwrap();
+        std::fs::write(ws.join(file), bytes).unwrap();
+        git.commit(ws, ws, "schema").unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, b"\x00\xff1");
+    git.push(&a).unwrap();
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    commit(&b, b"\x00\xff2");
+    git.push(&b).unwrap();
+    commit(&a, b"\x00\xff3");
+
+    assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Conflicts(_)));
+    let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&a, &merging).unwrap();
+    assert_eq!(merge[0].summary(), "Changed on both sides");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Both);
+    assert!(git.finish_merge(&a, &merge).is_err(), "two files can't be joined");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&a, &merge).unwrap();
+    assert_eq!(std::fs::read(a.join(file)).unwrap(), b"\x00\xff2");
+    let _ = std::fs::remove_dir_all(base);
+}

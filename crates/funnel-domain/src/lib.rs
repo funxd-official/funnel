@@ -12,14 +12,17 @@ pub mod environment;
 pub mod file_names;
 pub mod history;
 pub mod ids;
+pub mod json;
 pub mod loadtest;
 pub mod masking;
 pub mod merge;
 pub mod report;
 pub mod request;
 pub mod response;
+pub mod script;
 pub mod settings;
 pub mod testing;
+pub mod tools;
 pub mod update;
 pub mod url;
 pub mod variables;
@@ -36,3 +39,8 @@ pub use response::{RequestError, Response, ResponseStatus, Timing};
 pub use settings::Settings;
 pub use testing::{TestRun, TestStep, TestSuite};
 pub use variables::{Segment, VariableScope};
+
+/// Text without the byte order mark Windows programs put first.
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}

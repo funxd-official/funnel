@@ -7,17 +7,20 @@ pub fn split_query(url: &str) -> (&str, Vec<(String, String)>) {
     match without_fragment.split_once('?') {
         None => (without_fragment, Vec::new()),
         Some((base, query)) => {
-            let pairs = query
-                .split('&')
-                .filter(|p| !p.is_empty())
-                .map(|pair| match pair.split_once('=') {
-                    Some((k, v)) => (decode(k), decode(v)),
-                    None => (decode(pair), String::new()),
-                })
-                .collect();
+            let pairs = query.split('&').filter(|p| !p.is_empty()).map(decode_pair).collect();
             (base, pairs)
         }
     }
+}
+
+/// `a=b%20c` → `("a", "b c")`; without `=` the value is empty.
+pub fn decode_pair(pair: &str) -> (String, String) {
+    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    (decode(k), decode(v))
+}
+
+pub fn encode_pair(key: &str, value: &str) -> String {
+    format!("{}={}", encode(key), encode(value))
 }
 
 pub fn join_query(base: &str, pairs: &[(String, String)]) -> String {
@@ -26,7 +29,7 @@ pub fn join_query(base: &str, pairs: &[(String, String)]) -> String {
     }
     let query = pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+        .map(|(k, v)| encode_pair(k, v))
         .collect::<Vec<_>>()
         .join("&");
     format!("{base}?{query}")
@@ -46,16 +49,12 @@ pub fn path_variables(url: &str) -> Vec<String> {
 /// Host part (`host[:port]`) of a URL or bare address, for error messages.
 pub fn host_of(target: &str) -> String {
     let rest = target.split_once("://").map(|(_, r)| r).unwrap_or(target);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_string()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Without a name and password.
+    authority.rsplit('@').next().unwrap_or(authority).to_string()
 }
 
-/// True for loopback hosts, which stay reachable while offline.
-pub fn is_local_host(host: &str) -> bool {
-    let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    matches!(name, "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
-}
-
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -83,7 +82,7 @@ fn encode(s: &str) -> String {
     out
 }
 
-fn decode(s: &str) -> String {
+pub fn decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -136,6 +135,6 @@ mod tests {
         assert_eq!(path_variables("https://x.dev/users/:id/posts/:post"), ["id", "post"]);
         assert!(path_variables("localhost:8080/a").is_empty());
         assert_eq!(host_of("https://api.shop.com/v2?x=1"), "api.shop.com");
-        assert!(is_local_host("localhost:50051"));
+        assert_eq!(host_of("https://bob:p@ss@api.shop.com:8080/a@b"), "api.shop.com:8080");
     }
 }

@@ -43,7 +43,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     state.history.selected = Some(entry.id);
     let sibling = entry.find_successful_sibling(&state.history.entries).cloned();
 
-    header(ui, &entry, sibling.as_ref(), &mut state.history.banner_closed, out);
+    header(ui, &entry, sibling.as_deref(), &mut state.history.banner_closed, out);
     let pane = &mut state.history.pane;
     match &sibling {
         Some(ok) => split(ui, 0.5, |ui, side| match side {
@@ -187,10 +187,7 @@ fn detail(ui: &mut Ui, e: &HistoryEntry, pane: &mut HistoryPane) {
                 if !e.sent.body.is_empty() {
                     ui.add_space(6.0);
                     caption(ui, "Body");
-                    let body = serde_json::from_str::<serde_json::Value>(&e.sent.body)
-                        .ok()
-                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                        .unwrap_or_else(|| e.sent.body.clone());
+                    let body = funnel_domain::json::pretty(&e.sent.body).unwrap_or_else(|| e.sent.body.clone());
                     code_view(ui, ("hist_body", e.id.to_string()), &body, Lang::guess(&body));
                 }
             }

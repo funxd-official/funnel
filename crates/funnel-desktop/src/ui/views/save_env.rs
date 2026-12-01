@@ -152,7 +152,7 @@ pub fn editor(ui: &mut Ui, rules: &mut Vec<EnvSave>, envs: &EnvironmentSet, out:
         Some(env) => muted(
             ui,
             format!(
-                "Values go to the active environment ({}). A failed response keeps the old value.",
+                "Saved into {}. Only these rules are shared through Git, never the values.",
                 env.name
             ),
         ),
@@ -164,13 +164,6 @@ pub fn editor(ui: &mut Ui, rules: &mut Vec<EnvSave>, envs: &EnvironmentSet, out:
             r
         }
     };
-    muted(
-        ui,
-        "Only these rules are shared through Git; the values stay on this computer. Variables marked secret go to the keychain.",
-    );
-    muted(
-        ui,
-        "Tip: right-click a line of a JSON response and choose \"Capture to variable…\".",
-    );
+    muted(ui, "Or right-click a line of a JSON response › Capture to variable…");
     changed
 }

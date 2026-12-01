@@ -38,6 +38,17 @@ impl AppPaths {
         }
     }
 
+    /// Everything in one folder.
+    pub fn in_folder(home: &Path) -> Self {
+        Self {
+            data_dir: home.to_path_buf(),
+            config_dir: home.to_path_buf(),
+            workspace_dir: home.join("workspace"),
+            workspace_from_env: false,
+            default_workspace: home.join("workspace"),
+        }
+    }
+
     /// The built-in workspace folder (used when nothing else is chosen).
     pub fn default_workspace(&self) -> PathBuf {
         self.default_workspace.clone()
@@ -49,6 +60,22 @@ impl AppPaths {
             self.workspace_dir = dir.to_path_buf();
         }
     }
+}
+
+/// A workspace's own name among this computer's files: `shop-1f2e3d4c5b6a7988`.
+pub fn workspace_key(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    // `components`: the same with and without a slash at the end.
+    let mut path = dir.components().collect::<PathBuf>().to_string_lossy().into_owned();
+    if cfg!(windows) {
+        path = path.to_lowercase();
+    }
+    let hash: String = Sha256::digest(path.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    format!("{}-{hash}", funnel_domain::file_names::slug(&name, "workspace", 30))
 }
 
 /// `(data, config, default workspace)` for this OS.

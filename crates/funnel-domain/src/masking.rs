@@ -36,7 +36,7 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
     let mut r = request.clone();
     match &mut r.kind {
         RequestKind::Http(h) => {
-            let extra = api_key_name(&h.auth);
+            let extra = api_key_name(&h.auth, env);
             mask_pairs(&mut h.headers, |k| {
                 is_sensitive_header(k) || extra.header == Some(k.to_ascii_lowercase())
             });
@@ -46,6 +46,7 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
             h.url = mask_url(&h.url, extra.query.as_deref());
             mask_auth(&mut h.auth);
             h.body.json = mask_json(&h.body.json);
+            h.body.raw = mask_json(&h.body.raw);
             mask_pairs(&mut h.body.form, is_sensitive_key);
             for f in &mut h.body.multipart {
                 if !f.is_file && is_sensitive_key(&f.key) {
@@ -54,7 +55,7 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
             }
         }
         RequestKind::Grpc(g) => {
-            let extra = api_key_name(&g.auth);
+            let extra = api_key_name(&g.auth, env);
             mask_pairs(&mut g.metadata, |k| {
                 is_sensitive_header(k) || extra.header == Some(k.to_ascii_lowercase())
             });
@@ -68,30 +69,83 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
         }
     }
     // Environment secrets wherever they were typed in literally.
-    let secrets: Vec<&String> = env.secret_values().iter().filter(|s| s.chars().count() >= 3).collect();
-    if secrets.is_empty() {
-        return r;
-    }
-    match serde_json::to_string(&r) {
-        Ok(mut text) => {
-            for s in secrets {
-                let escaped = serde_json::to_string(s).unwrap_or_default();
-                let inner = escaped.trim_matches('"');
-                if !inner.is_empty() {
-                    text = text.replace(inner, MASK);
-                }
-            }
-            serde_json::from_str(&text).unwrap_or(r)
+    each_text(&mut r, &mut |text| {
+        let masked = mask_text(text, env);
+        if masked != *text {
+            *text = masked;
         }
-        Err(_) => r,
+    });
+    r
+}
+
+/// Every text of a request the user writes.
+fn each_text(r: &mut Request, f: &mut impl FnMut(&mut String)) {
+    fn rows(list: &mut [KeyValue], f: &mut impl FnMut(&mut String)) {
+        for row in list {
+            f(&mut row.key);
+            f(&mut row.value);
+            f(&mut row.description);
+        }
+    }
+    f(&mut r.name);
+    f(&mut r.scripts.before);
+    f(&mut r.scripts.after);
+    for c in &mut r.captures {
+        f(&mut c.variable);
+        f(&mut c.path);
+    }
+    let auth = match &mut r.kind {
+        RequestKind::Http(h) => {
+            f(&mut h.url);
+            rows(&mut h.params, f);
+            rows(&mut h.headers, f);
+            f(&mut h.body.json);
+            f(&mut h.body.raw);
+            rows(&mut h.body.form, f);
+            for field in &mut h.body.multipart {
+                f(&mut field.key);
+                f(&mut field.value);
+            }
+            &mut h.auth
+        }
+        RequestKind::Grpc(g) => {
+            f(&mut g.address);
+            f(&mut g.service);
+            f(&mut g.method);
+            f(&mut g.message);
+            rows(&mut g.metadata, f);
+            &mut g.auth
+        }
+        RequestKind::WebSocket(w) => {
+            f(&mut w.url);
+            rows(&mut w.headers, f);
+            f(&mut w.compose);
+            w.saved_messages.iter_mut().for_each(f);
+            return;
+        }
+    };
+    match auth {
+        Auth::None => {}
+        Auth::Bearer { token, prefix } => {
+            f(token);
+            f(prefix);
+        }
+        Auth::Basic { username, password } => {
+            f(username);
+            f(password);
+        }
+        Auth::ApiKey { key, value, .. } => {
+            f(key);
+            f(value);
+        }
     }
 }
 
 /// The resolved headers a request sends (auth included), safe to print.
 pub fn mask_headers(headers: &[(String, String)], request: &Request, env: &VariableScope) -> Vec<(String, String)> {
     let extra = match &request.kind {
-        RequestKind::Http(h) => api_key_name(&h.auth).header,
-        RequestKind::Grpc(g) => api_key_name(&g.auth).header,
+        RequestKind::Http(h) => api_key_name(&h.auth, env).header,
+        RequestKind::Grpc(g) => api_key_name(&g.auth, env).header,
         RequestKind::WebSocket(_) => None,
     };
     headers
@@ -115,7 +169,7 @@ pub fn repeat_command(
 ) -> String {
     let masked = mask_secrets(request, env);
     let query_key = match &request.kind {
-        RequestKind::Http(h) => api_key_name(&h.auth).query,
+        RequestKind::Http(h) => api_key_name(&h.auth, env).query,
         _ => None,
     };
     let target = mask_text(&mask_url(target, query_key.as_deref()), env);
@@ -134,8 +188,15 @@ pub fn mask_text(text: &str, env: &VariableScope) -> String {
 }
 
 /// Query parameters with a sensitive name (or the API key's) hidden:
-/// `…?token=abc&page=2` → `…?token=••••&page=2`.
+/// `…?token=abc&page=2` → `…?token=••••&page=2`, and so is a name and
+/// password before the host.
 pub fn mask_url(url: &str, api_key_param: Option<&str>) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = start + url[start..].find(['/', '?', '#']).unwrap_or(url.len() - start);
+    let masked = url[start..end]
+        .rfind('@')
+        .map(|at| format!("{}{MASK}{}", &url[..start], &url[start + at..]));
+    let url = masked.as_deref().unwrap_or(url);
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
     };
@@ -211,33 +272,66 @@ fn mask_json_like(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('"') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('"') else { break };
-        let key = &after[..end];
-        let tail = &after[end + 1..];
-        let colon = tail.trim_start();
-        out.push_str(&rest[..start + 1 + end + 1]);
-        if is_sensitive_key(key) && colon.starts_with(':') {
-            let ws = tail.len() - colon.len();
-            let value = colon[1..].trim_start();
-            let gap = colon.len() - 1 - value.len();
-            out.push_str(&tail[..ws + 1 + gap]);
-            if let Some(v) = value.strip_prefix('"') {
-                if let Some(close) = v.find('"') {
-                    out.push('"');
-                    out.push_str(MASK);
-                    out.push('"');
-                    rest = &v[close + 1..];
-                    continue;
-                }
-            }
-            rest = value;
+        let end = start + string_len(&rest[start..]);
+        let key = &rest[start..end];
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        let Some(after) = rest.trim_start().strip_prefix(':') else {
             continue;
+        };
+        let value = after.trim_start();
+        if is_sensitive_key(key) && !value.starts_with("null") {
+            out.push_str(&rest[..rest.len() - value.len()]);
+            out.push('"');
+            out.push_str(MASK);
+            out.push('"');
+            rest = &value[value_len(value)..];
         }
-        rest = tail;
     }
     out.push_str(rest);
     out
+}
+
+/// Bytes of the JSON string `text` starts with, quotes included.
+fn string_len(text: &str) -> usize {
+    let mut escaped = false;
+    for (i, b) in text.bytes().enumerate().skip(1) {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Bytes of the value `text` starts with: a string, a `{…}` or `[…]` with
+/// all in it, or whatever comes before the next `,`, `}`, `]` or line end.
+fn value_len(text: &str) -> usize {
+    let (mut at, mut depth) = (0, 0);
+    while let Some(b) = text.as_bytes().get(at) {
+        match b {
+            b'"' => {
+                at += string_len(&text[at..]);
+                if depth == 0 {
+                    return at;
+                }
+                continue;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            b',' | b'}' | b']' | b'\n' if depth == 0 => return at,
+            _ => {}
+        }
+        at += 1;
+    }
+    at
 }
 
 fn mask_pairs(pairs: &mut [KeyValue], hide: impl Fn(&str) -> bool) {
@@ -266,10 +360,10 @@ struct ApiKeyName {
     query: Option<String>,
 }
 
-fn api_key_name(auth: &Auth) -> ApiKeyName {
+fn api_key_name(auth: &Auth, env: &VariableScope) -> ApiKeyName {
     match auth {
         Auth::ApiKey { key, location, .. } => {
-            let k = Some(key.trim().to_ascii_lowercase());
+            let k = Some(env.interpolate(key).0.trim().to_ascii_lowercase());
             match location {
                 ApiKeyLocation::Header => ApiKeyName { header: k, query: None },
                 ApiKeyLocation::Query => ApiKeyName { header: None, query: k },
@@ -348,6 +442,18 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_that_looks_like_part_of_the_file_hides_the_others_too() {
+        let mut s = env();
+        s.insert("word", "http", true);
+        s.insert("digits", "019", true);
+        let mut h = http("https://x/a");
+        h.body.raw = "note tok-123456".into();
+        let m = mask_secrets(&Request::new("r", RequestKind::Http(h)), &s);
+        let RequestKind::Http(h) = &m.kind else { panic!() };
+        assert_eq!(h.body.raw, format!("note {MASK}"));
+    }
+
+    #[test]
     fn a_body_that_isnt_json_still_hides_fields() {
         assert_eq!(
             mask_json(r#"{"pin": {{pin}}, "password": "x y", "n": 1}"#),
@@ -355,6 +461,61 @@ mod tests {
         );
         assert_eq!(mask_json(r#"{"a":1}"#), r#"{"a":1}"#, "nothing to hide: unchanged");
         assert_eq!(mask_json(""), "");
+    }
+
+    #[test]
+    fn nothing_secret_is_left_of_a_body_that_isnt_json() {
+        let cases = [
+            (r#"{"token": 12345, "n": {{n}}}"#, r#"{"token": "••••", "n": {{n}}}"#),
+            (
+                r#"{"password": "a\"b", "n": {{n}}}"#,
+                r#"{"password": "••••", "n": {{n}}}"#,
+            ),
+            (
+                r#"{"secrets": {"v": ["}", 1]}, "n": {{n}}}"#,
+                r#"{"secrets": "••••", "n": {{n}}}"#,
+            ),
+            (
+                r#"{"q":"\"","password":"x","n":{{n}}}"#,
+                r#"{"q":"\"","password":"••••","n":{{n}}}"#,
+            ),
+            (
+                r#"{"token": {{t}}, "pin": null, "n": 1}"#,
+                r#"{"token": "••••", "pin": null, "n": 1}"#,
+            ),
+            (r#"{"token": null, "n": {{n}}}"#, r#"{"token": null, "n": {{n}}}"#),
+            (
+                r#"{"n": {{n}}, "password": "unfinished"#,
+                r#"{"n": {{n}}, "password": "••••""#,
+            ),
+            (r#"{"é": {{n}}, "token": é"#, r#"{"é": {{n}}, "token": "••••""#),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask_json(text), want);
+        }
+    }
+
+    #[test]
+    fn a_password_in_the_url_a_raw_body_and_a_named_key_are_hidden() {
+        assert_eq!(mask_url("https://bob:pw@x.dev", None), "https://••••@x.dev");
+        assert_eq!(mask_url("bob:p@w@x.dev/a?token=1", None), "••••@x.dev/a?token=••••");
+        assert_eq!(mask_url("https://x.dev/@bob?to=a@b", None), "https://x.dev/@bob?to=a@b");
+        let mut h = http("https://x.dev");
+        h.body.kind = BodyKind::Raw;
+        h.body.raw = r#"{"password":"pw"}"#.into();
+        h.auth = Auth::ApiKey {
+            key: "{{name}}".into(),
+            value: "typed".into(),
+            location: ApiKeyLocation::Header,
+        };
+        let req = Request::new("r", RequestKind::Http(h));
+        let mut env = env();
+        env.insert("name", "X-My", false);
+        let RequestKind::Http(h) = mask_secrets(&req, &env).kind else {
+            panic!()
+        };
+        assert_eq!(h.body.raw, r#"{"password":"••••"}"#);
+        assert_eq!(mask_headers(&[("X-My".into(), "typed".into())], &req, &env)[0].1, MASK);
     }
 
     #[test]

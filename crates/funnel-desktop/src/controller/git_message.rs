@@ -61,6 +61,7 @@ mod tests {
                 unchanged: Vec::new(),
             },
             file: String::new(),
+            old_file: String::new(),
             new_file: false,
         }
     }

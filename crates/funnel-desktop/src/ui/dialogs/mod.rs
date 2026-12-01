@@ -4,6 +4,7 @@ mod env_files;
 mod git_connect;
 mod git_flow;
 pub mod import;
+mod new_env;
 pub mod palette;
 mod save_variable;
 pub mod toasts;
@@ -79,8 +80,14 @@ pub fn footer(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut U
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controller, out: &mut Vec<Action>) {
     let mut close = false;
+    if matches!(state.dialog, Some(Dialog::NewEnvironment(_))) {
+        if new_env::show(ctx, state, out) {
+            out.push(Action::CloseDialog);
+        }
+        return;
+    }
     match &mut state.dialog {
-        None => {}
+        None | Some(Dialog::NewEnvironment(_)) => {}
         Some(Dialog::SwitchWorkspace(d)) => {
             close = workspace::show(ctx, d, out);
         }
@@ -114,43 +121,6 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             let path = path.clone();
             close = git_flow::switch_repo(ctx, &path, &state.git, out);
         }
-        Some(Dialog::CloseExample(tab)) => {
-            let tab = *tab;
-            let name = state
-                .tabs
-                .iter()
-                .find(|t| t.id == tab)
-                .map(|t| t.draft.name.clone())
-                .unwrap_or_default();
-            close = modal(
-                ctx,
-                "close_example",
-                420.0,
-                &format!("Save changes to \"{name}\"?"),
-                Some("The example has edits that aren't saved yet."),
-                |ui| {
-                    let (mut cancel, mut save) = (false, None);
-                    footer(
-                        ui,
-                        |ui| cancel = secondary_button(ui, "Cancel").clicked(),
-                        |ui| {
-                            if crate::ui::kit::primary_button(ui, "Save").clicked() {
-                                save = Some(true);
-                            }
-                            if secondary_button(ui, "Discard").clicked() {
-                                save = Some(false);
-                            }
-                        },
-                    );
-                    if cancel {
-                        out.push(Action::CloseDialog);
-                    }
-                    if let Some(save) = save {
-                        out.push(Action::CloseExampleTab { tab, save });
-                    }
-                },
-            );
-        }
         Some(Dialog::Disconnect) => {
             let name = state
                 .workspace
@@ -160,18 +130,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 .unwrap_or_else(|| "this folder".into());
             close = git_flow::disconnect(ctx, &state.git, &name, out);
         }
-        Some(Dialog::FillEnv(_)) => {
-            let users: std::collections::HashMap<String, usize> = state
-                .envs
-                .variables
-                .iter()
-                .map(|v| (v.name.clone(), crate::controller::variable_users(state, &v.name).len()))
-                .collect();
-            if let Some(Dialog::FillEnv(d)) = &mut state.dialog {
-                let count = |name: &str| users.get(name).copied().unwrap_or(0);
-                close = git_flow::fill_env(ctx, d, &state.envs, &count, out);
-            }
-        }
+        Some(Dialog::FillEnv(d)) => close = git_flow::fill_env(ctx, d, &state.envs, out),
         Some(Dialog::Import(_)) => {
             close = import::show(ctx, state, controller, out);
         }
@@ -183,6 +142,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 d.not_affected.clone(),
                 d.confirm.clone(),
             );
+            let mut also = d.also_reports;
             close = modal(ctx, "delete", 460.0, &title, Some(&body), |ui| {
                 Frame::new()
                     .inner_margin(Margin {
@@ -207,6 +167,17 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                     }
                                 });
                         }
+                        // Deleting a test: its reports stay unless ticked here.
+                        if let Some(on) = &mut also {
+                            ui.horizontal(|ui| {
+                                crate::ui::kit::checkbox(ui, on);
+                                ui.label(
+                                    RichText::new("Also delete its reports (can't be undone)")
+                                        .font(font::sans(12.5))
+                                        .color(c::TEXT),
+                                );
+                            });
+                        }
                         muted(ui, &not_affected);
                     });
                 footer(
@@ -222,9 +193,40 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     },
                 );
             });
+            d.also_reports = also;
         }
-        Some(Dialog::ConfirmProduction { tab, method, env }) => {
-            let (tab, method, env) = (*tab, method.clone(), env.clone());
+        Some(Dialog::ConfirmRun { name, env, what, run }) => {
+            let run = run.clone();
+            close = modal(
+                ctx,
+                "prod_run",
+                440.0,
+                &format!("Run {name} on {env}?"),
+                Some(&format!("{env} is protected. {what}")),
+                |ui| {
+                    ui.add_space(6.0);
+                    footer(
+                        ui,
+                        |_| {},
+                        |ui| {
+                            if danger_button(ui, "Run anyway").clicked() {
+                                out.push(run);
+                            }
+                            if secondary_button(ui, "Cancel").clicked() {
+                                out.push(Action::CloseDialog);
+                            }
+                        },
+                    );
+                },
+            );
+        }
+        Some(Dialog::ConfirmProduction {
+            tab,
+            method,
+            env,
+            scripts,
+        }) => {
+            let (tab, method, env, scripts) = (*tab, method.clone(), env.clone(), *scripts);
             close = modal(
                 ctx,
                 "prod",
@@ -240,7 +242,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                         |_| {},
                         |ui| {
                             if danger_button(ui, "Send anyway").clicked() {
-                                out.push(Action::ConfirmedSend(tab));
+                                out.push(Action::ConfirmedSend { tab, scripts });
                             }
                             if secondary_button(ui, "Cancel").clicked() {
                                 out.push(Action::CloseDialog);

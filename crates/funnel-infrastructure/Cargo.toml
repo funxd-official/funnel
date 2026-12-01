@@ -16,19 +16,26 @@ async-trait.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "multipart", "gzip", "cookies"] }
-tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "multipart", "gzip", "brotli", "deflate", "http2"] }
+# Responses in other letters than UTF-8 (`charset=windows-1252`).
+encoding_rs = "0.8"
+tonic = { version = "0.12", features = ["tls"] }
 prost = "0.13"
 prost-types = "0.13"
 prost-reflect = { version = "0.14", features = ["serde"] }
 protox = "0.7"
 http = "1"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false }
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 directories = "5"
 ed25519-dalek = "2"
 sha2 = "0.10"
+# Request scripts (Before request / After response): a small, embedded JS engine.
+rquickjs = "0.9"
 base64 = "0.22"
 getrandom = "0.2"
 argon2 = "0.5"

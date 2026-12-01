@@ -317,7 +317,9 @@ impl Controller {
             state.update.state = UpdateState::Idle;
             return;
         };
-        self.flush(state);
+        if !self.flush_or_stop(state) {
+            return;
+        }
         if let Err(e) = self.save_session(state) {
             state.toast_error(format!("Couldn't keep your tabs for the restart: {e}"));
             return;

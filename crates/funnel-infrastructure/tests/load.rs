@@ -92,6 +92,6 @@ async fn http_load_test_counts_every_call_and_reuses_connections() {
 
     // Saved tests round-trip through the workspace.
     service.save_test(&test).unwrap();
-    assert_eq!(service.load_tests(), vec![test]);
+    assert_eq!(service.load_tests(), (vec![test], vec![]));
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -18,6 +18,7 @@ mod state;
 mod ui;
 
 use funnel_application::import::ImportService;
+use funnel_application::ports::StorageError;
 use funnel_application::{
     AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
     TestService, WorkspaceService,
@@ -30,15 +31,71 @@ use funnel_infrastructure::{
 };
 use std::sync::Arc;
 
-fn build_services() -> (services::Services, funnel_domain::Settings) {
-    let mut paths = AppPaths::resolve();
+fn environments_file(data_dir: &std::path::Path, workspace: &std::path::Path) -> std::path::PathBuf {
+    let key = funnel_infrastructure::paths::workspace_key(workspace);
+    data_dir.join("environments").join(format!("{key}.json"))
+}
+
+/// Environment values of one workspace: another one's requests never see them.
+fn environments_of(
+    data_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    secrets: &Arc<dyn funnel_application::ports::SecretStore>,
+) -> EnvironmentService {
+    let key = funnel_infrastructure::paths::workspace_key(workspace);
+    let file = environments_file(data_dir, workspace);
+    EnvironmentService::new(Arc::new(JsonEnvironmentRepository::new(file)), secrets.clone(), &key)
+}
+
+/// Before, every workspace shared `environments.json`. The open workspace
+/// gets all of it, the others known here the names in their own
+/// environments.yaml. The old file stays as it is.
+fn move_shared_environments(
+    paths: &AppPaths,
+    recent: &[std::path::PathBuf],
+    secrets: &Arc<dyn funnel_application::ports::SecretStore>,
+) -> Result<(), StorageError> {
+    let (old, done) = (
+        paths.data_dir.join("environments.json"),
+        paths.data_dir.join("environments").join("moved"),
+    );
+    if done.exists() || !old.is_file() {
+        return Ok(());
+    }
+    let shared = EnvironmentService::new(Arc::new(JsonEnvironmentRepository::new(old)), secrets.clone(), "");
+    let (set, problem) = shared.load();
+    if let Some(e) = problem {
+        return Err(e);
+    }
+    let open = &paths.workspace_dir;
+    // One that has its file already (the last try stopped halfway) keeps it.
+    let waits = |dir: &std::path::Path| !environments_file(&paths.data_dir, dir).exists();
+    if waits(open) {
+        environments_of(&paths.data_dir, open, secrets).save(&set)?;
+    }
+    for dir in recent.iter().filter(|d| *d != open && waits(d)) {
+        let repo = YamlCollectionRepository::new(dir.clone(), paths.data_dir.join("local-paths.json"));
+        // Not readable now (an unplugged disk): it starts with no values.
+        if let Ok(Some(names)) = funnel_application::ports::CollectionRepository::load_env_template(&repo) {
+            environments_of(&paths.data_dir, dir, secrets).save(&set.for_workspace(Some(&names)))?;
+        }
+    }
+    std::fs::write(&done, "").map_err(|e| StorageError(format!("Can't write {}: {e}", done.display())))
+}
+
+/// `in_memory`: secrets and tokens aren't put in the keychain. Also what
+/// couldn't be read, to say once the window is open.
+fn build_services(
+    mut paths: AppPaths,
+    in_memory: bool,
+) -> (services::Services, funnel_domain::Settings, Vec<StorageError>) {
     let protos = Arc::new(ProtoxRegistry::new());
     // (search folders are set below, once the settings are read)
 
     let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
         paths.config_dir.join("settings.json"),
     )));
-    let loaded_settings = settings.load();
+    let (loaded_settings, settings_problem) = settings.load();
     paths.use_saved_workspace(loaded_settings.workspace_dir.as_deref());
     protos.set_search_folders(loaded_settings.proto_folders.clone());
     let history = Arc::new(HistoryService::new(
@@ -46,13 +103,12 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         loaded_settings.history_days,
     ));
     let requests = Arc::new(RequestService::new(
-        Arc::new(ReqwestHttpTransport),
+        Arc::new(ReqwestHttpTransport::default()),
         Arc::new(TonicGrpcTransport::new(protos.clone())),
         Arc::new(TungsteniteWsTransport),
         protos.clone(),
         history.clone(),
     ));
-    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
     let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
         Arc::new(MemorySecretStore::default())
     } else {
@@ -69,10 +125,6 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         Arc::new(HttpGitHosts::default()),
         tokens,
     ));
-    let environments = EnvironmentService::new(
-        Arc::new(JsonEnvironmentRepository::new(paths.data_dir.join("environments.json"))),
-        secrets,
-    );
     let import = ImportService::new(protos.clone());
     let load_transport = Arc::new(NativeLoadTransport::new(protos.clone()));
     // Collections and test suites live in the workspace folder (often a Git
@@ -83,7 +135,9 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         let registry: Arc<dyn funnel_application::ports::ProtoRegistry> = protos.clone();
         // Paths outside the workspace stay on this computer, never in the YAML.
         let local_paths = paths.data_dir.join("local-paths.json");
+        let (data_dir, secrets) = (paths.data_dir.clone(), secrets.clone());
         Box::new(move |dir: &std::path::Path| services::WorkspaceParts {
+            environments: environments_of(&data_dir, dir, &secrets),
             workspace: WorkspaceService::new(Arc::new(YamlCollectionRepository::new(
                 dir.to_path_buf(),
                 local_paths.clone(),
@@ -91,6 +145,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             tests: Arc::new(TestService::new(
                 Arc::new(FileTestRepository::new(dir.to_path_buf(), runs.clone())),
                 requests.clone(),
+                Arc::new(funnel_infrastructure::QuickJsRunner),
             )),
             load: Arc::new(LoadService::new(
                 load_transport.clone(),
@@ -99,7 +154,13 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
             )),
         })
     };
-    let services::WorkspaceParts { workspace, tests, load } = open_workspace(&paths.workspace_dir);
+    let services::WorkspaceParts {
+        workspace,
+        environments,
+        tests,
+        load,
+    } = open_workspace(&paths.workspace_dir);
+    let moved = move_shared_environments(&paths, &loaded_settings.recent_workspaces, &secrets);
 
     let services = services::Services {
         requests,
@@ -131,18 +192,21 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
                 .to_string(),
         }),
         sealer: Arc::new(funnel_infrastructure::PasswordSealer),
+        scripts: Arc::new(funnel_infrastructure::QuickJsRunner),
         updates: Arc::new(funnel_infrastructure::HttpUpdates::new(&paths.data_dir)),
         paths,
         open_workspace,
     };
-    (services, loaded_settings)
+    let problems = settings_problem.into_iter().chain(moved.err()).collect();
+    (services, loaded_settings, problems)
 }
 
 fn main() -> eframe::Result {
     let Some(_one_funnel) = single_instance::claim(&AppPaths::resolve().data_dir) else {
         return Ok(());
     };
-    let (services, settings) = build_services();
+    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
+    let (services, settings, start_problems) = build_services(AppPaths::resolve(), in_memory);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])
@@ -170,13 +234,14 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
             let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
-            let (collections, load_error) = match services.workspace.load_readable() {
-                Ok((c, problems)) => (c, Some(problems.join(" · ")).filter(|p| !p.is_empty())),
-                Err(e) => (Vec::new(), Some(e.to_string())),
+            let (collections, mut problems) = match services.workspace.load_readable() {
+                Ok(read) => read,
+                Err(e) => (Vec::new(), vec![e.to_string()]),
             };
-            let envs = services.environments.load();
+            let (envs, envs_problem) = services.environments.load();
             let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
-            state.tests.suites = services.tests.load_suites();
+            let (suites, bad_suites) = services.tests.load_suites();
+            state.tests.suites = suites;
             state.workspace = state::WorkspaceInfo::read(&services.paths);
             state.git.merge_on_disk = funnel_infrastructure::paths::merge_in_progress(&services.paths.workspace_dir);
             state.restore_tree();
@@ -185,10 +250,13 @@ fn main() -> eframe::Result {
                 state.mark_settings_dirty();
             }
             state.tests.runs = services.tests.load_runs();
-            state.tests.load.tests = services.load.load_tests();
+            let (load_tests, bad_load_tests) = services.load.load_tests();
+            state.tests.load.tests = load_tests;
             state.tests.load.runs = services.load.load_runs();
-            if let Some(e) = load_error {
-                state.toast_error(format!("Some collections couldn't be read: {e}"));
+            problems.extend(bad_suites.into_iter().chain(bad_load_tests));
+            state.toast_unreadable(&problems);
+            for e in start_problems.iter().chain(&envs_problem) {
+                state.toast_error(e.to_string());
             }
             let mut controller = controller::Controller::new(services, runtime);
             controller.sync_env_template(&mut state);
@@ -198,4 +266,56 @@ fn main() -> eframe::Result {
             Ok(Box::new(app::FunnelApp::new(state, controller)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_environments_move_into_each_workspace_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Arc<dyn funnel_application::ports::SecretStore> = Arc::new(MemorySecretStore::default());
+        let mut paths = AppPaths::resolve();
+        paths.data_dir = dir.path().join("data");
+        paths.workspace_dir = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(
+            b.join("environments.yaml"),
+            "environments:\n- name: Staging\n  variables:\n    token: (secret)\n",
+        )
+        .unwrap();
+
+        let mut set = funnel_domain::EnvironmentSet::default();
+        let staging = set.add_environment("Staging");
+        set.set_value(staging, "token", "t-1");
+        set.set_value(staging, "client_a_key", "k-1");
+        let old = paths.data_dir.join("environments.json");
+        EnvironmentService::new(
+            Arc::new(JsonEnvironmentRepository::new(old.clone())),
+            secrets.clone(),
+            "",
+        )
+        .save(&set)
+        .unwrap();
+
+        let open = |ws: &std::path::Path| environments_of(&paths.data_dir, ws, &secrets);
+        move_shared_environments(&paths, std::slice::from_ref(&b), &secrets).unwrap();
+        assert_eq!(open(&paths.workspace_dir).load().0, set);
+        let theirs = open(&b).load().0;
+        assert_eq!(theirs.scope().get("token"), Some("t-1"));
+        assert_eq!(theirs.scope().get("client_a_key"), None);
+        assert!(open(&dir.path().join("cloned")).load().0.variables.is_empty());
+        assert!(old.is_file());
+
+        // Deleting it in one workspace leaves the other's secret alone.
+        open(&b).save(&Default::default()).unwrap();
+        assert_eq!(open(&paths.workspace_dir).load().0, set);
+        // Not again, also when the last try stopped halfway: what was
+        // deleted since doesn't come back.
+        std::fs::remove_file(paths.data_dir.join("environments/moved")).unwrap();
+        move_shared_environments(&paths, std::slice::from_ref(&b), &secrets).unwrap();
+        assert!(open(&b).load().0.variables.is_empty());
+    }
 }

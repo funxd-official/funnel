@@ -41,6 +41,8 @@ pub struct LoadState {
     pub paste: String,
     /// The selected test resolved in the active environment (computed each frame).
     pub preview: Option<LoadPreview>,
+    /// The Terminal under a run or its report is open.
+    pub terminal_open: bool,
 }
 
 pub struct RunningLoad {
@@ -107,6 +109,8 @@ pub struct RunningTest {
     pub total: usize,
     /// The run so far, updated after every step.
     pub partial: Option<TestRun>,
+    /// The environment it runs with: where its scripts' values are saved.
+    pub env: Option<funnel_domain::EnvironmentId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

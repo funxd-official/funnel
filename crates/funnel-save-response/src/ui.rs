@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Sense, Ui};
+use egui::{RichText, Sense, Ui};
 
-use crate::model::{grpc_code_name, http_reason, Example, LiveResponse, ResponseSnapshot, COMMON_HTTP, GRPC_CODES};
+use crate::model::{Example, LiveResponse, ResponseSnapshot};
 
 mod c {
     use egui::Color32 as C;
@@ -184,15 +184,6 @@ pub fn example_row(ui: &mut Ui, name: &str, selected: bool, indent: f32) -> egui
     resp
 }
 
-/// Result of one frame of the example tab.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditorAction {
-    /// "Save Example" (replaces Send in the URL bar). Caller writes
-    /// `editor.draft` with `store::write` and calls `mark_saved`.
-    Save,
-    Delete,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RespTab {
     Body,
@@ -200,71 +191,39 @@ enum RespTab {
     Trailers,
 }
 
-/// 06.9 / 06.11 — right side of the example tab (Example response).
-/// The left side reuses the normal request editor bound to `draft.request`.
-pub struct ExampleEditor {
-    pub draft: Example,
-    saved: Example,
+/// 06.9 / 06.11 — right side of the example tab: the response as it was
+/// saved, to read, select and copy.
+pub struct ExampleView {
+    pub example: Example,
     tab: RespTab,
-    /// Shown, selectable and copyable, but not edited: no Status picker,
-    /// no Format, no + Add / ×, and ⌘S does nothing.
-    pub read_only: bool,
 }
 
-impl ExampleEditor {
-    pub fn new(ex: Example) -> Self {
+impl ExampleView {
+    pub fn new(example: Example) -> Self {
         Self {
-            saved: ex.clone(),
-            draft: ex,
+            example,
             tab: RespTab::Body,
-            read_only: false,
         }
     }
 
-    /// The same editor, view only.
-    pub fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
-    }
+    /// True when "Delete example" was clicked.
+    pub fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut delete = false;
 
-    /// Tab title shows ● while true, like a normal request.
-    pub fn is_dirty(&self) -> bool {
-        self.draft != self.saved
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.saved = self.draft.clone();
-    }
-
-    /// The URL bar's primary button. Call where Send normally is.
-    pub fn save_button(&self, ui: &mut Ui) -> bool {
-        let btn = egui::Button::new(
-            RichText::new("Save Example")
-                .strong()
-                .color(Color32::from_rgb(0x14, 0x15, 0x16)),
-        )
-        .fill(c::ACCENT)
-        .min_size(egui::vec2(0.0, 30.0));
-        ui.add_enabled(self.is_dirty(), btn).on_hover_text("⌘S").clicked()
-    }
-
-    pub fn show(&mut self, ui: &mut Ui) -> Option<EditorAction> {
-        let mut action = None;
-
-        // Header: tabs left, Status picker right (36 high).
+        // Header: tabs left, status right (36 high).
         ui.horizontal(|ui| {
             ui.set_min_height(36.0);
-            let is_grpc = matches!(self.draft.response, ResponseSnapshot::Grpc { .. });
+            let is_grpc = matches!(self.example.response, ResponseSnapshot::Grpc { .. });
             ui.spacing_mut().item_spacing.x = 18.0;
             let first = if is_grpc { "Example response" } else { "Body" };
             tab(ui, &mut self.tab, RespTab::Body, first);
-            let n_headers = match &self.draft.response {
+            let n_headers = match &self.example.response {
                 ResponseSnapshot::Rest { headers, .. } => headers.len(),
                 ResponseSnapshot::Grpc { metadata, .. } => metadata.len(),
             };
             let headers = if is_grpc { "Metadata" } else { "Headers" };
             tab(ui, &mut self.tab, RespTab::Headers, &format!("{headers} {n_headers}"));
-            if let ResponseSnapshot::Grpc { trailers, .. } = &self.draft.response {
+            if let ResponseSnapshot::Grpc { trailers, .. } = &self.example.response {
                 let n = trailers.len();
                 tab(ui, &mut self.tab, RespTab::Trailers, &format!("Trailers {n}"));
             }
@@ -272,13 +231,9 @@ impl ExampleEditor {
                 // As tall as the other small controls in the header (22).
                 ui.spacing_mut().interact_size.y = 22.0;
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-                if self.read_only {
-                    let resp = &self.draft.response;
-                    let color = if resp.is_success() { c::OK } else { c::ERR };
-                    ui.label(RichText::new(resp.status_label()).monospace().color(color));
-                } else {
-                    status_picker(ui, &mut self.draft.response);
-                }
+                let resp = &self.example.response;
+                let color = if resp.is_success() { c::OK } else { c::ERR };
+                ui.label(RichText::new(resp.status_label()).monospace().color(color));
                 ui.label(RichText::new("Status").size(11.0).color(c::MUTED));
             });
         });
@@ -294,11 +249,7 @@ impl ExampleEditor {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("e.g.").monospace().size(10.0).color(c::MUTED));
-                    let note = if self.read_only {
-                        "This is an example, kept as it was saved. It does not change the request."
-                    } else {
-                        "This is an example. Edit freely; it does not change the request."
-                    };
+                    let note = "This is an example, kept as it was saved. It does not change the request.";
                     ui.label(RichText::new(note).color(c::MUTED));
                 });
             });
@@ -308,7 +259,6 @@ impl ExampleEditor {
         // so the footer never covers the last lines.
         const FOOTER_H: f32 = 36.0;
         let height = (ui.available_height() - FOOTER_H).max(80.0);
-        let read_only = self.read_only;
         egui::ScrollArea::vertical()
             .id_salt(("example_content", self.tab))
             .max_height(height)
@@ -316,33 +266,29 @@ impl ExampleEditor {
             .auto_shrink([false, false])
             .show(ui, |ui| match self.tab {
                 RespTab::Body => {
-                    let text = match &mut self.draft.response {
+                    let text = match &self.example.response {
                         ResponseSnapshot::Rest { body, .. } => body,
                         ResponseSnapshot::Grpc { message, .. } => message,
                     };
                     // A `&str` buffer can be selected and copied, not changed.
                     let mut shown: &str = text.as_str();
-                    let edit = if read_only {
-                        egui::TextEdit::multiline(&mut shown)
-                    } else {
-                        egui::TextEdit::multiline(text)
-                    };
                     ui.add(
-                        edit.code_editor()
+                        egui::TextEdit::multiline(&mut shown)
+                            .code_editor()
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0, height)),
                     );
                 }
                 RespTab::Headers => {
-                    let pairs = match &mut self.draft.response {
+                    let pairs = match &self.example.response {
                         ResponseSnapshot::Rest { headers, .. } => headers,
                         ResponseSnapshot::Grpc { metadata, .. } => metadata,
                     };
-                    pairs_editor(ui, "example_headers", pairs, read_only);
+                    pairs_view(ui, "example_headers", pairs);
                 }
                 RespTab::Trailers => {
-                    if let ResponseSnapshot::Grpc { trailers, .. } = &mut self.draft.response {
-                        pairs_editor(ui, "example_trailers", trailers, read_only);
+                    if let ResponseSnapshot::Grpc { trailers, .. } = &self.example.response {
+                        pairs_view(ui, "example_trailers", trailers);
                     }
                 }
             });
@@ -351,13 +297,9 @@ impl ExampleEditor {
         ui.separator();
         {
             ui.horizontal(|ui| {
-                // Format and Copy act on the body only.
-                let body = self.tab == RespTab::Body;
-                if body && !self.read_only && link(ui, "Format").clicked() {
-                    format_json(&mut self.draft.response);
-                }
-                if body && link(ui, "Copy").clicked() {
-                    let text = match &self.draft.response {
+                // Copy acts on the body only.
+                if self.tab == RespTab::Body && link(ui, "Copy").clicked() {
+                    let text = match &self.example.response {
                         ResponseSnapshot::Rest { body, .. } => body.clone(),
                         ResponseSnapshot::Grpc { message, .. } => message.clone(),
                     };
@@ -365,17 +307,13 @@ impl ExampleEditor {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if link(ui, "Delete example").clicked() {
-                        action = Some(EditorAction::Delete);
+                        delete = true;
                     }
                 });
             });
         }
 
-        let save_shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        if save_shortcut && self.is_dirty() && !self.read_only {
-            action = Some(EditorAction::Save);
-        }
-        action
+        delete
     }
 }
 
@@ -416,96 +354,34 @@ fn link(ui: &mut Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn status_picker(ui: &mut Ui, resp: &mut ResponseSnapshot) {
-    let color = if resp.is_success() { c::OK } else { c::ERR };
-    let label = RichText::new(resp.status_label()).monospace().color(color);
-    match resp {
-        ResponseSnapshot::Rest { status, .. } => {
-            egui::ComboBox::from_id_salt("example_status")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for code in COMMON_HTTP {
-                        let text = format!("{code} {}", http_reason(code).unwrap_or(""));
-                        ui.selectable_value(status, code, text);
-                    }
-                });
-        }
-        ResponseSnapshot::Grpc { code, .. } => {
-            egui::ComboBox::from_id_salt("example_status")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for (i, _) in GRPC_CODES.iter().enumerate() {
-                        let i = i as u8;
-                        ui.selectable_value(code, i, format!("{i} {}", grpc_code_name(i)));
-                    }
-                });
-        }
-    }
-}
-
-/// Headers / metadata / trailers as rows: key (35%), value (the rest), ×.
+/// Headers / metadata / trailers as rows: key (35%), value (the rest).
 /// Fixed widths: in an egui Grid an "infinite" column shrinks to nothing.
-fn pairs_editor(ui: &mut Ui, id: &str, pairs: &mut Vec<(String, String)>, read_only: bool) {
+fn pairs_view(ui: &mut Ui, id: &str, pairs: &[(String, String)]) {
     const GAP: f32 = 8.0;
-    const REMOVE_W: f32 = 22.0;
     // A TextEdit adds its margin (4 a side) to the width it is given.
     const MARGIN: f32 = 8.0;
     let width = ui.available_width();
     let key_w = (width * 0.35).clamp(120.0, 320.0);
-    let value_w = (width - key_w - REMOVE_W - GAP * 2.0).max(80.0);
-    let mut remove = None;
-    for (i, (k, v)) in pairs.iter_mut().enumerate() {
+    let value_w = (width - key_w - GAP).max(80.0);
+    for (i, (k, v)) in pairs.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            let (mut key, mut value): (&str, &str) = (k.as_str(), v.as_str());
-            let key_edit = if read_only {
-                egui::TextEdit::singleline(&mut key)
-            } else {
-                egui::TextEdit::singleline(k)
-            };
+            // A `&str` buffer can be selected and copied, not changed.
+            let (mut key, mut value): (&str, &str) = (k, v);
             ui.add(
-                key_edit
+                egui::TextEdit::singleline(&mut key)
                     .id_salt((id, "key", i))
                     .font(egui::TextStyle::Monospace)
                     .text_color(c::INFO)
-                    .hint_text("name")
                     .desired_width(key_w - MARGIN),
             );
-            let value_edit = if read_only {
-                egui::TextEdit::singleline(&mut value)
-            } else {
-                egui::TextEdit::singleline(v)
-            };
             ui.add(
-                value_edit
+                egui::TextEdit::singleline(&mut value)
                     .id_salt((id, "value", i))
                     .font(egui::TextStyle::Monospace)
-                    .hint_text("value")
                     .desired_width(value_w - MARGIN),
             );
-            if !read_only && link(ui, "×").on_hover_text("Remove").clicked() {
-                remove = Some(i);
-            }
         });
         ui.add_space(4.0);
-    }
-    if let Some(i) = remove {
-        pairs.remove(i);
-    }
-    ui.add_space(4.0);
-    if !read_only && link(ui, "+ Add").clicked() {
-        pairs.push((String::new(), String::new()));
-    }
-}
-
-fn format_json(resp: &mut ResponseSnapshot) {
-    let text = match resp {
-        ResponseSnapshot::Rest { body, .. } => body,
-        ResponseSnapshot::Grpc { message, .. } => message,
-    };
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-        if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-            *text = pretty;
-        }
     }
 }

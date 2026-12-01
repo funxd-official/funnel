@@ -51,9 +51,16 @@ impl VariableScope {
     pub fn insert(&mut self, name: impl Into<String>, value: impl Into<String>, secret: bool) {
         let value = value.into();
         if secret && !value.is_empty() {
-            self.secrets.push(value.clone());
+            // Longest first: hiding `abc` inside `abc-def` would leave `-def`.
+            let at = self.secrets.partition_point(|s| s.len() >= value.len());
+            self.secrets.insert(at, value.clone());
         }
         self.values.insert(name.into(), value);
+    }
+
+    /// Every name and value, empty ones included (what a script sees).
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -90,7 +97,8 @@ impl VariableScope {
     /// Hide secret values in text that is shown on screen or stored in history.
     pub fn mask(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for secret in &self.secrets {
+        // A shorter one would be found in ordinary text.
+        for secret in self.secrets.iter().filter(|s| s.chars().count() >= 3) {
             out = out.replace(secret.as_str(), &mask_value(secret));
         }
         out
@@ -110,6 +118,14 @@ pub fn mask_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_that_starts_another_leaves_nothing_of_it() {
+        let mut s = VariableScope::new();
+        s.insert("a", "token", true);
+        s.insert("b", "token-very-private-123456", true);
+        assert!(!s.mask("x token-very-private-123456").contains("private"));
+    }
 
     #[test]
     fn splits_and_resolves() {

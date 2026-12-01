@@ -11,7 +11,7 @@ use funnel_application::import::{ImportFile, SourceKind};
 use funnel_application::sample;
 use funnel_domain::{
     Collection, CollectionId, Folder, FolderId, HistoryId, HttpRequest, Node, NodeKey, Request, RequestError,
-    RequestId, RequestKind, Variable, WsRequest,
+    RequestId, RequestKind, WsRequest,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -147,26 +147,6 @@ impl Controller {
         self.ask_rename(state, RenameTarget::Collection(id));
     }
 
-    pub(super) fn new_environment(&mut self, state: &mut AppState) {
-        let id = state.envs.add_environment("New environment");
-        state.mark_envs_dirty();
-        state.section = Section::Env;
-        self.ask_rename(state, RenameTarget::Environment(id));
-    }
-
-    pub(super) fn new_variable(&mut self, state: &mut AppState) {
-        let mut name = "new_variable".to_string();
-        let mut n = 2;
-        while state.envs.variables.iter().any(|v| v.name == name) {
-            name = format!("new_variable_{n}");
-            n += 1;
-        }
-        state.envs.variables.push(Variable::new(&name));
-        state.env_view.focus_variable = Some(name);
-        state.section = Section::Env;
-        state.mark_envs_dirty();
-    }
-
     // ------------------------------------------------------------ import
 
     pub(super) fn open_import(&mut self, state: &mut AppState, files: Vec<PathBuf>) {
@@ -203,7 +183,9 @@ impl Controller {
                 contents: if path.extension().is_some_and(|e| e == "proto") {
                     Ok(String::new()) // protox reads these itself
                 } else {
-                    std::fs::read_to_string(path).map_err(|e| format!("Can't read this file: {e}"))
+                    std::fs::read_to_string(path)
+                        .map(|t| funnel_domain::without_bom(&t).to_string())
+                        .map_err(|e| format!("Can't read this file: {e}"))
                 },
             })
             .collect();
@@ -421,7 +403,11 @@ impl Controller {
             .collection(cid)
             .map(|c| c.requests().iter().map(|r| r.id).collect())
             .unwrap_or_default();
-        let envs_before = state.envs.environments.len();
+        let folders_before: Vec<_> = state
+            .collection(cid)
+            .map(|c| c.folders().into_iter().map(|(id, _, _)| id).collect())
+            .unwrap_or_default();
+        let envs_before = (state.envs.environments.len(), state.envs.variables.len());
 
         let mut summary = funnel_application::import::ImportSummary::default();
         {
@@ -441,7 +427,7 @@ impl Controller {
             }
         }
         state.mark_collection_dirty(cid);
-        if state.envs.environments.len() != envs_before {
+        if (state.envs.environments.len(), state.envs.variables.len()) != envs_before {
             state.mark_envs_dirty();
         }
         state.section = Section::Collections;
@@ -450,6 +436,16 @@ impl Controller {
             .and_then(|c| c.requests().into_iter().find(|r| !before.contains(&r.id)).map(|r| r.id));
         if let Some(rid) = added {
             self.open_request(state, cid, rid, false);
+        }
+        // A big import (many .proto files) arrives folded: only the folders
+        // holding a request open in a tab (the one just opened) stay open.
+        let open: Vec<RequestId> = state.tabs.iter().map(|t| t.request_id).collect();
+        let fold = state
+            .collection(cid)
+            .map(|c| new_folded_folders(c, &folders_before, &open))
+            .unwrap_or_default();
+        for key in fold {
+            state.set_folder_collapsed(key, true);
         }
         let text = summary.sentence().replacen("Adds", "Imported", 1);
         state.toast(text);
@@ -581,6 +577,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: not_affected_req,
+                    also_reports: None,
                     confirm: "Delete request".into(),
                 }
             }
@@ -593,6 +590,7 @@ impl Controller {
                     body: "This removes the folder and everything in it. You can undo for 10 seconds.".into(),
                     impact: vec![format!("{} requests inside will be removed", f.request_count())],
                     not_affected: "Not affected: .proto files on disk, environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete folder".into(),
                 }
             }
@@ -604,6 +602,7 @@ impl Controller {
                     body: "This removes the collection file from the workspace. You can undo for 10 seconds.".into(),
                     impact: vec![format!("{} requests will be removed", c.requests().len())],
                     not_affected: "Not affected: environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete collection".into(),
                 }
             }
@@ -615,6 +614,7 @@ impl Controller {
                     body: "Its variable values are removed. You can undo for 10 seconds.".into(),
                     impact: Vec::new(),
                     not_affected: "Not affected: requests, other environments and history.".into(),
+                    also_reports: None,
                     confirm: "Delete environment".into(),
                 }
             }
@@ -635,6 +635,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: the request it sends, environments and history.".into(),
+                    also_reports: (runs > 0).then_some(false),
                     confirm: "Delete load test".into(),
                 }
             }
@@ -655,7 +656,44 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: the requests it uses, environments and history.".into(),
+                    also_reports: (runs > 0).then_some(false),
                     confirm: "Delete test".into(),
+                }
+            }
+            DeleteTarget::Report(run) => {
+                let name = match run {
+                    crate::actions::ReportRun::Load(id) => {
+                        state.tests.load.run(*id).map(|r| format!("{} #{}", r.name, r.number))
+                    }
+                    crate::actions::ReportRun::Test(id) => {
+                        state.tests.run(*id).map(|r| format!("{} #{}", r.suite_name, r.number))
+                    }
+                };
+                let Some(name) = name else { return };
+                DeleteDialog {
+                    target: target.clone(),
+                    title: format!("Delete the report \"{name}\"?"),
+                    body: "Its numbers and, for a load test, every call it logged are removed. This can't be undone."
+                        .into(),
+                    impact: Vec::new(),
+                    not_affected: "Not affected: the test, its other reports and History.".into(),
+                    also_reports: None,
+                    confirm: "Delete report".into(),
+                }
+            }
+            DeleteTarget::AllReports => {
+                let n = state.tests.runs.len() + state.tests.load.runs.len();
+                if n == 0 {
+                    return;
+                }
+                DeleteDialog {
+                    target: target.clone(),
+                    title: "Clear all reports?".into(),
+                    body: "Every report under Recent runs is removed, with the calls load tests logged. This can't be undone.".into(),
+                    impact: vec![crate::ui::kit::plural(n, "report")],
+                    not_affected: "Not affected: the tests themselves and History.".into(),
+                    also_reports: None,
+                    confirm: "Clear all reports".into(),
                 }
             }
             DeleteTarget::Variable(name) => {
@@ -674,6 +712,7 @@ impl Controller {
                         .into_iter()
                         .collect(),
                     not_affected: "Not affected: requests themselves, history.".into(),
+                    also_reports: None,
                     confirm: "Delete variable".into(),
                 }
             }
@@ -685,28 +724,43 @@ impl Controller {
         let Some(Dialog::Delete(dialog)) = state.dialog.take() else {
             return;
         };
+        // Reports go for good (their call logs too): no Undo.
+        match dialog.target {
+            DeleteTarget::Report(run) => return self.delete_reports(state, &[run], "Deleted the report"),
+            DeleteTarget::AllReports => {
+                let all: Vec<_> = (state.tests.runs.iter().map(|r| crate::actions::ReportRun::Test(r.id)))
+                    .chain(
+                        state
+                            .tests
+                            .load
+                            .runs
+                            .iter()
+                            .map(|r| crate::actions::ReportRun::Load(r.id)),
+                    )
+                    .collect();
+                return self.delete_reports(state, &all, "Cleared all reports");
+            }
+            _ => {}
+        }
+        let with_reports = dialog.also_reports == Some(true);
         let (title, detail, undo) = match dialog.target {
             DeleteTarget::Request { collection, id } => {
                 let Some(c) = state.collection_mut(collection) else {
                     return;
                 };
-                let snapshot = c.clone();
+                let undo = undo_of(c, NodeKey::Request(id));
                 let Some((removed, _)) = c.remove_request(id) else {
                     return;
                 };
                 self.drop_tabs_for(state, |t| t.request_id == id);
                 state.mark_collection_dirty(collection);
-                (
-                    format!("Deleted \"{}\"", removed.name),
-                    None,
-                    Undo::Collection(snapshot),
-                )
+                (format!("Deleted \"{}\"", removed.name), None, undo)
             }
             DeleteTarget::Folder { collection, id } => {
                 let Some(c) = state.collection_mut(collection) else {
                     return;
                 };
-                let snapshot = c.clone();
+                let undo = undo_of(c, NodeKey::Folder(id));
                 let name = find_folder(&c.nodes, id).map(|f| f.name.clone()).unwrap_or_default();
                 c.remove_folder(id);
                 let remaining: Vec<_> = c.requests().iter().map(|r| r.id).collect();
@@ -714,7 +768,7 @@ impl Controller {
                     t.collection == collection && !remaining.contains(&t.request_id)
                 });
                 state.mark_collection_dirty(collection);
-                (format!("Deleted \"{name}\""), None, Undo::Collection(snapshot))
+                (format!("Deleted \"{name}\""), None, undo)
             }
             DeleteTarget::Collection(id) => {
                 let Some(pos) = state.collections.iter().position(|c| c.id == id) else {
@@ -728,11 +782,12 @@ impl Controller {
                 (format!("Deleted \"{}\"", removed.name), None, Undo::Collection(removed))
             }
             DeleteTarget::Environment(id) => {
-                let snapshot = state.envs.clone();
-                let name = state.envs.get(id).map(|e| e.name.clone()).unwrap_or_default();
-                state.envs.remove_environment(id);
+                let Some(removed) = RemovedEnvironment::take(&mut state.envs, id) else {
+                    return;
+                };
+                let name = removed.environment.name.clone();
                 state.mark_envs_dirty();
-                (format!("Deleted \"{name}\""), None, Undo::Environments(snapshot))
+                (format!("Deleted \"{name}\""), None, Undo::Environment(removed))
             }
             DeleteTarget::LoadTest(id) => {
                 if state.tests.load.is_running(id) {
@@ -749,6 +804,17 @@ impl Controller {
                 }
                 if let Err(e) = self.services.load.delete_test(id) {
                     state.toast_error(e.to_string());
+                }
+                if with_reports {
+                    let runs: Vec<_> = state
+                        .tests
+                        .load
+                        .runs
+                        .iter()
+                        .filter(|r| r.test == id)
+                        .map(|r| crate::actions::ReportRun::Load(r.id))
+                        .collect();
+                    self.delete_reports(state, &runs, "");
                 }
                 (format!("Deleted \"{}\"", removed.name), None, Undo::LoadTest(removed))
             }
@@ -768,15 +834,28 @@ impl Controller {
                 if let Err(e) = self.services.tests.delete_suite(id) {
                     state.toast_error(e.to_string());
                 }
+                if with_reports {
+                    let runs: Vec<_> = state
+                        .tests
+                        .runs
+                        .iter()
+                        .filter(|r| r.suite == id)
+                        .map(|r| crate::actions::ReportRun::Test(r.id))
+                        .collect();
+                    self.delete_reports(state, &runs, "");
+                }
                 (format!("Deleted \"{}\"", removed.name), None, Undo::Suite(removed))
             }
+            DeleteTarget::Report(_) | DeleteTarget::AllReports => return,
             DeleteTarget::Variable(name) => {
-                let snapshot = state.envs.clone();
-                state.envs.variables.retain(|v| v.name != name);
+                let Some(at) = state.envs.variables.iter().position(|v| v.name == name) else {
+                    return;
+                };
+                let removed = state.envs.variables.remove(at);
                 state.mark_envs_dirty();
                 let uses = count_variable_uses(state, &name);
                 let detail = (uses > 0).then(|| format!("{uses} requests now show it as missing"));
-                (format!("Deleted {{{{{name}}}}}"), detail, Undo::Environments(snapshot))
+                (format!("Deleted {{{{{name}}}}}"), detail, Undo::Variable(at, removed))
             }
         };
         state.toasts.push(Toast {
@@ -792,11 +871,51 @@ impl Controller {
         self.flush(state);
     }
 
+    /// Remove reports from the lists and from disk; `said` is the toast (none when empty).
+    fn delete_reports(&mut self, state: &mut AppState, runs: &[crate::actions::ReportRun], said: &str) {
+        use crate::actions::ReportRun;
+        let tests: Vec<_> = runs
+            .iter()
+            .filter_map(|r| match r {
+                ReportRun::Test(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let loads: Vec<_> = runs
+            .iter()
+            .filter_map(|r| match r {
+                ReportRun::Load(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        state.tests.runs.retain(|r| !tests.contains(&r.id));
+        state.tests.load.runs.retain(|r| !loads.contains(&r.id));
+        // A report on screen that's gone: back to its test.
+        if state.tests.report.is_some_and(|id| tests.contains(&id)) {
+            state.tests.report = None;
+        }
+        if state.tests.load.report.is_some_and(|id| loads.contains(&id)) {
+            state.tests.load.report = None;
+        }
+        let saved = [
+            (!tests.is_empty()).then(|| self.services.tests.delete_runs(&tests)),
+            (!loads.is_empty()).then(|| self.services.load.delete_runs(&loads)),
+        ];
+        for e in saved.into_iter().flatten().filter_map(Result::err) {
+            state.toast_error(format!("The reports couldn't be deleted from disk: {e}"));
+        }
+        if !said.is_empty() {
+            state.toast(said);
+        }
+    }
+
     pub(super) fn undo(&mut self, state: &mut AppState) {
         let Some(pos) = state.toasts.iter().rposition(|t| t.undo.is_some()) else {
             return;
         };
         let toast = state.toasts.remove(pos);
+        // Edits in open tabs first, so they aren't in the way.
+        self.flush(state);
         match toast.undo {
             Some(Undo::Collection(snapshot)) => {
                 let id = snapshot.id;
@@ -806,19 +925,43 @@ impl Controller {
                 }
                 state.mark_collection_dirty(id);
             }
-            Some(Undo::Environments(snapshot)) => {
-                state.envs = snapshot;
+            Some(Undo::Node {
+                collection,
+                key,
+                before,
+            }) => {
+                if !undo_node(state, collection, key, before) {
+                    state.toast_error("Its collection no longer exists.");
+                    return;
+                }
+            }
+            Some(Undo::Moved {
+                from,
+                to,
+                key,
+                parent,
+                index,
+            }) => {
+                if state.collection(from).is_none() {
+                    state.toast_error("Its collection no longer exists.");
+                    return;
+                }
+                if let Some(node) = state.collection_mut(to).and_then(|c| c.take(key)) {
+                    undo_node(state, from, key, Some(Box::new((parent, index, node))));
+                    state.mark_collection_dirty(to);
+                    repair_references(state);
+                }
+            }
+            Some(Undo::Environment(removed)) => {
+                removed.put_back(&mut state.envs);
                 state.mark_envs_dirty();
             }
-            Some(Undo::Collections(snapshots)) => {
-                for snapshot in snapshots {
-                    let id = snapshot.id;
-                    if let Some(c) = state.collections.iter_mut().find(|c| c.id == id) {
-                        *c = snapshot;
-                    }
-                    state.mark_collection_dirty(id);
+            Some(Undo::Variable(at, variable)) => {
+                let list = &mut state.envs.variables;
+                if !list.iter().any(|v| v.name == variable.name) {
+                    list.insert(at.min(list.len()), variable);
+                    state.mark_envs_dirty();
                 }
-                repair_references(state);
             }
             Some(Undo::Suite(suite)) => {
                 let id = suite.id;
@@ -842,6 +985,7 @@ impl Controller {
                     state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
                     return;
                 }
+                self.reload_from_disk(state);
                 self.git_refresh(state);
             }
             Some(Undo::Files(files)) if self.git_wait_first(state) => {
@@ -989,6 +1133,93 @@ impl Controller {
     }
 }
 
+/// What puts `key` back as it is in `c` now.
+pub(super) fn undo_of(c: &Collection, key: NodeKey) -> Undo {
+    let before = c.locate(key).and_then(|(parent, index)| {
+        let siblings = match parent {
+            None => &c.nodes,
+            Some(id) => &find_folder(&c.nodes, id)?.children,
+        };
+        Some(Box::new((parent, index, siblings.get(index)?.clone())))
+    });
+    Undo::Node {
+        collection: c.id,
+        key,
+        before,
+    }
+}
+
+/// False when the collection is gone. A folder that's gone: the top level.
+fn undo_node(
+    state: &mut AppState,
+    collection: CollectionId,
+    key: NodeKey,
+    before: Option<Box<crate::state::NodePlace>>,
+) -> bool {
+    let Some(c) = state.collection_mut(collection) else {
+        return false;
+    };
+    c.take(key);
+    let mut back = Vec::new();
+    if let Some((parent, index, node)) = before.map(|b| *b) {
+        back = node.request_ids();
+        let parent = parent.filter(|p| find_folder(&c.nodes, *p).is_some());
+        c.insert(parent, index, node);
+    }
+    let requests: Vec<_> = back.iter().filter_map(|id| c.find_request(*id).cloned()).collect();
+    // Open tabs show it, or their old version would be saved over it.
+    for r in requests {
+        for tab in state.tabs.iter_mut().filter(|t| t.request_id == r.id) {
+            tab.draft = r.clone();
+            tab.saved = r.clone();
+        }
+    }
+    state.mark_collection_dirty(collection);
+    true
+}
+
+/// A deleted environment with its values, to put back.
+pub struct RemovedEnvironment {
+    environment: funnel_domain::Environment,
+    at: usize,
+    active: bool,
+    /// By variable.
+    values: Vec<(String, String)>,
+}
+
+impl RemovedEnvironment {
+    fn take(envs: &mut funnel_domain::EnvironmentSet, id: funnel_domain::EnvironmentId) -> Option<Self> {
+        let at = envs.environments.iter().position(|e| e.id == id)?;
+        let values = envs
+            .variables
+            .iter()
+            .filter_map(|v| Some((v.name.clone(), v.values.get(&id)?.clone())))
+            .collect();
+        let removed = Self {
+            environment: envs.environments[at].clone(),
+            at,
+            active: envs.active == Some(id),
+            values,
+        };
+        envs.remove_environment(id);
+        Some(removed)
+    }
+
+    fn put_back(self, envs: &mut funnel_domain::EnvironmentSet) {
+        let id = self.environment.id;
+        for (name, value) in self.values {
+            if let Some(v) = envs.variables.iter_mut().find(|v| v.name == name) {
+                v.values.insert(id, value);
+            }
+        }
+        if self.active {
+            envs.active = Some(id);
+        }
+        envs.environments
+            .insert(self.at.min(envs.environments.len()), self.environment);
+    }
+}
+
 pub fn find_folder(nodes: &[Node], id: funnel_domain::FolderId) -> Option<&Folder> {
     nodes.iter().find_map(|n| match n {
         Node::Folder(f) if f.id == id => Some(f),
@@ -1011,20 +1242,61 @@ fn find_folder_mut(nodes: &mut [Node], id: funnel_domain::FolderId) -> Option<&m
     None
 }
 
-/// Requests whose saved text mentions `{{name}}`.
+/// Folders an import added that hold no request open in a tab: they start
+/// closed. Folders that were there before keep how they were.
+fn new_folded_folders(c: &Collection, before: &[funnel_domain::FolderId], open: &[RequestId]) -> Vec<String> {
+    c.folders()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| !before.contains(id))
+        .filter(|id| {
+            find_folder(&c.nodes, *id).is_some_and(|f| {
+                !f.children
+                    .iter()
+                    .any(|n| open.iter().any(|r| n.contains(NodeKey::Request(*r))))
+            })
+        })
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Requests that use `{{name}}` (also written `{{ name }}`, as sending
+/// reads it), counting unsaved edits in open tabs.
 pub fn count_variable_uses(state: &AppState, name: &str) -> usize {
-    variable_users(state, name).len()
+    variable_uses(state, name).len()
 }
 
 pub fn variable_users(state: &AppState, name: &str) -> Vec<String> {
-    let needle = format!("{{{{{name}}}}}");
-    state
-        .collections
-        .iter()
-        .flat_map(|c| c.requests())
-        .filter(|r| serde_json::to_string(&r.kind).is_ok_and(|s| s.contains(&needle)))
-        .map(|r| r.name.clone())
-        .collect()
+    variable_uses(state, name).into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// Collection, request and name of every request that uses `{{name}}`.
+pub fn variable_uses(state: &AppState, name: &str) -> Vec<(CollectionId, RequestId, String)> {
+    let mut out = Vec::new();
+    for c in &state.collections {
+        for r in c.requests() {
+            let request = state.tabs.iter().find(|t| t.request_id == r.id).map_or(r, |t| &t.draft);
+            if mentions(request, name) {
+                out.push((c.id, r.id, request.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn mentions(request: &funnel_domain::Request, name: &str) -> bool {
+    let inserted = |text: &str| {
+        funnel_domain::variables::segments(text)
+            .iter()
+            .any(|s| matches!(s, funnel_domain::variables::Segment::Var { name: n, .. } if *n == name))
+    };
+    // `funnel.env.get("token")`
+    let quoted = |text: &str| ['"', '\'', '`'].iter().any(|q| text.contains(&format!("{q}{name}{q}")));
+    serde_json::to_string(&request.kind).is_ok_and(|text| inserted(&text))
+        || [&request.scripts.before, &request.scripts.after]
+            .iter()
+            .any(|code| inserted(code) || quoted(code))
+        || request.captures.iter().any(|c| c.variable.trim() == name)
 }
 
 impl Controller {
@@ -1041,6 +1313,9 @@ impl Controller {
         if matches!(place, DropPlace::Before(t) | DropPlace::After(t) if t == key) {
             return;
         }
+        let Some((parent, index)) = state.collection(from).and_then(|c| c.locate(key)) else {
+            return;
+        };
         let Some(node) = state.collection(from).and_then(|c| {
             let (parent, i) = c.locate(key)?;
             let siblings = match parent {
@@ -1108,7 +1383,13 @@ impl Controller {
                 None => format!("Moved \"{name}\""),
             },
             detail: None,
-            undo: Some(Undo::Collections(snapshots)),
+            undo: Some(Undo::Moved {
+                from,
+                to,
+                key,
+                parent,
+                index,
+            }),
             action: None,
             created: Instant::now(),
             ttl: UNDO_WINDOW,
@@ -1173,4 +1454,97 @@ fn file_safe(address: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_brings_back_only_what_was_deleted() {
+        let request = |name: &str| Request::new(name, RequestKind::Http(HttpRequest::default()));
+        let (a, b) = (request("A"), request("B"));
+        let mut c = Collection::new("Shop");
+        let cid = c.id;
+        c.nodes = vec![Node::Request(a.clone()), Node::Request(b.clone())];
+        let mut state = AppState::new(vec![c], Default::default(), Default::default(), "me@host".into());
+
+        let c = state.collection_mut(cid).unwrap();
+        let Undo::Node { key, before, .. } = undo_of(c, NodeKey::Request(a.id)) else {
+            panic!()
+        };
+        c.remove_request(a.id);
+        // An edit made before Undo.
+        c.find_request_mut(b.id).unwrap().name = "B edited".into();
+        assert!(undo_node(&mut state, cid, key, before));
+        let names: Vec<&str> = state
+            .collection(cid)
+            .unwrap()
+            .requests()
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, ["A", "B edited"]);
+
+        let staging = state.envs.add_environment("Staging");
+        let qa = state.envs.add_environment("QA");
+        state.envs.set_value(staging, "token", "s");
+        let removed = RemovedEnvironment::take(&mut state.envs, staging).unwrap();
+        state.envs.set_value(qa, "token", "captured since");
+        removed.put_back(&mut state.envs);
+        let token = &state.envs.variables[0];
+        assert_eq!((token.value_in(staging), token.value_in(qa)), ("s", "captured since"));
+        assert_eq!(state.envs.active, Some(staging));
+        assert_eq!(state.envs.environments[0].id, staging);
+    }
+
+    #[test]
+    fn a_script_or_a_capture_uses_a_variable_too() {
+        let mut r = Request::new("r", RequestKind::Http(HttpRequest::default()));
+        assert!(!mentions(&r, "token"));
+        r.scripts.after = "funnel.env.set('token', 1)".into();
+        assert!(mentions(&r, "token") && !mentions(&r, "tok"));
+        r.scripts.after.clear();
+        r.captures = vec![funnel_domain::env_save::EnvSave::new("token", "data.t")];
+        assert!(mentions(&r, "token"));
+    }
+
+    #[test]
+    fn imported_folders_start_closed_except_the_one_in_use() {
+        let folder = |name: &str, children: Vec<Node>| {
+            let mut f = Folder::new(name);
+            f.children = children;
+            Node::Folder(f)
+        };
+        let in_use = Request::new("InquiryBancass", RequestKind::Http(HttpRequest::default()));
+        let other = Request::new("GetBICode", RequestKind::Http(HttpRequest::default()));
+        let mut c = Collection::new("Business-Logic-v1");
+        let old = folder("kept.proto", vec![]);
+        let old_id = match &old {
+            Node::Folder(f) => f.id,
+            _ => unreachable!(),
+        };
+        c.nodes.push(old);
+        let service = folder("BancassAccountClosingService", vec![Node::Request(in_use.clone())]);
+        c.nodes.push(folder("bancass_closing.proto", vec![service]));
+        c.nodes.push(folder(
+            "bicode.proto",
+            vec![folder("BICode", vec![Node::Request(other)])],
+        ));
+        let names = |keys: Vec<String>| -> Vec<String> {
+            c.folders()
+                .into_iter()
+                .filter(|(id, _, _)| keys.contains(&id.to_string()))
+                .map(|(_, n, _)| n)
+                .collect()
+        };
+        let folded = new_folded_folders(&c, &[old_id], &[in_use.id]);
+        assert_eq!(
+            names(folded),
+            ["bicode.proto", "bicode.proto › BICode"],
+            "the file in use and its service stay open; the one from before is left alone"
+        );
+        let folded = new_folded_folders(&c, &[old_id], &[]);
+        assert_eq!(names(folded).len(), 4, "nothing open: every new folder closed");
+    }
 }

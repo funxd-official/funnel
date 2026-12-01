@@ -5,6 +5,7 @@
 mod accounts;
 mod data;
 mod env_files;
+mod env_page;
 mod git;
 mod git_message;
 mod load;
@@ -12,14 +13,18 @@ mod report;
 mod requests;
 mod save_env;
 mod schema_reload;
+mod scripts;
 mod tests;
+mod tools;
 mod update;
 mod workspace;
 
-pub use data::variable_users;
+pub use data::{variable_users, variable_uses, RemovedEnvironment};
+pub use env_page::{environment_name_problem, viewed as viewed_env};
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;
 pub use schema_reload::ReloadFrom;
+pub use tools::ToolEvent;
 pub use update::update_jobs;
 
 use crate::actions::Action;
@@ -67,7 +72,11 @@ impl Controller {
                     }
                 }
                 state.section = s;
+                if s == Section::Tools {
+                    self.tool(state, crate::state::ToolAction::Show(state.tools.tool));
+                }
             }
+            Action::Tool(action) => self.tool(state, action),
             Action::OpenSettings(page) => {
                 state.section = Section::Settings;
                 state.settings_page = page;
@@ -85,6 +94,11 @@ impl Controller {
                 state.settings.sidebar_width = width;
                 state.mark_settings_dirty();
             }
+            Action::ShowTerminal(open) => state.tests.load.terminal_open = open,
+            Action::SetTerminalHeight(height) => {
+                state.settings.terminal_height = height;
+                state.mark_settings_dirty();
+            }
             Action::SaveResponseAsExample(tab) => {
                 if let Err(e) = crate::examples::save_as_example(state, tab) {
                     state.toast_error(format!("Couldn't save the example: {e}"));
@@ -97,10 +111,6 @@ impl Controller {
             } => {
                 crate::examples::open_example(state, collection, request, &id);
             }
-            Action::SaveExampleTab(tab) => match crate::examples::save_example_tab(state, tab) {
-                Ok(()) => state.set_status("Example saved", StatusKind::Normal),
-                Err(e) => state.toast_error(format!("Couldn't save the example: {e}")),
-            },
             Action::DeleteExample { request, id } => match crate::examples::delete_example(state, request, &id) {
                 Ok(ex) => state.toasts.push(crate::state::Toast {
                     title: format!("Deleted example \"{}\"", ex.name),
@@ -118,32 +128,6 @@ impl Controller {
                 if let Err(e) = crate::examples::restore_example(state, request, &ex) {
                     state.toast_error(format!("Couldn't bring the example back: {e}"));
                 }
-            }
-            Action::CloseExampleTab { tab, save } => {
-                state.dialog = None;
-                if save {
-                    if let Err(e) = crate::examples::save_example_tab(state, tab) {
-                        state.toast_error(format!("Couldn't save the example: {e}"));
-                        return;
-                    }
-                } else if let Some((request, id)) = state
-                    .tab_mut(tab)
-                    .and_then(|t| t.example.as_ref())
-                    .map(|e| (e.request, e.editor.draft.id.clone()))
-                {
-                    // Discard: back to the file on disk, so the tab can close.
-                    let saved = crate::examples::examples_of(state, request)
-                        .iter()
-                        .find(|e| e.id == id)
-                        .cloned();
-                    if let Some(t) = state.tab_mut(tab) {
-                        if let (Some(e), Some(saved)) = (t.example.as_mut(), saved) {
-                            e.editor = funnel_save_response::ui::ExampleEditor::new(saved);
-                        }
-                        t.draft = t.saved.clone();
-                    }
-                }
-                self.close_tabs(state, |_, t| t.id == tab);
             }
             Action::ReloadSchema(from) => self.reload_schema(state, from),
             Action::SetResponseBelow(below) => {
@@ -165,20 +149,18 @@ impl Controller {
                     state.tree.selected = Some(state.tabs[i].request_id);
                 }
             }
-            Action::CloseTab(i) => match state.tabs.get(i) {
-                Some(t) if t.example.is_some() && t.is_dirty() => {
-                    state.dialog = Some(Dialog::CloseExample(t.id));
-                }
-                _ => self.close_tabs(state, |idx, _| idx == i),
-            },
+            Action::MoveTab { from, to } => move_tab(state, from, to),
+            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
             Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
             Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
 
             Action::Send(tab) => self.send(state, tab, false),
-            Action::ConfirmedSend(tab) => {
+            Action::SendWithoutScripts(tab) => self.send_with(state, tab, false, false),
+            Action::FillVariable(name) => env_page::fill_variable(state, &name),
+            Action::ConfirmedSend { tab, scripts } => {
                 state.dialog = None;
-                self.send(state, tab, true)
+                self.send_with(state, tab, true, scripts)
             }
             Action::Cancel(tab) => self.cancel(state, tab),
             Action::RetryWithTimeout(tab, secs) => self.retry_with_timeout(state, tab, secs),
@@ -201,8 +183,23 @@ impl Controller {
                     state.set_folder_collapsed(id, collapsed);
                 }
             }
-            Action::NewEnvironment => self.new_environment(state),
-            Action::NewVariable => self.new_variable(state),
+            Action::NewEnvironment => env_page::open_new_environment(state),
+            Action::CreateEnvironment => env_page::create_environment(state),
+            Action::NewVariable => env_page::start_new_variable(state),
+            Action::SaveNewVariable => env_page::save_new_variable(state),
+            Action::CancelNewVariable => state.env_view.new_var = None,
+            Action::ViewEnv(view) => env_page::view(state, view),
+            Action::UseEnv(id) => env_page::use_env(state, id),
+            Action::UndoEnvSwitch(id) => env_page::undo_switch(state, id),
+            Action::FillIn(id) => env_page::fill_in(state, id),
+            Action::ToggleQuickLook => state.env_view.quick_look = !state.env_view.quick_look,
+            Action::ToggleSecret(name) => {
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == name) {
+                    v.secret = !v.secret;
+                    state.mark_envs_dirty();
+                }
+            }
+            Action::ImportDotEnvNew => self.import_dotenv_new(state),
 
             Action::OpenImport(files) => self.open_import(state, files),
             Action::BrowseImportFiles => self.browse_import(state),
@@ -214,12 +211,20 @@ impl Controller {
             } => self.add_to_suite(state, collection, request, suite),
             Action::SelectSuite(id) => self.select_suite(state, id),
             Action::OpenRun(id) => self.open_run(state, id),
-            Action::RunSuite(id) => self.run_suite(state, id),
+            Action::RunSuite(id) => self.run_suite(state, id, false),
+            Action::ConfirmedRunSuite(id) => {
+                state.dialog = None;
+                self.run_suite(state, id, true)
+            }
+            Action::ConfirmedRunLoadTest(id) => {
+                state.dialog = None;
+                self.run_load_test(state, id, true)
+            }
             Action::StopTestRun => self.stop_test_run(state),
             Action::NewLoadTest(target) => self.new_load_test(state, target),
             Action::SelectLoadTest(id) => self.select_load_test(state, id),
             Action::OpenLoadRun(id) => self.open_load_run(state, id),
-            Action::RunLoadTest(id) => self.run_load_test(state, id),
+            Action::RunLoadTest(id) => self.run_load_test(state, id, false),
             Action::StopLoadTest => self.stop_load_test(state),
             Action::ApplyLoadCommand(id) => self.apply_load_command(state, id),
             Action::ChooseLoadDataFile(id) => self.choose_load_data_file(state, id),
@@ -361,12 +366,7 @@ impl Controller {
             Action::OpenNewBranch => self.open_new_branch(state),
             Action::ConfirmNewBranch => self.confirm_new_branch(state),
             Action::ConfirmGitSwitch => self.confirm_git_switch(state),
-            // No key: whatever account the open dialog points at.
-            Action::LoadRepos { key, query } if key.is_empty() => {
-                let _ = query;
-                self.load_repos_for_dialog(state)
-            }
-            Action::LoadRepos { key, query } => self.load_repos(key, query),
+            Action::LoadRepos => self.load_repos_for_dialog(state),
             Action::ChooseCloneFolder => self.choose_clone_folder(state),
             Action::ConfirmClone => self.confirm_clone(state),
             Action::SaveEnvValues => self.save_env_values(state),
@@ -427,7 +427,7 @@ impl Controller {
             Action::ConfirmGitConnect => self.confirm_git_connect(state),
 
             Action::FocusSearch => {
-                if matches!(state.section, Section::Git | Section::Settings) {
+                if matches!(state.section, Section::Git | Section::Tools | Section::Settings) {
                     state.section = Section::Collections;
                 }
                 crate::ui::kit::focus_search(ctx);
@@ -466,6 +466,7 @@ impl Controller {
             Action::OpenRunningJob => self.open_running_job(state),
             Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
             Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
+            Action::CurlRefused(why) => state.toast_error(why),
             Action::ShowAuth(id) => {
                 if let Some(t) = state.tab_mut(id) {
                     t.view.http_pane = crate::state::HttpPane::Auth;
@@ -533,14 +534,19 @@ impl Controller {
         state.toasts.retain(|t| t.created.elapsed() < t.ttl);
     }
 
-    /// Edits that can't be saved yet (a merge is open) would be lost by
+    /// Edits that can't be saved (a merge is open, the disk is full) would be lost by
     /// quitting: the first try says so, a second one within 10 s quits.
     pub fn may_quit(&mut self, state: &mut AppState) -> bool {
-        let unsaved = state.tabs.iter().any(crate::state::Tab::is_dirty)
-            || !state.dirty.collections.is_empty()
-            || !state.dirty.suites.is_empty()
-            || !state.dirty.loads.is_empty();
-        if !(state.git.merging() && unsaved) {
+        let merging = state.git.merging();
+        let locked = state.git.files_locked();
+        if !locked {
+            self.flush(state);
+        }
+        let unsaved = state.dirty.has_files()
+            || !locked && state.dirty.envs
+            || merging && state.tabs.iter().any(crate::state::Tab::is_dirty);
+        // Git at work is waited for in `before_exit`.
+        if !unsaved || locked && !merging {
             return true;
         }
         if state.quit_asked.is_some_and(|t| t.elapsed() < UNDO_WINDOW) {
@@ -548,8 +554,16 @@ impl Controller {
         }
         state.quit_asked = Some(Instant::now());
         state.toasts.push(crate::state::Toast {
-            title: "Unsaved edits wait for the merge".into(),
-            detail: Some("Finish or abort the merge in Git to save them. Quit again to leave without them.".into()),
+            title: if merging {
+                "Unsaved edits wait for the merge".into()
+            } else {
+                "Some edits couldn't be saved".into()
+            },
+            detail: Some(if merging {
+                "Finish or abort the merge in Git to save them. Quit again to leave without them.".into()
+            } else {
+                "Check the disk and the folder's permissions. Quit again to leave without them.".into()
+            }),
             undo: None,
             action: None,
             created: Instant::now(),
@@ -637,6 +651,13 @@ impl Controller {
         }
     }
 
+    /// Save, and say whether it's safe to read the files again or to leave
+    /// them: false (the reason was shown) when an edit couldn't be written.
+    fn flush_or_stop(&mut self, state: &mut AppState) -> bool {
+        self.flush(state);
+        state.git.files_locked() || !state.dirty.has_files()
+    }
+
     /// Write every pending change: tab drafts into collections, then files.
     pub fn flush(&mut self, state: &mut AppState) {
         // While Git changes the workspace, edits wait in memory: writing
@@ -665,8 +686,7 @@ impl Controller {
         }
         let mut touched = Vec::new();
         for i in 0..state.tabs.len() {
-            // An example tab is saved with ⌘S into its own file, never into the request.
-            if !state.tabs[i].is_dirty() || state.tabs[i].example.is_some() {
+            if !state.tabs[i].is_dirty() {
                 continue;
             }
             let (cid, draft) = (state.tabs[i].collection, state.tabs[i].draft.clone());
@@ -685,13 +705,11 @@ impl Controller {
             || !state.dirty.suites.is_empty()
             || !state.dirty.loads.is_empty()
             || state.dirty.envs;
-        for cid in std::mem::take(&mut state.dirty.collections) {
-            if let Some(c) = state.collection(cid) {
-                if let Err(e) = self.services.workspace.save(c) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
+        let mut ids = std::mem::take(&mut state.dirty.collections);
+        save_each(&mut ids, &mut errors, |id| {
+            state.collection(id).map_or(Ok(()), |c| self.services.workspace.save(c))
+        });
+        state.dirty.collections = ids;
         // Name the requests steps and load tests use, for people reading the files.
         let label = |state: &AppState, c: funnel_domain::CollectionId, r: funnel_domain::RequestId| {
             state
@@ -728,35 +746,40 @@ impl Controller {
                 test.request_name = name;
             }
         }
-        for id in std::mem::take(&mut state.dirty.suites) {
-            if let Some(suite) = state.tests.suite(id) {
-                if let Err(e) = self.services.tests.save_suite(suite) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
-        for id in std::mem::take(&mut state.dirty.loads) {
-            if let Some(test) = state.tests.load.test(id) {
-                if let Err(e) = self.services.load.save_test(test) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
+        let mut ids = std::mem::take(&mut state.dirty.suites);
+        save_each(&mut ids, &mut errors, |id| {
+            let suite = state.tests.suite(id);
+            suite.map_or(Ok(()), |s| self.services.tests.save_suite(s))
+        });
+        state.dirty.suites = ids;
+        let mut ids = std::mem::take(&mut state.dirty.loads);
+        save_each(&mut ids, &mut errors, |id| {
+            let test = state.tests.load.test(id);
+            test.map_or(Ok(()), |t| self.services.load.save_test(t))
+        });
+        state.dirty.loads = ids;
         if std::mem::take(&mut state.dirty.envs) {
+            state.dirty.names = true;
             if let Err(e) = self.services.environments.save(&state.envs) {
                 errors.push(e.to_string());
+                state.dirty.envs = true;
             }
-            // Names (never values) go to the workspace so the team sees them.
+        }
+        // Names (never values) go to the workspace so the team sees them.
+        if std::mem::take(&mut state.dirty.names) {
             if let Err(e) = self.services.workspace.save_env_template(&state.envs) {
                 errors.push(e.to_string());
+                state.dirty.names = true;
             }
         }
         if std::mem::take(&mut state.dirty.settings) {
             if let Err(e) = self.services.settings.save(&state.settings) {
                 errors.push(e.to_string());
+                state.dirty.settings = true;
             }
         }
-        state.dirty.since = None;
+        // What failed stays unsaved and is tried again.
+        state.dirty.since = (!errors.is_empty()).then(|| Instant::now() + Duration::from_secs(30));
         // The Changes list follows what was just saved.
         if wrote {
             self.git_refresh(state);
@@ -771,7 +794,9 @@ impl Controller {
     fn apply_event(&mut self, state: &mut AppState, event: AppEvent) {
         match event {
             AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
-            AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
+            AppEvent::Finished { tab, job, result } => {
+                requests::on_finished(state, tab, job, result, self.services.scripts.as_ref())
+            }
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),
@@ -781,10 +806,11 @@ impl Controller {
                 tls,
                 result,
             } => self.on_reflected(state, job, address, tls, result),
+            AppEvent::Tool(event) => self.on_tool_event(state, event),
             AppEvent::Update(event) => self.on_update_event(state, event),
             AppEvent::CloneBranches { url, result } => self.on_clone_branches(state, url, result),
             AppEvent::ReportSaved(saved) => self.on_report_saved(state, *saved),
-            AppEvent::TestProgress { job, run, done } => self.on_test_progress(state, job, run, done),
+            AppEvent::TestProgress { job, run, done, writes } => self.on_test_progress(state, job, run, done, writes),
             AppEvent::LoadProgress { job, run, done } => self.on_load_progress(state, job, run, done),
             AppEvent::GitSnapshot { job, result } => self.on_git_snapshot(state, job, result),
             AppEvent::GitDone { op, result } => self.on_git_done(state, op, result),
@@ -802,8 +828,7 @@ impl Controller {
         let mut idx = 0;
         let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
-            // An example with edits stays open: Close all mustn't drop them unasked.
-            let remove = close(idx, t) && !(t.example.is_some() && t.is_dirty());
+            let remove = close(idx, t);
             idx += 1;
             if remove && t.example.is_none() {
                 closed.push((t.collection, t.draft.id));
@@ -918,12 +943,7 @@ impl Controller {
             Some(i) => envs[(i + 1) % envs.len()].id,
             None => envs[0].id,
         };
-        state.envs.active = Some(next);
-        if let Some(e) = state.envs.active_env() {
-            let name = e.name.clone();
-            state.toast(format!("Environment: {name}"));
-        }
-        state.mark_envs_dirty();
+        env_page::use_env(state, Some(next));
     }
 }
 
@@ -933,9 +953,7 @@ fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
     use crate::state::{DeleteTarget, RenameTarget};
     match action {
         Action::SaveResponseAsExample(_)
-        | Action::SaveExampleTab(_)
         | Action::DeleteExample { .. }
-        | Action::CloseExampleTab { save: true, .. }
         | Action::ApplyImport
         | Action::ReloadSchema(_) => true,
         Action::ConfirmDelete => {
@@ -965,3 +983,56 @@ pub fn elapsed_label(since: Instant) -> String {
 }
 
 pub const UNDO_WINDOW: Duration = Duration::from_secs(10);
+
+/// Move the tab at `from` so it ends up at `to`; the same tab stays active.
+fn move_tab(state: &mut AppState, from: usize, to: usize) {
+    if from >= state.tabs.len() || from == to {
+        return;
+    }
+    let active = state.active_tab().map(|t| t.id);
+    let tab = state.tabs.remove(from);
+    state.tabs.insert(to.min(state.tabs.len()), tab);
+    state.active = active.and_then(|id| state.tabs.iter().position(|t| t.id == id));
+}
+/// Save each item; those that fail stay in `ids`.
+fn save_each<T: Copy + Eq + std::hash::Hash>(
+    ids: &mut std::collections::HashSet<T>,
+    errors: &mut Vec<String>,
+    save: impl Fn(T) -> funnel_application::ports::StorageResult<()>,
+) {
+    ids.retain(|id| match save(*id) {
+        Ok(()) => false,
+        Err(e) => {
+            errors.push(e.to_string());
+            true
+        }
+    });
+}
+
+/// A controller over `home`; secrets stay in memory.
+#[cfg(test)]
+fn test_app(home: &std::path::Path) -> (Controller, AppState) {
+    let paths = funnel_infrastructure::AppPaths::in_folder(home);
+    let (services, settings, _) = crate::build_services(paths, true);
+    let runtime = crate::runtime::Runtime::new(egui::Context::default());
+    let mut state = AppState::new(Vec::new(), Default::default(), settings, String::new());
+    state.workspace.path = services.paths.workspace_dir.clone();
+    (Controller::new(services, runtime), state)
+}
+
+#[cfg(test)]
+mod save_tests {
+    #[test]
+    fn what_cant_be_saved_stays_unsaved() {
+        let mut ids = std::collections::HashSet::from([1, 2, 3]);
+        let mut errors = Vec::new();
+        super::save_each(&mut ids, &mut errors, |id| match id {
+            2 => Err(funnel_application::ports::StorageError("disk full".into())),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            (ids.into_iter().collect::<Vec<_>>(), errors),
+            (vec![2], vec!["disk full".to_string()])
+        );
+    }
+}

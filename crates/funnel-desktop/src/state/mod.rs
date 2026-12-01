@@ -5,6 +5,7 @@ mod dialogs;
 mod git;
 mod tabs;
 mod tests;
+mod tools;
 mod update;
 mod ws;
 
@@ -12,6 +13,7 @@ pub use dialogs::*;
 pub use git::*;
 pub use tabs::*;
 pub use tests::*;
+pub use tools::*;
 pub use update::*;
 pub use ws::*;
 
@@ -26,6 +28,7 @@ pub enum Section {
     History,
     Env,
     Git,
+    Tools,
     Settings,
 }
 
@@ -91,7 +94,7 @@ pub enum HistoryPane {
 
 #[derive(Default)]
 pub struct HistoryState {
-    pub entries: Vec<HistoryEntry>,
+    pub entries: Vec<std::sync::Arc<HistoryEntry>>,
     pub revision: u64,
     pub selected: Option<HistoryId>,
     pub filter: HistoryFilter,
@@ -104,10 +107,39 @@ pub struct HistoryState {
 #[derive(Default)]
 pub struct EnvViewState {
     pub search: String,
-    pub banner_closed: bool,
-    /// The "To fill" banner was dismissed.
-    pub unfilled_closed: bool,
+    /// What the page shows: Globals or one environment. `None` follows the
+    /// active environment. Viewing never changes the active one.
+    pub viewing: Option<EnvView>,
+    /// The To fill banner was closed for this view at this count; it comes
+    /// back when the count changes.
+    pub banner_closed: Option<(EnvView, usize)>,
+    /// Focus this on the next frame: `name` (its Name field) or `value:name`.
     pub focus_variable: Option<String>,
+    /// The row the Used in card is about.
+    pub selected: Option<String>,
+    /// Secret values shown with Show (by variable name).
+    pub shown: std::collections::HashSet<String>,
+    /// The + Variable row being filled in.
+    pub new_var: Option<NewVariable>,
+    /// The 👁 Quick look popover is open.
+    pub quick_look: bool,
+}
+
+/// Globals, or one environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvView {
+    Globals,
+    Env(funnel_domain::EnvironmentId),
+}
+
+/// The inline row of + Variable (B3).
+#[derive(Default)]
+pub struct NewVariable {
+    pub name: String,
+    pub value: String,
+    /// Ticked by the user; never guessed from the name.
+    pub secret: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +161,8 @@ pub struct Dirty {
     pub suites: HashSet<funnel_domain::testing::SuiteId>,
     pub loads: HashSet<funnel_domain::loadtest::LoadTestId>,
     pub envs: bool,
+    /// Environment names not in the shared file yet (the values are saved).
+    pub names: bool,
     pub settings: bool,
     pub since: Option<Instant>,
 }
@@ -136,6 +170,11 @@ pub struct Dirty {
 impl Dirty {
     pub fn touch(&mut self) {
         self.since = Some(Instant::now());
+    }
+
+    /// Collections, tests or load tests not on disk yet.
+    pub fn has_files(&self) -> bool {
+        !self.collections.is_empty() || !self.suites.is_empty() || !self.loads.is_empty()
     }
 
     pub fn is_due(&self) -> bool {
@@ -157,12 +196,31 @@ pub struct Toast {
     pub links: Vec<(String, crate::actions::Action)>,
 }
 
+/// A request or folder, its folder (`None`: the top level) and its index.
+pub type NodePlace = (Option<funnel_domain::FolderId>, usize, funnel_domain::Node);
+
 /// Snapshot to restore when the user clicks Undo.
+/// Only what was taken away or moved: edits made since stay.
 pub enum Undo {
+    /// A collection that was deleted or put back as committed.
     Collection(Collection),
-    /// A move can touch two collections.
-    Collections(Vec<Collection>),
-    Environments(EnvironmentSet),
+    /// A request or folder as it was, and where (`None`: it wasn't there).
+    Node {
+        collection: CollectionId,
+        key: funnel_domain::NodeKey,
+        before: Option<Box<NodePlace>>,
+    },
+    /// Move it back.
+    Moved {
+        from: CollectionId,
+        to: CollectionId,
+        key: funnel_domain::NodeKey,
+        parent: Option<funnel_domain::FolderId>,
+        index: usize,
+    },
+    Environment(crate::controller::RemovedEnvironment),
+    /// A deleted variable and its place in the list.
+    Variable(usize, funnel_domain::Variable),
     /// Put back (replaces the suite with the same id, or adds it).
     Suite(funnel_domain::TestSuite),
     LoadTest(funnel_domain::loadtest::LoadTest),
@@ -189,6 +247,7 @@ pub struct AppState {
     pub tests: TestsState,
     pub workspace: WorkspaceInfo,
     pub git: GitState,
+    pub tools: ToolsState,
     pub settings_page: SettingsPage,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
@@ -221,6 +280,7 @@ impl AppState {
             tests: TestsState::default(),
             workspace: WorkspaceInfo::default(),
             git: GitState::default(),
+            tools: ToolsState::default(),
             settings_page: SettingsPage::Requests,
             dialog: None,
             toasts: Vec::new(),
@@ -376,6 +436,13 @@ impl AppState {
             error: true,
             links: Vec::new(),
         });
+    }
+
+    /// Name the workspace files that were left out because they can't be read.
+    pub fn toast_unreadable(&mut self, problems: &[String]) {
+        if !problems.is_empty() {
+            self.toast_error(format!("Some files couldn't be read: {}", problems.join(" · ")));
+        }
     }
 
     /// How many requests are in flight or connected (status bar "● N running").

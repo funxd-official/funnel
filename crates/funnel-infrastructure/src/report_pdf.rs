@@ -323,11 +323,16 @@ fn fit(face: &Face, size: f32, t: &str, max: f32) -> String {
     if face.width(t, size) <= max {
         return t.to_string();
     }
-    let mut out: String = t.to_string();
-    while !out.is_empty() && face.width(&format!("{out}…"), size) > max {
-        out.pop();
+    let mut room = max - face.width("…", size);
+    let mut end = 0;
+    for (at, ch) in t.char_indices() {
+        room -= face.width(&t[at..at + ch.len_utf8()], size);
+        if room < 0.0 {
+            break;
+        }
+        end = at + ch.len_utf8();
     }
-    format!("{}…", out.trim_end())
+    format!("{}…", t[..end].trim_end())
 }
 
 /// Break `t` into lines no wider than `max`.
@@ -335,14 +340,16 @@ fn wrap(face: &Face, size: f32, t: &str, max: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in t.split_whitespace() {
+        // A word wider than the line would run off the page.
+        let word = fit(face, size, word, max);
         let next = if cur.is_empty() {
-            word.to_string()
+            word.clone()
         } else {
             format!("{cur} {word}")
         };
         if face.width(&next, size) > max && !cur.is_empty() {
             lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
+            cur = word;
         } else {
             cur = next;
         }
@@ -1165,11 +1172,13 @@ mod tests {
                         failed: 5,
                         p95_ms: 150.0 + (i * 53 % 80) as f64,
                         p99_ms: Some(190.0 + (i * 53 % 80) as f64),
+                        error: None,
                     })
                     .collect(),
             },
             cancelled: false,
             error: None,
+            not_saved: None,
         }
     }
 
@@ -1256,6 +1265,19 @@ mod tests {
         format!(
             "oha \\\n-n 10000 -c 50 -t 20s \\\n-m POST \\\n-H 'Authorization: ••••' \\\n-H 'Cookie: ••••' \\\n-d '{{{body}}}' \\\n'https://api.example.com/v1/sessions'"
         )
+    }
+
+    #[test]
+    fn long_text_is_cut_to_the_line_quickly() {
+        let f = Fonts::load(FONTS).unwrap();
+        let long = "wide é ".repeat(20_000);
+        let begun = std::time::Instant::now();
+        let cut = fit(&f.sans, 9.0, &long, 200.0);
+        assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+        assert!(cut.ends_with('…') && f.sans.width(&cut, 9.0) <= 200.0 && f.sans.width(&cut, 9.0) > 170.0);
+        assert_eq!(fit(&f.sans, 9.0, "short", 200.0), "short");
+        let lines = wrap(&f.sans, 9.0, &format!("a {}", "x".repeat(500)), 200.0);
+        assert!(lines.iter().all(|l| f.sans.width(l, 9.0) <= 200.0));
     }
 
     #[test]

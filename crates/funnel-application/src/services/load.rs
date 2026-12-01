@@ -259,13 +259,12 @@ impl LoadService {
         for w in workers {
             let _ = w.await;
         }
+        // Before the live view's last tick, which takes up to half a second.
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         live.1.store(true, Ordering::Relaxed);
         let _ = live.0.await;
 
-        run.summary = stats
-            .lock()
-            .expect("load stats")
-            .summary(started.elapsed().as_secs_f64() * 1000.0);
+        run.summary = stats.lock().expect("load stats").summary(elapsed_ms);
         run.cancelled = cancel.load(Ordering::Relaxed);
         let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
         let saved = self
@@ -551,6 +550,9 @@ mod load_tests {
             .await;
         assert_eq!(run.error, None);
         assert_eq!(run.summary.count, 200);
+        // 8 busy workers, without the wait for the live view's last tick.
+        let busy_ms = run.summary.avg_ms * 200.0 / 8.0;
+        assert!(run.summary.duration_ms < busy_ms + 200.0, "{:?}", run.summary);
         assert_eq!(run.summary.failed, 20);
         assert_eq!(run.host, "api.test");
         assert_eq!(run.target, "GET /users/{{user}}");

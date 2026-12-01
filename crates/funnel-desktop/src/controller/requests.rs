@@ -105,6 +105,8 @@ impl Controller {
             tab.preview = false;
             tab.view.banner_closed = false;
             tab.view.show_full_body = false;
+            // Without a script's changes: they can hold a secret's value.
+            tab.view.sent = Some(tab.draft.clone());
             tab.view.run = RunState::Sending {
                 job,
                 started: Instant::now(),

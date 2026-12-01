@@ -204,7 +204,8 @@ pub fn save_as_example(state: &mut AppState, tab_id: TabId) -> Result<(), String
     if !live.can_save_as_example() {
         return Err("Binary response. Use Save response to file.".into());
     }
-    let snap = snapshot(&tab.draft).ok_or("WebSocket messages can't be saved as an example.")?;
+    let sent = tab.view.sent.as_ref().unwrap_or(&tab.draft);
+    let snap = snapshot(sent).ok_or("WebSocket messages can't be saved as an example.")?;
     let (request, collection) = (tab.request_id, tab.collection);
     let file = request_file(&state.workspace.path, request);
     let ex = store::save_as_example(&file, snap, live.snapshot).map_err(|e| e.to_string())?;
@@ -407,6 +408,24 @@ mod tests {
             .path()
             .extension()
             .is_none_or(|x| x != "yaml")));
+    }
+
+    #[test]
+    fn an_example_has_the_request_that_was_sent_not_a_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = login();
+        let (mut state, cid) = state_with(sent.clone(), dir.path());
+        let tab_id = state.next_tab_id();
+        let mut tab = Tab::new(tab_id, cid, sent.clone(), false);
+        tab.view.run = RunState::Done(response(201, "{}"));
+        tab.view.sent = Some(sent.clone());
+        if let RequestKind::Http(h) = &mut tab.draft.kind {
+            h.body.json = "edited after Send".into();
+        }
+        state.tabs.push(tab);
+        save_as_example(&mut state, tab_id).unwrap();
+        let saved = examples_of(&mut state, sent.id)[0].request.clone();
+        assert_eq!(Some(saved), snapshot(&sent));
     }
 
     #[test]

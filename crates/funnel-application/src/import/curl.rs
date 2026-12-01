@@ -120,7 +120,10 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 "-H" | "--header" => {
                     let h = value(&flag)?;
                     if let Some((k, v)) = h.split_once(':') {
-                        req.headers.push(KeyValue::new(k.trim(), v.trim()));
+                        // `Name:` leaves out a header curl would set itself.
+                        if !v.trim().is_empty() {
+                            req.headers.push(KeyValue::new(k.trim(), v.trim()));
+                        }
                     } else if let Some(k) = h.trim().strip_suffix(';') {
                         // `Name;` sends the header with an empty value.
                         req.headers.push(KeyValue::new(k.trim(), ""));
@@ -144,11 +147,18 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 "-F" | "--form" | "--form-string" => {
                     let f = value(&flag)?;
                     if let Some((k, v)) = f.split_once('=') {
-                        let file = v.strip_prefix('@').filter(|_| flag != "--form-string");
+                        let plain = flag == "--form-string";
+                        let file = v.strip_prefix('@').filter(|_| !plain);
+                        if let Some(path) = v.strip_prefix('<').filter(|_| !plain) {
+                            return Err(format!(
+                                "The text of {k} is in a file ({}). Paste its text instead.",
+                                form_value(path)
+                            ));
+                        }
                         form.push(MultipartField {
                             enabled: true,
                             key: k.into(),
-                            value: file.map_or_else(|| v.to_string(), form_path),
+                            value: if plain { v.into() } else { form_value(file.unwrap_or(v)) },
                             is_file: file.is_some(),
                         });
                     }
@@ -350,20 +360,25 @@ fn curl_url(url: &str) -> String {
     out
 }
 
-/// The path after `@` in `-F`: plain, or in quotes with `\` before `"` and `\`.
-fn form_path(text: &str) -> String {
-    let Some(quoted) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
-        return text.to_string();
-    };
-    let mut chars = quoted.chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.extend(chars.next()),
-            c => out.push(c),
+/// A text or path in `-F`, without what curl sets after it (`;type=…`): as
+/// it is, or in quotes with `\` before `"` and `\`.
+fn form_value(text: &str) -> String {
+    if let Some(quoted) = text.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' if chars.as_str().is_empty() || chars.as_str().starts_with(';') => return out,
+                c => out.push(c),
+            }
         }
     }
-    out
+    let end = [";type=", ";filename=", ";headers=", ";encoder="]
+        .iter()
+        .filter_map(|s| text.find(s))
+        .min();
+    text[..end.unwrap_or(text.len())].to_string()
 }
 
 /// `@file`: curl would read it; there's nothing to paste it from here.
@@ -711,6 +726,30 @@ mod tests {
                 "s.S/M;x"
             ]
         );
+    }
+
+    #[test]
+    fn form_settings_are_not_part_of_the_value_and_an_empty_header_is_left_out() {
+        let req = parse(
+            r#"curl https://x.dev -H 'Expect:' -H 'X-A;' -F 'data={"a":";x"};type=application/json' -F 'f=@a b.csv;type=text/csv;filename=z' -F 'q="a;type=b \"c";type=x' -F 'r="a"b' --form-string 's=<x;type=y'"#,
+        )
+        .unwrap();
+        let headers: Vec<_> = req.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(headers, ["X-A"]);
+        let parts = req.body.multipart;
+        let parts: Vec<_> = parts.iter().map(|p| (p.value.as_str(), p.is_file)).collect();
+        assert_eq!(
+            parts,
+            [
+                (r#"{"a":";x"}"#, false),
+                ("a b.csv", true),
+                (r#"a;type=b "c"#, false),
+                (r#""a"b"#, false),
+                ("<x;type=y", false),
+            ]
+        );
+        let e = parse("curl https://x.dev -F 'f=<a.txt;type=text/plain'").unwrap_err();
+        assert!(e.contains("(a.txt)"), "{e}");
     }
 
     #[test]

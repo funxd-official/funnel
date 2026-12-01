@@ -9,6 +9,7 @@ pub mod grpc;
 pub mod history;
 pub mod http;
 pub mod load;
+pub mod load_terminal;
 pub mod merge;
 pub mod report_export;
 pub mod response;

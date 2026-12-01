@@ -93,6 +93,15 @@ fn entries(state: &AppState) -> Vec<Entry> {
             3,
             cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
         );
+        if matches!(run, crate::actions::ReportRun::Load(_)) {
+            list.insert(
+                4,
+                cmd(
+                    "Copy terminal output",
+                    Action::ExportReport(run, ReportFormat::Terminal),
+                ),
+            );
+        }
     }
     // The first command matches the page the user is looking at.
     let on_tests = state.section == Section::Tests;

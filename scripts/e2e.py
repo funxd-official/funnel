@@ -3500,6 +3500,12 @@ def report_cases(tmp):
     add("R4 CSV has one row per request",
         rows[:1] == ["time_ms,step,status,latency_ms,bytes,error"] and len(rows) == 301
         and sum(",503 Service Unavailable," in r for r in rows) == 12, s, "r1")
+    s5 = app("r5b", load + "exportreport:terminal,x,dump")
+    copied = glob.glob(os.path.join(d, "**", "terminal.txt"), recursive=True)
+    text = read(copied[0]) if copied else ""
+    add("R5b Copy terminal output reads like oha, its secrets masked",
+        "Terminal output copied" in field(s5, "toasts") and text.startswith("❯ oha") and "\nSummary:\n  Count:        300\n" in text
+        and "Response time histogram:" in text and "[503 Service Unavailable]" in text and "b2xkOm9sZA" not in text, s5, "r5b")
     add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
     add("R6 The command panel on the load test page masks the same way",
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
@@ -3651,6 +3657,12 @@ def load_cases(tmp, online):
     s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,stopload,loadwait,x,dump")
     results.append(("62 Load test Stop ends the run and keeps a report",
                     "#2 Stopped" in field(s, "load_runs") and "running=false" in s, s, home))
+
+    s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,x,x,terminal:open,x,dump:live,stopload,loadwait,x,dump")
+    live = read(os.path.join(home, "state-live.txt"))
+    results.append(("62b The Terminal has a line per second, then says how the test ended",
+                    " requests" in field(live, "terminal_last") and "terminal_open=true" in live
+                    and "Stopped after" in field(s, "terminal_last"), s, home))
 
     if online:
         h = os.path.join(tmp, "load-grpc")

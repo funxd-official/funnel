@@ -583,8 +583,8 @@ pub struct LoadStats {
     ok: u64,
     statuses: BTreeMap<String, (bool, u64)>,
     errors: BTreeMap<String, u64>,
-    /// Per second since the start: (calls, failed, latencies).
-    seconds: Vec<(u64, u64, Vec<f32>)>,
+    /// Per second since the start: (calls, failed, latencies, its first failure).
+    seconds: Vec<(u64, u64, Vec<f32>, Option<String>)>,
     /// Every call for the CSV export, up to `MAX_CALL_ROWS`:
     /// (ms since the start, latency, index into `outcomes`, ok).
     calls: Vec<(f32, f32, u32, bool)>,
@@ -660,11 +660,13 @@ impl LoadStats {
                     self.ok += 1;
                 } else {
                     bucket.1 += 1;
+                    bucket.3.get_or_insert_with(|| status.clone());
                     *self.errors.entry(status).or_default() += 1;
                 }
             }
             CallResult::Failed(reason) => {
                 bucket.1 += 1;
+                bucket.3.get_or_insert_with(|| reason.clone());
                 *self.errors.entry(reason).or_default() += 1;
             }
         }
@@ -753,7 +755,7 @@ impl LoadStats {
         let timeline = self
             .seconds
             .iter()
-            .map(|(n, f, lat)| {
+            .map(|(n, f, lat, error)| {
                 let mut l = lat.clone();
                 l.sort_by(f32::total_cmp);
                 let at = |q: f64| {
@@ -768,6 +770,7 @@ impl LoadStats {
                     failed: *f,
                     p95_ms: at(0.95),
                     p99_ms: Some(at(0.99)),
+                    error: error.clone(),
                 }
             })
             .collect();
@@ -814,6 +817,9 @@ pub struct Tick {
     /// Runs saved before p99 limits have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p99_ms: Option<f64>,
+    /// The second's first failure, for the live terminal; not kept with the report.
+    #[serde(skip)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1061,6 +1067,12 @@ mod tests {
         assert_eq!(sum.errors[0], ("503 Service Unavailable".into(), 2));
         assert_eq!(sum.histogram.iter().map(|b| b.1).sum::<u64>(), 100);
         assert_eq!(sum.timeline.len(), 3);
+        assert_eq!(sum.timeline[0].error.as_deref(), Some("Timed out after 20 s"));
+        assert_eq!(sum.timeline[1].error.as_deref(), Some("503 Service Unavailable"));
+        assert!(
+            !serde_json::to_string(&sum).unwrap().contains("\"error\""),
+            "kept for the live view only"
+        );
         let mut limits = Limits {
             p95_ms: Some(300),
             error_pct: Some(1.0),

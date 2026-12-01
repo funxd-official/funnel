@@ -369,7 +369,7 @@ fn guide(ui: &Ui, x: f32, top: f32, bottom: f32) {
 }
 
 /// The tree's fold arrow: › closed, ⌄ open, drawn as lines so it stays crisp and readable.
-fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
+pub(crate) fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
     let (a, b) = (4.0, 2.2);
     let points = if collapsed {
         vec![center + vec2(-b, -a), center + vec2(b, 0.0), center + vec2(-b, a)]

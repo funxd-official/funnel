@@ -94,6 +94,11 @@ impl Controller {
                 state.settings.sidebar_width = width;
                 state.mark_settings_dirty();
             }
+            Action::ShowTerminal(open) => state.tests.load.terminal_open = open,
+            Action::SetTerminalHeight(height) => {
+                state.settings.terminal_height = height;
+                state.mark_settings_dirty();
+            }
             Action::SaveResponseAsExample(tab) => {
                 if let Err(e) = crate::examples::save_as_example(state, tab) {
                     state.toast_error(format!("Couldn't save the example: {e}"));

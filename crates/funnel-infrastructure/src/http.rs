@@ -10,18 +10,22 @@ use std::time::Instant;
 /// HTTP/1.1 + HTTP/2 over rustls.
 #[derive(Default)]
 pub struct ReqwestHttpTransport {
-    /// By (follow redirects, verify TLS): building one reads the system's
+    /// By (follow redirects, verify TLS, HTTP/1.1 only): building one reads the system's
     /// certificates, which takes a fifth of a second.
-    clients: Mutex<HashMap<(bool, bool), reqwest::Client>>,
+    clients: Mutex<HashMap<(bool, bool, bool), reqwest::Client>>,
 }
 
 impl ReqwestHttpTransport {
-    fn client(&self, follow_redirects: bool, verify_tls: bool) -> Result<reqwest::Client, RequestError> {
+    fn client(&self, follow_redirects: bool, verify_tls: bool, http1: bool) -> Result<reqwest::Client, RequestError> {
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = clients.get(&(follow_redirects, verify_tls)) {
+        if let Some(c) = clients.get(&(follow_redirects, verify_tls, http1)) {
             return Ok(c.clone());
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if http1 {
+            builder = builder.http1_only();
+        }
+        let client = builder
             .redirect(if follow_redirects {
                 reqwest::redirect::Policy::limited(5)
             } else {
@@ -35,7 +39,7 @@ impl ReqwestHttpTransport {
             .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| RequestError::Other(error_chain(&e)))?;
-        clients.insert((follow_redirects, verify_tls), client.clone());
+        clients.insert((follow_redirects, verify_tls, http1), client.clone());
         Ok(client)
     }
 }
@@ -68,7 +72,9 @@ impl HttpTransport for ReqwestHttpTransport {
     async fn send(&self, p: PreparedHttp, progress: ProgressSink) -> Result<Response, RequestError> {
         let host = host_of(&p.url);
         let timeout_secs = p.timeout.as_secs() as u32;
-        let client = self.client(p.follow_redirects, p.verify_tls)?;
+        // HTTP/2 has no Host header: the request's own would be lost.
+        let own_host = p.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        let client = self.client(p.follow_redirects, p.verify_tls, own_host)?;
         let method = reqwest::Method::from_bytes(p.method.as_bytes())
             .map_err(|_| RequestError::InvalidTarget(format!("Unknown method {}", p.method)))?;
         let url = reqwest::Url::parse(&p.url)
@@ -174,21 +180,16 @@ pub(crate) fn map_error(e: reqwest::Error, host: &str, timeout_secs: u32) -> Req
             after_secs: timeout_secs,
         };
     }
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
-        return RequestError::Tls {
-            host: host.to_string(),
-            detail,
-        };
+    let failed = crate::tls::connect_error(host.to_string(), detail.clone());
+    if matches!(failed, RequestError::Tls { .. }) {
+        return failed;
     }
+    let lower = detail.to_ascii_lowercase();
     if lower.contains("network is unreachable") || lower.contains("no route to host") {
         return RequestError::Offline { host: host.to_string() };
     }
     if e.is_connect() || e.is_request() {
-        return RequestError::Unreachable {
-            host: host.to_string(),
-            detail,
-        };
+        return failed;
     }
     RequestError::Other(detail)
 }

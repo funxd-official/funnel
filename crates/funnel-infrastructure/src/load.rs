@@ -42,6 +42,8 @@ impl LoadTransport for NativeLoadTransport {
             // It would tell the next host this URL, API key included.
             .referer(false)
             .danger_accept_invalid_certs(!first.verify_tls)
+            // One connection per worker, as oha does; HTTP/2 would share one.
+            .http1_only()
             .pool_max_idle_per_host(usize::MAX)
             .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION"), " (load test)"))
             .build()

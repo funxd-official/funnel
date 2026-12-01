@@ -190,14 +190,7 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
         .map_err(|_| RequestError::Timeout {
             after_secs: timeout.as_secs() as u32,
         })?;
-    connected.map_err(|e| {
-        let detail = error_chain(&e);
-        if detail.to_ascii_lowercase().contains("tls") || detail.contains("certificate") {
-            RequestError::Tls { host, detail }
-        } else {
-            RequestError::Unreachable { host, detail }
-        }
-    })
+    connected.map_err(|e| crate::tls::connect_error(host, error_chain(&e)))
 }
 
 fn status_to_result(

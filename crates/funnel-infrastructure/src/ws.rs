@@ -124,10 +124,7 @@ impl WsTransport for TungsteniteWsTransport {
             })?
             .map_err(|e| match e {
                 Error::Http(answer) => refused(&answer),
-                e => RequestError::Unreachable {
-                    host,
-                    detail: error_chain(&e),
-                },
+                e => crate::tls::connect_error(host, error_chain(&e)),
             })?;
         let (mut write, mut read) = stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();

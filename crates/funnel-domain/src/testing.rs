@@ -234,9 +234,18 @@ impl Assertion {
                 (_, None) => "not present".into(),
                 (Target::ResponseTime, Some(ms)) => format!("{ms} ms"),
                 (Target::Status, Some(_)) => response.status.label(),
-                (_, Some(v)) => v,
+                (_, Some(v)) => found_text(v),
             },
         }
+    }
+}
+
+/// What was found, as a report keeps it: a piece of a long value.
+pub fn found_text(text: String) -> String {
+    const MOST: usize = 1000;
+    match text.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
     }
 }
 
@@ -553,6 +562,23 @@ mod tests {
             enabled: true,
         }
         .evaluate(r)
+    }
+
+    #[test]
+    fn a_report_keeps_a_piece_of_a_long_value_and_the_check_sees_all_of_it() {
+        let long = "é".repeat(5000);
+        let check = |expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, &format!("{{\"id\":\"{long}\"}}")))
+        };
+        assert!(check(&long).passed);
+        let failed = check("x");
+        assert!(!failed.passed && failed.actual.chars().count() == 1001);
     }
 
     #[test]

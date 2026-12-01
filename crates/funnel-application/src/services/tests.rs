@@ -270,7 +270,7 @@ fn add_script_checks(case: &mut CaseResult, out: &ScriptOutput, response: &Respo
         case.assertions.push(AssertionResult {
             description: "After response script".into(),
             passed: false,
-            actual: format!("{}{at}", e.message),
+            actual: funnel_domain::testing::found_text(format!("{}{at}", e.message)),
         });
     }
     if case.outcome == CaseOutcome::Passed && case.assertions.iter().any(|a| !a.passed) {

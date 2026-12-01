@@ -108,12 +108,23 @@ fn env_layout(yaml: &str) -> String {
     out
 }
 
+/// `body: |-`, `- >`, `raw: |2+`: text follows.
+fn starts_block(line: &str) -> bool {
+    line.trim_end().rsplit_once(' ').is_some_and(|(before, mark)| {
+        mark.starts_with(['|', '>'])
+            && mark[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))
+            && before.ends_with([':', '-'])
+    })
+}
+
 fn spaced(yaml: &str) -> String {
     let mut out = String::with_capacity(yaml.len() + yaml.len() / 20);
     // Indentation of the key whose `|` / `>` block is being read.
     let mut block: Option<usize> = None;
     let mut prev = "";
     for line in yaml.lines() {
+        // Blank lines after a `|+` block are part of its text.
+        let after_kept = block.is_some() && prev.trim_end().ends_with('+');
         let indent = line.len() - line.trim_start().len();
         if let Some(key) = block {
             if line.trim().is_empty() || indent > key {
@@ -126,16 +137,10 @@ fn spaced(yaml: &str) -> String {
         let item = line.trim_start();
         let starts_entry = item.starts_with("- node: ") || (indent == 0 && item.starts_with("- id: "));
         let first_in_list = prev.trim_end().ends_with(':') && !prev.trim_start().starts_with("- ");
-        if starts_entry && !first_in_list && !prev.trim().is_empty() {
+        if starts_entry && !first_in_list && !after_kept && !prev.trim().is_empty() {
             out.push('\n');
         }
-        let value = line.trim_end();
-        if value.ends_with('|')
-            || value.ends_with("|-")
-            || value.ends_with("|+")
-            || value.ends_with('>')
-            || value.ends_with(">-")
-        {
+        if starts_block(line) {
             block = Some(indent + usize::from(item.starts_with("- ")) * 2);
         }
         out.push_str(line);
@@ -1516,6 +1521,30 @@ mod tests {
         let text = file();
         assert!(text.contains("QA") && text.contains("Stage"), "{text}");
         assert!(!text.contains("Old") && !text.contains("Staging"), "{text}");
+    }
+
+    #[test]
+    fn a_body_is_saved_as_it_is_whatever_it_looks_like() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = YamlCollectionRepository::new(dir.path().join("ws"), dir.path().join("local.json"));
+        for body in [
+            " - node: request\n - node: request\n",
+            "  a:\n- node: folder\n\n\n",
+            "- node: request\n- node: request",
+            "x: |\n  - node: request\n",
+            "a >\n- node: request\n",
+        ] {
+            let mut http = HttpRequest::default();
+            http.body.raw = body.into();
+            let mut c = Collection::new("Shop");
+            for name in ["1", "2"] {
+                c.nodes
+                    .push(Node::Request(Request::new(name, RequestKind::Http(http.clone()))));
+            }
+            repo.save(&c).unwrap();
+            assert_eq!(repo.load_all().unwrap(), [c.clone()], "{body:?}");
+            repo.delete(c.id).unwrap();
+        }
     }
 
     #[test]

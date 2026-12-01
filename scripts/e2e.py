@@ -4050,6 +4050,9 @@ def tool_cases(tmp, platform=None):
                    "rclick:500:600,x,clickon:Clear,x,x,dump" % M1)
     add("T69g Large text, which can't be edited, has the menu too",
         field(kept("c17", "copied"), "tool_copied").startswith('Some("{ \\"id\\": 0 }') and field(s, "tool_left") == '""', s, "c17")
+    s = app("c18", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,rclick:1000:400,x,clickon:Save as…,x,x,dump"
+            % file("menu.b64", b64(tiny_png(3, 2))))
+    add("T69h Right-click on the file that was found saves it", saved("c18", "decoded.png") == tiny_png(3, 2), s, "c18")
     s = app("c14", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump" % plain)
     add("T69d An emptied side is no longer called Pasted", field(s, "tool_codec_name") == '""', s, "c14")
 

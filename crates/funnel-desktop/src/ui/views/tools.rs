@@ -383,8 +383,13 @@ fn input_items(ui: &mut Ui, text: &str, slot: Slot, out: &mut Vec<ToolAction>) -
     paste
 }
 
-fn copy_all(ui: &mut Ui, label: &str, out: &mut Vec<ToolAction>) {
-    if menu::item(ui, label, &crate::platform::shift_shortcut("R"), true) {
+/// The space behind what a pane shows, to right-click.
+fn pane_behind(ui: &Ui, id: &str) -> egui::Response {
+    ui.interact(ui.available_rect_before_wrap(), ui.id().with(id), Sense::click())
+}
+
+fn copy_all(ui: &mut Ui, label: &str, ready: bool, out: &mut Vec<ToolAction>) {
+    if menu::item(ui, label, &crate::platform::shift_shortcut("R"), ready) {
         out.push(ToolAction::CopyResult);
     }
 }
@@ -825,7 +830,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                             }
                         }
                         menu::sep(ui);
-                        copy_all(ui, "Copy result", out);
+                        copy_all(ui, "Copy result", true, out);
                     });
                     if stop == Some(i) {
                         let bar = Rect::from_min_size(left.min, vec2(2.0, LINE_HEIGHT));
@@ -854,7 +859,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     }
     blank.context_menu(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        copy_all(ui, "Copy result", out);
+        copy_all(ui, "Copy result", true, out);
     });
     result.x = result.x.clamp(0.0, widest.max(0.0));
     if let Some(first) = opened {
@@ -1004,10 +1009,22 @@ fn codec(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
     }
 }
 
+fn codec_items(ui: &mut Ui, ready: bool, out: &mut Vec<ToolAction>) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    copy_all(ui, "Copy all", ready, out);
+    if menu::item(ui, "Use as input", "F6", ready) {
+        out.push(ToolAction::Swap);
+    }
+}
+
 fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
     let codec = &tools.codec;
     side_header(ui, if codec.decode { "Text" } else { "Base64" }, "Result", |_| {});
     let ready = !codec.output.is_empty();
+    let pane = pane_behind(ui, "tool_codec_pane");
+    if !ready {
+        pane.context_menu(|ui| codec_items(ui, ready, out));
+    }
     let body = |ui: &mut Ui| {
         if let Some(note) = &codec.note {
             note_banner(ui, note, out);
@@ -1025,12 +1042,7 @@ fn codec_result(ui: &mut Ui, tools: &ToolsState, out: &mut Vec<ToolAction>) {
             });
         } else {
             Frame::new().inner_margin(Margin::symmetric(PAD, 8)).show(ui, |ui| {
-                let mut items = |ui: &mut Ui| {
-                    copy_all(ui, "Copy all", out);
-                    if menu::item(ui, "Use as input", "F6", true) {
-                        out.push(ToolAction::Swap);
-                    }
-                };
+                let mut items = |ui: &mut Ui| codec_items(ui, ready, out);
                 result_text(ui, "tool_codec_result", &codec.output, !codec.decode, &mut items);
             });
         }
@@ -1071,7 +1083,15 @@ fn decode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         }
         Side::Right => {
             side_header(ui, "File", "", |_| {});
+            let pane = pane_behind(ui, "tool_decoded_pane");
+            let ready = tools.decode.loaded.is_some();
             decoded(ui, &mut tools.decode, out);
+            pane.context_menu(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if menu::item(ui, "Save as…", &shortcut("S"), ready) {
+                    out.push(ToolAction::Save);
+                }
+            });
         }
     });
     if let Some(share) = moved {
@@ -1265,7 +1285,20 @@ fn encode(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         .find(|(s, _)| *s == Slot::Encode)
         .map(|(_, b)| b.clone());
     let moved = split_resizable(ui, 0.5, tools.split, false, |ui, side| match side {
-        Side::Left => file_side(ui, &tools.encode, reading.as_ref(), out),
+        Side::Left => {
+            let pane = pane_behind(ui, "tool_file_pane");
+            let has_file = tools.encode.loaded.is_some();
+            file_side(ui, &tools.encode, reading.as_ref(), out);
+            pane.context_menu(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if menu::item(ui, "Choose file…", "", true) {
+                    out.push(ToolAction::Browse(Slot::Encode));
+                }
+                if menu::item(ui, "Clear", "", has_file) {
+                    out.push(ToolAction::Clear(Slot::Encode));
+                }
+            });
+        }
         Side::Right => encoded(ui, &mut tools.encode, out),
     });
     if let Some(share) = moved {
@@ -1358,6 +1391,7 @@ fn encoded(ui: &mut Ui, tool: &mut EncodeTool, out: &mut Vec<ToolAction>) {
         }
     });
     if !has_output {
+        pane_behind(ui, "tool_encoded_pane").context_menu(|ui| copy_all(ui, "Copy all", false, out));
         centered(ui, |ui| {
             ui.add_space(60.0);
             hint(ui, None, "No Base64 yet", "Choose a file on the left.");
@@ -1370,7 +1404,7 @@ fn encoded(ui: &mut Ui, tool: &mut EncodeTool, out: &mut Vec<ToolAction>) {
         true,
         |ui| {
             Frame::new().inner_margin(Margin::symmetric(PAD, 8)).show(ui, |ui| {
-                let mut items = |ui: &mut Ui| copy_all(ui, "Copy all", out);
+                let mut items = |ui: &mut Ui| copy_all(ui, "Copy all", true, out);
                 result_text(ui, "tool_encode_result", &tool.output, true, &mut items);
             });
         },
@@ -1621,6 +1655,32 @@ mod tests {
             let out = pick(&ctx, &mut state, at, 1);
             assert!(
                 matches!(&out[..], [Action::Tool(ToolAction::Paste(Slot::Left))]),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_file_sides_have_a_menu() {
+        let loaded = || Loaded {
+            bytes: std::sync::Arc::new(vec![1]),
+            kind: None,
+            size: None,
+            preview: None,
+        };
+        let (ctx, mut state) = start(Tool::Decode);
+        state.tools.decode.input.text = "AQ==".into();
+        state.tools.decode.loaded = Some(loaded());
+        for at in [pos2(800.0, 200.0), pos2(1000.0, 420.0)] {
+            let out = pick(&ctx, &mut state, at - vec2(60.0, 0.0), 0);
+            assert!(matches!(&out[..], [Action::Tool(ToolAction::Save)]), "{at:?} {out:?}");
+        }
+        let (ctx, mut state) = start(Tool::Encode);
+        for file in [None, Some(loaded())] {
+            state.tools.encode.loaded = file;
+            let out = pick(&ctx, &mut state, pos2(60.0, 200.0), 0);
+            assert!(
+                matches!(&out[..], [Action::Tool(ToolAction::Browse(Slot::Encode))]),
                 "{out:?}"
             );
         }

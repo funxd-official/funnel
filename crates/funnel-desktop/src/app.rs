@@ -10,6 +10,8 @@ pub struct FunnelApp {
     zoom: f32,
     /// The window had focus last frame (coming back re-reads Git).
     focused: bool,
+    /// A Control-click is being held (macOS).
+    control_click: bool,
     #[cfg(feature = "screenshot")]
     shot: crate::debug::Screenshot,
 }
@@ -21,6 +23,7 @@ impl FunnelApp {
             controller,
             zoom: 0.0,
             focused: true,
+            control_click: false,
             #[cfg(feature = "screenshot")]
             shot: crate::debug::Screenshot::from_env(),
         }
@@ -28,9 +31,12 @@ impl FunnelApp {
 }
 
 impl eframe::App for FunnelApp {
-    #[cfg(feature = "screenshot")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(feature = "screenshot")]
         self.shot.inject(raw_input);
+        if crate::platform::is_mac() {
+            crate::platform::control_click(raw_input, &mut self.control_click);
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

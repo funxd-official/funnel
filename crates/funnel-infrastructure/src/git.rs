@@ -120,6 +120,11 @@ impl GitCli {
         }
         // A server that stops answering (or never does) makes Git give up
         // instead of waiting forever; a slow but moving transfer goes on.
+        // Push sends the current branch: `matching` would send the others too,
+        // and `nothing` none.
+        if run(dir, &["config", "--get", "push.default"]).is_ok_and(|s| s == "matching" || s == "nothing") {
+            c.args(["-c", "push.default=simple"]);
+        }
         c.args(["-c", "http.lowSpeedLimit=1", "-c"])
             .arg(format!("http.lowSpeedTime={}", http_stall_secs()));
         let out = match self.stall_limit() {
@@ -887,7 +892,18 @@ impl GitPort for GitCli {
                     run(root, &args)
                 } else {
                     // A new file: the whole file as added. Exit code 1 means "differs".
-                    let out = output(root, &["diff", "--no-color", "--no-index", "--", "/dev/null", path])?;
+                    let out = output(
+                        root,
+                        &[
+                            "diff",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-index",
+                            "--",
+                            "/dev/null",
+                            path,
+                        ],
+                    )?;
                     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
                 }
             }
@@ -908,10 +924,13 @@ impl GitPort for GitCli {
             .ok_or_else(|| GitError("You're not on a branch. Switch to one before pushing.".into()))?;
         let remote =
             main_remote(root).ok_or_else(|| GitError("There's no remote to push to. Add one with Connect…".into()))?;
-        let url = Self::remote_url(root, &remote);
         if upstream(root).is_some() {
-            self.run_remote(root, url.as_deref(), &["push", "--quiet"])?;
+            // The branch's own remote, not `remote.pushDefault`.
+            let remote = run(root, &["config", "--get", &format!("branch.{branch}.remote")]).unwrap_or(remote);
+            let url = Self::remote_url(root, &remote);
+            self.run_remote(root, url.as_deref(), &["push", "--quiet", &remote])?;
         } else {
+            let url = Self::remote_url(root, &remote);
             self.run_remote(
                 root,
                 url.as_deref(),
@@ -947,6 +966,8 @@ impl GitPort for GitCli {
                     "-c",
                     "merge.conflictStyle=merge",
                     "merge",
+                    // Whatever `merge.ff` says: `only` could never join two sides.
+                    "--ff",
                     "--no-edit",
                     "--quiet",
                     "@{upstream}",

@@ -417,6 +417,65 @@ fn a_conflict_in_a_file_with_a_non_ascii_name_can_be_settled() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A person's own Git settings don't change what Push, Pull and the raw diff do.
+#[test]
+fn personal_git_settings_do_not_get_in_the_way() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&remote, &["init", "--quiet", "--bare"]);
+    let url = remote.to_string_lossy().to_string();
+    let commit = |ws: &Path, file: &str| {
+        std::fs::write(ws.join(file), file).unwrap();
+        git.commit(ws, ws, file).unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, "start");
+    git.push(&a).unwrap();
+    // Another branch with a commit that isn't ready.
+    run(&a, &["checkout", "--quiet", "-b", "draft"]);
+    git.push(&a).unwrap();
+    commit(&a, "unfinished");
+    let on_remote = |branch: &str| run(&remote, &["log", "-1", "--format=%s", branch]);
+    run(&a, &["checkout", "--quiet", "main"]);
+    run(&a, &["config", "remote.pushDefault", "elsewhere"]);
+    run(&a, &["config", "merge.ff", "only"]);
+    run(&a, &["config", "diff.external", "git --version"]);
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    for setting in ["matching", "nothing"] {
+        run(&a, &["config", "push.default", setting]);
+        let file = format!("{setting}.md");
+        std::fs::write(a.join(&file), "new").unwrap();
+        assert!(git.raw_diff(&a, None, &file).unwrap().contains("+new"));
+        // Both have commits the other doesn't.
+        commit(&a, &file);
+        git.pull(&b).unwrap();
+        commit(&b, &format!("rina-{setting}"));
+        git.push(&b).unwrap();
+        assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Merged(1)));
+        git.push(&a).unwrap();
+        assert!(on_remote("main").starts_with("Merge"));
+        assert_eq!(on_remote("draft"), "start");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Two people reload a server's schema: the same `.binpb` on both sides.
 #[test]
 fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {

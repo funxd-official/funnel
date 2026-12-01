@@ -19,8 +19,6 @@ const DEFAULT_H: f32 = 240.0;
 /// Dragged lower than this, it closes.
 const MIN_H: f32 = 100.0;
 
-const WAITING: &str = "Waiting for the first calls…";
-
 pub enum Source<'a> {
     /// `None`: no numbers yet.
     Live(Option<&'a LoadRun>),
@@ -67,7 +65,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
         Source::Report(run) => finished(run),
         Source::Live(run) => run
             .and_then(|r| seconds(&r.summary).checked_sub(1).map(|i| line(&r.summary, i).text))
-            .unwrap_or_else(|| WAITING.into()),
+            .unwrap_or_else(|| waiting(*run).into()),
     };
     ui.data_mut(|d| d.insert_temp(egui::Id::new("terminal_last"), last.clone()));
     title_row(ui, bar, open, &source, &last, out);
@@ -144,11 +142,11 @@ fn text(ui: &mut Ui, source: &Source) {
     let (run, n, live) = match source {
         Source::Report(run) => (*run, rows.len(), false),
         Source::Live(Some(run)) if seconds(&run.summary) > 0 => (*run, seconds(&run.summary), true),
-        Source::Live(_) => {
+        Source::Live(run) => {
             ui.painter().text(
                 ui.max_rect().left_top() + vec2(PAD as f32, 12.0),
                 Align2::LEFT_TOP,
-                WAITING,
+                waiting(*run),
                 font::mono(12.0),
                 c::DIM,
             );
@@ -234,6 +232,15 @@ fn seconds(s: &LoadSummary) -> usize {
         return 0;
     }
     ((s.duration_ms - s.percentile(95).min(3000.0)) / 1000.0).max(0.0) as usize
+}
+
+/// Instead of lines, until the first second is over.
+fn waiting(run: Option<&LoadRun>) -> &'static str {
+    if run.is_some_and(|r| r.summary.count > 0) {
+        "Counting the first second…"
+    } else {
+        "Waiting for the first calls…"
+    }
 }
 
 /// `1:20   412 requests, 2 failed  503 Service Unavailable`
@@ -416,6 +423,9 @@ mod tests {
             }
         };
         drag(&mut state, 702.0 - DEFAULT_H, 702.0 - DEFAULT_H);
+        assert_eq!(waiting(None), "Waiting for the first calls…");
+        let live = state.tests.load.running.as_ref().unwrap().live.as_ref();
+        assert_eq!(waiting(live), "Counting the first second…");
         assert_eq!(state.settings.terminal_height, None, "a press isn't a drag");
         drag(&mut state, 702.0 - DEFAULT_H, 300.0);
         assert_eq!(state.settings.terminal_height, Some(400.0));

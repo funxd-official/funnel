@@ -109,6 +109,11 @@ def toast_height(state):
     return float(m.group(2)) - float(m.group(1)) if m else None
 
 
+def env_values(home):
+    """Environment values: one file per workspace."""
+    return "".join(read(p) for p in sorted(glob.glob(os.path.join(home, "environments", "*.json"))))
+
+
 def yaml_in(home, kind="collections"):
     return "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", kind, "*.yaml")))
 
@@ -142,8 +147,7 @@ CASES = [
     Case("10 Import Postman", "importfile:%s,x,apply,x,dump" % fx("postman.json"),
          lambda h, s: "List pets" in s and "Add pet" in s),
     Case("11 Import .env (secret goes to keychain)", "sample,importfile:%s,x,apply,x,dump" % fx(".env.qa"),
-         lambda h, s: "Qa" in read(os.path.join(h, "environments.json"))
-         and "secret123" not in read(os.path.join(h, "environments.json"))),
+         lambda h, s: "Qa" in env_values(h) and "secret123" not in env_values(h)),
     Case("12 Paste cURL and send", "pastefile:%s,x,send,x,x,dump" % fx("curl.txt"),
          lambda h, s: "POST /post" in s and field(s, "response").startswith("200"), online=True),
     Case("13 Import from server (reflection, TLS)", "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,send,x,x,dump",
@@ -3044,7 +3048,7 @@ def env_page_cases(tmp):
         return field(s, "env_view")
 
     def env_json(home):
-        return read(os.path.join(d, home, "environments.json"))
+        return env_values(os.path.join(d, home))
 
     def env_yaml(home):
         p = os.path.join(d, home, "workspace", "environments.yaml")
@@ -3201,7 +3205,7 @@ def env_page_cases(tmp):
     # A real click on a value cell of the Environments page, then typing: the
     # box opens focused (a focus on a box not drawn yet crashed AccessKit).
     s = app("q4", "sample,env,x,x,click:800:259,x,x,typetext:/v2,x,x,dump")
-    vals = read(os.path.join(d, "q4", "environments.json")) if os.path.exists(os.path.join(d, "q4", "environments.json")) else ""
+    vals = env_values(os.path.join(d, "q4"))
     add("EN33b A click on a value opens it for typing; the typed text is kept",
         "httpbin.org/v2" in vals or "/v2https://httpbin.org" in vals, s, "q4")
 

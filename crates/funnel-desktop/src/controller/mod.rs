@@ -18,7 +18,7 @@ mod tests;
 mod update;
 mod workspace;
 
-pub use data::{variable_users, variable_uses};
+pub use data::{variable_users, variable_uses, RemovedEnvironment};
 pub use env_page::{environment_name_problem, viewed as viewed_env};
 pub use git_message::suggest as suggest_message;
 pub use report::ReportSaved;

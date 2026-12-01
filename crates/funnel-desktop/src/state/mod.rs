@@ -191,12 +191,32 @@ pub struct Toast {
     pub links: Vec<(String, crate::actions::Action)>,
 }
 
+/// A request or folder, its folder (`None`: the top level) and its index.
+pub type NodePlace = (Option<funnel_domain::FolderId>, usize, funnel_domain::Node);
+
 /// Snapshot to restore when the user clicks Undo.
+/// Only what was taken away or moved: edits made since stay.
 pub enum Undo {
+    /// A deleted collection.
     Collection(Collection),
-    /// A move can touch two collections.
-    Collections(Vec<Collection>),
-    Environments(EnvironmentSet),
+    CollectionName(CollectionId, String),
+    /// A request or folder as it was, and where (`None`: it wasn't there).
+    Node {
+        collection: CollectionId,
+        key: funnel_domain::NodeKey,
+        before: Option<Box<NodePlace>>,
+    },
+    /// Move it back.
+    Moved {
+        from: CollectionId,
+        to: CollectionId,
+        key: funnel_domain::NodeKey,
+        parent: Option<funnel_domain::FolderId>,
+        index: usize,
+    },
+    Environment(crate::controller::RemovedEnvironment),
+    /// A deleted variable and its place in the list.
+    Variable(usize, funnel_domain::Variable),
     /// Put back (replaces the suite with the same id, or adds it).
     Suite(funnel_domain::TestSuite),
     LoadTest(funnel_domain::loadtest::LoadTest),

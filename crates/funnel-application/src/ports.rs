@@ -419,6 +419,16 @@ pub enum Version<'a> {
     Commit(&'a str),
 }
 
+/// What a conflicted file becomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    Text(String),
+    Deleted,
+    /// One side's file as it is (it isn't text).
+    Ours,
+    Theirs,
+}
+
 /// Version control for the workspace. Push, pull and fetch use the Git
 /// setup of this computer (SSH keys, credential manager); they never ask
 /// for a password interactively.
@@ -479,11 +489,10 @@ pub trait GitPort: Send + Sync {
     /// Write files as they were at `rev` (removing those it didn't have),
     /// without committing.
     fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()>;
-    /// `(working, ours, theirs)` texts of a conflicted file.
-    fn conflict_versions(&self, root: &Path, path: &str)
-        -> GitResult<(Option<String>, Option<String>, Option<String>)>;
-    /// Write the resolved files (`None`: delete) and commit the merge.
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
+    /// A conflicted file, ready to resolve.
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<funnel_domain::merge::MergeFile>;
+    /// Write the resolved files and commit the merge.
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}

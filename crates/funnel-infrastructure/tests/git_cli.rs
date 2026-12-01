@@ -416,3 +416,49 @@ fn a_conflict_in_a_file_with_a_non_ascii_name_can_be_settled() {
     assert_eq!(std::fs::read_to_string(a.join(file)).unwrap().trim(), "rina");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Two people reload a server's schema: the same `.binpb` on both sides.
+#[test]
+fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+    let file = "protos/x.binpb";
+    let commit = |ws: &Path, bytes: &[u8]| {
+        std::fs::create_dir_all(ws.join("protos")).unwrap();
+        std::fs::write(ws.join(file), bytes).unwrap();
+        git.commit(ws, ws, "schema").unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, b"\x00\xff1");
+    git.push(&a).unwrap();
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    commit(&b, b"\x00\xff2");
+    git.push(&b).unwrap();
+    commit(&a, b"\x00\xff3");
+
+    assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Conflicts(_)));
+    let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&a, &merging).unwrap();
+    assert_eq!(merge[0].summary(), "Changed on both sides");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Both);
+    assert!(git.finish_merge(&a, &merge).is_err(), "two files can't be joined");
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&a, &merge).unwrap();
+    assert_eq!(std::fs::read(a.join(file)).unwrap(), b"\x00\xff2");
+    let _ = std::fs::remove_dir_all(base);
+}

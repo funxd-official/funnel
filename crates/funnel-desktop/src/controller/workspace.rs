@@ -81,7 +81,7 @@ impl Controller {
             current: (0, 0),
             git_branch: None,
         };
-        if !self.flush_or_stop(state) {
+        if !self.may_leave_workspace(state) {
             return;
         }
         let parts = (self.services.open_workspace)(&d.path);
@@ -91,16 +91,19 @@ impl Controller {
                 .workspace
                 .adopt(&self.services.workspace, &mut collections)
                 .and_then(|()| state.tests.suites.iter().try_for_each(|s| parts.tests.save_suite(s)))
-                .and_then(|()| state.tests.load.tests.iter().try_for_each(|t| parts.load.save_test(t)));
+                .and_then(|()| state.tests.load.tests.iter().try_for_each(|t| parts.load.save_test(t)))
+                .and_then(|()| match parts.environments.load().0 {
+                    e if e.environments.is_empty() && e.variables.is_empty() => {
+                        parts.environments.save(&state.envs.for_workspace(None))
+                    }
+                    _ => Ok(()),
+                });
             if let Err(e) = copied {
                 state.toast_error(format!("Couldn't copy into the new workspace: {e}"));
                 return;
             }
         }
-        self.services.workspace = parts.workspace;
-        self.services.tests = parts.tests;
-        self.services.load = parts.load;
-        self.services.paths.workspace_dir = d.path.clone();
+        self.enter_workspace(state, parts, d.path.clone());
         state.settings.remember_workspace(&d.path);
         state.settings.workspace_dir = (d.path != self.services.paths.default_workspace()).then(|| d.path.clone());
         state.mark_settings_dirty();
@@ -118,6 +121,40 @@ impl Controller {
             ..Default::default()
         };
         self.reload_workspace(state);
+    }
+
+    /// Everything is saved, so nothing of this workspace ends up in the next.
+    pub(super) fn may_leave_workspace(&mut self, state: &mut AppState) -> bool {
+        self.flush(state);
+        if !state.dirty.has_files() && !state.dirty.envs {
+            return true;
+        }
+        if state.git.files_locked() {
+            self.files_wait_first(state);
+        }
+        false
+    }
+
+    /// The services of another workspace, and its environments.
+    pub(super) fn enter_workspace(
+        &mut self,
+        state: &mut AppState,
+        parts: crate::services::WorkspaceParts,
+        dir: PathBuf,
+    ) {
+        self.services.workspace = parts.workspace;
+        self.services.environments = parts.environments;
+        self.services.tests = parts.tests;
+        self.services.load = parts.load;
+        self.services.paths.workspace_dir = dir;
+        let (envs, problem) = self.services.environments.load();
+        state.envs = envs;
+        state.env_view = Default::default();
+        if let Some(e) = problem {
+            state.toast_error(e.to_string());
+        }
+        // An Undo of the workspace before would land in this one.
+        state.toasts.retain(|t| t.undo.is_none());
     }
 
     /// Re-read collections and tests from the workspace folder, e.g. after

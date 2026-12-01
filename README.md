@@ -102,7 +102,7 @@ On first run, click **Try a sample collection** to get REST (httpbin.org), gRPC 
 | Data | Location |
 |---|---|
 | Collections, test suites, imported protos (YAML, `.proto`, `.binpb`, safe to put in Git) | `<workspace>/collections/`, `<workspace>/tests/`, `<workspace>/protos/` — `<workspace>` is `<data>/workspace` unless you choose another folder in Settings |
-| Environments (no secrets) · History · Test reports · Settings · upload and load-test data files outside the workspace | `<data>/environments.json` · `history.jsonl` · `test_runs.jsonl` · `settings.json` · `local-paths.json`, `load-local-paths.json` |
+| Environments (no secrets) · History · Test reports · Settings · upload and load-test data files outside the workspace | `<data>/environments/<workspace>.json` · `history.jsonl` · `test_runs.jsonl` · `settings.json` · `local-paths.json`, `load-local-paths.json` |
 | Secret values | macOS Keychain / Windows Credential Manager |
 
 `<data>` is `~/Library/Application Support/app.Funnel.Funnel` on macOS and `%APPDATA%\Funnel` on Windows. On Windows the default workspace is `%USERPROFILE%\funnel-workspace` instead of `<data>/workspace` (an existing `%APPDATA%\Funnel\Funnel\data` from an older build keeps being used).

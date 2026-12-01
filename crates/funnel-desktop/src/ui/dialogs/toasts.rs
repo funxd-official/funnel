@@ -76,7 +76,7 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
                 let destructive = toast
                     .undo
                     .as_ref()
-                    .is_some_and(|u| !matches!(u, Undo::Collections(_) | Undo::Files(_)));
+                    .is_some_and(|u| !matches!(u, Undo::Moved { .. } | Undo::Files(_)));
                 let dot = if toast.error || destructive { c::ERR } else { c::OK };
                 // Dot centred on the first line of the title.
                 let (slot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());

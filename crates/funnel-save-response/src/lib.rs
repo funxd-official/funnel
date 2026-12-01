@@ -29,7 +29,6 @@
 pub mod export;
 pub mod model;
 pub mod naming;
-pub mod script;
 pub mod store;
 #[cfg(feature = "ui")]
 pub mod ui;

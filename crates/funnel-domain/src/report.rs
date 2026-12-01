@@ -565,7 +565,7 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 _ => String::new(),
             };
             let step = if run.iterations > 1 {
-                format!("{} #{}", c.request_name, c.iteration + 1)
+                format!("{} #{}", c.request_name, c.iteration)
             } else {
                 c.request_name.clone()
             };
@@ -574,7 +574,8 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 step,
                 status: c.status.clone(),
                 latency_ms: c.duration_ms,
-                bytes: c.body.as_ref().map(|b| b.len() as u64),
+                // The report keeps a piece of a failed body, not its size.
+                bytes: None,
                 error,
             }
         })
@@ -582,6 +583,11 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
 }
 
 fn csv_field(s: &str) -> String {
+    // Excel runs a cell that starts like a formula; `'` makes it text.
+    let s = &match s.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{s}"),
+        _ => s.to_string(),
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -912,7 +918,29 @@ mod tests {
             csv,
             "time_ms,step,status,latency_ms,bytes,error\n12,\"Create, session\",503,41.3,,\"said \"\"no\"\"\"\n"
         );
+        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("Get user"), "Get user");
         assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn csv_counts_iterations_as_the_screen_does() {
+        let answer = Err(crate::RequestError::Cancelled);
+        let case = |n| crate::testing::CaseResult::from_response(0, n, "Get user", "GET", &[], &answer);
+        let run = TestRun {
+            id: crate::testing::RunId::new(),
+            suite: crate::testing::SuiteId::new(),
+            suite_name: "s".into(),
+            number: 1,
+            started_at: Utc::now(),
+            duration_ms: 1.0,
+            environment: None,
+            iterations: 2,
+            cases: vec![case(1), case(2)],
+            cancelled: false,
+        };
+        let steps: Vec<String> = test_csv_rows(&run).into_iter().map(|r| r.step).collect();
+        assert_eq!(steps, ["Get user #1", "Get user #2"]);
     }
 
     #[test]

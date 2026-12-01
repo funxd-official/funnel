@@ -78,10 +78,6 @@ impl HttpMethod {
             HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
         )
     }
-
-    pub fn usually_has_body(self) -> bool {
-        matches!(self, HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

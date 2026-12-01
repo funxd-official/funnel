@@ -65,6 +65,8 @@ pub struct MergeFile {
     /// Yours / theirs deleted the file (whole-file conflicts only).
     pub ours_deleted: bool,
     pub theirs_deleted: bool,
+    /// Not text: one side or the other, as it is.
+    pub binary: bool,
     pub trailing_newline: bool,
 }
 
@@ -78,6 +80,7 @@ impl MergeFile {
                 chunks,
                 ours_deleted: false,
                 theirs_deleted: false,
+                binary: false,
                 trailing_newline: working.is_some_and(|w| w.ends_with('\n')),
             };
         }
@@ -92,7 +95,18 @@ impl MergeFile {
             })],
             ours_deleted: ours.is_none(),
             theirs_deleted: theirs.is_none(),
+            binary: false,
             trailing_newline: ours.or(theirs).is_none_or(|t| t.ends_with('\n')),
+        }
+    }
+
+    /// A file that isn't text.
+    pub fn of_binary(path: &str, ours_deleted: bool, theirs_deleted: bool) -> MergeFile {
+        MergeFile {
+            ours_deleted,
+            theirs_deleted,
+            binary: true,
+            ..MergeFile::read(path, None, None, None)
         }
     }
 

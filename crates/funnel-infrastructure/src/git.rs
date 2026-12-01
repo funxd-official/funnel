@@ -6,10 +6,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
 use funnel_application::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo, Merged,
     PullOutcome, Remote, RepoState, Version, GIT_REJECTED, GIT_SIGN_IN_FAILED, GIT_UNREACHABLE,
 };
 use funnel_domain::accounts::RemoteRepo;
+use funnel_domain::merge::MergeFile;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1209,27 +1210,36 @@ impl GitPort for GitCli {
         Ok(())
     }
 
-    fn conflict_versions(
-        &self,
-        root: &Path,
-        path: &str,
-    ) -> GitResult<(Option<String>, Option<String>, Option<String>)> {
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<MergeFile> {
+        let paths = [path.to_string()];
+        let ours = self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten();
+        let theirs = self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten();
+        let is_text = |b: &Option<Vec<u8>>| b.as_ref().is_none_or(|b| std::str::from_utf8(b).is_ok());
+        if !is_text(&ours) || !is_text(&theirs) {
+            return Ok(MergeFile::of_binary(path, ours.is_none(), theirs.is_none()));
+        }
         let text = |b: Option<Vec<u8>>| b.and_then(|b| String::from_utf8(b).ok());
         let working = text(std::fs::read(root.join(path)).ok());
-        let paths = [path.to_string()];
-        let ours = text(self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten());
-        let theirs = text(self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten());
-        Ok((working, ours, theirs))
+        Ok(MergeFile::read(
+            path,
+            working.as_deref(),
+            text(ours).as_deref(),
+            text(theirs).as_deref(),
+        ))
     }
 
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()> {
-        for (path, text) in files {
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()> {
+        for (path, merged) in files {
             let full = root.join(path);
-            match text {
-                Some(t) => std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?,
-                None => {
+            match merged {
+                Merged::Text(t) => {
+                    std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?
+                }
+                Merged::Deleted => {
                     let _ = std::fs::remove_file(&full);
                 }
+                Merged::Ours => drop(run(root, &["checkout", "--quiet", "--ours", "--", path])?),
+                Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", path])?),
             }
             run(root, &["add", "--all", "--", path])?;
         }

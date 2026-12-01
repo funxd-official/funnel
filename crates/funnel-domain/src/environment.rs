@@ -207,6 +207,59 @@ impl<'de> Deserialize<'de> for TemplateVars {
     }
 }
 
+impl EnvironmentTemplate {
+    /// This file with what changed here from `old` to `now`, and nothing
+    /// else: a name a teammate took out stays out.
+    pub fn with_changes(mut self, old: &Self, now: &Self) -> Self {
+        apply_changes(&mut self.environments, &old.environments, &now.environments, |e| {
+            &e.name
+        });
+        apply_changes(&mut self.variables, &old.variables, &now.variables, |v| &v.name);
+        self
+    }
+
+    /// Take from `now` what `names` lists.
+    pub fn catch_up(&mut self, names: &Self, now: &Self) {
+        catch_up(&mut self.environments, &names.environments, &now.environments, |e| {
+            &e.name
+        });
+        catch_up(&mut self.variables, &names.variables, &now.variables, |v| &v.name);
+    }
+}
+
+fn apply_changes<T: Clone + PartialEq>(file: &mut Vec<T>, old: &[T], now: &[T], name: impl Fn(&T) -> &String) {
+    let at = |list: &[T], n: &String| list.iter().position(|x| name(x) == n);
+    for (i, gone) in old.iter().enumerate().filter(|(_, o)| at(now, name(o)).is_none()) {
+        let Some(pos) = at(file, name(gone)) else { continue };
+        // Another name in its place: renamed.
+        let renamed = now
+            .get(i)
+            .filter(|n| old.len() == now.len() && at(old, name(n)).is_none() && at(file, name(n)).is_none());
+        match renamed {
+            Some(n) => file[pos] = n.clone(),
+            None => drop(file.remove(pos)),
+        }
+    }
+    for n in now {
+        if at(old, name(n)).is_some_and(|i| old[i] == *n) {
+            continue;
+        }
+        match at(file, name(n)) {
+            Some(pos) => file[pos] = n.clone(),
+            None => file.push(n.clone()),
+        }
+    }
+}
+
+fn catch_up<T: Clone>(mine: &mut Vec<T>, names: &[T], now: &[T], name: impl Fn(&T) -> &String) {
+    for n in now.iter().filter(|n| names.iter().any(|x| name(x) == name(n))) {
+        match mine.iter_mut().find(|m| name(m) == name(n)) {
+            Some(m) => *m = n.clone(),
+            None => mine.push(n.clone()),
+        }
+    }
+}
+
 impl Serialize for EnvironmentTemplate {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let nested = !self.environments.is_empty();
@@ -306,14 +359,6 @@ impl TemplateMerge {
     }
 }
 
-/// A variable that has no value in an environment that other environments
-/// do fill in — requests using it will fail there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissingValue {
-    pub variable: String,
-    pub environment: EnvironmentId,
-}
-
 impl EnvironmentSet {
     pub fn active_env(&self) -> Option<&Environment> {
         let id = self.active?;
@@ -374,41 +419,13 @@ impl EnvironmentSet {
         scope
     }
 
-    pub fn missing_values(&self) -> Vec<MissingValue> {
-        let mut out = Vec::new();
-        for v in self.env_variables().filter(|v| v.global.is_empty()) {
-            let filled = self
-                .environments
-                .iter()
-                .filter(|e| !v.value_in(e.id).is_empty())
-                .count();
-            if filled == 0 {
-                continue;
-            }
-            for e in &self.environments {
-                if v.value_in(e.id).is_empty() {
-                    out.push(MissingValue {
-                        variable: v.name.clone(),
-                        environment: e.id,
-                    });
-                }
-            }
-        }
-        out
-    }
-
     /// Variables with no value in `env` (its own or the global one).
     pub fn empty_in(&self, env: EnvironmentId) -> usize {
         self.to_fill(env).len()
     }
 
-    pub fn missing_count(&self, env: EnvironmentId) -> usize {
-        self.missing_values().iter().filter(|m| m.environment == env).count()
-    }
-
     /// Variables with no value in any environment (nor a global one), e.g.
-    /// fresh from the team's template. Unlike [`missing_values`](Self::missing_values)
-    /// (set elsewhere, empty here) these simply haven't been filled in yet.
+    /// fresh from the team's template.
     pub fn unfilled(&self) -> Vec<&str> {
         self.env_variables()
             .filter(|v| v.global.is_empty() && v.values.values().all(String::is_empty))
@@ -487,6 +504,42 @@ impl EnvironmentSet {
             }
         }
         added
+    }
+
+    /// A copy for another workspace: its own ids, so neither changes the
+    /// other's keychain entries. Only the names in `only`, if given.
+    pub fn for_workspace(&self, only: Option<&EnvironmentTemplate>) -> Self {
+        let mut out = Self::default();
+        let mut ids = BTreeMap::new();
+        for e in &self.environments {
+            if only.is_none_or(|t| t.environments.iter().any(|x| x.name == e.name)) {
+                let copy = Environment {
+                    id: EnvironmentId::new(),
+                    ..e.clone()
+                };
+                ids.insert(e.id, copy.id);
+                out.environments.push(copy);
+            }
+        }
+        for v in &self.variables {
+            if only.is_none_or(|t| t.variables.iter().any(|x| x.name == v.name)) {
+                let mut copy = v.clone();
+                copy.values = v
+                    .values
+                    .iter()
+                    .filter_map(|(id, x)| Some((*ids.get(id)?, x.clone())))
+                    .collect();
+                copy.auto = v
+                    .auto
+                    .iter()
+                    .filter_map(|(id, x)| Some((*ids.get(id)?, x.clone())))
+                    .collect();
+                out.variables.push(copy);
+            }
+        }
+        let active = self.active.and_then(|id| ids.get(&id).copied());
+        out.active = active.or(out.environments.first().map(|e| e.id));
+        out
     }
 
     /// Adds an environment. Names identify environments when they're shared
@@ -1066,9 +1119,7 @@ mod tests {
         key.values.insert(staging, "dev-key".into());
         set.variables.push(key);
 
-        let missing = set.missing_values();
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].environment, prod);
+        assert_eq!(set.to_fill(prod), ["api_key"]);
         assert_eq!(set.scope().get("api_key"), Some("dev-key"));
     }
 
@@ -1126,14 +1177,25 @@ mod tests {
         theirs.variables[0].values.insert(env, "localhost:50051".into());
         assert!(theirs.merge_template(&template).is_empty());
         assert_eq!(theirs.unfilled(), ["token"]);
-        // Filled somewhere but not everywhere is "missing", not "to fill".
-        let qa = theirs.add_environment("QA");
-        assert!(theirs
-            .missing_values()
-            .iter()
-            .any(|m| m.variable == "host" && m.environment == qa));
-        assert_eq!(theirs.unfilled(), ["token"]);
         assert_eq!(theirs.variables[0].value_in(env), "localhost:50051");
+    }
+
+    #[test]
+    fn a_copy_for_another_workspace_has_its_own_ids_and_only_its_names() {
+        let mut set = EnvironmentSet::default();
+        let staging = set.add_environment("Staging");
+        set.add_environment("Client A");
+        set.set_value(staging, "token", "t");
+        set.set_value(staging, "client_a_key", "k");
+        let only = EnvironmentTemplate {
+            environments: vec![set.template().environments[0].clone()],
+            variables: vec![set.template().variables[0].clone()],
+        };
+        let copy = set.for_workspace(Some(&only));
+        assert_eq!((copy.environments.len(), copy.variables.len()), (1, 1));
+        assert_ne!(copy.environments[0].id, staging);
+        assert_eq!(copy.scope().get("token"), Some("t"));
+        assert_eq!(set.for_workspace(None).variables.len(), 2);
     }
 
     #[test]

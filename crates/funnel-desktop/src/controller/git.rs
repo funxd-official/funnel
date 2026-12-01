@@ -1063,7 +1063,7 @@ impl Controller {
                 }
                 state.mark_collection_dirty(id);
                 self.sync_tabs_with_collections(state);
-                Some(Undo::Collection(before))
+                Some(super::data::undo_of(&before, key))
             }
             ItemKey::Collection(id) => match kind {
                 ChangeKind::Added => {
@@ -1089,7 +1089,7 @@ impl Controller {
                 }
                 ChangeKind::Modified => {
                     let (Some(before), Some(committed)) = (
-                        state.collection(*id).cloned(),
+                        state.collection(*id).map(|c| c.name.clone()),
                         self.committed_collection(&root, &change.file),
                     ) else {
                         return;
@@ -1098,7 +1098,7 @@ impl Controller {
                         c.name = committed.name;
                     }
                     state.mark_collection_dirty(*id);
-                    Some(Undo::Collection(before))
+                    Some(Undo::CollectionName(*id, before))
                 }
             },
             ItemKey::Suite(id) => {
@@ -1471,14 +1471,11 @@ impl Controller {
             });
             return;
         }
-        if !self.flush_or_stop(state) {
+        if !self.may_leave_workspace(state) {
             return;
         }
         let parts = (self.services.open_workspace)(&folder);
-        self.services.workspace = parts.workspace;
-        self.services.tests = parts.tests;
-        self.services.load = parts.load;
-        self.services.paths.workspace_dir = folder.clone();
+        self.enter_workspace(state, parts, folder.clone());
         state.settings.remember_workspace(&folder);
         state.settings.workspace_dir = (folder != self.services.paths.default_workspace()).then_some(folder);
         state.mark_settings_dirty();

@@ -1481,6 +1481,43 @@ mod tests {
         let _ = fs::remove_dir_all(base);
     }
 
+    /// Rina deletes and renames; Imam, who still has the names, pulls.
+    #[test]
+    fn a_name_a_teammate_took_out_is_not_written_back() {
+        use funnel_application::WorkspaceService;
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let repo = YamlCollectionRepository::new(dir.path().join("ws"), dir.path().join("local.json"));
+            WorkspaceService::new(std::sync::Arc::new(repo))
+        };
+        let file = || fs::read_to_string(dir.path().join("ws/environments.yaml")).unwrap();
+        let (rina, imam) = (open(), open());
+        let mut hers = EnvironmentSet::default();
+        hers.add_environment("Old");
+        let staging = hers.add_environment("Staging");
+        hers.set_value(staging, "host", "h");
+        rina.sync_env_template(&mut hers).unwrap();
+        let mut his = EnvironmentSet::default();
+        imam.sync_env_template(&mut his).unwrap();
+        assert_eq!(his.environments.len(), 2);
+
+        let old = hers.environments[0].id;
+        hers.remove_environment(old);
+        hers.environments[0].name = "Stage".into();
+        rina.save_env_template(&hers).unwrap();
+        assert!(!file().contains("Old") && !file().contains("Staging"), "{}", file());
+
+        imam.sync_env_template(&mut his).unwrap();
+        // A value, and a new name of his own: only that name is added.
+        his.set_value(his.environments[0].id, "host", "x");
+        imam.save_env_template(&his).unwrap();
+        his.add_environment("QA");
+        imam.save_env_template(&his).unwrap();
+        let text = file();
+        assert!(text.contains("QA") && text.contains("Stage"), "{text}");
+        assert!(!text.contains("Old") && !text.contains("Staging"), "{text}");
+    }
+
     #[test]
     fn a_damaged_file_is_kept_before_it_is_saved_over() {
         let dir = tempfile::tempdir().unwrap();

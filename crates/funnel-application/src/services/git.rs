@@ -1,9 +1,9 @@
 use crate::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, MergeInfo, PullOutcome, RepoState,
-    Version, WorkspaceFormat,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, MergeInfo, Merged, PullOutcome,
+    RepoState, Version, WorkspaceFormat,
 };
 use funnel_domain::changes::{self, ChangeKind, ItemChange, ItemKey, LineKind, Section};
-use funnel_domain::merge::MergeFile;
+use funnel_domain::merge::{Choice, MergeFile};
 use funnel_domain::{Collection, CollectionId, EnvironmentTemplate, RequestId, TestSuite};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -211,19 +211,7 @@ impl GitService {
 
     /// The conflicted files of a pull in progress, ready to resolve.
     pub fn merge_files(&self, root: &Path, merge: &MergeInfo) -> GitResult<Vec<MergeFile>> {
-        merge
-            .files
-            .iter()
-            .map(|path| {
-                let (working, ours, theirs) = self.git.conflict_versions(root, path)?;
-                Ok(MergeFile::read(
-                    path,
-                    working.as_deref(),
-                    ours.as_deref(),
-                    theirs.as_deref(),
-                ))
-            })
-            .collect()
+        merge.files.iter().map(|path| self.git.conflict(root, path)).collect()
     }
 
     /// Your version of a conflicted collection, to show while the merge is
@@ -289,10 +277,24 @@ impl GitService {
             let Some(result) = f.result() else {
                 return Err(GitError(format!("{} still has conflicts to resolve.", f.path)));
             };
-            if let Some(text) = &result {
-                self.check_merged(&f.path, text).map_err(GitError)?;
-            }
-            out.push((f.path.clone(), result));
+            let merged = match result {
+                None => Merged::Deleted,
+                Some(_) if f.binary => match f.conflicts().next().and_then(|c| c.choice.as_ref()) {
+                    Some(Choice::Ours) => Merged::Ours,
+                    Some(Choice::Theirs) => Merged::Theirs,
+                    _ => {
+                        return Err(GitError(format!(
+                            "{} isn't text: choose your version or theirs.",
+                            f.path
+                        )))
+                    }
+                },
+                Some(text) => {
+                    self.check_merged(&f.path, &text).map_err(GitError)?;
+                    Merged::Text(text)
+                }
+            };
+            out.push((f.path.clone(), merged));
         }
         self.git.finish_merge(root, &out)
     }

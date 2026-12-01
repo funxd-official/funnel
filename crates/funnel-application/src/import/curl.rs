@@ -144,12 +144,12 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 "-F" | "--form" | "--form-string" => {
                     let f = value(&flag)?;
                     if let Some((k, v)) = f.split_once('=') {
-                        let is_file = flag != "--form-string" && v.starts_with('@');
+                        let file = v.strip_prefix('@').filter(|_| flag != "--form-string");
                         form.push(MultipartField {
                             enabled: true,
                             key: k.into(),
-                            value: if is_file { v.trim_start_matches('@') } else { v }.into(),
-                            is_file,
+                            value: file.map_or_else(|| v.to_string(), form_path),
+                            is_file: file.is_some(),
                         });
                     }
                 }
@@ -280,25 +280,47 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
 
 /// "Copy as cURL" for a resolved request.
 pub fn to_curl(p: &PreparedHttp) -> String {
-    let mut parts = vec![format!("curl -X {} {}", p.method, shell_quote(&p.url))];
+    // `-X HEAD` would wait for a body.
+    let method = match (p.method.as_str(), &p.body) {
+        ("HEAD", PreparedBody::None) => "--head".to_string(),
+        (m, _) => format!("-X {m}"),
+    };
+    let url = curl_url(&p.url);
+    // Otherwise curl reads `[1-9]` and `{a,b}` as a list of URLs.
+    let glob = if url.contains(['[', ']', '{', '}']) {
+        "--globoff "
+    } else {
+        ""
+    };
+    let mut parts = vec![format!("curl {method} {glob}{}", shell_quote(&url))];
     for (k, v) in &p.headers {
-        parts.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
+        // `Name:` would leave the header out.
+        let header = if v.is_empty() {
+            format!("{k};")
+        } else {
+            format!("{k}: {v}")
+        };
+        parts.push(format!("-H {}", shell_quote(&header)));
     }
     match &p.body {
         PreparedBody::None => {}
         PreparedBody::Bytes(b) => parts.push(format!("--data-raw {}", shell_quote(&String::from_utf8_lossy(b)))),
         PreparedBody::Form(pairs) => {
-            for (k, v) in pairs {
-                parts.push(format!("--data-urlencode {}", shell_quote(&format!("{k}={v}"))));
-            }
+            let body = url::join_query("", pairs);
+            parts.push(format!("--data-raw {}", shell_quote(body.trim_start_matches('?'))));
         }
         PreparedBody::Multipart(fields) => {
             for f in fields {
-                let arg = match f {
-                    PreparedPart::Text { name, value } => format!("{name}={value}"),
-                    PreparedPart::File { name, path } => format!("{name}=@{}", path.display()),
-                };
-                parts.push(format!("-F {}", shell_quote(&arg)));
+                parts.push(match f {
+                    // With -F, `@` and `<` would read a file and `;type=` be cut off.
+                    PreparedPart::Text { name, value } => {
+                        format!("--form-string {}", shell_quote(&format!("{name}={value}")))
+                    }
+                    PreparedPart::File { name, path } => {
+                        let path = path.display().to_string().replace('\\', r"\\").replace('"', "\\\"");
+                        format!("-F {}", shell_quote(&format!("{name}=@\"{path}\"")))
+                    }
+                });
             }
         }
     }
@@ -309,6 +331,39 @@ pub fn to_curl(p: &PreparedHttp) -> String {
         parts.push("--location".into());
     }
     parts.join(" \\\n  ")
+}
+
+/// What Funnel encodes when it sends and curl refuses or sends as it is. The
+/// host stays: curl knows its letters.
+fn curl_url(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let path = start + url[start..].find(['/', '?', '#']).unwrap_or(url.len() - start);
+    let mut out = url[..path].to_string();
+    for c in url[path..].chars() {
+        if c.is_ascii_graphic() && !"\"<>`".contains(c) {
+            out.push(c);
+        } else {
+            let mut buf = [0; 4];
+            out.extend(c.encode_utf8(&mut buf).bytes().map(|b| format!("%{b:02X}")));
+        }
+    }
+    out
+}
+
+/// The path after `@` in `-F`: plain, or in quotes with `\` before `"` and `\`.
+fn form_path(text: &str) -> String {
+    let Some(quoted) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+        return text.to_string();
+    };
+    let mut chars = quoted.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `@file`: curl would read it; there's nothing to paste it from here.
@@ -672,5 +727,46 @@ mod tests {
         let back = parse(&to_curl(&p)).unwrap();
         assert_eq!(back.url, "https://x.dev/a");
         assert_eq!(back.body.kind, BodyKind::Json);
+        assert_eq!(
+            to_curl(&PreparedHttp {
+                method: "HEAD".into(),
+                body: PreparedBody::None,
+                headers: vec![("X-Empty".into(), String::new())],
+                ..p.clone()
+            }),
+            "curl --head 'https://x.dev/a' \\\n  -H 'X-Empty;'"
+        );
+        assert_eq!(
+            to_curl(&PreparedHttp {
+                url: "https://é.dev/é b?f[x]={1}".into(),
+                headers: Vec::new(),
+                body: PreparedBody::Form(vec![("a b@".into(), "c&é".into()), ("d".into(), String::new())]),
+                ..p.clone()
+            }),
+            "curl -X POST --globoff 'https://é.dev/%C3%A9%20b?f[x]={1}' \\\n  --data-raw 'a%20b%40=c%26%C3%A9&d='"
+        );
+        let p = PreparedHttp {
+            headers: Vec::new(),
+            body: PreparedBody::Multipart(vec![
+                PreparedPart::Text {
+                    name: "a".into(),
+                    value: "@/etc/passwd;type=x".into(),
+                },
+                PreparedPart::File {
+                    name: "f".into(),
+                    path: r#"/w/a;b "q"\c.txt"#.into(),
+                },
+            ]),
+            ..p
+        };
+        let parts = parse(&to_curl(&p)).unwrap().body.multipart;
+        assert_eq!(
+            (parts[0].value.as_str(), parts[0].is_file),
+            ("@/etc/passwd;type=x", false)
+        );
+        assert_eq!(
+            (parts[1].value.as_str(), parts[1].is_file),
+            (r#"/w/a;b "q"\c.txt"#, true)
+        );
     }
 }

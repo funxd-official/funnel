@@ -325,8 +325,16 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 lines.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
             }
             if let RequestKind::Http(h) = &request.kind {
-                if h.body.kind == crate::request::BodyKind::Json && !h.body.json.trim().is_empty() {
-                    lines.push(format!("-d {}", shell_quote(&compact_json(&h.body.json))));
+                use crate::request::BodyKind;
+                let body = match h.body.kind {
+                    BodyKind::Json => compact_json(&h.body.json),
+                    BodyKind::Raw => h.body.raw.clone(),
+                    BodyKind::Form => form_body(&h.body.form),
+                    // oha has no way to send files.
+                    BodyKind::Multipart | BodyKind::None => String::new(),
+                };
+                if !body.trim().is_empty() {
+                    lines.push(format!("-d {}", shell_quote(&body)));
                 }
             }
             lines.push(shell_quote(target));
@@ -348,6 +356,19 @@ pub fn shell_arg(s: &str) -> String {
     } else {
         shell_quote(s)
     }
+}
+
+/// `a=1&b=%20`, with a hidden value readable as such.
+fn form_body(rows: &[crate::request::KeyValue]) -> String {
+    let encode = |s: &str| match s {
+        crate::masking::MASK => s.to_string(),
+        _ => crate::url::encode(s),
+    };
+    rows.iter()
+        .filter(|f| f.enabled && !f.key.is_empty())
+        .map(|f| format!("{}={}", encode(&f.key), encode(&f.value)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn compact_json(text: &str) -> String {
@@ -399,7 +420,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "-q" | "--rps" | "--qps" => {
                 if let Some(n) = value.as_deref().and_then(|v| v.parse::<f64>().ok()) {
-                    test.rate = (n > 0.0).then_some(n.round() as u32);
+                    test.rate = (n > 0.0).then_some(n.round().max(1.0) as u32);
                     used = true;
                 }
             }
@@ -1228,5 +1249,36 @@ mod tests {
             cmd.starts_with("oha \\\n-z 120s -c 20 -q 100 -t 20s \\\n-m POST"),
             "{cmd}"
         );
+
+        // A form and a raw body are in it too, as they are sent.
+        let with = |body: crate::request::Body| {
+            let request = Request::new(
+                "r",
+                RequestKind::Http(HttpRequest {
+                    body,
+                    ..Default::default()
+                }),
+            );
+            command_for(&oha, &request, "https://api/x", &[])
+        };
+        use crate::request::{Body, BodyKind, KeyValue};
+        let cmd = with(Body {
+            kind: BodyKind::Form,
+            form: vec![
+                KeyValue::new("a b", "c&{{d}}"),
+                KeyValue::new("password", crate::masking::MASK),
+            ],
+            ..Default::default()
+        });
+        assert!(cmd.contains("-d 'a%20b=c%26{{d}}&password=••••'"), "{cmd}");
+        let cmd = with(Body {
+            kind: BodyKind::Raw,
+            raw: "<a>it's</a>".into(),
+            ..Default::default()
+        });
+        assert!(cmd.contains(r"-d '<a>it'\''s</a>'"), "{cmd}");
+
+        apply_command(&mut oha, "ghz --rps 0.4");
+        assert_eq!(oha.rate, Some(1), "0 would be no limit");
     }
 }

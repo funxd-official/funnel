@@ -1455,7 +1455,6 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
         Some(Dialog::Disconnect) => "disconnect".into(),
-        Some(Dialog::CloseExample(_)) => "close-example".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -1652,7 +1651,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         state
             .active_tab()
             .and_then(|t| t.example.as_ref())
-            .map(|e| e.editor.draft.name.clone())
+            .map(|e| e.view.example.name.clone())
     ));
     lines.push(format!(
         "tree_guide={:?}",

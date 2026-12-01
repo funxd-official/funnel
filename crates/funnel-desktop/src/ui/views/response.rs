@@ -189,29 +189,21 @@ fn footer(ui: &mut Ui, rect: Rect, footer_h: f32, tab: &Tab, has_body: bool, sav
     ui.allocate_rect(rect, Sense::hover());
 }
 
-/// The right side of an example's tab (06.9 / 06.11): its response, to
-/// edit. The request on the left is copied into the example each frame, so
-/// the tab shows ● for edits on either side.
+/// The right side of an example's tab (06.9 / 06.11): its response, to read.
 pub fn example(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
-    let tab_id = tab.id;
     let Some(e) = tab.example.as_mut() else {
         return;
     };
-    if let Some(snap) = crate::examples::snapshot(&tab.draft) {
-        e.editor.draft.request = snap;
-    }
-    let mut action = None;
+    let mut delete = false;
     Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        action = e.editor.show(ui);
+        delete = e.view.show(ui);
     });
-    match action {
-        Some(funnel_save_response::ui::EditorAction::Save) => out.push(Action::SaveExampleTab(tab_id)),
-        Some(funnel_save_response::ui::EditorAction::Delete) => out.push(Action::DeleteExample {
+    if delete {
+        out.push(Action::DeleteExample {
             request: e.request,
-            id: e.editor.draft.id.clone(),
-        }),
-        None => {}
+            id: e.view.example.id.clone(),
+        });
     }
 }
 

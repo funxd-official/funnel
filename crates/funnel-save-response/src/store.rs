@@ -104,8 +104,7 @@ pub fn save_as_example(
     Ok(ex)
 }
 
-/// Writes (creates or overwrites) one example. Used by "Save Example" in the
-/// example tab after the user edited it.
+/// Writes (creates or overwrites) one example.
 pub fn write(request_file: &Path, ex: &Example) -> Result<PathBuf, StoreError> {
     let dir = examples_dir(request_file);
     fs::create_dir_all(&dir).map_err(io_err(&dir))?;

@@ -67,7 +67,12 @@ pub struct WsSession {
     /// one (cancelled, or replaced by a reconnect) are ignored.
     pub attempt: u64,
     next_id: u64,
+    /// Bytes of text in `log`.
+    log_bytes: usize,
 }
+
+/// The text a log keeps: 10,000 messages of 1 MB would fill the memory.
+const LOG_LIMIT: usize = 100 * 1024 * 1024;
 
 impl WsSession {
     pub fn is_live(&self) -> bool {
@@ -81,16 +86,24 @@ impl WsSession {
             WsDir::Received => self.received += 1,
             _ => {}
         }
+        self.log_bytes += text.len();
         self.log.push(WsEntry {
             id: self.next_id,
             dir,
             text,
             at,
         });
-        if self.log.len() > keep {
-            let drop = self.log.len() - keep;
-            self.log.drain(..drop);
+        self.trim(keep, LOG_LIMIT);
+    }
+
+    /// Drop the oldest entries over either limit, never the newest.
+    fn trim(&mut self, keep: usize, bytes: usize) {
+        let mut drop = 0;
+        while drop + 1 < self.log.len() && (self.log.len() - drop > keep || self.log_bytes > bytes) {
+            self.log_bytes -= self.log[drop].text.len();
+            drop += 1;
         }
+        self.log.drain(..drop);
     }
 
     pub fn selected_entry(&self) -> Option<&WsEntry> {
@@ -101,5 +114,25 @@ impl WsSession {
     /// The previous received message, for "Diff with previous" highlights.
     pub fn previous_received(&self, id: u64) -> Option<&WsEntry> {
         self.log.iter().rev().find(|e| e.id < id && e.dir == WsDir::Received)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_is_limited_by_count_and_by_size() {
+        let mut ws = WsSession::default();
+        let text = |ws: &WsSession| ws.log.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        for i in 0..5 {
+            ws.push(WsDir::Received, format!("{i}"), Local::now(), 3);
+        }
+        assert_eq!(text(&ws), ["2", "3", "4"]);
+        ws.push(WsDir::Received, "x".repeat(10), Local::now(), 100);
+        ws.trim(100, 11);
+        assert_eq!(text(&ws), ["4".to_string(), "x".repeat(10)]);
+        ws.trim(100, 1);
+        assert_eq!(ws.log.len(), 1, "the newest stays, however big");
     }
 }

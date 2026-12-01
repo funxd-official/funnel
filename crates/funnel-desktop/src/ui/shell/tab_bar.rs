@@ -174,7 +174,7 @@ fn rename(state: &AppState, i: usize, out: &mut Vec<Action>) {
     let target = match &tab.example {
         Some(e) => RenameTarget::Example {
             request: e.request,
-            id: e.editor.draft.id.clone(),
+            id: e.view.example.id.clone(),
         },
         None => {
             if tab.preview {

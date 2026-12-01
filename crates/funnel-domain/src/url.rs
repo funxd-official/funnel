@@ -49,12 +49,6 @@ pub fn host_of(target: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or(rest).to_string()
 }
 
-/// True for loopback hosts, which stay reachable while offline.
-pub fn is_local_host(host: &str) -> bool {
-    let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    matches!(name, "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
-}
-
 pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.char_indices().peekable();
@@ -136,6 +130,5 @@ mod tests {
         assert_eq!(path_variables("https://x.dev/users/:id/posts/:post"), ["id", "post"]);
         assert!(path_variables("localhost:8080/a").is_empty());
         assert_eq!(host_of("https://api.shop.com/v2?x=1"), "api.shop.com");
-        assert!(is_local_host("localhost:50051"));
     }
 }

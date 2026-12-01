@@ -8,11 +8,11 @@
 
 use crate::state::{AppState, ExampleTab, Tab, TabId};
 use funnel_domain::{
-    BodyKind, CollectionId, HttpMethod, KeyValue, Request, RequestId, RequestKind, Response, ResponseStatus,
+    Body, BodyKind, CollectionId, HttpMethod, KeyValue, Request, RequestId, RequestKind, Response, ResponseStatus,
 };
 use funnel_save_response::model::{Example, LiveResponse, RequestSnapshot, ResponseSnapshot};
 use funnel_save_response::store;
-use funnel_save_response::ui::ExampleEditor;
+use funnel_save_response::ui::ExampleView;
 use std::path::{Path, PathBuf};
 
 /// The path `store` treats as the request's file: its examples go in the
@@ -118,7 +118,7 @@ pub fn menu_live(resp: &Response) -> LiveResponse {
     live(&empty)
 }
 
-/// The request editor's draft for an example: `base` (the saved request, or
+/// The request pane's content for an example: `base` (the saved request, or
 /// a blank one) with the snapshot's fields. It gets a fresh id so autosave
 /// never mistakes it for the request.
 pub fn request_from(snap: &RequestSnapshot, base: &Request, name: &str) -> Request {
@@ -140,18 +140,22 @@ pub fn request_from(snap: &RequestSnapshot, base: &Request, name: &str) -> Reque
             h.url = url.clone();
             h.sync_params_from_url();
             h.headers = rows(headers);
+            // The body as it was sent, whatever kind the request has by now.
             let body = body.clone().unwrap_or_default();
-            match h.body.kind {
-                BodyKind::Raw => h.body.raw = body,
-                BodyKind::Json => h.body.json = body,
-                // Form fields and files stay as the request has them.
-                BodyKind::Form | BodyKind::Multipart => {}
-                BodyKind::None if !body.is_empty() => {
-                    h.body.kind = BodyKind::Raw;
-                    h.body.raw = body;
-                }
-                BodyKind::None => {}
-            }
+            let json = h.body.kind == BodyKind::Json || serde_json::from_str::<serde::de::IgnoredAny>(&body).is_ok();
+            h.body = match (body.is_empty(), json) {
+                (true, _) => Body::default(),
+                (false, true) => Body {
+                    kind: BodyKind::Json,
+                    json: body,
+                    ..Default::default()
+                },
+                (false, false) => Body {
+                    kind: BodyKind::Raw,
+                    raw: body,
+                    ..Default::default()
+                },
+            };
         }
         (
             RequestSnapshot::Grpc {
@@ -216,7 +220,7 @@ pub fn open_example(state: &mut AppState, collection: CollectionId, request: Req
     if let Some(i) = state.tabs.iter().position(|t| {
         t.example
             .as_ref()
-            .is_some_and(|e| e.request == request && e.editor.draft.id == id)
+            .is_some_and(|e| e.request == request && e.view.example.id == id)
     }) {
         state.active = Some(i);
         return;
@@ -237,30 +241,10 @@ pub fn open_example(state: &mut AppState, collection: CollectionId, request: Req
     tab.example = Some(Box::new(ExampleTab {
         request,
         request_name: base.name.clone(),
-        // Examples are kept as they were saved: shown, never edited.
-        editor: ExampleEditor::new(ex).read_only(),
+        view: ExampleView::new(ex),
     }));
     state.tabs.push(tab);
     state.active = Some(state.tabs.len() - 1);
-}
-
-/// ⌘S / Save Example in an example tab. The request itself never changes.
-pub fn save_example_tab(state: &mut AppState, tab_id: TabId) -> Result<(), String> {
-    let workspace = state.workspace.path.clone();
-    let tab = state.tab_mut(tab_id).ok_or("The tab is closed.")?;
-    let Some(ex) = tab.example.as_mut() else {
-        return Ok(());
-    };
-    if let Some(snap) = snapshot(&tab.draft) {
-        ex.editor.draft.request = snap;
-    }
-    ex.editor.draft.name = tab.draft.name.clone();
-    store::write(&request_file(&workspace, ex.request), &ex.editor.draft).map_err(|e| e.to_string())?;
-    ex.editor.mark_saved();
-    tab.saved = tab.draft.clone();
-    let request = ex.request;
-    reload(state, request);
-    Ok(())
 }
 
 /// Deletes an example and closes its tab; returns it for Undo.
@@ -269,7 +253,7 @@ pub fn delete_example(state: &mut AppState, request: RequestId, id: &str) -> Res
     state.tabs.retain(|t| {
         !t.example
             .as_ref()
-            .is_some_and(|e| e.request == request && e.editor.draft.id == id)
+            .is_some_and(|e| e.request == request && e.view.example.id == id)
     });
     state.active = (!state.tabs.is_empty()).then(|| state.active.unwrap_or(0).min(state.tabs.len() - 1));
     if state
@@ -297,10 +281,9 @@ pub fn rename_example(state: &mut AppState, request: RequestId, id: &str, name: 
         if let Some(e) = t
             .example
             .as_mut()
-            .filter(|e| e.request == request && e.editor.draft.id == id)
+            .filter(|e| e.request == request && e.view.example.id == id)
         {
-            e.editor.draft.name = ex.name.clone();
-            e.editor.mark_saved();
+            e.view.example.name = ex.name.clone();
             t.draft.name = ex.name.clone();
             t.saved.name = ex.name.clone();
         }
@@ -377,10 +360,10 @@ mod tests {
         assert!(live(&response(201, "{}")).can_save_as_example());
     }
 
-    /// Send → Save as example → YAML on disk → tab open → status edited →
-    /// ⌘S → the file changes, the request in the collection does not.
+    /// Send → Save as example → YAML on disk → tab open; the request in the
+    /// collection does not change.
     #[test]
-    fn save_edit_and_save_again_leaves_the_request_alone() {
+    fn saving_an_example_opens_it_and_leaves_the_request_alone() {
         let dir = tempfile::tempdir().unwrap();
         let req = login();
         let rid = req.id;
@@ -404,25 +387,19 @@ mod tests {
             t.example.is_some() && t.draft.id != rid,
             "the example tab has its own draft"
         );
-        assert!(
-            t.example.as_ref().unwrap().editor.read_only,
-            "an example opens view only"
-        );
-        // The editor on the left gives back the same request: a fresh tab isn't dirty.
         assert_eq!(
             snapshot(&t.draft),
-            Some(t.example.as_ref().unwrap().editor.draft.request.clone())
+            Some(t.example.as_ref().unwrap().view.example.request.clone())
         );
-        assert!(!t.is_dirty());
-        if let ResponseSnapshot::Rest { status, .. } = &mut t.example.as_mut().unwrap().editor.draft.response {
-            *status = 401;
+        // Opened again after the request's body became a form: still its own.
+        let example = t.example.as_ref().unwrap().view.example.clone();
+        let mut now = req.clone();
+        if let RequestKind::Http(h) = &mut now.kind {
+            h.body.kind = BodyKind::Form;
+            h.body.form = vec![KeyValue::new("new", "form")];
         }
-        assert!(t.is_dirty());
-        save_example_tab(&mut state, ex_tab).unwrap();
-        assert!(!state.tab_mut(ex_tab).unwrap().is_dirty());
-
-        let after = std::fs::read_to_string(&file).unwrap();
-        assert!(after.contains("status: 401") && after != before);
+        let shown = request_from(&example.request, &now, "e");
+        assert_eq!(snapshot(&shown), Some(example.request));
         let kept = state.collection(cid).unwrap().find_request(rid).unwrap();
         assert_eq!(kept, &req, "the request itself is unchanged");
         assert!(std::fs::read_dir(dir.path().join("collections")).unwrap().all(|e| e

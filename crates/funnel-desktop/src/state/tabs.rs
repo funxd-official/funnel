@@ -168,7 +168,7 @@ pub struct ExampleTab {
     /// The request the example belongs to.
     pub request: RequestId,
     pub request_name: String,
-    pub editor: funnel_save_response::ui::ExampleEditor,
+    pub view: funnel_save_response::ui::ExampleView,
 }
 
 impl Tab {
@@ -186,10 +186,8 @@ impl Tab {
     }
 
     pub fn is_dirty(&self) -> bool {
-        match &self.example {
-            Some(e) => e.editor.is_dirty() || self.draft != self.saved,
-            None => self.draft != self.saved,
-        }
+        // An example is only read.
+        self.example.is_none() && self.draft != self.saved
     }
 
     /// Badge in the tab bar: `e.g.` for an example.

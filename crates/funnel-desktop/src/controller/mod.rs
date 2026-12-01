@@ -100,10 +100,6 @@ impl Controller {
             } => {
                 crate::examples::open_example(state, collection, request, &id);
             }
-            Action::SaveExampleTab(tab) => match crate::examples::save_example_tab(state, tab) {
-                Ok(()) => state.set_status("Example saved", StatusKind::Normal),
-                Err(e) => state.toast_error(format!("Couldn't save the example: {e}")),
-            },
             Action::DeleteExample { request, id } => match crate::examples::delete_example(state, request, &id) {
                 Ok(ex) => state.toasts.push(crate::state::Toast {
                     title: format!("Deleted example \"{}\"", ex.name),
@@ -121,32 +117,6 @@ impl Controller {
                 if let Err(e) = crate::examples::restore_example(state, request, &ex) {
                     state.toast_error(format!("Couldn't bring the example back: {e}"));
                 }
-            }
-            Action::CloseExampleTab { tab, save } => {
-                state.dialog = None;
-                if save {
-                    if let Err(e) = crate::examples::save_example_tab(state, tab) {
-                        state.toast_error(format!("Couldn't save the example: {e}"));
-                        return;
-                    }
-                } else if let Some((request, id)) = state
-                    .tab_mut(tab)
-                    .and_then(|t| t.example.as_ref())
-                    .map(|e| (e.request, e.editor.draft.id.clone()))
-                {
-                    // Discard: back to the file on disk, so the tab can close.
-                    let saved = crate::examples::examples_of(state, request)
-                        .iter()
-                        .find(|e| e.id == id)
-                        .cloned();
-                    if let Some(t) = state.tab_mut(tab) {
-                        if let (Some(e), Some(saved)) = (t.example.as_mut(), saved) {
-                            e.editor = funnel_save_response::ui::ExampleEditor::new(saved);
-                        }
-                        t.draft = t.saved.clone();
-                    }
-                }
-                self.close_tabs(state, |_, t| t.id == tab);
             }
             Action::ReloadSchema(from) => self.reload_schema(state, from),
             Action::SetResponseBelow(below) => {
@@ -169,12 +139,7 @@ impl Controller {
                 }
             }
             Action::MoveTab { from, to } => move_tab(state, from, to),
-            Action::CloseTab(i) => match state.tabs.get(i) {
-                Some(t) if t.example.is_some() && t.is_dirty() => {
-                    state.dialog = Some(Dialog::CloseExample(t.id));
-                }
-                _ => self.close_tabs(state, |idx, _| idx == i),
-            },
+            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
             Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
             Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
             Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
@@ -715,8 +680,7 @@ impl Controller {
         }
         let mut touched = Vec::new();
         for i in 0..state.tabs.len() {
-            // An example tab is saved with ⌘S into its own file, never into the request.
-            if !state.tabs[i].is_dirty() || state.tabs[i].example.is_some() {
+            if !state.tabs[i].is_dirty() {
                 continue;
             }
             let (cid, draft) = (state.tabs[i].collection, state.tabs[i].draft.clone());
@@ -857,8 +821,7 @@ impl Controller {
         let mut idx = 0;
         let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
-            // An example with edits stays open: Close all mustn't drop them unasked.
-            let remove = close(idx, t) && !(t.example.is_some() && t.is_dirty());
+            let remove = close(idx, t);
             idx += 1;
             if remove && t.example.is_none() {
                 closed.push((t.collection, t.draft.id));
@@ -983,9 +946,7 @@ fn writes_workspace_now(state: &AppState, action: &Action) -> bool {
     use crate::state::{DeleteTarget, RenameTarget};
     match action {
         Action::SaveResponseAsExample(_)
-        | Action::SaveExampleTab(_)
         | Action::DeleteExample { .. }
-        | Action::CloseExampleTab { save: true, .. }
         | Action::ApplyImport
         | Action::ReloadSchema(_) => true,
         Action::ConfirmDelete => {

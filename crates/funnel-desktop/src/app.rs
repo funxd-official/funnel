@@ -148,12 +148,7 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenImport(Vec::new()));
         }
         if i.consume_shortcut(&cmd(Key::S)) {
-            // An example's tab saves the example, never the request.
-            match state.active_tab().filter(|t| t.example.is_some()) {
-                Some(t) if t.is_dirty() => out.push(Action::SaveExampleTab(t.id)),
-                Some(_) => {}
-                None => out.push(Action::SaveNow),
-            }
+            out.push(Action::SaveNow);
         }
         if i.consume_shortcut(&cmd(Key::Comma)) {
             out.push(Action::OpenSettings(SettingsPage::Requests));

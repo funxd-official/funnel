@@ -677,7 +677,8 @@ fn line_len(text: &str) -> usize {
     text.find('\n').unwrap_or(text.len())
 }
 
-/// Where a value that starts with a quote ends, after its closing one.
+/// Where a value that starts with a quote ends, after its closing one. Only
+/// with nothing but a comment behind it: the quote of a later `B="x"` isn't it.
 fn quoted_end(text: &str) -> Option<usize> {
     let start = text.find(|c: char| c != ' ' && c != '\t')?;
     let quote = text[start..].chars().next().filter(|c| matches!(c, '"' | '\''))?;
@@ -686,7 +687,11 @@ fn quoted_end(text: &str) -> Option<usize> {
         match c {
             _ if escaped => escaped = false,
             '\\' if quote == '"' => escaped = true,
-            c if c == quote => return Some(start + 1 + i + 1),
+            c if c == quote => {
+                let end = start + 1 + i + 1;
+                let behind = text[end..end + line_len(&text[end..])].trim();
+                return (behind.is_empty() || behind.starts_with('#')).then_some(end);
+            }
             _ => {}
         }
     }
@@ -1234,14 +1239,15 @@ mod tests {
         let mut set = EnvironmentSet::default();
         let env = set.add_environment("x");
         let text =
-            "\u{feff}HOST=a\r\nKEY=\"-----BEGIN\r\nab=c\r\n-----END\" # k\r\nB='one\ntwo'\nOPEN=\"never closed\nC=1\n";
-        assert_eq!(set.import_dotenv(env, text), 5);
+            "\u{feff}HOST=a\r\nKEY=\"-----BEGIN\r\nab=c\r\n-----END\" # k\r\nB='one\ntwo'\nOPEN=\"never closed\nC=\"1\"\nMSG='tis\nD='2'\n";
+        assert_eq!(set.import_dotenv(env, text), 7);
         let value = |n: &str| set.variables.iter().find(|v| v.name == n).unwrap().value_in(env);
         assert_eq!(value("HOST"), "a");
         assert_eq!(value("KEY").replace('\r', ""), "-----BEGIN\nab=c\n-----END");
         assert_eq!(value("B"), "one\ntwo");
         assert_eq!(value("OPEN"), "never closed");
         assert_eq!(value("C"), "1", "an open quote doesn't take the rest of the file");
+        assert_eq!((value("MSG"), value("D")), ("tis", "2"));
     }
 
     #[test]

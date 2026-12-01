@@ -82,7 +82,7 @@ pub fn looks_like_curl(text: &str) -> bool {
 }
 
 pub fn parse(command: &str) -> Result<HttpRequest, String> {
-    let words = shell_words(command)?;
+    let words = shell_words(&from_cmd(command))?;
     let mut it = words.into_iter().peekable();
     if it.next().as_deref() != Some("curl") {
         return Err("Not a curl command.".into());
@@ -171,7 +171,15 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 }
                 "-A" | "--user-agent" => req.headers.push(KeyValue::new("User-Agent", value(&flag)?)),
                 "-e" | "--referer" => req.headers.push(KeyValue::new("Referer", value(&flag)?)),
-                "-b" | "--cookie" => req.headers.push(KeyValue::new("Cookie", value(&flag)?)),
+                "-b" | "--cookie" => {
+                    let cookie = value(&flag)?;
+                    if !cookie.contains('=') {
+                        return Err(format!(
+                            "The cookies are in a file ({cookie}). Paste them as name=value instead."
+                        ));
+                    }
+                    req.headers.push(KeyValue::new("Cookie", cookie));
+                }
                 // How this computer runs curl, not what is sent.
                 f if IGNORED_WITH_VALUE.contains(&f) => {
                     value(&flag)?;
@@ -349,6 +357,76 @@ fn pretty_json(s: &str) -> String {
     funnel_domain::json::pretty(s).unwrap_or_else(|| s.to_string())
 }
 
+/// Chrome's "Copy as cURL (cmd)": `^` escapes the next character, and the
+/// line break at the end of a line.
+fn from_cmd(command: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = command.trim_start().strip_prefix("curl") else {
+        return command.into();
+    };
+    if !rest.trim_start().starts_with("^\"") {
+        return command.into();
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '^' => {
+                let cr = chars.next_if_eq(&'\r').is_some();
+                if chars.next_if_eq(&'\n').is_none() && !cr {
+                    out.extend(chars.next());
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
+/// The text of `$'…'`, after its opening quote (`\n`, `\'`, `\u0021`…).
+fn ansi_c(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String, String> {
+    fn digits(chars: &mut std::iter::Peekable<std::str::Chars>, radix: u32, most: usize) -> u32 {
+        let mut n = 0;
+        for _ in 0..most {
+            let Some(d) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            n = n * radix + d;
+            chars.next();
+        }
+        n
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let mut push = |c: char| units.extend(c.encode_utf16(&mut [0; 2]).iter());
+    let mut raw_units: Vec<(usize, u16)> = Vec::new();
+    let mut len = 0;
+    loop {
+        let c = match chars.next() {
+            None => return Err("Unclosed ' quote.".into()),
+            Some('\'') => break,
+            Some('\\') => match chars.next() {
+                None => return Err("Unclosed ' quote.".into()),
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('u') => {
+                    // One half of a pair like \ud83d\ude00 isn't a character yet.
+                    raw_units.push((len, digits(chars, 16, 4) as u16));
+                    '\0'
+                }
+                Some('x') => char::from(digits(chars, 16, 2) as u8),
+                Some(c) => c,
+            },
+            Some(c) => c,
+        };
+        len += c.len_utf16();
+        push(c);
+    }
+    for (at, unit) in raw_units {
+        units[at] = unit;
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
+
 /// Split a shell command into words, honouring quotes and `\` line breaks.
 fn shell_words(input: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
@@ -357,6 +435,11 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '$' if chars.peek() == Some(&'\'') => {
+                in_word = true;
+                chars.next();
+                cur.push_str(&ansi_c(&mut chars)?);
+            }
             '\'' => {
                 in_word = true;
                 loop {
@@ -462,6 +545,31 @@ mod tests {
     }
 
     #[test]
+    fn what_chrome_copies_is_read() {
+        let bash =
+            r#"curl 'https://x.dev/a' -H 'accept: */*' --data-raw $'{"a":"it\'s\u0021 \ud83d\ude00","b":"1\\n2"}'"#;
+        let r = parse(bash).unwrap();
+        assert_eq!(r.body.kind, BodyKind::Json);
+        let v: serde_json::Value = serde_json::from_str(&r.body.json).unwrap();
+        assert_eq!((v["a"].as_str(), v["b"].as_str()), (Some("it's! 😀"), Some("1\n2")));
+        assert!(parse("curl https://x.dev -d $'open").is_err());
+
+        let cmd = "curl ^\"https://x.dev/a?b=1^&c=2^\" ^\r\n  -H ^\"accept: */*^\" ^\r\n  --data-raw ^\"^{^\\^\"a^\\^\":^\\^\"x^\\^\"^}^\"";
+        let r = parse(cmd).unwrap();
+        assert_eq!(r.url, "https://x.dev/a?b=1&c=2");
+        assert_eq!(
+            (r.headers[0].key.as_str(), r.headers[0].value.as_str()),
+            ("accept", "*/*")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r.body.json).unwrap()["a"],
+            "x"
+        );
+        // A `^` anywhere else is itself.
+        assert_eq!(parse("curl https://x.dev -d 'a^b=1'").unwrap().body.form[0].key, "a^b");
+    }
+
+    #[test]
     fn means_what_curl_means() {
         let ct = |r: &HttpRequest| {
             let h = r.headers.iter().find(|h| h.key == "Content-Type");
@@ -508,6 +616,7 @@ mod tests {
             ("curl https://x.dev -d @body.json", "@body.json"),
             ("curl --cert me.pem https://x.dev", "--cert"),
             ("curl https://x.dev -T up.bin", "-T"),
+            ("curl -b cookies.txt https://x.dev", "cookies.txt"),
             ("curl https://x.dev -X", "needs a value"),
         ] {
             let e = parse(command).unwrap_err();

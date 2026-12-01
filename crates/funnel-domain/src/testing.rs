@@ -5,6 +5,7 @@
 
 use crate::ids::{CollectionId, RequestId};
 use crate::response::{format_ms, RequestError, Response, ResponseStatus};
+use crate::variables::VariableScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -222,7 +223,8 @@ impl Assertion {
             (_, Op::Succeeds) => response.status.is_success(),
             (None, Op::Exists) => false,
             (Some(_), Op::Exists) => true,
-            (None, Op::NotEquals) => true,
+            // A body that isn't JSON says nothing about its fields.
+            (None, Op::NotEquals) => !matches!(self.target, Target::Body(_)) || response.json().is_some(),
             (None, _) => false,
             (Some(a), op) => compare(&self.target, &response.status, a, op, self.expected.trim()),
         };
@@ -233,9 +235,37 @@ impl Assertion {
                 (_, None) => "not present".into(),
                 (Target::ResponseTime, Some(ms)) => format!("{ms} ms"),
                 (Target::Status, Some(_)) => response.status.label(),
-                (_, Some(v)) => v,
+                (_, Some(v)) => found_text(v),
             },
         }
+    }
+}
+
+impl Assertion {
+    /// [`evaluate`](Self::evaluate) with the `{{variables}}` of the expected
+    /// value filled in. The report keeps it as written: a value can be secret.
+    fn evaluate_in(&self, response: &Response, scope: &VariableScope) -> AssertionResult {
+        let (expected, missing) = scope.interpolate(&self.expected);
+        let filled = Self {
+            expected,
+            ..self.clone()
+        };
+        let mut result = filled.evaluate(response);
+        result.description = self.describe();
+        if let (true, Some(name)) = (self.op.takes_value(), missing.first()) {
+            result.passed = false;
+            result.actual = format!("{{{{{name}}}}} has no value");
+        }
+        result
+    }
+}
+
+/// What was found, as a report keeps it: a piece of a long value.
+pub fn found_text(text: String) -> String {
+    const MOST: usize = 1000;
+    match text.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
     }
 }
 
@@ -244,7 +274,7 @@ fn actual(target: &Target, response: &Response) -> Option<String> {
         Target::Status => Some(response.status.short()),
         Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64)),
         Target::Body(path) => {
-            let json: Value = serde_json::from_str(&response.body).ok()?;
+            let json = response.json()?;
             lookup(&json, path).map(value_text)
         }
         Target::Header(name) => response
@@ -261,7 +291,7 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
     let equal = || {
         actual == expected_unquoted
             || matches!((target, status), (Target::Status, ResponseStatus::Grpc { code, .. }) if expected_unquoted == code.to_string())
-            || matches!((actual.parse::<f64>(), expected_unquoted.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+            || matches!((plain_number(actual), plain_number(expected_unquoted)), (Some(a), Some(b)) if a == b)
     };
     let numbers = || Some((actual.parse::<f64>().ok()?, expected_unquoted.parse::<f64>().ok()?));
     match op {
@@ -272,6 +302,16 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
         Op::GreaterThan => numbers().is_some_and(|(a, b)| a > b),
         Op::Succeeds | Op::Exists => true,
     }
+}
+
+/// A number `f64` holds exactly. Longer ones are ids, and `007` or `+62` are
+/// text: those are only equal when written the same.
+fn plain_number(s: &str) -> Option<f64> {
+    let digits = s.strip_prefix('-').unwrap_or(s).as_bytes();
+    let id_like = digits.first() == Some(&b'+')
+        || digits.first() == Some(&b'0') && digits.get(1).is_some_and(u8::is_ascii_digit)
+        || digits.iter().filter(|b| b.is_ascii_digit()).count() > 15;
+    (!id_like).then(|| s.parse().ok()).flatten()
 }
 
 /// `data.items[0].id`, `$.user.name`, `items.0.id`. Keys may contain any
@@ -320,7 +360,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn value(&self, response: &Response) -> Option<String> {
-        let json: Value = serde_json::from_str(&response.body).ok()?;
+        let json = response.json()?;
         lookup(&json, &self.path).map(value_text)
     }
 }
@@ -368,6 +408,7 @@ impl CaseResult {
         request_name: &str,
         badge: &str,
         assertions: &[Assertion],
+        scope: &VariableScope,
         result: &Result<Response, RequestError>,
     ) -> Self {
         let mut case = Self {
@@ -389,7 +430,7 @@ impl CaseResult {
                 case.assertions = assertions
                     .iter()
                     .filter(|a| a.enabled)
-                    .map(|a| a.evaluate(response))
+                    .map(|a| a.evaluate_in(response, scope))
                     .collect();
                 if case.assertions.iter().any(|a| !a.passed) {
                     case.outcome = CaseOutcome::Failed;
@@ -524,6 +565,7 @@ mod tests {
             headers: vec![("Content-Type".into(), "application/json".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: Default::default(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing {
@@ -541,6 +583,82 @@ mod tests {
             enabled: true,
         }
         .evaluate(r)
+    }
+
+    #[test]
+    fn a_report_keeps_a_piece_of_a_long_value_and_the_check_sees_all_of_it() {
+        let long = "é".repeat(5000);
+        let check = |expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, &format!("{{\"id\":\"{long}\"}}")))
+        };
+        assert!(check(&long).passed);
+        let failed = check("x");
+        assert!(!failed.passed && failed.actual.chars().count() == 1001);
+    }
+
+    #[test]
+    fn an_expected_value_can_be_a_variable() {
+        let mut scope = VariableScope::new();
+        scope.insert("id", "7", true);
+        let check = |op, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate_in(&http(200, r#"{"id":7}"#), &scope)
+        };
+        let ok = check(Op::Equals, "{{id}}");
+        assert!(ok.passed);
+        assert_eq!(ok.description, "body.id equals {{id}}", "not the secret's value");
+        let missing = check(Op::NotEquals, "{{gone}}");
+        assert!(!missing.passed);
+        assert_eq!(missing.actual, "{{gone}} has no value");
+    }
+
+    #[test]
+    fn a_cut_body_is_checked_whole_and_an_unreadable_one_never_passes() {
+        let not_bad = Assertion {
+            target: Target::Body("id".into()),
+            op: Op::NotEquals,
+            expected: "bad".into(),
+            enabled: true,
+        };
+        let mut cut = http(200, r#"{"x":[1,"#);
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.truncated = true;
+        cut.raw = br#"{"x":[1],"id":"bad"}"#.to_vec().into();
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.raw = br#"{"x":[1],"id":"good"}"#.to_vec().into();
+        assert!(not_bad.evaluate(&cut).passed);
+        assert!(not_bad.evaluate(&http(200, "{}")).passed, "no such field");
+    }
+
+    #[test]
+    fn equals_tells_ids_apart_but_not_the_same_number_written_differently() {
+        let passes = |body: &str, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, body))
+            .passed
+        };
+        assert!(passes(r#"{"id":1.0}"#, "1"));
+        assert!(passes(r#"{"id":1234567890123456789}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":9007199254740992}"#, "9007199254740993"));
+        assert!(!passes(r#"{"id":"1234567890123456788"}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":"007"}"#, "7"));
+        assert!(!passes(r#"{"id":"+62812"}"#, "62812"));
     }
 
     #[test]
@@ -589,8 +707,24 @@ mod tests {
         };
         assert_eq!(cap.value(&r).as_deref(), Some("abc"));
 
-        let ok = CaseResult::from_response(0, 1, "Login", "POST", &[Assertion::succeeds()], &Ok(r.clone()));
-        let bad = CaseResult::from_response(1, 1, "Me", "GET", &[Assertion::succeeds()], &Ok(http(500, "{}")));
+        let ok = CaseResult::from_response(
+            0,
+            1,
+            "Login",
+            "POST",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(r.clone()),
+        );
+        let bad = CaseResult::from_response(
+            1,
+            1,
+            "Me",
+            "GET",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(http(500, "{}")),
+        );
         let run = TestRun {
             id: RunId::new(),
             suite: SuiteId::new(),

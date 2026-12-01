@@ -208,8 +208,8 @@ fn test_variables(state: &AppState, run: &funnel_domain::TestRun) -> Vec<String>
     names
 }
 
-/// Scripted runs save reports here without a dialog (`FUNNEL_REPORT_DIR`).
-fn scripted_report_dir() -> Option<PathBuf> {
+/// Scripted runs save reports and decoded files here without a dialog (`FUNNEL_REPORT_DIR`).
+pub(super) fn scripted_report_dir() -> Option<PathBuf> {
     if !cfg!(feature = "screenshot") {
         return None;
     }

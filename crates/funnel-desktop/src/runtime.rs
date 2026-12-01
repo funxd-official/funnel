@@ -75,6 +75,7 @@ pub enum AppEvent {
         done: bool,
     },
     Update(UpdateEvent),
+    Tool(crate::controller::ToolEvent),
     /// A report export finished (or failed).
     ReportSaved(Box<crate::controller::ReportSaved>),
     /// Branches of a repository to open (Open from Git).

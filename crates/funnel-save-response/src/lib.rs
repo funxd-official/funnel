@@ -14,7 +14,7 @@
 //!         ui::SaveAction::SaveAsExample => {
 //!             let ex = store::save_as_example(&tab.request_file, tab.request_snapshot(), live.snapshot.clone())?;
 //!             sidebar.select_example(&tab.request_file, &ex.id);
-//!             dock.open_tab(Tab::Example(ui::ExampleEditor::new(ex)));
+//!             dock.open_tab(Tab::Example(ui::ExampleView::new(ex)));
 //!         }
 //!         ui::SaveAction::SaveToFile => {
 //!             if let Some(path) = ui::pick_save_path(live) {
@@ -29,7 +29,6 @@
 pub mod export;
 pub mod model;
 pub mod naming;
-pub mod script;
 pub mod store;
 #[cfg(feature = "ui")]
 pub mod ui;

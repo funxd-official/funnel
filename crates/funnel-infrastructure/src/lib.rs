@@ -15,6 +15,7 @@ pub mod scripts;
 pub mod sealer;
 pub mod secrets;
 pub mod storage;
+mod tls;
 pub mod updater;
 pub mod ws;
 

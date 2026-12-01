@@ -3,6 +3,7 @@
 
 use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
 use funnel_domain::request::DerivedHeader;
+use funnel_domain::url::encode;
 use funnel_domain::{ApiKeyLocation, Auth, BodyKind, GrpcRequest, HttpRequest, RequestError, Settings, VariableScope};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,7 +52,8 @@ pub fn prepare_http(
     if url.is_empty() {
         return Err(RequestError::InvalidTarget("Enter a URL to send this request.".into()));
     }
-    if !url.contains("://") {
+    // A URL inside the query (`?next=https://…`) isn't this one's scheme.
+    if !url.split_once("://").is_some_and(|(s, _)| !s.contains(['/', '?', '#'])) {
         url = format!("http://{url}");
     }
 
@@ -81,9 +83,11 @@ pub fn prepare_http(
         location: ApiKeyLocation::Query,
     } = &req.auth
     {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let (k, v) = (r.resolve(key), r.resolve(value));
-        url = format!("{url}{sep}{k}={v}");
+        let (k, v) = (encode(&r.resolve(key)), encode(&r.resolve(value)));
+        // Before any `#fragment`, which is never sent.
+        let at = url.find('#').unwrap_or(url.len());
+        let sep = if url[..at].contains('?') { '&' } else { '?' };
+        url.insert_str(at, &format!("{sep}{k}={v}"));
     }
 
     let body = match req.body.kind {
@@ -181,27 +185,10 @@ fn auth_header_value(auth: &Auth, r: &mut Resolver<'_>) -> Option<String> {
         Auth::Bearer { token, prefix } => Some(format!("{} {}", prefix.trim(), r.resolve(token)).trim().to_string()),
         Auth::Basic { username, password } => {
             let raw = format!("{}:{}", r.resolve(username), r.resolve(password));
-            Some(format!("Basic {}", base64(raw.as_bytes())))
+            Some(format!("Basic {}", funnel_domain::tools::encode(raw.as_bytes())))
         }
         _ => None,
     }
-}
-
-fn base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -244,6 +231,36 @@ mod tests {
     }
 
     #[test]
+    fn a_url_without_a_scheme_gets_one_whatever_its_query_holds() {
+        let url = |u: &str| {
+            let req = HttpRequest {
+                url: u.into(),
+                ..Default::default()
+            };
+            prepare_http(&req, &scope(), &Settings::default()).unwrap().url
+        };
+        let next = "localhost:8080/login?next=https://a.com";
+        assert_eq!(url(next), format!("http://{next}"));
+        assert_eq!(url("a.dev?u=http://b"), "http://a.dev?u=http://b");
+        assert_eq!(url("https://a.dev/x"), "https://a.dev/x");
+    }
+
+    #[test]
+    fn an_api_key_in_the_query_is_one_parameter_and_is_sent() {
+        let req = HttpRequest {
+            url: "http://x/a?p=1#top".into(),
+            auth: Auth::ApiKey {
+                key: "k".into(),
+                value: "a+b&c=d".into(),
+                location: ApiKeyLocation::Query,
+            },
+            ..Default::default()
+        };
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert_eq!(p.url, "http://x/a?p=1&k=a%2Bb%26c%3Dd#top");
+    }
+
+    #[test]
     fn reports_missing_variables() {
         let req = HttpRequest {
             url: "{{nope}}/x".into(),
@@ -251,12 +268,5 @@ mod tests {
         };
         let err = prepare_http(&req, &scope(), &Settings::default()).unwrap_err();
         assert_eq!(err, RequestError::UnresolvedVariables(vec!["nope".into()]));
-    }
-
-    #[test]
-    fn encodes_basic_auth() {
-        assert_eq!(base64(b"admin:pw"), "YWRtaW46cHc=");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
     }
 }

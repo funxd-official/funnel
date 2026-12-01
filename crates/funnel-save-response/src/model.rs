@@ -113,9 +113,6 @@ pub fn grpc_code_name(code: u8) -> &'static str {
     GRPC_CODES.get(code as usize).copied().unwrap_or("UNKNOWN")
 }
 
-/// Common status codes offered in the Status picker of the example tab.
-pub const COMMON_HTTP: [u16; 14] = [200, 201, 202, 204, 301, 304, 400, 401, 403, 404, 409, 422, 500, 503];
-
 pub fn http_reason(status: u16) -> Option<&'static str> {
     Some(match status {
         200 => "OK",

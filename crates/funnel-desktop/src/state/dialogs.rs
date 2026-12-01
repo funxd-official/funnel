@@ -7,6 +7,14 @@ use std::path::PathBuf;
 pub enum Dialog {
     Import(ImportDialog),
     Delete(DeleteDialog),
+    /// A test or load test on a protected environment: what it does there,
+    /// and the action that runs it.
+    ConfirmRun {
+        name: String,
+        env: String,
+        what: String,
+        run: crate::actions::Action,
+    },
     ConfirmProduction {
         tab: TabId,
         method: String,
@@ -43,8 +51,6 @@ pub enum Dialog {
     ExportEnv(ExportEnvDialog),
     /// A file's values are locked with a password: ask for it.
     Unlock(UnlockDialog),
-    /// An example tab with edits is being closed: Save, Discard or Cancel.
-    CloseExample(TabId),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
     /// + New environment (B2).
@@ -230,6 +236,8 @@ pub struct FillEnvDialog {
     pub values: std::collections::HashMap<(EnvironmentId, String), String>,
     /// Secret rows shown in plain text.
     pub shown: std::collections::HashSet<String>,
+    /// Requests using each variable, counted when the dialog opens.
+    pub users: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

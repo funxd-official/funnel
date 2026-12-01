@@ -10,7 +10,6 @@ pub struct Settings {
     pub timeout_secs: u32,
     pub follow_redirects: bool,
     pub verify_tls: bool,
-    pub send_cookies: bool,
     // gRPC
     pub grpc_max_message_mb: u32,
     // WebSocket
@@ -125,7 +124,6 @@ impl Default for Settings {
             timeout_secs: 20,
             follow_redirects: true,
             verify_tls: true,
-            send_cookies: true,
             grpc_max_message_mb: 4,
             ws_keep_messages: 10_000,
             schema_check: true,

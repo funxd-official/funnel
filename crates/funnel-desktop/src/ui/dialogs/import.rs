@@ -228,7 +228,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
 
 /// One detected source; true when its Remove was clicked.
 fn source_row(ui: &mut egui::Ui, s: &ImportSource) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    // The row cuts a long one.
+    if let Some(why) = s.error.as_ref().or(s.warning.as_ref()) {
+        row.on_hover_text(why);
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(vec2(12.0, 0.0)))

@@ -270,7 +270,7 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
             } else {
                 "ghz --insecure".to_string()
             });
-            lines.push(format!("--call {}.{}", g.service, g.method));
+            lines.push(format!("--call {}", shell_arg(&format!("{}.{}", g.service, g.method))));
             let mut load = Vec::new();
             match test.stop {
                 StopWhen::Requests(n) => load.push(format!("-n {n}")),
@@ -290,15 +290,18 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 ));
             }
             if let Some(f) = &test.data_file {
-                lines.push(format!("--data-file {f}"));
+                lines.push(format!("--data-file {}", shell_arg(f)));
             } else if !g.message.trim().is_empty() {
-                lines.push(format!("-d '{}'", compact_json(&g.message)));
+                lines.push(format!("-d {}", shell_quote(&compact_json(&g.message))));
             }
             if !headers.is_empty() {
                 let meta: BTreeMap<_, _> = headers.iter().cloned().collect();
-                lines.push(format!("-m '{}'", serde_json::to_string(&meta).unwrap_or_default()));
+                lines.push(format!(
+                    "-m {}",
+                    shell_quote(&serde_json::to_string(&meta).unwrap_or_default())
+                ));
             }
-            lines.push(target.to_string());
+            lines.push(shell_arg(target));
         }
         _ => {
             lines.push("oha".into());
@@ -319,17 +322,53 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 }
             }
             for (k, v) in headers {
-                lines.push(format!("-H '{k}: {v}'"));
+                lines.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
             }
             if let RequestKind::Http(h) = &request.kind {
-                if h.body.kind == crate::request::BodyKind::Json && !h.body.json.trim().is_empty() {
-                    lines.push(format!("-d '{}'", compact_json(&h.body.json)));
+                use crate::request::BodyKind;
+                let body = match h.body.kind {
+                    BodyKind::Json => compact_json(&h.body.json),
+                    BodyKind::Raw => h.body.raw.clone(),
+                    BodyKind::Form => form_body(&h.body.form),
+                    // oha has no way to send files.
+                    BodyKind::Multipart | BodyKind::None => String::new(),
+                };
+                if !body.trim().is_empty() {
+                    lines.push(format!("-d {}", shell_quote(&body)));
                 }
             }
-            lines.push(format!("'{target}'"));
+            lines.push(shell_quote(target));
         }
     }
     lines.join(" \\\n")
+}
+
+/// `s` as one word for a shell: nothing in it is run.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Like [`shell_quote`], left plain when it's only a name, a path or an address.
+pub fn shell_arg(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        shell_quote(s)
+    }
+}
+
+/// `a=1&b=%20`, with a hidden value readable as such.
+fn form_body(rows: &[crate::request::KeyValue]) -> String {
+    let encode = |s: &str| match s {
+        crate::masking::MASK => s.to_string(),
+        _ => crate::url::encode(s),
+    };
+    rows.iter()
+        .filter(|f| f.enabled && !f.key.is_empty())
+        .map(|f| format!("{}={}", encode(&f.key), encode(&f.value)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn compact_json(text: &str) -> String {
@@ -381,7 +420,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "-q" | "--rps" | "--qps" => {
                 if let Some(n) = value.as_deref().and_then(|v| v.parse::<f64>().ok()) {
-                    test.rate = (n > 0.0).then_some(n.round() as u32);
+                    test.rate = (n > 0.0).then_some(n.round().max(1.0) as u32);
                     used = true;
                 }
             }
@@ -446,6 +485,8 @@ fn split_words(text: &str) -> Vec<String> {
             (Some(_), c) => cur.push(c),
             (None, '\'' | '"') => quote = Some(ch),
             (None, '\\') if chars.peek().is_some_and(|c| *c == '\n' || *c == '\r') => {}
+            // `'it'\''s'`: an escaped character is itself.
+            (None, '\\') => cur.extend(chars.next()),
             (None, c) if c.is_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -465,6 +506,14 @@ fn split_words(text: &str) -> Vec<String> {
 /// Rows of a CSV data file, keyed by the header row. Each column becomes a
 /// `{{variable}}` for one call. Quoted fields may hold commas and `""`.
 pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let text = crate::without_bom(text);
+    // Excel writes `;` where the decimal sign is a comma.
+    let first = text.lines().next().unwrap_or_default();
+    let comma = if first.contains(';') && !first.contains(',') {
+        ';'
+    } else {
+        ','
+    };
     let mut records = Vec::new();
     let (mut field, mut record, mut quoted) = (String::new(), Vec::new(), false);
     let mut chars = text.chars().peekable();
@@ -477,7 +526,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
             (true, '"') => quoted = false,
             (true, c) => field.push(c),
             (false, '"') if field.is_empty() => quoted = true,
-            (false, ',') => record.push(std::mem::take(&mut field)),
+            (false, c) if c == comma => record.push(std::mem::take(&mut field)),
             (false, '\r') => {}
             (false, '\n') => {
                 record.push(std::mem::take(&mut field));
@@ -541,6 +590,8 @@ pub struct LoadStats {
     calls: Vec<(f32, f32, u32, bool)>,
     /// Statuses and error messages the calls point at.
     outcomes: Vec<String>,
+    /// The longest call that finished, in ms.
+    slowest: f64,
 }
 
 /// Calls kept for the CSV export; a longer run keeps its first ones.
@@ -552,7 +603,23 @@ const MAX_OUTCOMES: usize = 500;
 const OTHER_OUTCOME: &str = "(other)";
 
 impl LoadStats {
+    /// A call still waiting when a timed run ends. Usually it only started
+    /// late and doesn't count; one that has waited a second, and twice as long
+    /// as any that finished, is stuck: left out, a hung server would look fast.
+    pub fn record_cut(&mut self, at_secs: f64, waited_ms: f64) {
+        let slowest = self.slowest;
+        if slowest > 0.0 && waited_ms > (slowest * 2.0).max(1000.0) {
+            self.record(
+                at_secs,
+                waited_ms,
+                CallResult::Failed("No answer by the end of the test.".into()),
+            );
+            self.slowest = slowest;
+        }
+    }
+
     pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
+        self.slowest = self.slowest.max(latency_ms);
         self.latencies.push(latency_ms as f32);
         let sec = at_secs.max(0.0) as usize;
         if self.seconds.len() <= sec {
@@ -1096,6 +1163,20 @@ mod tests {
     }
 
     #[test]
+    fn csv_files_from_excel_are_read() {
+        for text in ["\u{feff}user,pw\r\nana,1\r\n", "\u{feff}user;pw\r\nana;1\r\n"] {
+            let rows = parse_csv(text).unwrap();
+            assert_eq!(
+                (rows[0]["user"].as_str(), rows[0]["pw"].as_str()),
+                ("ana", "1"),
+                "{text:?}"
+            );
+        }
+        let rows = parse_csv("user,list\nana,a;b\n").unwrap();
+        assert_eq!(rows[0]["list"], "a;b");
+    }
+
+    #[test]
     fn ramp_up_grows_workers() {
         let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
         t.concurrency = 50;
@@ -1104,6 +1185,41 @@ mod tests {
         assert_eq!(t.workers_at(0.0), 10);
         assert_eq!(t.workers_at(15.0), 30);
         assert_eq!(t.workers_at(60.0), 50);
+    }
+
+    #[test]
+    fn a_copied_command_never_runs_what_a_request_holds() {
+        let evil = "'; rm -rf ~; '";
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        t.data_file = Some(evil.into());
+        let http = Request::new(
+            "r",
+            RequestKind::Http(HttpRequest {
+                body: crate::request::Body {
+                    kind: crate::request::BodyKind::Json,
+                    json: evil.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let grpc = Request::new(
+            "r",
+            RequestKind::Grpc(GrpcRequest {
+                service: evil.into(),
+                method: evil.into(),
+                ..Default::default()
+            }),
+        );
+        let headers = [("X".to_string(), evil.to_string())];
+        for cmd in [
+            command_for(&t, &http, evil, &headers),
+            command_for(&t, &grpc, evil, &headers),
+        ] {
+            let words = split_words(&cmd);
+            assert!(!words.iter().any(|w| w == "rm" || w == "-rf"), "{cmd}");
+            assert!(words.iter().any(|w| w == evil), "{cmd}");
+        }
     }
 
     #[test]
@@ -1151,5 +1267,36 @@ mod tests {
             cmd.starts_with("oha \\\n-z 120s -c 20 -q 100 -t 20s \\\n-m POST"),
             "{cmd}"
         );
+
+        // A form and a raw body are in it too, as they are sent.
+        let with = |body: crate::request::Body| {
+            let request = Request::new(
+                "r",
+                RequestKind::Http(HttpRequest {
+                    body,
+                    ..Default::default()
+                }),
+            );
+            command_for(&oha, &request, "https://api/x", &[])
+        };
+        use crate::request::{Body, BodyKind, KeyValue};
+        let cmd = with(Body {
+            kind: BodyKind::Form,
+            form: vec![
+                KeyValue::new("a b", "c&{{d}}"),
+                KeyValue::new("password", crate::masking::MASK),
+            ],
+            ..Default::default()
+        });
+        assert!(cmd.contains("-d 'a%20b=c%26{{d}}&password=••••'"), "{cmd}");
+        let cmd = with(Body {
+            kind: BodyKind::Raw,
+            raw: "<a>it's</a>".into(),
+            ..Default::default()
+        });
+        assert!(cmd.contains(r"-d '<a>it'\''s</a>'"), "{cmd}");
+
+        apply_command(&mut oha, "ghz --rps 0.4");
+        assert_eq!(oha.rate, Some(1), "0 would be no limit");
     }
 }

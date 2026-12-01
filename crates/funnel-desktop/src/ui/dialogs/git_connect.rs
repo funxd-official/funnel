@@ -42,10 +42,7 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                 let mut mode = d.mode;
                 if tabs(ui, &mut mode) {
                     d.mode = mode;
-                    out.push(Action::LoadRepos {
-                        key: String::new(),
-                        query: String::new(),
-                    });
+                    out.push(Action::LoadRepos);
                 }
                 ui.add_space(8.0);
                 if let (ConnectMode::Connect, Some(name)) = (d.mode, &d.reconnect) {
@@ -244,10 +241,7 @@ fn connect_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out:
             } else if clicked && d.remote != RemoteChoice::Provider(p) {
                 d.remote = RemoteChoice::Provider(p);
                 d.repos = Default::default();
-                out.push(Action::LoadRepos {
-                    key: String::new(),
-                    query: String::new(),
-                });
+                out.push(Action::LoadRepos);
             }
         }
         let (clicked, _) = card(
@@ -483,10 +477,7 @@ fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &
             d.clone_from = from;
             d.clone_pick = None;
             d.repos = Default::default();
-            out.push(Action::LoadRepos {
-                key: String::new(),
-                query: String::new(),
-            });
+            out.push(Action::LoadRepos);
         }
         if let Some(a) = d.clone_from.and_then(|p| signed_in(accounts, p)) {
             let w = ui.available_width();

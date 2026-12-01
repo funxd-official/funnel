@@ -1,18 +1,24 @@
 use crate::ports::{CollectionRepository, ProtoRegistry, StorageResult};
 use funnel_domain::environment::TemplateMerge;
-use funnel_domain::{Collection, CollectionId, EnvironmentSet, GrpcRequest, Node, RequestKind};
+use funnel_domain::{Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, GrpcRequest, Node, RequestKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Use case: load and persist collections.
 pub struct WorkspaceService {
     repo: Arc<dyn CollectionRepository>,
+    /// The environment names as they were last shared or read here: what
+    /// differs from them is what changed on this computer.
+    shared_names: Mutex<Option<EnvironmentTemplate>>,
 }
 
 impl WorkspaceService {
     pub fn new(repo: Arc<dyn CollectionRepository>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            shared_names: Mutex::default(),
+        }
     }
 
     pub fn load_all(&self) -> StorageResult<Vec<Collection>> {
@@ -21,6 +27,10 @@ impl WorkspaceService {
 
     pub fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         self.repo.load_readable()
+    }
+
+    pub fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        self.repo.restore_from_git(collection)
     }
 
     pub fn save(&self, collection: &Collection) -> StorageResult<()> {
@@ -39,19 +49,37 @@ impl WorkspaceService {
         self.repo.root()
     }
 
-    /// Bring the team's environment names into `envs`; also writes the
-    /// template back, so names created here are shared on the next commit.
+    /// Bring the team's environment names into `envs`. Nothing is written
+    /// back (a name a teammate took out would come back), except the first
+    /// file of a workspace.
     pub fn sync_env_template(&self, envs: &mut EnvironmentSet) -> StorageResult<TemplateMerge> {
-        let added = match self.repo.load_env_template()? {
-            Some(template) => envs.merge_template(&template),
-            None => TemplateMerge::default(),
+        let Some(file) = self.repo.load_env_template()? else {
+            self.save_env_template(envs)?;
+            return Ok(TemplateMerge::default());
         };
-        self.repo.save_env_template(&envs.template())?;
+        let added = envs.merge_template(&file);
+        let now = envs.template();
+        match &mut *self.shared_names.lock().expect("shared names") {
+            Some(seen) => seen.catch_up(&file, &now),
+            seen => *seen = Some(now),
+        }
         Ok(added)
     }
 
+    /// Share the names added, changed and taken out on this computer.
     pub fn save_env_template(&self, envs: &EnvironmentSet) -> StorageResult<()> {
-        self.repo.save_env_template(&envs.template())
+        let now = envs.template();
+        let mut seen = self.shared_names.lock().expect("shared names");
+        if seen.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let file = match self.repo.load_env_template()? {
+            Some(file) => file.with_changes(&seen.clone().unwrap_or_default(), &now),
+            None => now.clone(),
+        };
+        self.repo.save_env_template(&file)?;
+        *seen = Some(now);
+        Ok(())
     }
 
     /// `.proto` files from outside the workspace, kept inside it so a request
@@ -256,8 +284,7 @@ fn rebase(nodes: &mut [Node], from: &Path, to: &Path) {
 mod tests {
     use super::*;
     use crate::ports::{ProtoSchema, SchemaIssue};
-    use funnel_domain::{EnvironmentTemplate, Request};
-    use std::sync::Mutex;
+    use funnel_domain::Request;
 
     /// Stores protos in memory under `/ws/protos/`.
     #[derive(Default)]

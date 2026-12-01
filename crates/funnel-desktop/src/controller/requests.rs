@@ -5,7 +5,7 @@ use crate::runtime::AppEvent;
 use crate::state::{AppState, Dialog, RunState, StatusKind, TabId, WsDir, WsStatus};
 use funnel_application::import::curl;
 use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
-use funnel_application::services::prepare::prepare_http;
+use funnel_application::services::prepare::{prepare_grpc, prepare_http};
 use funnel_application::SendContext;
 use funnel_domain::env_save::{self, SaveOutcome};
 use funnel_domain::{RequestError, RequestKind, Response};
@@ -72,7 +72,8 @@ impl Controller {
         let name = request.name.clone();
         let mut scope = state.envs.scope();
         for (k, v) in local {
-            scope.insert(k, v, false);
+            let secret = funnel_domain::environment::looks_secret(&k);
+            scope.insert(k, v, secret);
         }
         let ctx = SendContext {
             scope,
@@ -104,6 +105,8 @@ impl Controller {
             tab.preview = false;
             tab.view.banner_closed = false;
             tab.view.show_full_body = false;
+            // Without a script's changes: they can hold a secret's value.
+            tab.view.sent = Some(tab.draft.clone());
             tab.view.run = RunState::Sending {
                 job,
                 started: Instant::now(),
@@ -251,30 +254,13 @@ impl Controller {
         let RequestKind::Grpc(g) = &tab.draft.kind else {
             return;
         };
-        let scope = state.envs.scope();
-        let resolve = |s: &str| scope.interpolate(s).0;
-        let mut parts = vec!["grpcurl".to_string()];
-        if !g.tls {
-            parts.push("-plaintext".into());
-        }
-        for m in g.metadata.iter().filter(|m| m.enabled) {
-            parts.push(format!("-H '{}: {}'", m.key, resolve(&m.value)));
-        }
-        for file in &g.proto_files {
-            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-                parts.push(format!(
-                    "-import-path '{}' -proto '{}'",
-                    dir.display(),
-                    name.to_string_lossy()
-                ));
+        match prepare_grpc(g, &state.envs.scope(), &state.settings) {
+            Ok(p) => {
+                ctx.copy_text(curl::to_grpcurl(&p));
+                state.toast("Copied as grpcurl");
             }
+            Err(e) => state.toast_error(e.sentence()),
         }
-        let body = compact_json(&resolve(&g.message)).replace('\'', r"'\''");
-        parts.push(format!("-d '{body}'"));
-        parts.push(resolve(&g.address));
-        parts.push(format!("{}/{}", g.service, g.method));
-        ctx.copy_text(parts.join(" "));
-        state.toast("Copied as grpcurl");
     }
 
     pub(super) fn save_response(&mut self, state: &mut AppState, tab_id: TabId) {
@@ -284,7 +270,7 @@ impl Controller {
         let RunState::Done(resp) = &tab.view.run else {
             return;
         };
-        // The body as Funnel has it (JSON pretty-printed); the extension follows the content-type.
+        // The body as received; the extension follows the content-type.
         let live = crate::examples::live(resp);
         if let Some(path) = funnel_save_response::ui::pick_save_path(&live) {
             match funnel_save_response::export::save_to(&path, &live) {
@@ -428,15 +414,19 @@ pub(super) fn on_finished(
     }
 }
 
-/// Write what the request's Capture rules found into `env`, and say so.
-/// The values are marked `auto`, from the request `from`, with the time.
+/// The active environment's name, when it's protected and sending to it asks.
+pub(super) fn protected_env(state: &AppState) -> Option<String> {
+    let env = state.envs.active_env().filter(|e| e.protected)?;
+    state.settings.confirm_production.then(|| env.name.clone())
+}
+
 /// A change sent to a protected environment asks first: shows the dialog and
 /// returns true when it does.
 fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Request, scripts: bool) -> bool {
-    if !state.settings.confirm_production || !request.is_mutating() {
+    if !request.is_mutating() {
         return false;
     }
-    let Some(env) = state.envs.active_env().filter(|e| e.protected) else {
+    let Some(env) = protected_env(state) else {
         return false;
     };
     let method = match &request.kind {
@@ -446,12 +436,14 @@ fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Req
     state.dialog = Some(Dialog::ConfirmProduction {
         tab,
         method,
-        env: env.name.clone(),
+        env,
         scripts,
     });
     true
 }
 
+/// Write what the request's Capture rules found into `env`, and say so.
+/// The values are marked `auto`, from the request `from`, with the time.
 pub(super) fn apply_captures(
     state: &mut AppState,
     saves: Vec<SaveOutcome>,

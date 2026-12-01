@@ -29,6 +29,9 @@ serde_json.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 
+# Previews in Tools; eframe brings it in already.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
 eframe = "0.31"
 egui = "0.31"
 rfd = "0.15"
@@ -51,10 +54,4 @@ copyright = "© Imam Hidayat"
 
 [features]
 # Debug aid: FUNNEL_SCREENSHOT=out.png renders a frame to a PNG and exits.
-screenshot = ["dep:image"]
-
-[dependencies.image]
-version = "0.25"
-optional = true
-default-features = false
-features = ["png"]
+screenshot = []

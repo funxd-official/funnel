@@ -59,6 +59,11 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                     let enter = match state.section {
                         Section::Git if state.git.snapshot.is_some() => Some("commit"),
                         Section::Tests => Some("run test"),
+                        Section::Tools => match state.tools.tool {
+                            crate::state::Tool::TextDiff if state.tools.diff.result.is_some() => Some("edit"),
+                            crate::state::Tool::TextDiff => Some("compare"),
+                            _ => None,
+                        },
                         Section::Settings if state.settings_page == crate::state::SettingsPage::About => None,
                         _ => Some("send"),
                     };

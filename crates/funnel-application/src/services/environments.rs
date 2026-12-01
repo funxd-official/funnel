@@ -1,4 +1,4 @@
-use crate::ports::{EnvironmentRepository, SecretStore, StorageResult};
+use crate::ports::{EnvironmentRepository, SecretStore, StorageError, StorageResult};
 use funnel_domain::{EnvironmentId, EnvironmentSet};
 use std::sync::Arc;
 
@@ -7,15 +7,26 @@ use std::sync::Arc;
 pub struct EnvironmentService {
     repo: Arc<dyn EnvironmentRepository>,
     secrets: Arc<dyn SecretStore>,
+    /// Keeps this workspace's Globals apart in the keychain. Environment
+    /// values already are, by the environment's id.
+    scope: String,
 }
 
 impl EnvironmentService {
-    pub fn new(repo: Arc<dyn EnvironmentRepository>, secrets: Arc<dyn SecretStore>) -> Self {
-        Self { repo, secrets }
+    pub fn new(repo: Arc<dyn EnvironmentRepository>, secrets: Arc<dyn SecretStore>, scope: &str) -> Self {
+        Self {
+            repo,
+            secrets,
+            scope: scope.to_string(),
+        }
     }
 
-    pub fn load(&self) -> EnvironmentSet {
-        let mut set = self.repo.load().unwrap_or_default();
+    /// The saved environments, or an empty set and why they couldn't be read.
+    pub fn load(&self) -> (EnvironmentSet, Option<StorageError>) {
+        let (mut set, problem) = match self.repo.load() {
+            Ok(set) => (set, None),
+            Err(e) => (EnvironmentSet::default(), Some(e)),
+        };
         let env_ids: Vec<EnvironmentId> = set.environments.iter().map(|e| e.id).collect();
         for var in set.variables.iter_mut().filter(|v| v.secret) {
             for env in &env_ids {
@@ -23,11 +34,11 @@ impl EnvironmentService {
                     var.values.insert(*env, value);
                 }
             }
-            if let Some(value) = self.secrets.get(&global_key(&var.name)) {
+            if let Some(value) = self.secrets.get(&global_key(&self.scope, &var.name)) {
                 var.global = value;
             }
         }
-        set
+        (set, problem)
     }
 
     pub fn save(&self, set: &EnvironmentSet) -> StorageResult<()> {
@@ -46,27 +57,52 @@ impl EnvironmentService {
             // A secret's Globals value goes to the keychain as well.
             let global = std::mem::take(&mut var.global);
             if global.is_empty() {
-                self.secrets.delete(&global_key(&var.name));
+                self.secrets.delete(&global_key(&self.scope, &var.name));
             } else {
-                self.secrets.set(&global_key(&var.name), &global)?;
+                self.secrets.set(&global_key(&self.scope, &var.name), &global)?;
             }
         }
-        self.repo.save(&public)
+        // What was saved before and isn't a secret any more (deleted, renamed)
+        // leaves the keychain too. Undo writes the values again.
+        let gone = self.repo.load().map(|old| keys(&self.scope, &old)).unwrap_or_default();
+        self.repo.save(&public)?;
+        let kept = keys(&self.scope, &public);
+        for key in gone.iter().filter(|k| !kept.contains(k)) {
+            self.secrets.delete(key);
+        }
+        Ok(())
     }
+}
+
+/// Every keychain key a set can have.
+fn keys(scope: &str, set: &EnvironmentSet) -> Vec<String> {
+    set.variables
+        .iter()
+        .filter(|v| v.secret)
+        .flat_map(|v| {
+            v.values
+                .keys()
+                .map(|env| secret_key(&v.name, *env))
+                .chain([global_key(scope, &v.name)])
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn secret_key(variable: &str, env: EnvironmentId) -> String {
     format!("{env}/{variable}")
 }
 
-fn global_key(variable: &str) -> String {
-    format!("globals/{variable}")
+fn global_key(scope: &str, variable: &str) -> String {
+    match scope {
+        "" => format!("globals/{variable}"),
+        _ => format!("globals/{scope}/{variable}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::StorageError;
     use funnel_domain::Variable;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -101,7 +137,7 @@ mod tests {
     #[test]
     fn secrets_never_reach_the_repository() {
         let repo = Arc::new(MemRepo::default());
-        let service = EnvironmentService::new(repo.clone(), Arc::new(MemSecrets::default()));
+        let service = EnvironmentService::new(repo.clone(), Arc::new(MemSecrets::default()), "ws");
         let mut set = EnvironmentSet::default();
         let env = set.add_environment("Staging");
         let mut pw = Variable::new("pw");
@@ -111,13 +147,60 @@ mod tests {
 
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].value_in(env), "");
-        assert_eq!(service.load().variables[0].value_in(env), "hunter2");
+        assert_eq!(service.load().0.variables[0].value_in(env), "hunter2");
+    }
+
+    #[test]
+    fn two_workspaces_never_share_a_globals_secret() {
+        let secrets = Arc::new(MemSecrets::default());
+        let open = |scope| EnvironmentService::new(Arc::new(MemRepo::default()), secrets.clone(), scope);
+        let mut set = EnvironmentSet::default();
+        set.variables.push(Variable {
+            name: "key".into(),
+            secret: true,
+            in_globals: true,
+            global: "a's".into(),
+            ..Default::default()
+        });
+        open("a").save(&set).unwrap();
+        let b = open("b");
+        let mut theirs = set.clone();
+        theirs.variables[0].global.clear();
+        b.save(&theirs).unwrap();
+        assert_eq!(b.load().0.variables[0].global, "");
+        assert_eq!(secrets.get(&global_key("a", "key")).as_deref(), Some("a's"));
+    }
+
+    #[test]
+    fn a_deleted_secret_doesnt_come_back() {
+        let secrets = Arc::new(MemSecrets::default());
+        let service = EnvironmentService::new(Arc::new(MemRepo::default()), secrets.clone(), "ws");
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("Staging");
+        let mut token = Variable::new("token");
+        token.secret = true;
+        token.values.insert(env, "old".into());
+        set.variables.push(token);
+        service.save(&set).unwrap();
+        let before = set.clone();
+
+        set.variables.clear();
+        service.save(&set).unwrap();
+        assert_eq!(secrets.get(&secret_key("token", env)), None);
+        // Undo.
+        service.save(&before).unwrap();
+        assert_eq!(service.load().0.variables[0].value_in(env), "old");
+        // Its environment goes: the value too.
+        let mut set = before;
+        set.remove_environment(env);
+        service.save(&set).unwrap();
+        assert_eq!(secrets.get(&secret_key("token", env)), None);
     }
 
     #[test]
     fn a_secret_globals_value_goes_to_the_keychain_too() {
         let repo = Arc::new(MemRepo::default());
-        let service = EnvironmentService::new(repo.clone(), Arc::new(MemSecrets::default()));
+        let service = EnvironmentService::new(repo.clone(), Arc::new(MemSecrets::default()), "ws");
         let mut set = EnvironmentSet::default();
         set.add_environment("Testing");
         set.variables.push(Variable {
@@ -129,6 +212,6 @@ mod tests {
         });
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].global, "");
-        assert_eq!(service.load().variables[0].global, "k-123");
+        assert_eq!(service.load().0.variables[0].global, "k-123");
     }
 }

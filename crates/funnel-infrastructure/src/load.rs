@@ -1,7 +1,7 @@
 //! Load test targets: one prepared request, sent many times over shared
 //! connections (one keep-alive reqwest pool, or N gRPC channels).
 
-use crate::grpc::{code_name, connect, DynamicCodec};
+use crate::grpc::{code_name, connect, metadata, request, timed_out, DynamicCodec};
 use crate::http::{map_error, multipart};
 use crate::proto::{parse_message, ProtoxRegistry};
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use prost_reflect::DynamicMessage;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tonic::metadata::{MetadataKey, MetadataValue};
+use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
 
 pub struct NativeLoadTransport {
@@ -39,7 +39,11 @@ impl LoadTransport for NativeLoadTransport {
             } else {
                 reqwest::redirect::Policy::none()
             })
+            // It would tell the next host this URL, API key included.
+            .referer(false)
             .danger_accept_invalid_certs(!first.verify_tls)
+            // One connection per worker, as oha does; HTTP/2 would share one.
+            .http1_only()
             .pool_max_idle_per_host(usize::MAX)
             .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION"), " (load test)"))
             .build()
@@ -74,11 +78,7 @@ impl LoadTransport for NativeLoadTransport {
                 line: i.line,
                 message: i.message,
             })?;
-            let metadata: Vec<_> = p
-                .metadata
-                .iter()
-                .filter_map(|(k, v)| Some((MetadataKey::from_str(k).ok()?, MetadataValue::from_str(v).ok()?)))
-                .collect();
+            let metadata = metadata(&p.metadata)?;
             calls.push((message, metadata));
         }
         let mut channels = Vec::new();
@@ -124,14 +124,18 @@ impl LoadTarget for HttpTarget {
         };
         let host = host_of(&p.url);
         let secs = p.timeout.as_secs() as u32;
-        let resp = match builder.send().await {
+        let mut resp = match builder.send().await {
             Ok(r) => r,
-            Err(e) => return CallResult::Failed(map_error(&e, &host, secs).sentence()),
+            Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
         };
         let status = resp.status();
         // The whole body counts: the time is until the last byte.
-        if let Err(e) = resp.bytes().await {
-            return CallResult::Failed(map_error(&e, &host, secs).sentence());
+        loop {
+            match resp.chunk().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
+            }
         }
         CallResult::Answered {
             status: format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default())
@@ -142,17 +146,11 @@ impl LoadTarget for HttpTarget {
     }
 }
 
-/// gRPC metadata, parsed once.
-type Metadata = Vec<(
-    MetadataKey<tonic::metadata::Ascii>,
-    MetadataValue<tonic::metadata::Ascii>,
-)>;
-
 struct GrpcTarget {
     channels: Vec<Channel>,
     next: AtomicUsize,
     /// One message (and metadata) per data row.
-    calls: Vec<(DynamicMessage, Metadata)>,
+    calls: Vec<(DynamicMessage, MetadataMap)>,
     path: http::uri::PathAndQuery,
     codec: DynamicCodec,
     timeout: std::time::Duration,
@@ -177,22 +175,19 @@ impl LoadTarget for GrpcTarget {
             );
         }
         let (message, metadata) = &self.calls[variant % self.calls.len()];
-        let mut request = tonic::Request::new(message.clone());
-        for (k, v) in metadata {
-            request.metadata_mut().insert(k.clone(), v.clone());
-        }
+        let request = request(message.clone(), metadata.clone(), self.timeout);
+        let too_slow = || {
+            let after_secs = self.timeout.as_secs() as u32;
+            CallResult::Failed(RequestError::Timeout { after_secs }.sentence())
+        };
         match tokio::time::timeout(
             self.timeout,
             client.unary(request, self.path.clone(), self.codec.clone()),
         )
         .await
         {
-            Err(_) => CallResult::Failed(
-                RequestError::Timeout {
-                    after_secs: self.timeout.as_secs() as u32,
-                }
-                .sentence(),
-            ),
+            Err(_) => too_slow(),
+            Ok(Err(status)) if timed_out(&status) => too_slow(),
             Ok(Ok(_)) => CallResult::Answered {
                 status: "OK".into(),
                 ok: true,

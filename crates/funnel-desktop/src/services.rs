@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// The services bound to one workspace folder.
 pub struct WorkspaceParts {
     pub workspace: WorkspaceService,
+    pub environments: EnvironmentService,
     pub tests: Arc<TestService>,
     pub load: Arc<LoadService>,
 }

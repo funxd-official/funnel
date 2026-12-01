@@ -183,6 +183,11 @@ pub trait CollectionRepository: Send + Sync {
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         self.load_all().map(|c| (c, Vec::new()))
     }
+    /// A collection read from a Git version of its file, with the paths a
+    /// file on disk gets when it loads (and the same limits on them).
+    fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        Ok(collection)
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
@@ -210,7 +215,8 @@ pub trait ScriptRunner: Send + Sync {
 
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
-    fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;
+    /// Every suite that can be read, and what's wrong with the others.
+    fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)>;
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()>;
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()>;
     /// Oldest first.
@@ -413,6 +419,16 @@ pub enum Version<'a> {
     Commit(&'a str),
 }
 
+/// What a conflicted file becomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    Text(String),
+    Deleted,
+    /// One side's file as it is (it isn't text).
+    Ours,
+    Theirs,
+}
+
 /// Version control for the workspace. Push, pull and fetch use the Git
 /// setup of this computer (SSH keys, credential manager); they never ask
 /// for a password interactively.
@@ -466,6 +482,11 @@ pub trait GitPort: Send + Sync {
     fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Bring back the newest stash named `message`; false when there's none.
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// Other files of the item in `path`, left by a rename: the same folder
+    /// and id in the name (`shop.3f9a1c2e.yaml`).
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String>;
+    /// The files [`unstash`](Self::unstash) would bring back.
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String>;
     /// Files under `within` that differ between two revisions.
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>>;
     /// Files under `within` that differ between `rev` and the files on disk.
@@ -473,11 +494,10 @@ pub trait GitPort: Send + Sync {
     /// Write files as they were at `rev` (removing those it didn't have),
     /// without committing.
     fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()>;
-    /// `(working, ours, theirs)` texts of a conflicted file.
-    fn conflict_versions(&self, root: &Path, path: &str)
-        -> GitResult<(Option<String>, Option<String>, Option<String>)>;
-    /// Write the resolved files (`None`: delete) and commit the merge.
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
+    /// A conflicted file, ready to resolve.
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<funnel_domain::merge::MergeFile>;
+    /// Write the resolved files and commit the merge.
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}
@@ -562,7 +582,6 @@ pub trait GitHostApi: Send + Sync {
         provider: funnel_domain::accounts::Provider,
         server: &str,
         token: &str,
-        query: &str,
     ) -> Result<Vec<HostRepo>, HostError>;
     /// What runs at a self-hosted address, e.g. `Bitbucket Data Center 8.19`
     /// (checked as the URL is typed, 21.1b).
@@ -604,7 +623,8 @@ pub trait LoadTransport: Send + Sync {
 
 /// Load tests (YAML in the workspace) and their reports (local).
 pub trait LoadRepository: Send + Sync {
-    fn load_tests(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadTest>>;
+    /// Every load test that can be read, and what's wrong with the others.
+    fn load_tests(&self) -> StorageResult<(Vec<funnel_domain::loadtest::LoadTest>, Vec<String>)>;
     fn save_test(&self, test: &funnel_domain::loadtest::LoadTest) -> StorageResult<()>;
     fn delete_test(&self, id: funnel_domain::loadtest::LoadTestId) -> StorageResult<()>;
     /// Oldest first.

@@ -102,26 +102,45 @@ impl ItemChange {
 /// Line diff (longest common subsequence). Very large inputs fall back to
 /// "all removed, all added" instead of using a lot of memory.
 pub fn diff_lines(old: &str, new: &str) -> Vec<Line> {
-    let a: Vec<&str> = if old.is_empty() {
-        Vec::new()
-    } else {
-        old.lines().collect()
-    };
-    let b: Vec<&str> = if new.is_empty() {
-        Vec::new()
-    } else {
-        new.lines().collect()
-    };
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
     let line = |kind, text: &str| Line {
         kind,
         text: text.to_string(),
     };
-    if a.len() * b.len() > 4_000_000 {
+    let Some(steps) = diff_slices(&a, &b) else {
         return a
             .iter()
             .map(|t| line(LineKind::Removed, t))
             .chain(b.iter().map(|t| line(LineKind::Added, t)))
             .collect();
+    };
+    let (mut i, mut j) = (0, 0);
+    steps
+        .into_iter()
+        .map(|kind| {
+            let text = if kind == LineKind::Added { b[j] } else { a[i] };
+            i += usize::from(kind != LineKind::Added);
+            j += usize::from(kind != LineKind::Removed);
+            line(kind, text)
+        })
+        .collect()
+}
+
+/// What to do with each item to get from `a` to `b`. `None` when the part
+/// that differs is too large to match up.
+pub(crate) fn diff_slices(a: &[&str], b: &[&str]) -> Option<Vec<LineKind>> {
+    // What both start and end with needs no matching.
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let end = a[start..]
+        .iter()
+        .rev()
+        .zip(b[start..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    if a.len() * b.len() > 4_000_000 {
+        return None;
     }
     // lcs[i][j] = LCS length of a[i..] and b[j..].
     let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
@@ -134,22 +153,24 @@ pub fn diff_lines(old: &str, new: &str) -> Vec<Line> {
             };
         }
     }
-    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    let mut out = vec![LineKind::Same; start];
+    let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
         if i < a.len() && j < b.len() && a[i] == b[j] {
-            out.push(line(LineKind::Same, a[i]));
+            out.push(LineKind::Same);
             i += 1;
             j += 1;
         } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
             // Removals first, so a changed line reads "- old / + new".
-            out.push(line(LineKind::Removed, a[i]));
+            out.push(LineKind::Removed);
             i += 1;
         } else {
-            out.push(line(LineKind::Added, b[j]));
+            out.push(LineKind::Added);
             j += 1;
         }
     }
-    out
+    out.extend(std::iter::repeat_n(LineKind::Same, end));
+    Some(out)
 }
 
 // ---------------------------------------------------------------- fields

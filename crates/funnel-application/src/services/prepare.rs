@@ -185,27 +185,10 @@ fn auth_header_value(auth: &Auth, r: &mut Resolver<'_>) -> Option<String> {
         Auth::Bearer { token, prefix } => Some(format!("{} {}", prefix.trim(), r.resolve(token)).trim().to_string()),
         Auth::Basic { username, password } => {
             let raw = format!("{}:{}", r.resolve(username), r.resolve(password));
-            Some(format!("Basic {}", base64(raw.as_bytes())))
+            Some(format!("Basic {}", funnel_domain::tools::encode(raw.as_bytes())))
         }
         _ => None,
     }
-}
-
-fn base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -285,12 +268,5 @@ mod tests {
         };
         let err = prepare_http(&req, &scope(), &Settings::default()).unwrap_err();
         assert_eq!(err, RequestError::UnresolvedVariables(vec!["nope".into()]));
-    }
-
-    #[test]
-    fn encodes_basic_auth() {
-        assert_eq!(base64(b"admin:pw"), "YWRtaW46cHc=");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
     }
 }

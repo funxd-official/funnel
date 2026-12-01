@@ -326,3 +326,90 @@ impl Controller {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::state::DeleteTarget;
+    use funnel_domain::{Collection, HttpRequest, Node, Request, RequestKind};
+
+    fn request(name: &str) -> Request {
+        Request::new(name, RequestKind::Http(HttpRequest::default()))
+    }
+
+    /// Nothing of the user's is lost, and nothing lands in the wrong place.
+    #[test]
+    fn edits_and_environments_stay_with_their_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut c, mut state) = crate::controller::test_app(home.path());
+        let (first, second) = (home.path().join("workspace"), home.path().join("b"));
+        std::fs::create_dir_all(&second).unwrap();
+        let (r, other) = (request("R"), request("Other"));
+        let mut shop = Collection::new("Shop");
+        let cid = shop.id;
+        shop.nodes = vec![Node::Request(r.clone()), Node::Request(other.clone())];
+        state.collections.push(shop);
+        state.mark_collection_dirty(cid);
+        let env = state.envs.add_environment("Client A");
+        state.envs.set_value(env, "token", "secret-a");
+        state.mark_envs_dirty();
+        c.flush(&mut state);
+        assert!(!state.dirty.has_files() && !state.dirty.envs);
+
+        // The folder can't be written: the edit waits, and nothing that
+        // would drop it goes on.
+        let (folder, aside) = (first.join("collections"), first.join("aside"));
+        std::fs::rename(&folder, &aside).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        state.collection_mut(cid).unwrap().find_request_mut(r.id).unwrap().name = "Edited".into();
+        state.mark_collection_dirty(cid);
+        c.flush(&mut state);
+        assert!(state.dirty.has_files());
+        assert!(!c.reload_from_disk(&mut state));
+        c.switch_workspace_now(&mut state, second.clone());
+        assert_eq!(c.services.paths.workspace_dir, first);
+        assert!(!c.may_quit(&mut state), "asks first");
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&aside, &folder).unwrap();
+
+        // Another workspace sees none of it.
+        c.switch_workspace_now(&mut state, second.clone());
+        assert_eq!(c.services.paths.workspace_dir, second);
+        assert!(state.collections.is_empty() && state.envs.environments.is_empty());
+        let shared = std::fs::read_to_string(second.join("environments.yaml")).unwrap_or_default();
+        assert!(!shared.contains("Client A") && !shared.contains("token"), "{shared}");
+        c.switch_workspace_now(&mut state, first);
+        let names = |state: &crate::state::AppState| -> Vec<String> {
+            let c = state.collection(cid).unwrap();
+            c.requests().iter().map(|r| r.name.clone()).collect()
+        };
+        assert_eq!(names(&state), ["Edited", "Other"]);
+        assert_eq!(state.envs.scope().get("token"), Some("secret-a"));
+
+        // Undo keeps what was edited since the delete.
+        c.ask_delete(
+            &mut state,
+            DeleteTarget::Request {
+                collection: cid,
+                id: r.id,
+            },
+        );
+        c.confirm_delete(&mut state);
+        assert_eq!(names(&state), ["Other"]);
+        state
+            .collection_mut(cid)
+            .unwrap()
+            .find_request_mut(other.id)
+            .unwrap()
+            .name = "Other 2".into();
+        c.undo(&mut state);
+        assert_eq!(names(&state), ["Edited", "Other 2"]);
+
+        // Copied into an empty folder, values included.
+        let copy = home.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        c.prepare_workspace_switch(&mut state, copy);
+        c.confirm_workspace_switch(&mut state);
+        assert_eq!(names(&state), ["Edited", "Other 2"]);
+        assert_eq!(state.envs.scope().get("token"), Some("secret-a"));
+    }
+}

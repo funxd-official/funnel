@@ -1,59 +1,37 @@
 //! JSON text laid out for reading, without changing what it says.
 
-/// `text` indented like `serde_json::to_string_pretty`, with its own key
-/// order, numbers and repeated keys kept. `None` when it isn't JSON.
+/// `text` one value per line, with its own key order, numbers and repeated
+/// keys, and `\u00e9` read as `é`. `None` when it isn't JSON.
 pub fn pretty(text: &str) -> Option<String> {
-    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() * 3 / 2);
-    let mut depth = 0;
-    let newline = |out: &mut String, depth: usize| {
-        out.push('\n');
-        out.extend(std::iter::repeat_n("  ", depth));
-    };
-    let mut i = 0;
+    let tidy = crate::tools::format_json(text, false).ok()?;
+    if !tidy.contains('\\') {
+        return Some(tidy);
+    }
+    let bytes = tidy.as_bytes();
+    let mut out = String::with_capacity(tidy.len());
+    let (mut done, mut i) = (0, 0);
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i;
-                i += 1;
-                while bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                let token = &text[start..=i];
-                // `\u00e9` reads as `é`; an escape that isn't a letter stays.
-                match serde_json::from_str::<String>(token) {
-                    Ok(s) if token.contains('\\') => out.push_str(&serde_json::to_string(&s).unwrap_or_default()),
-                    _ => out.push_str(token),
-                }
-            }
-            open @ (b'{' | b'[') => {
-                out.push(open as char);
-                let rest = text[i + 1..].trim_start();
-                if rest.starts_with(['}', ']']) {
-                    // Empty: `{}` on one line.
-                    i = text.len() - rest.len();
-                    out.push(bytes[i] as char);
-                } else {
-                    depth += 1;
-                    newline(&mut out, depth);
-                }
-            }
-            close @ (b'}' | b']') => {
-                depth -= 1;
-                newline(&mut out, depth);
-                out.push(close as char);
-            }
-            b',' => {
-                out.push(',');
-                newline(&mut out, depth);
-            }
-            b':' => out.push_str(": "),
-            b if b.is_ascii_whitespace() => {}
-            b => out.push(b as char),
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while bytes[i] != b'"' {
+            i += if bytes[i] == b'\\' { 2 } else { 1 };
         }
         i += 1;
+        let token = &tidy[start..i];
+        if token.contains('\\') {
+            // An escape that isn't a letter stays.
+            if let Ok(s) = serde_json::from_str::<String>(token) {
+                out.push_str(&tidy[done..start]);
+                out.push_str(&serde_json::to_string(&s).unwrap_or_default());
+                done = i;
+            }
+        }
     }
+    out.push_str(&tidy[done..]);
     Some(out)
 }
 

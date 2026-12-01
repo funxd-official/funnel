@@ -11,6 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+base64 = "0.22"
+# Tidies SQL in Tools. 0.3 because 0.5 needs Rust 1.86.
+sqlformat = "0.3.5"
 semver = { version = "1", features = ["serde"] }
 
 [dev-dependencies]

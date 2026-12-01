@@ -7,8 +7,8 @@ use crate::actions::Action;
 use crate::controller::elapsed_label;
 use crate::state::{ResponsePane, RunState, Tab, TabId};
 use crate::ui::kit::{
-    banner, caption, code_view, code_view_menu, input, link, muted, primary_button, secondary_button, small_link,
-    tab_strip, BannerKind, BannerOutcome, Lang, TabItem,
+    banner, caption, code_view_menu, input, link, muted, primary_button, secondary_button, small_link, tab_strip,
+    BannerKind, BannerOutcome, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, shortcut, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
@@ -620,12 +620,14 @@ fn done(
         ResponsePane::Body => {
             let key = ("resp", tab_id.0, resp.size_bytes, resp.timing.total_ms.to_bits());
             let lang = Lang::guess(&resp.body);
-            if lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_)) {
-                let mut menu = |ui: &mut Ui, line: usize| line_menu(ui, resp, key, line, tab_id, out);
-                code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
-            } else {
-                code_view(ui, key, &resp.body, lang);
-            }
+            let json = lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_));
+            let mut menu = |ui: &mut Ui, line: usize| {
+                if json {
+                    line_menu(ui, resp, key, line, tab_id, out);
+                }
+                tools_menu(ui, resp, &request.name, out);
+            };
+            code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
         }
         ResponsePane::Headers => {
             let list = if resp.headers.is_empty() {
@@ -658,7 +660,7 @@ fn done(
 }
 
 /// Right-click on a line of a JSON body: copy its value, or save it to a
-/// variable (once, or on every send).
+/// variable (once, or on every send), or decode its Base64.
 fn line_menu(
     ui: &mut Ui,
     resp: &Response,
@@ -680,6 +682,7 @@ fn line_menu(
     };
     let Some(path) = path else {
         crate::ui::shell::menu::item(ui, "No value on this line", "", false);
+        crate::ui::shell::menu::sep(ui);
         return;
     };
     // The heading fits the menu: a long path keeps its end.
@@ -706,7 +709,35 @@ fn line_menu(
         out.push(Action::AskSaveVariable(tab_id, path.clone()));
     }
     if crate::ui::shell::menu::item(ui, "Capture on every send", "", true) {
-        out.push(Action::AddSaveRule(tab_id, path));
+        out.push(Action::AddSaveRule(tab_id, path.clone()));
+    }
+    crate::ui::shell::menu::sep(ui);
+    // Only whether it is, not the value: it can be large, and this is kept.
+    let id = id.with("base64");
+    let value = || env_save::value_of(env_save::SaveFrom::Body, &path, resp);
+    let is_base64 = match ui.data(|d| d.get_temp::<bool>(id)) {
+        Some(known) => known,
+        None => {
+            let is = value().is_some_and(|v| funnel_domain::tools::looks_like_base64(&v));
+            ui.data_mut(|d| d.insert_temp(id, is));
+            is
+        }
+    };
+    if is_base64 && crate::ui::shell::menu::item(ui, "Decode Base64", "", true) {
+        out.extend(value().map(|v| Action::Tool(crate::state::ToolAction::DecodeValue(v))));
+    }
+}
+
+/// The ways from a response into Tools.
+fn tools_menu(ui: &mut Ui, resp: &Response, name: &str, out: &mut Vec<Action>) {
+    use crate::state::ToolAction;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if crate::ui::shell::menu::item(ui, "Open body in Text Diff", "", !resp.body.is_empty()) {
+        out.push(Action::Tool(ToolAction::DiffBody(
+            resp.body.clone(),
+            name.to_string(),
+            resp.truncated,
+        )));
     }
 }
 

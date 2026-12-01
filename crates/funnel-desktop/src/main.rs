@@ -83,8 +83,12 @@ fn move_shared_environments(
     std::fs::write(&done, "").map_err(|e| StorageError(format!("Can't write {}: {e}", done.display())))
 }
 
-fn build_services() -> (services::Services, funnel_domain::Settings, Vec<StorageError>) {
-    let mut paths = AppPaths::resolve();
+/// `in_memory`: secrets and tokens aren't put in the keychain. Also what
+/// couldn't be read, to say once the window is open.
+fn build_services(
+    mut paths: AppPaths,
+    in_memory: bool,
+) -> (services::Services, funnel_domain::Settings, Vec<StorageError>) {
     let protos = Arc::new(ProtoxRegistry::new());
     // (search folders are set below, once the settings are read)
 
@@ -105,7 +109,6 @@ fn build_services() -> (services::Services, funnel_domain::Settings, Vec<Storage
         protos.clone(),
         history.clone(),
     ));
-    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
     let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
         Arc::new(MemorySecretStore::default())
     } else {
@@ -202,7 +205,8 @@ fn main() -> eframe::Result {
     let Some(_one_funnel) = single_instance::claim(&AppPaths::resolve().data_dir) else {
         return Ok(());
     };
-    let (services, settings, start_problems) = build_services();
+    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
+    let (services, settings, start_problems) = build_services(AppPaths::resolve(), in_memory);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])

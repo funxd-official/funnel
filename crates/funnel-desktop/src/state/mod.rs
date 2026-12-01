@@ -5,6 +5,7 @@ mod dialogs;
 mod git;
 mod tabs;
 mod tests;
+mod tools;
 mod update;
 mod ws;
 
@@ -12,6 +13,7 @@ pub use dialogs::*;
 pub use git::*;
 pub use tabs::*;
 pub use tests::*;
+pub use tools::*;
 pub use update::*;
 pub use ws::*;
 
@@ -26,6 +28,7 @@ pub enum Section {
     History,
     Env,
     Git,
+    Tools,
     Settings,
 }
 
@@ -245,6 +248,7 @@ pub struct AppState {
     pub tests: TestsState,
     pub workspace: WorkspaceInfo,
     pub git: GitState,
+    pub tools: ToolsState,
     pub settings_page: SettingsPage,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
@@ -277,6 +281,7 @@ impl AppState {
             tests: TestsState::default(),
             workspace: WorkspaceInfo::default(),
             git: GitState::default(),
+            tools: ToolsState::default(),
             settings_page: SettingsPage::Requests,
             dialog: None,
             toasts: Vec::new(),

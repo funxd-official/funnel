@@ -3660,6 +3660,540 @@ def load_cases(tmp, online):
     return results
 
 
+def tool_server():
+    """A local server for the ways from a response into Tools; keeps the paths it was asked for."""
+    import base64
+    import threading
+    import time
+    got = []
+    png = base64.b64encode(tiny_png(2, 1)).decode()
+    bodies = {
+        # Pretty-printed: line 2 is text, line 3 a plain word, line 4 an image.
+        "/values": ("application/json", '{"a":{"b_text":"%s","c_word":"test","d_file":"%s"}}'
+                    % (base64.b64encode(b'{"user":"dina"}').decode(), png)),
+        "/one": ("application/json", '{"a":{"status":"pending"}}'),
+        "/two": ("application/json", '{"a":{"status":"paid"}}'),
+        "/three": ("application/json", '{"a":{"status":"sent"}}'),
+        "/html": ("text/html", "<html>\n<body>hi</body>\n</html>"),
+        "/huge": ("text/plain", "".join("line %07d\n" % i for i in range(500_000))),  # 6.5 MB
+        "/slow": ("application/json", '{"slow":true}'),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            got.append(self.path)
+            if self.path == "/slow":
+                time.sleep(4)
+            ctype, body = bodies.get(self.path, ("application/json", '{"ok":true}'))
+            body = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def tiny_png(width, height):
+    """A valid RGB image without any library."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\0" + b"\xe4\xac\x59" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def rust_text(text):
+    """How state.txt writes a string."""
+    for a, b in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")):
+        text = text.replace(a, b)
+    return '"%s"' % text
+
+
+def tool_cases(tmp, platform=None):
+    """Tools: Text Diff (JSON, SQL, text), Base64 text, Base64 to file and
+    File to Base64; every way in, limits, wrong input, and that nothing is saved."""
+    import base64
+    import io
+    import zipfile
+    results = []
+    d = os.path.join(tmp, "tools" + (platform or ""))
+    src, out_dir = os.path.join(d, "src"), os.path.join(d, "saved")
+    os.makedirs(src, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    base, got = tool_server()
+    tag = " (windows)" if platform else ""
+    b64 = lambda data: base64.b64encode(data).decode()
+
+    def file(name, data):
+        path = os.path.join(src, name)
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return path
+
+    def app(home, script, wait=800):
+        # "Save as…" writes here instead of opening a dialog.
+        env = {"FUNNEL_REPORT_DIR": os.path.join(out_dir, home)}
+        os.makedirs(env["FUNNEL_REPORT_DIR"], exist_ok=True)
+        if platform:
+            env["FUNNEL_PLATFORM"] = platform
+        return run_app(os.path.join(d, home), script, wait, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name + tag, bool(ok), s, os.path.join(d, home)))
+
+    def kept(home, name):
+        return read(os.path.join(d, home, "state-%s.txt" % name))
+
+    def saved(home, name):
+        try:
+            with open(os.path.join(out_dir, home, name), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def part(s, key, inside):
+        """`inside=` within a line such as tool_result=Some("changed=1 …")."""
+        m = re.search(r"\b%s=(\S+)" % inside, field(s, key))
+        return m.group(1).rstrip('")') if m else ""
+
+    def two(left, right, after="key:cmd+Enter,toolwait,x,", before=""):
+        return ("tools,x,%stoolfile:left:%s,toolfile:right:%s,x,toolwait,%sdump" % (before, left, right, after))
+
+    counts = lambda s: tuple(part(s, "tool_result", k) for k in ("changed", "added", "removed"))
+    left_json = '{"id":"ord_8F2K","status":"pending","total":1.10,"items":[{"qty":2,"sku":"KG"}],"retry":30}'
+    right_json = '{"status":"paid","id":"ord_8F2K","items":[{"sku":"KG","qty":3}],"total":1.10,"note":"x"}'
+    A, B = file("a.json", left_json), file("b.json", right_json)
+
+    # ---- ways in
+    s = app("i1", "sample,click:32:378,x,x,dump")
+    add("T1 The Tools icon opens Text Diff", field(s, "section") == "Tools" and field(s, "tool").startswith("TextDiff"), s, "i1")
+    s = app("i2", "tools,x,clickon:Base64 text,x,dump:codec,clickon:Base64 to file,x,dump:decode,"
+                  "clickon:File to Base64,x,dump:encode,clickon:Text Diff,x,dump")
+    add("T2 The sidebar switches between the four tools",
+        field(kept("i2", "codec"), "tool").startswith("Codec") and field(kept("i2", "decode"), "tool").startswith("Decode")
+        and field(kept("i2", "encode"), "tool").startswith("Encode") and field(s, "tool").startswith("TextDiff"), s, "i2")
+    s = app("i3", "sample,palette,x,typetext:File to Base64,x,key:Enter,x,dump")
+    add("T3 Command palette: Tools: File to Base64",
+        field(s, "section") == "Tools" and field(s, "tool").startswith("Encode") and field(s, "dialog") == "none", s, "i3")
+    s = app("i4", "sample,tool:decode,x,tab:0,x,dump:away,tools,x,dump")
+    add("T4 Tools opens on the tool used last", 
+        field(kept("i4", "away"), "section") == "Collections" and field(s, "section") == "Tools"
+        and field(s, "tool").startswith("Decode"), s, "i4")
+    s = app("i5", "sample,tab:1,seturl:%s/never-sent,tools,x,key:cmd+Enter,x,x,tool:codec,x,key:cmd+Enter,x,x,dump" % base)
+    add("T5 Cmd+Enter in Tools never sends the request behind it", "/never-sent" not in got, s, "i5")
+    s = app("i6", "sample,tab:1,seturl:%s/slow,send,tools,key:Escape,x,x,x,x,x,x,dump" % base)
+    add("T6 Esc in Tools doesn't cancel a request being sent", field(s, "response").startswith("200"), s, "i6")
+    s = app("i7", "tools,x,drop:%s;%s,x,toolwait,x,dump:diff,tab:0,sample,x,tab:0,x,drop:%s,x,x,dump" % (A, B, fx("orders.proto")))
+    diff = kept("i7", "diff")
+    add("T7 Two files dropped on Text Diff fill both sides; elsewhere a drop still opens Import",
+        field(diff, "tool_left_name") == '"a.json"' and field(diff, "tool_right_name") == '"b.json"'
+        and field(diff, "dialog") == "none" and field(s, "dialog").startswith("import"), s + diff, "i7")
+
+    # ---- Text Diff: JSON
+    s = app("d1", two(A, B))
+    add("T10 JSON: opened files are tidied, key order and exact numbers kept",
+        '\\n  \\"total\\": 1.10' in field(s, "tool_left")
+        and field(s, "tool_left").index("status") < field(s, "tool_left").index("total"), s, "d1")
+    add("T11 JSON: the differences are counted, key order ignored",
+        counts(s) == ("2", "1", "1") and part(s, "tool_result", "at") == "1/4", s, "d1")
+    add("T12 JSON: the result has - and + lines",
+        '\\n-   \\"status\\": \\"pending\\"' in field(s, "tool_found")
+        and '\\n+   \\"status\\": \\"paid\\"' in field(s, "tool_found"), s, "d1")
+    order_l, order_r = file("ol.json", '{"a":1,"b":2}'), file("or.json", '{ "b": 2, "a": 1 }')
+    s = app("d2", two(order_l, order_r, "key:cmd+Enter,toolwait,x,dump:same,clickon:Ignore key order,x,toolwait,x,"))
+    same = kept("d2", "same")
+    add("T13 Only the order differs: says so; with Ignore key order off it compares again",
+        "Only spacing and key order differ." in field(same, "tool_result")
+        and "same=None" in field(s, "tool_result") and "ignore_order=false" in field(s, "tool_mode"), s + same, "d2")
+    s = app("d3", two(order_l, order_r, "key:cmd+Enter,toolwait,x,toolastext,x,toolwait,x,"))
+    add("T14 Compare as text shows what the formatting hid",
+        field(s, "tool_mode").startswith("Text") and "same=None" in field(s, "tool_result"), s, "d3")
+    s = app("d4", two(A, A))
+    add("T15 The same file twice: no differences", "Both sides are the same." in field(s, "tool_result"), s, "d4")
+    bad = file("bad.json", '{\n  "id": "é"\n  "tier": 1\n}')
+    s = app("d5", two(bad, B, "x,dump:bad,key:cmd+Enter,x,x,"))
+    note = field(kept("d5", "bad"), "tool_left_note")
+    add("T16 Negative: broken JSON says the line and column, and the text stays as it was",
+        "Invalid JSON: Line 3, column 3: expected" in note and field(s, "tool_left") == rust_text('{\n  "id": "é"\n  "tier": 1\n}'),
+        s, "d5")
+    add("T17 Negative: it can't be compared as JSON", field(s, "tool_result") == "None", s, "d5")
+    s = app("d6", two(bad, B, "x,toolbanner:left,x,toolwait,x,"))
+    add("T18 The banner's Compare as text compares it anyway",
+        field(s, "tool_mode").startswith("Text") and field(s, "tool_result") != "None", s, "d6")
+    s = app("d7", two(bad, B, "x,toolfocus:left,x,typetext:z,x,"))
+    add("T19 Typing takes the banner away", field(s, "tool_left_note") == "None" and field(s, "tool_left").startswith('"z{'), s, "d7")
+    s = app("d8", "tools,x,clickon:Auto format,x," + two(order_l, B, "")[len("tools,x,"):])
+    add("T20 Auto format off: the text stays as it was opened",
+        "auto=false" in field(s, "tool_mode") and field(s, "tool_left") == rust_text('{"a":1,"b":2}'), s, "d8")
+    s = app("d9", "tools,x,clickon:Auto format,x,toolfile:left:%s,x,toolwait,key:cmd+shift+F,x,dump" % order_l)
+    add("T21 Shift+Cmd+F formats on demand", field(s, "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}'), s, "d9")
+
+    # ---- editing
+    s = app("e1", "tools,x,x,typetext:[1],x,typetext: ,x,typetext:2,x,dump")
+    add("T22 Opening Tools puts the cursor on the left; typing goes there", field(s, "tool_left") == '"[1] 2"', s, "e1")
+    s = app("e2", "tools,x,x,pastetext:%s,x,x,dump" % order_l)
+    add("T23 A paste in the editor is tidied and named",
+        field(s, "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}') and field(s, "tool_left_name") == '"Pasted"', s, "e2")
+    s = app("e3", "tools,x,x,typetext:[7],x,toolpaste:right:%s,x,x,dump" % order_l)
+    add("T24 The right side's Paste link doesn't touch the left, which has the cursor",
+        field(s, "tool_left") == '"[7]"' and '\\"a\\": 1' in field(s, "tool_right"), s, "e3")
+    s = app("e4", two(A, B, "toolclear:left,x,dump:cleared,toastaction,x,"))
+    cleared = kept("e4", "cleared")
+    add("T25 Clear empties a side and Undo brings it back, name included",
+        field(cleared, "tool_left") == '""' and "Left side cleared" in field(cleared, "toasts")
+        and "ord_8F2K" in field(s, "tool_left") and field(s, "tool_left_name") == '"a.json"', s + cleared, "e4")
+    s = app("e5", two(A, B, "toolfile:left:%s,x,toolwait,x,dump:new,toastaction,x," % order_l))
+    add("T26 Opening another file over a side can be undone too",
+        field(kept("e5", "new"), "tool_left_name") == '"ol.json"' and field(s, "tool_left_name") == '"a.json"', s, "e5")
+    s = app("e6", two(A, B, "key:F6,x,dump:swapped,key:cmd+Enter,toolwait,x,dump:result,key:F6,x,toolwait,x,"))
+    swapped, result = kept("e6", "swapped"), kept("e6", "result")
+    add("T27 F6 swaps the sides, also in the result (which is compared again)",
+        field(swapped, "tool_left_name") == '"b.json"' and counts(result) == ("2", "1", "1")
+        and '\\n-   \\"note\\"' in field(result, "tool_found") and '\\n+   \\"note\\"' in field(s, "tool_found"), s, "e6")
+    s = app("e7", two(A, B, "key:cmd+Enter,toolwait,x,dump:result,key:cmd+Enter,x,x,typetext:z,x,"))
+    add("T28 Cmd+Enter goes back to editing, with the cursor on the left",
+        field(kept("e7", "result"), "tool_result") != "None" and field(s, "tool_result") == "None"
+        and field(s, "tool_left").startswith('"z{'), s, "e7")
+    s = app("e8", "tools,x,toolfile:left:%s,x,toolwait,key:cmd+Enter,x,clickon:tool-compare,x,dump" % A)
+    add("T29 Negative: one side empty compares nothing", field(s, "tool_result") == "None", s, "e8")
+    s = app("e9", two(A, B, "clickon:tool-compare,x,toolwait,x,dump:result,clickon:tool-edit,x,"))
+    add("T30 The Compare and Edit buttons do the same",
+        counts(kept("e9", "result")) == ("2", "1", "1") and field(s, "tool_result") == "None", s, "e9")
+
+    # ---- moving around the result
+    s = app("n1", two(A, B, "key:cmd+Enter,toolwait,x,key:F7,x,dump:next,key:shift+F7,x,key:shift+F7,x,dump:wrapped,"
+                            "clickon:tool-next,x,clickon:tool-next,x,dump:clicked,clickon:tool-previous,x,"))
+    at = lambda name: part(kept("n1", name), "tool_result", "at")
+    add("T31 F7, Shift+F7 and the arrows step through the differences and wrap around",
+        (at("next"), at("wrapped"), at("clicked"), part(s, "tool_result", "at")) == ("2/4", "4/4", "2/4", "1/4"), s, "n1")
+    s = app("n2", two(A, B, "key:cmd+Enter,toolwait,x,key:cmd+shift+R,x,"))
+    add("T32 Shift+Cmd+R copies the result",
+        field(s, "tool_copied").startswith('Some("  {') and "Copied to clipboard" in field(s, "toasts"), s, "n2")
+    lines = ["line %d" % i for i in range(60)]
+    other = list(lines)
+    other[30] = "line 30 changed"
+    L1, L2 = file("l1.txt", "\n".join(lines)), file("l2.txt", "\n".join(other))
+    text_mode = "clickon:seg-Text,x,"
+    s = app("n3", two(L1, L2, "key:cmd+Enter,toolwait,x,x,dump:folded,clickon:tool-fold,x,", text_mode))
+    folded = kept("n3", "folded")
+    add("T33 Unchanged lines fold, and a click opens them",
+        part(folded, "tool_result", "folds") == "2" and part(s, "tool_result", "folds") == "1"
+        and counts(s) == ("1", "0", "0"), s + folded, "n3")
+
+    # ---- SQL and text
+    q1 = file("q1.sql", "select o.id , c.email from orders o where o.status='pending' limit 50")
+    q2 = file("q2.sql", "SELECT o.id, c.email\nFROM orders o\nWHERE o.status = 'paid' LIMIT 100")
+    sql_mode = "clickon:seg-SQL,x,"
+    s = app("q1", two(q1, q2, before=sql_mode))
+    add("T40 SQL: both sides are tidied, so only real changes show",
+        field(s, "tool_left").startswith(rust_text("SELECT\n  o.id,\n  c.email\nFROM")[:-1]) and counts(s) == ("2", "0", "0"), s, "q1")
+    q3 = file("q3.sql", "SELECT O.ID from x")
+    q4 = file("q4.sql", "select O.ID\nFROM x")
+    s = app("q2", two(q3, q4, before=sql_mode))
+    add("T41 SQL: keyword case and spacing alone are no difference", "Both sides are the same." in field(s, "tool_result"), s, "q2")
+    open_quote = file("q5.sql", "SELECT id\nFROM o\nWHERE o.status = 'pending")
+    s = app("q3", two(open_quote, q2, "x,", sql_mode))
+    add("T42 Negative: a quote that never closes says where",
+        "Unclosed quote: Line 3, column 18" in field(s, "tool_left_note"), s, "q3")
+    dialects = file("q6.sql", "SELECT $$it's$$, 'it''s', 'C:\\', \"a'b\", `c\"d` -- it's\nFROM t WHERE a = {{id}} AND b = :b")
+    s = app("q4", two(dialects, q2, before=sql_mode))
+    add("T43 Edge: dialect quotes, comments and {{variables}} aren't errors and keep their text",
+        field(s, "tool_left_note") == "None" and field(s, "tool_result") != "None" and "{{id}}" in field(s, "tool_left")
+        and "$$it's$$" in field(s, "tool_left") and "'it''s'" in field(s, "tool_left"), s, "q4")
+    s = app("q5", two(bad, B, "x,dump:json,clickon:seg-Text,x,"))
+    add("T44 Switching the mode takes a JSON error away",
+        "Invalid JSON" in field(kept("q5", "json"), "tool_left_note") and field(s, "tool_left_note") == "None", s, "q5")
+    crlf, lf = file("crlf.txt", b"a\r\nb\r\n"), file("lf.txt", b"a\nb\n")
+    s = app("x1", two(crlf, lf, before=text_mode))
+    add("T45 Text: line endings alone are no difference", "Only line endings differ." in field(s, "tool_result"), s, "x1")
+    odd = file("odd.txt", "Ünï ☕ 日本\n\ttab\n" + "x" * 5000)
+    odd2 = file("odd2.txt", "Ünï ☕ 中国\n\ttab\n" + "x" * 4999 + "y")
+    s = app("x2", two(odd, odd2, before=text_mode))
+    add("T46 Edge: Unicode, tabs and a 5,000-character line compare without trouble", counts(s) == ("2", "0", "0"), s, "x2")
+    bom = file("bom.json", b"\xef\xbb\xbf" + b'{"a":1}')
+    s = app("x3", two(bom, order_l, ""))
+    add("T47 Edge: a byte-order mark is dropped", field(s, "tool_left") == rust_text('{\n  "a": 1\n}'), s, "x3")
+
+    # ---- limits
+    many = ["{ \"id\": %d }" % i for i in range(60_000)]
+    few = list(many)
+    few[40_000] = "{ \"id\": -1 }"
+    M1, M2 = file("m1.txt", "\n".join(many)), file("m2.txt", "\n".join(few))
+    s = app("l1", two(M1, M2, "key:cmd+Enter,x,toolwait,x,x,", text_mode))
+    add("T50 One change in 60,000 lines still lines up",
+        "aligned=true" in field(s, "tool_result") and counts(s) == ("1", "0", "0"), s, "l1")
+    W1 = file("w1.txt", "\n".join("a%d" % i for i in range(2100)))
+    W2 = file("w2.txt", "\n".join("b%d" % i for i in range(2100)))
+    s = app("l2", two(W1, W2, "key:cmd+Enter,x,toolwait,x,", text_mode))
+    add("T51 Edge: too many different lines aren't aligned, but are shown",
+        "aligned=false" in field(s, "tool_result") and counts(s) == ("0", "2100", "2100")
+        and part(s, "tool_result", "at") == "1/1", s, "l2")
+    big = file("big.txt", b"x" * (5 * 1024 * 1024 + 1))
+    s = app("l3", two(big, B, "x,"))
+    add("T52 Negative: a text file over 5 MB is refused, with its size",
+        "Too large: big.txt is 5.0 MB. Text Diff opens files up to 5.0 MB. [Choose another" in field(s, "tool_left_note")
+        and field(s, "tool_left") == '""', s, "l3")
+    s = app("l3b", "tools,x,x,pastetext:%s,x,x,dump" % big)
+    add("T52a Negative: pasting over 5 MB with the cursor in the editor is refused too",
+        "Too large: The text is 5.0 MB. The limit is 5.0 MB." in field(s, "tool_left_note")
+        and field(s, "tool_left") == '""', s, "l3b")
+    picture = file("logo.png", tiny_png(3, 2))
+    s = app("l4", two(picture, B, "x,"))
+    add("T53 Negative: a file that isn't text says so", "Not text: logo.png isn't UTF-8 text." in field(s, "tool_left_note"), s, "l4")
+    s = app("l5", two(os.path.join(src, "gone.json"), B, "x,"))
+    add("T54 Negative: a file that isn't there says why", "Couldn't open" in field(s, "toasts"), s, "l5")
+    empty = file("empty.txt", b"")
+    s = app("l6", two(empty, B, "key:cmd+Enter,x,"))
+    add("T55 Edge: an empty file opens and compares nothing", field(s, "tool_result") == "None" and field(s, "dialog") == "none", s, "l6")
+    deep = file("deep.json", "[" * 5000 + "]" * 5000)
+    s = app("l7", two(deep, B, "x,"))
+    add("T56 Edge: JSON nested 5,000 deep is refused, not a crash", "nested too deeply" in field(s, "tool_left_note"), s, "l7")
+
+    # ---- Base64 text
+    words = '{"user":"dina"}\nKirim ☕'
+    plain = file("plain.txt", words)
+    out = lambda s: field(s, "tool_codec_output")
+    to_decode = "tool:codec,x,clickon:seg-Decode,x,"
+    s = app("c1", "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+shift+R,x,dump" % plain)
+    add("T60 Encode: text on the left becomes Base64 on the right; Shift+Cmd+R copies it",
+        out(s) == rust_text(b64(words.encode())) and field(s, "tool_codec_decode") == "false"
+        and field(s, "tool_copied") == 'Some("%s")' % b64(words.encode()), s, "c1")
+    coded = file("coded.txt", b64(words.encode()))
+    s = app("c2", to_decode + "toolpaste:codec:%s,x,x,dump" % coded)
+    add("T61 Decode: Base64 on the left becomes text on the right, Unicode included",
+        out(s) == rust_text(words) and field(s, "tool_codec_decode") == "true", s, "c2")
+    s = app("c3", "tool:codec,x,x,typetext:h,x,typetext:i,x,dump:hi,key:F6,x,dump:swapped,clickon:tool-swap,x,dump")
+    hi, swapped = kept("c3", "hi"), kept("c3", "swapped")
+    add("T62 Typing works at once; F6 and Swap turn the result into the input and back",
+        out(hi) == '"aGk="' and field(swapped, "tool_codec") == '"aGk="' and out(swapped) == '"hi"'
+        and field(swapped, "tool_codec_decode") == "true"
+        and field(s, "tool_codec") == '"hi"' and out(s) == '"aGk="', s + hi + swapped, "c3")
+    for i, (what, text, want) in enumerate([
+            ("URL-safe", "Pj4_Pz8-", ">>???>"), ("a data URL", "data:text/plain;base64,aGk=", "hi"),
+            ("wrapped lines", "aG\r\nVs\n bG8=", "hello"), ("no padding", "aGVsbG8", "hello")]):
+        f = file("form%d.txt" % i, text)
+        s = app("c4%d" % i, to_decode + "toolpaste:codec:%s,x,x,dump" % f)
+        add("T63 Decode takes " + what, out(s) == rust_text(want), s, "c4%d" % i)
+    wrong = file("wrong.txt", "YWJj\nYW%j")
+    s = app("c5", to_decode + "toolpaste:codec:%s,x,x,toolbanner:codec,x,x,typetext:Z,x,dump:typed,"
+                              "toolpaste:codec:%s,x,x,dump" % (wrong, wrong))
+    add("T64 Negative: a wrong character is placed, and Go to it puts the cursor before it",
+        "Not Base64: Character 8 (line 2, column 3): \\\"%\\\" isn't allowed. [Go to it]" in field(s, "tool_codec_note")
+        and field(kept("c5", "typed"), "tool_codec") == rust_text("YWJj\nYWZ%j"), s, "c5")
+    s = app("c6", to_decode + "toolpaste:codec:%s,x,x,dump:ok,toolfocus:codec,x,typetext:%%,x,key:F6,x,dump" % coded)
+    add("T65 Negative: an error empties the old result, and there is nothing to swap",
+        out(kept("c6", "ok")) == rust_text(words) and out(s) == '""'
+        and field(s, "tool_codec_decode") == "true" and field(s, "tool_codec").startswith('"%'), s, "c6")
+    cut = file("cut.txt", "YWJjY")
+    s = app("c7", to_decode + "toolpaste:codec:%s,x,x,dump:cut,clickon:seg-Encode,x,x,dump" % cut)
+    add("T66 Negative: Base64 that stops early says so; picking Encode keeps the text and works it out again",
+        "Cut short" in field(kept("c7", "cut"), "tool_codec_note") and field(s, "tool_codec") == '"YWJjY"'
+        and field(s, "tool_codec_note") == "None" and out(s) == rust_text(b64(b"YWJjY")), s, "c7")
+    image = file("image.b64", b64(tiny_png(3, 2)))
+    s = app("c8", to_decode + "toolpaste:codec:%s,x,x,dump:note,toolbanner:codec,x,toolwait,x,dump" % image)
+    add("T67 Bytes that aren't text say what they are, and Open as file takes them along",
+        "Not text: These bytes look like PNG. [Open as file]" in field(kept("c8", "note"), "tool_codec_result")
+        and field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "c8")
+    s = app("c9", "tool:codec,x,toolfile:codec:%s,x,toolwait,x,dump:big,toolbanner:codec,x,toolwait,x,dump" % big)
+    add("T68 Text over 5 MB is refused; its banner opens it in File to Base64",
+        "[Use File to Base64]" in field(kept("c9", "big"), "tool_codec_note") and field(s, "tool").startswith("Encode")
+        and "bytes=5242881" in field(s, "tool_encoded"), s, "c9")
+    s = app("c10", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump:cleared,toastaction,x,dump" % plain)
+    add("T69 Clear empties both sides, and Undo works the result out again",
+        field(kept("c10", "cleared"), "tool_codec") == '""' and out(kept("c10", "cleared")) == '""'
+        and field(s, "tool_codec") == rust_text(words) and out(s) == rust_text(b64(words.encode())), s, "c10")
+
+    # The divider is in the middle of the work area, 284 px from the left.
+    s = app("c11", "tool:codec,x,toolpaste:codec:%s,x,x,drag:782:400:882:400,x,x,dump:moved,tool:left,x,dump:diff,"
+                   "tool:codec,x,dblclick:882:400,x,x,dump" % plain)
+    share = lambda st: float((re.search(r"split=Some\(([\d.]+)\)", field(st, "tool")) or [0, 0])[1])
+    add("T69a The divider can be dragged, is the same in every tool, and a double-click puts it back",
+        0.55 < share(kept("c11", "moved")) < 0.65 and share(kept("c11", "diff")) == share(kept("c11", "moved"))
+        and "split=None" in field(s, "tool"), s, "c11")
+    s = app("c12", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:860:150,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:860:150,x,clickon:Use as input,x,x,dump" % plain)
+    add("T69b Right-click on the result: Copy all, and Use as input swaps",
+        field(kept("c12", "copied"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_codec") == rust_text(b64(words.encode())) and out(s) == rust_text(words), s, "c12")
+    s = app("c12b", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:900:600,x,clickon:Copy all,x,dump:result,"
+                    "rclick:400:600,x,clickon:Copy all,x,dump" % plain)
+    add("T69b2 Right-click works on the empty space too: under the result and in the input",
+        field(kept("c12b", "result"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_copied") == "Some(%s)" % rust_text(words), s, "c12b")
+    s = app("c13", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:782:500:882:500,x,x,dump:moved,rclick:400:180,x,"
+                             "clickon:Copy left line,x,"))
+    add("T69c The result of Text Diff: the divider moves over it, and a right-click copies a line",
+        0.55 < share(kept("c13", "moved")) < 0.65 and field(s, "tool_copied") == 'Some("{")', s, "c13")
+    # Rows start at y 162 (22 px each); the right side's text at x 782 + 50.
+    s = app("c15", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:834:195:1000:195,x,copyevent,x,x,dump:right,"
+                             "rclick:860:195,x,clickon:Copy selection,x,dump:menu,drag:336:173:450:195,x,copyevent,x,x,"
+                             "dump:left,click:500:640,x,x,"))
+    marked = lambda name: field(kept("c15", name), "tool_marked")
+    add("T69e The result can be marked on the right and on the left, copied with Cmd+C or the menu, and let go",
+        marked("right") == 'Some("  \\"id\\": \\"ord_8F2K\\",")' and field(kept("c15", "right"), "tool_copied") == marked("right")
+        and marked("menu") == marked("right") and marked("left").startswith('Some("{\\n  ')
+        and field(kept("c15", "left"), "tool_copied") == marked("left") and field(s, "tool_marked") == "None", s, "c15")
+    s = app("c16", "tools,x,clickon:Auto format,x,toolfile:left:%s,x,toolwait,x,x,clickon:tool-format-0,x,x,dump:one,"
+                   "clickon:seg-Text,x,x,dump" % order_l)
+    add("T69f Format on one side tidies it without comparing",
+        field(kept("c16", "one"), "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}')
+        and field(s, "tool_result") == "None", s, "c16")
+    s = app("c17", "tools,x,toolfile:left:%s,x,toolwait,x,x,rclick:500:600,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:500:600,x,clickon:Clear,x,x,dump" % M1)
+    add("T69g Large text, which can't be edited, has the menu too",
+        field(kept("c17", "copied"), "tool_copied").startswith('Some("{ \\"id\\": 0 }') and field(s, "tool_left") == '""', s, "c17")
+    s = app("c18", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,rclick:1000:400,x,clickon:Save as…,x,x,dump"
+            % file("menu.b64", b64(tiny_png(3, 2))))
+    add("T69h Right-click on the file that was found saves it", saved("c18", "decoded.png") == tiny_png(3, 2), s, "c18")
+    s = app("c14", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump" % plain)
+    add("T69d An emptied side is no longer called Pasted", field(s, "tool_codec_name") == '""', s, "c14")
+
+    # ---- Base64 to file
+    png = tiny_png(3, 2)
+    book = io.BytesIO()
+    with zipfile.ZipFile(book, "w") as z:
+        z.writestr("[Content_Types].xml", "<x/>")
+        z.writestr("xl/workbook.xml", "<workbook/>")
+    letter = io.BytesIO()
+    with zipfile.ZipFile(letter, "w") as z:
+        z.writestr("word/document.xml", "<x/>")
+    xls = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 64 + "Workbook".encode("utf-16-le") + b"\0" * 64
+    pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    for kind, ext, data, known in [
+            ("Png", "png", png, True), ("Pdf", "pdf", pdf, True), ("Xlsx", "xlsx", book.getvalue(), True),
+            ("Xls", "xls", xls, True), ("Gif", "gif", b"GIF89a" + b"\0" * 20, True),
+            ("Webp", "webp", b"RIFF\0\0\0\0WEBPVP8 " + b"\0" * 8, True),
+            ("Jpg", "jpg", b"\xff\xd8\xff\xe0" + b"\0" * 20, True),
+            ("Other", "bin", letter.getvalue(), False)]:
+        home = "f-" + ext
+        f = file("as-%s.b64" % ext, b64(data))
+        s = app(home, "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,x,dump" % f)
+        add("T70 %s is found from its bytes and saved byte for byte" % ext.upper(),
+            field(s, "tool_decoded_as") == '%s name="decoded.%s"' % (kind, ext)
+            and ("None bytes" in field(s, "tool_decoded")) != known and saved(home, "decoded." + ext) == data, s, home)
+    s = app("f-png", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump" % file("as-png.b64", b64(png)))
+    add("T71 An image has its size and a preview", "size=Some((3, 2)) preview=true" in field(s, "tool_decoded"), s, "f-png")
+    s = app("f-jpg", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump" % os.path.join(src, "as-jpg.b64"))
+    add("T72 Edge: a broken image has no preview and still can be saved",
+        "preview=false" in field(s, "tool_decoded") and saved("f-jpg", "decoded.jpg") is not None, s, "f-jpg")
+    as_pdf = os.path.join(src, "as-pdf.b64")
+    s = app("f1", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,tooltype:xlsx,x,dump:xlsx,key:cmd+S,x,tooltype:auto,x,dump" % as_pdf)
+    add("T73 Choosing XLSX for a PDF renames it, doesn't convert it, and Auto goes back",
+        field(kept("f1", "xlsx"), "tool_decoded_as") == 'Xlsx name="decoded.xlsx"' and saved("f1", "decoded.xlsx") == pdf
+        and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
+    s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
+    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:no/such/folder.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    add("T75 Negative: a save that fails says so", "Couldn't save" in field(s, "toasts"), s, "f3")
+    s = app("f4", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump:ok,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,dump" % (as_pdf, wrong))
+    add("T76 Negative: bad Base64 takes the old file away, so nothing stale is saved",
+        "Pdf" in field(kept("f4", "ok"), "tool_decoded") and field(s, "tool_decoded") == "None"
+        and "Not Base64" in field(s, "tool_decode_note") and saved("f4", "decoded.pdf") is None, s, "f4")
+    heavy = os.urandom(6 * 1024 * 1024)
+    s = app("f5", "tool:decode,x,toolfile:decode:%s,x,toolwait,x,toolwait,key:cmd+S,x,x,dump" % file("heavy.b64", b64(heavy)), 2000)
+    add("T77 8 MB of Base64 is decoded in the background and saved whole", saved("f5", "decoded.bin") == heavy, s, "f5")
+    over = file("over.b64", b"QUJD" * (7 * 1024 * 1024))
+    s = app("f6", "tool:decode,x,toolfile:decode:%s,x,toolwait,x,dump" % over)
+    add("T78 Negative: Base64 of a file over 20 MB is refused", "Too large: over.b64 is 28.0 MB" in field(s, "tool_decode_note"), s, "f6")
+    s = app("f7", "tool:decode,x,click:700:500,x,key:Escape,x,pastetext:%s,x,toolwait,x,dump" % as_pdf)
+    add("T79 A paste with no cursor anywhere lands in the editor", "Pdf" in field(s, "tool_decoded"), s, "f7")
+
+    # ---- File to Base64
+    logo = file("logo-funnel.png", png)
+    want = "data:image/png;base64," + b64(png)
+    s = app("o1", "tool:encode,x,drop:%s,x,toolwait,x,key:cmd+shift+R,x,dump" % logo)
+    add("T80 A dropped image becomes a data URL; Shift+Cmd+R copies it",
+        field(s, "tool_output").startswith(rust_text(want)) and field(s, "tool_copied") == 'Some("%s")' % want, s, "o1")
+    s = app("o2", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,clickon:Data URL,x,dump:plain,clickon:seg-76,x,x,dump" % logo)
+    wrapped = "\n".join(re.findall(".{1,76}", b64(png)))
+    add("T81 Without Data URL it is plain Base64, and can be wrapped",
+        field(kept("o2", "plain"), "tool_output").startswith(rust_text(b64(png)))
+        and field(s, "tool_output").startswith(rust_text(wrapped)), s, "o2")
+    s = app("o3", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % big)
+    add("T82 Edge: the copied text is all of it, not the part on screen",
+        "len=%d" % (len("data:application/octet-stream;base64,") + 4 * ((5 * 1024 * 1024 + 1 + 2) // 3)) in field(s, "tool_output"), s, "o3")
+    huge = file("huge.bin", b"\0" * (20 * 1024 * 1024 + 1))
+    s = app("o4", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,toolfile:encode:%s,x,toolwait,x,dump" % (logo, huge))
+    add("T83 Negative: a file over 20 MB is refused, and the one before stays",
+        "Too large: huge.bin is 20.0 MB. The limit is 20.0 MB." in field(s, "tool_encoded") and "Png" in field(s, "tool_encoded"), s, "o4")
+    s = app("o5", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump:empty,toolclear:encode,x,dump" % empty)
+    add("T84 Edge: an empty file encodes without trouble, and Clear empties the page",
+        "bytes=0" in field(kept("o5", "empty"), "tool_encoded") and field(s, "tool_encoded").startswith("None"), s, "o5")
+    s = app("o6", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % src)
+    add("T85 Negative: a folder isn't opened", "Couldn't open" in field(s, "toasts") and field(s, "tool_encoded").startswith("None"), s, "o6")
+
+    # ---- from a response (line 2 of the body is at y 295, as in the capture cases)
+    ask = "sample,tab:1,seturl:%s%s,send,x,x,rclick:%d:%d,x,"
+    s = app("r1", ask % (base, "/values", 940, 295) + "clickon:Decode Base64,x,x,dump")
+    add("T90 Right-click a Base64 text value: Decode Base64 opens it as text, in the Decode direction",
+        field(s, "section") == "Tools" and field(s, "tool").startswith("Codec")
+        and field(s, "tool_codec_decode") == "true"
+        and field(s, "tool_codec_output") == rust_text('{"user":"dina"}'), s, "r1")
+    s = app("r2", ask % (base, "/values", 940, 339) + "clickon:Decode Base64,x,toolwait,x,dump")
+    add("T91 Right-click a Base64 image: Decode Base64 opens it as a file",
+        field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "r2")
+    s = app("r3", ask % (base, "/values", 940, 317) + "clickon:Decode Base64,x,x,dump")
+    add("T92 Negative: a plain word has no Decode Base64", field(s, "section") == "Collections", s, "r3")
+    again = "tab:1,seturl:%s%s,send,x,x,rclick:940:295,x,clickon:Open body in Text Diff,x,x,toolwait,x,"
+    to_diff = "clickon:Open body in Text Diff,x,x,"
+    s = app("r4", ask % (base, "/one", 940, 295) + to_diff + "dump:one," + again % (base, "/two") + "dump:two,"
+            + again % (base, "/three") + "dump:three,toastaction,x,x,dump")
+    one, second, third = kept("r4", "one"), kept("r4", "two"), kept("r4", "three")
+    add("T93 Open body in Text Diff fills the left, then the right and compares",
+        "pending" in field(one, "tool_left") and field(one, "tool_result") == "None"
+        and "paid" in field(second, "tool_right") and counts(second) == ("1", "0", "0"), s + one + second, "r4")
+    add("T94 With both sides filled the right is replaced, and Undo brings it back",
+        "pending" in field(third, "tool_left") and "sent" in field(third, "tool_right")
+        and "Right side replaced" in field(third, "toasts") and "paid" in field(s, "tool_right"), s + third, "r4")
+    s = app("r5", ask % (base, "/html", 940, 273) + to_diff + "dump")
+    add("T95 A body that isn't JSON can be compared too",
+        field(s, "section") == "Tools" and "<body>hi</body>" in field(s, "tool_left"), s, "r5")
+    s = app("r6", "sample,tab:1,seturl:%s/huge,send,x,x,x,rclick:940:420,x,%sx,dump" % (base, to_diff), 2000)
+    add("T96 Edge: a response cut at 5 MB says only its start is here",
+        "Large: Only the first 5.0 MB of this response is here." in field(s, "tool_left_note"), s, "r6")
+
+    # ---- nothing is saved, nothing breaks
+    secret = file("secret.json", '{"token":"tool-secret-9f2c"}')
+    home = os.path.join(d, "p1")
+    s = app("p1", "sample,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
+                  "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+S,x,x,x,dump" % (secret, B, secret))
+    found = []
+    for root, _, files in os.walk(home):
+        for name in files:
+            if name.startswith("state") or name in ("shot.png", "stderr.txt"):
+                continue
+            with open(os.path.join(root, name), "rb") as f:
+                data = f.read()
+            if b"tool-secret" in data or b64(b'{"token":"tool-secret')[:20].encode() in data:
+                found.append(name)
+    add("T100 Nothing put into Tools is written to disk",
+        "tool-secret" in field(s, "tool_codec") and not found, s + "\n".join(found), "p1")
+    s = app("p1", "tools,x,dump")
+    add("T101 After a restart Tools is empty", field(s, "tool_left") == '""' and field(s, "tool_codec") == '""', s, "p1")
+    s = app("p2", "sample,winsize:1024:640,x,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
+                  "key:cmd+Enter,x,tool:codec,x,toolpaste:codec:%s,x,clickon:seg-Decode,x,clickon:seg-Encode,x,key:F6,x,tool:decode,x,toolpaste:decode:%s,x,toolwait,x,"
+                  "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % (bad, B, plain, image, logo))
+    add("T102 Every tool draws at the minimum window size",
+        field(s, "tool").startswith("Encode") and "Png" in field(s, "tool_decoded"), s, "p2")
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--offline", action="store_true", help="skip cases that need the internet")
@@ -3772,6 +4306,10 @@ def main():
         results += group("scripts", lambda: script_cases(tmp))
     if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
         results += group("stability", lambda: stability_cases(tmp))
+    if not args.k or args.k.lower() in ("tools", "tool", "diff", "base64", "edge", "negative"):
+        results += group("tools", lambda: tool_cases(tmp))
+    if not args.k or args.k.lower() in ("tools", "toolswin"):
+        results += group("tools (windows)", lambda: tool_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += group("privacy", lambda: privacy_cases(tmp, not args.offline))
 

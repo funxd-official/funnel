@@ -1,6 +1,7 @@
 use crate::ids::{CollectionId, FolderId, RequestId};
 use crate::request::{Protocol, Request};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// A collection is one YAML file on disk: a named tree of folders and requests.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +196,66 @@ impl Collection {
     }
 
     /// Copy a request right below the original ("Get user copy").
+    /// Every request and folder in it.
+    pub fn keys(&self) -> HashSet<NodeKey> {
+        fn go(nodes: &[Node], out: &mut HashSet<NodeKey>) {
+            for n in nodes {
+                out.insert(n.key());
+                if let Node::Folder(f) = n {
+                    go(&f.children, out);
+                }
+            }
+        }
+        let mut out = HashSet::new();
+        go(&self.nodes, &mut out);
+        out
+    }
+
+    /// Make every request and folder id the only one: in this collection and
+    /// among `seen`, those of the collections before it. The same request twice
+    /// is kept once; one that differs gets an id of its own. Whether anything
+    /// changed.
+    pub fn own_ids(&mut self, seen: &mut HashSet<NodeKey>) -> bool {
+        fn go(
+            nodes: &mut Vec<Node>,
+            elsewhere: &HashSet<NodeKey>,
+            here: &mut HashMap<NodeKey, Node>,
+            changed: &mut bool,
+        ) {
+            nodes.retain_mut(|node| {
+                let key = node.key();
+                match here.get(&key) {
+                    Some(first) if first == node => {
+                        *changed = true;
+                        return false;
+                    }
+                    Some(_) => {}
+                    None if elsewhere.contains(&key) => {}
+                    None => {
+                        here.insert(key, node.clone());
+                        if let Node::Folder(f) = node {
+                            go(&mut f.children, elsewhere, here, changed);
+                        }
+                        return true;
+                    }
+                }
+                *changed = true;
+                match node {
+                    Node::Request(r) => r.id = RequestId::new(),
+                    Node::Folder(f) => {
+                        f.id = FolderId::new();
+                        go(&mut f.children, elsewhere, here, changed);
+                    }
+                }
+                true
+            });
+        }
+        let mut changed = false;
+        go(&mut self.nodes, seen, &mut HashMap::new(), &mut changed);
+        seen.extend(self.keys());
+        changed
+    }
+
     pub fn duplicate_request(&mut self, id: RequestId) -> Option<RequestId> {
         let path = path_to(&self.nodes, id)?;
         let mut copy = self.find_request(id)?.clone();
@@ -384,6 +445,34 @@ fn remove_at(nodes: &mut Vec<Node>, path: &[usize]) -> Option<Request> {
 mod tests {
     use super::*;
     use crate::request::{HttpRequest, RequestKind};
+
+    #[test]
+    fn ids_a_merge_left_twice_become_one_each() {
+        let request = |name: &str| Request::new(name, RequestKind::Http(Default::default()));
+        let (a, b, d) = (request("A"), request("B"), request("D"));
+        let mut edited = b.clone();
+        edited.name = "B edited".into();
+        let mut f = Folder::new("F");
+        f.children = vec![Node::Request(d.clone()), Node::Request(a.clone())];
+        let mut c = Collection::new("Shop");
+        c.nodes = [a.clone(), b.clone(), edited].into_iter().map(Node::Request).collect();
+        c.nodes.push(Node::Folder(f.clone()));
+        c.nodes.push(Node::Folder(f));
+        let mut seen = HashSet::new();
+        assert!(c.own_ids(&mut seen));
+        let names: Vec<_> = c.requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["A", "B", "B edited", "D"], "the same one is kept once");
+        assert_eq!(c.find_request(b.id).unwrap().name, "B");
+        assert_eq!(c.keys().len(), 5, "four requests and a folder, each its own id");
+        assert!(!c.own_ids(&mut HashSet::new()), "nothing left to change");
+
+        // One moved to another collection on one side, edited on the other.
+        let mut other = Collection::new("Other");
+        other.nodes = vec![Node::Request(d.clone()), Node::Request(request("E"))];
+        assert!(other.own_ids(&mut seen));
+        assert_eq!(other.requests().len(), 2);
+        assert!(other.find_request(d.id).is_none());
+    }
 
     #[test]
     fn remove_and_undo_restores_position() {

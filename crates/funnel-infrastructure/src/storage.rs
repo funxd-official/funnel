@@ -164,7 +164,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> StorageResult<()> {
 }
 
 /// Every file that can be read, and what's wrong with the others.
-fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> (Vec<T>, Vec<String>) {
+fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> (Vec<(PathBuf, T)>, Vec<String>) {
     let (mut out, mut problems) = (Vec::new(), Vec::new());
     let merging = crate::paths::merge_in_progress(workspace);
     for path in paths {
@@ -177,11 +177,67 @@ fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> 
                 serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))
             });
         match read {
-            Ok(item) => out.push(item),
+            Ok(item) => out.push((path, item)),
             Err(e) => problems.push(e.to_string()),
         }
     }
     (out, problems)
+}
+
+/// Two files with one id (a file copied by hand, a name two people changed):
+/// saving one would delete the other, so the second gets an id of its own
+/// from `renew`. The file named as Funnel names it (`file`) keeps the id.
+/// Each renewed item comes with the file it was read from.
+fn own_ids<T, I: Copy + Eq + std::hash::Hash>(
+    mut read: Vec<(PathBuf, T)>,
+    id: impl Fn(&T) -> I,
+    file: impl Fn(&T) -> PathBuf,
+    renew: impl Fn(&mut T),
+) -> Vec<(T, Option<PathBuf>)> {
+    let mut keeper = std::collections::HashMap::new();
+    for (i, (path, item)) in read.iter().enumerate() {
+        let named = file(item) == *path;
+        let first = keeper.entry(id(item)).or_insert((i, named));
+        if named && !first.1 {
+            *first = (i, true);
+        }
+    }
+    let renewed: Vec<bool> = read
+        .iter()
+        .enumerate()
+        .map(|(i, (_, item))| keeper[&id(item)].0 != i)
+        .collect();
+    read.drain(..)
+        .zip(renewed)
+        .map(|((path, mut item), again)| {
+            if again {
+                renew(&mut item);
+            }
+            (item, again.then_some(path))
+        })
+        .collect()
+}
+
+/// Write what [`own_ids`] renewed to its own file, then drop the one it was
+/// read from; while a merge is open, files are left to Git.
+fn keep_own_ids<T>(
+    items: Vec<(T, Option<PathBuf>)>,
+    workspace: &Path,
+    problems: &mut Vec<String>,
+    save: impl Fn(&T) -> StorageResult<()>,
+) -> Vec<T> {
+    let merging = crate::paths::merge_in_progress(workspace);
+    let mut out = Vec::new();
+    for (item, old) in items {
+        if let Some(old) = old.filter(|_| !merging) {
+            match save(&item) {
+                Ok(()) => drop(fs::remove_file(old)),
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        out.push(item);
+    }
+    out
 }
 
 /// Read a file Funnel saves over later. One that can't be read is moved
@@ -285,9 +341,23 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         let local: LocalPaths = read_json(&self.local_paths)?;
-        let (mut out, problems) = read_readable::<Collection>(self.collection_files(), &self.root);
-        for collection in &mut out {
+        let (mut read, mut problems) = read_readable::<Collection>(self.collection_files(), &self.root);
+        for (_, collection) in &mut read {
             self.restore_paths(collection, &local);
+        }
+        let renew = |c: &mut Collection| {
+            c.id = CollectionId::new();
+            c.own_ids(&mut c.keys());
+        };
+        let items = own_ids(read, |c| c.id, |c| self.file_for(c), renew);
+        let mut out = keep_own_ids(items, &self.root, &mut problems, |c| self.save(c));
+        // Requests too: a merge can leave one in two places.
+        let mut seen = std::collections::HashSet::new();
+        let merging = crate::paths::merge_in_progress(&self.root);
+        for collection in &mut out {
+            if collection.own_ids(&mut seen) && !merging {
+                problems.extend(self.save(collection).err().map(|e| e.to_string()));
+            }
         }
         Ok((out, problems))
     }
@@ -655,6 +725,11 @@ impl FileTestRepository {
         }
     }
 
+    fn file_for(&self, s: &TestSuite) -> PathBuf {
+        self.suites_dir
+            .join(format!("{}.{}.yaml", slug(&s.name), short_id(s.id)))
+    }
+
     fn files_with_id(&self, id: SuiteId) -> Vec<PathBuf> {
         files_of(&self.suites_dir, &id.to_string())
     }
@@ -671,13 +746,14 @@ impl TestRepository for FileTestRepository {
             .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
             .collect();
         paths.sort();
-        Ok(read_readable(paths, &self.workspace))
+        let (read, mut problems) = read_readable::<TestSuite>(paths, &self.workspace);
+        let items = own_ids(read, |s| s.id, |s| self.file_for(s), |s| s.id = SuiteId::new());
+        let out = keep_own_ids(items, &self.workspace, &mut problems, |s| self.save_suite(s));
+        Ok((out, problems))
     }
 
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
-        let target = self
-            .suites_dir
-            .join(format!("{}.{}.yaml", slug(&suite.name), short_id(suite.id)));
+        let target = self.file_for(suite);
         let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
         replace_by_id(
             &target,
@@ -734,6 +810,10 @@ impl FileLoadRepository {
         self.runs_file.with_file_name("load_calls")
     }
 
+    fn file_for(&self, t: &LoadTest) -> PathBuf {
+        self.dir().join(format!("{}.{}.yaml", slug(&t.name), short_id(t.id)))
+    }
+
     fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
         files_of(&self.dir(), &id.to_string())
     }
@@ -757,8 +837,8 @@ impl LoadRepository for FileLoadRepository {
             .collect();
         paths.sort();
         let local: LocalPaths = read_json(&self.local_paths())?;
-        let (mut out, problems) = read_readable::<LoadTest>(paths, &self.workspace);
-        for test in &mut out {
+        let (mut read, mut problems) = read_readable::<LoadTest>(paths, &self.workspace);
+        for (_, test) in &mut read {
             // Its rows are sent to the server: from the YAML, only a file
             // inside the workspace; this computer's outside pick from `local`.
             test.data_file = test
@@ -767,6 +847,8 @@ impl LoadRepository for FileLoadRepository {
                 .filter(|f| inside_workspace(Path::new(f)))
                 .or_else(|| local.get(&test.id.to_string()).cloned());
         }
+        let items = own_ids(read, |t| t.id, |t| self.file_for(t), |t| t.id = LoadTestId::new());
+        let out = keep_own_ids(items, &self.workspace, &mut problems, |t| self.save_test(t));
         Ok((out, problems))
     }
 
@@ -790,9 +872,7 @@ impl LoadRepository for FileLoadRepository {
             write_json(&self.local_paths(), &local)?;
         }
         let test = &portable;
-        let target = self
-            .dir()
-            .join(format!("{}.{}.yaml", slug(&test.name), short_id(test.id)));
+        let target = self.file_for(test);
         let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
         let text = format!("# Funnel load test.\n{yaml}");
         let olds = self.files_with_id(test.id);
@@ -1089,6 +1169,63 @@ mod history_prune_tests {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    /// Saving one used to delete the other.
+    #[test]
+    fn a_file_copied_by_hand_becomes_an_item_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let collections = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let suites = FileTestRepository::new(ws.clone(), dir.path().join("runs.jsonl"));
+        let loads = FileLoadRepository::new(ws.clone(), dir.path().join("load.jsonl"));
+        let mut shop = Collection::new("Shop");
+        shop.nodes
+            .push(Node::Request(Request::new("A", RequestKind::Http(Default::default()))));
+        let suite = TestSuite::new("Smoke");
+        let load = LoadTest::new("Peak", shop.id, shop.requests()[0].id);
+        collections.save(&shop).unwrap();
+        suites.save_suite(&suite).unwrap();
+        loads.save_test(&load).unwrap();
+        // `shop.1a2b3c4d.yaml` → `a-copy.1a2b3c4d.yaml`, sorted before it.
+        let copy = |folder: &str| {
+            let of = |p: &PathBuf| p.extension().is_some_and(|e| e == "yaml");
+            let mut files = fs::read_dir(ws.join(folder)).unwrap().map(|e| e.unwrap().path());
+            let file = files.find(of).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            let text = fs::read_to_string(&file).unwrap().replace("name: A", "name: A copy");
+            let (_, rest) = name.split_once('.').unwrap();
+            fs::write(file.with_file_name(format!("a-copy.{rest}")), text).unwrap();
+        };
+        ["collections", "tests", "tests/load"].into_iter().for_each(copy);
+
+        let (read, problems) = collections.load_readable().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let (kept, own): (Vec<_>, Vec<_>) = read.iter().partition(|c| c.id == shop.id);
+        assert_eq!(kept, [&shop], "the one Funnel named keeps its ids");
+        assert_eq!(own[0].requests()[0].name, "A copy");
+        assert_ne!(own[0].requests()[0].id, shop.requests()[0].id);
+        collections.save(&shop).unwrap();
+        assert_eq!(collections.load_readable().unwrap().0.len(), 2, "both stay");
+        let again = collections.load_readable().unwrap().0;
+        assert!(again.iter().all(|c| read.contains(c)), "and nothing changes any more");
+
+        let read = suites.load_suites().unwrap().0;
+        assert!(read.len() == 2 && read.contains(&suite) && read[0].id != read[1].id);
+        suites.save_suite(&suite).unwrap();
+        assert_eq!(suites.load_suites().unwrap().0.len(), 2);
+        let read = loads.load_tests().unwrap().0;
+        assert!(read.len() == 2 && read.contains(&load) && read[0].id != read[1].id);
+        loads.save_test(&load).unwrap();
+        assert_eq!(loads.load_tests().unwrap().0.len(), 2);
+
+        // While a merge is open the files are Git's.
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::write(ws.join(".git/MERGE_HEAD"), "x").unwrap();
+        copy("collections");
+        let before = fs::read_dir(ws.join("collections")).unwrap().count();
+        assert_eq!(collections.load_readable().unwrap().0.len(), 3);
+        assert_eq!(fs::read_dir(ws.join("collections")).unwrap().count(), before);
+    }
 
     #[test]
     fn requests_and_steps_are_spaced_but_bodies_are_left_alone() {

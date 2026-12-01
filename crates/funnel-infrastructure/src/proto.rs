@@ -614,7 +614,7 @@ mod imports {
             }
             if chars[i] == '[' {
                 let end = bracket_end(&chars, i);
-                let inner: String = chars[i + 1..end.saturating_sub(1)].iter().collect();
+                let inner: String = chars[i + 1..end.saturating_sub(1).max(i + 1)].iter().collect();
                 let kept: Vec<String> = split_top(&inner)
                     .into_iter()
                     .filter(|e| !is_option(e))
@@ -719,5 +719,20 @@ mod imports {
             parts.push(cur);
         }
         parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Half downloaded, or still being typed: an error, never a crash.
+    #[test]
+    fn a_cut_proto_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.proto");
+        let text = "syntax = \"proto3\";\nimport \"google/api/annotations.proto\";\nmessage A { string a = 1 [";
+        std::fs::write(&file, text).unwrap();
+        assert!(ProtoxRegistry::new().load(&[file]).is_err());
     }
 }

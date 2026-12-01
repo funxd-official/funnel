@@ -94,7 +94,8 @@ impl WsTransport for TungsteniteWsTransport {
                 host: host.clone(),
                 detail,
             })?;
-        let handshake = tokio_tungstenite::client_async_tls(request, tcp);
+        let handshake =
+            tokio_tungstenite::client_async_tls_with_config(request, tcp, None, Some(crate::tls::connector()));
         let (stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
             .await
             .map_err(|_| RequestError::Timeout {

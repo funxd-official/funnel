@@ -1610,6 +1610,8 @@ dependencies = [
  "protox",
  "reqwest",
  "rquickjs",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1619,6 +1621,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tonic",
+ "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
 ]
 
@@ -4675,7 +4678,6 @@ dependencies = [
  "futures-util",
  "log",
  "rustls",
- "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -4769,7 +4771,6 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "prost",
- "rustls-native-certs",
  "rustls-pemfile",
  "socket2 0.5.10",
  "tokio",
@@ -4779,7 +4780,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]

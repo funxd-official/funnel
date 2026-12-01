@@ -30,10 +30,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
         _ => 0,
     };
-    let body = match &tab.view.run {
-        RunState::Done(r) => Some(r.body.clone()),
-        _ => None,
-    };
+    let has_body = matches!(tab.view.run, RunState::Done(_));
     let console_item = console_tab(&tab.view);
     // On the Console there's no response to save, and the tabs need the room.
     let on_console = tab.view.response_pane == ResponsePane::Console;
@@ -74,9 +71,9 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             if below_layout && !on_console {
                 save_menu(ui, live.as_ref(), &name, tab_id, out);
             }
-            if let Some(b) = body.as_ref().filter(|_| !on_console) {
+            if let (RunState::Done(r), false) = (&tab.view.run, on_console) {
                 if small_link(ui, "Copy", c::SOFT).clicked() {
-                    out.push(Action::Copy(b.clone()));
+                    out.push(Action::Copy(r.body.clone()));
                 }
             }
             if tab.view.banner_closed && status_label(ui, &tab.view.run) {
@@ -97,7 +94,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         response_content(&mut child, tab, cx, tab_id, out);
     }
 
-    footer(ui, rect, footer_h, tab, body.is_some(), !below_layout, out);
+    footer(ui, rect, footer_h, tab, has_body, !below_layout, out);
 }
 
 /// Save Response ▾ (as an example, to a file); greyed out until there's a response.
@@ -999,7 +996,11 @@ fn failed(
         RequestError::Tls { detail, .. } => {
             muted(
                 ui,
-                "For local servers with self-signed certificates, turn off Verify TLS in this request's Options tab.",
+                if matches!(draft.kind, RequestKind::Http(_)) {
+                    "For local servers with self-signed certificates, turn off Verify TLS in this request's Options tab."
+                } else {
+                    "For local servers with self-signed certificates, add the certificate to this computer's trusted ones."
+                },
             );
             ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());
         }

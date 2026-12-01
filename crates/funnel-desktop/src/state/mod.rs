@@ -167,6 +167,11 @@ impl Dirty {
         self.since = Some(Instant::now());
     }
 
+    /// Collections, tests or load tests not on disk yet.
+    pub fn has_files(&self) -> bool {
+        !self.collections.is_empty() || !self.suites.is_empty() || !self.loads.is_empty()
+    }
+
     pub fn is_due(&self) -> bool {
         self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(700))
     }

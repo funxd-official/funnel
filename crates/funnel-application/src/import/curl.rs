@@ -1,6 +1,7 @@
 //! cURL ↔ request conversion: paste a command to import, "Copy as cURL" to export.
 
 use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
+use funnel_domain::loadtest::{shell_arg, shell_quote};
 use funnel_domain::{url, Auth, Body, BodyKind, HttpMethod, HttpRequest, KeyValue, MultipartField};
 
 /// Flags that don't change the request itself.
@@ -271,16 +272,16 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
 
 /// "Copy as cURL" for a resolved request.
 pub fn to_curl(p: &PreparedHttp) -> String {
-    let mut parts = vec![format!("curl -X {} {}", p.method, quote(&p.url))];
+    let mut parts = vec![format!("curl -X {} {}", p.method, shell_quote(&p.url))];
     for (k, v) in &p.headers {
-        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+        parts.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
     }
     match &p.body {
         PreparedBody::None => {}
-        PreparedBody::Bytes(b) => parts.push(format!("--data-raw {}", quote(&String::from_utf8_lossy(b)))),
+        PreparedBody::Bytes(b) => parts.push(format!("--data-raw {}", shell_quote(&String::from_utf8_lossy(b)))),
         PreparedBody::Form(pairs) => {
             for (k, v) in pairs {
-                parts.push(format!("--data-urlencode {}", quote(&format!("{k}={v}"))));
+                parts.push(format!("--data-urlencode {}", shell_quote(&format!("{k}={v}"))));
             }
         }
         PreparedBody::Multipart(fields) => {
@@ -289,7 +290,7 @@ pub fn to_curl(p: &PreparedHttp) -> String {
                     PreparedPart::Text { name, value } => format!("{name}={value}"),
                     PreparedPart::File { name, path } => format!("{name}=@{}", path.display()),
                 };
-                parts.push(format!("-F {}", quote(&arg)));
+                parts.push(format!("-F {}", shell_quote(&arg)));
             }
         }
     }
@@ -317,25 +318,25 @@ pub fn to_grpcurl(p: &PreparedGrpc) -> String {
         parts.push("-plaintext".into());
     }
     for (k, v) in &p.metadata {
-        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+        parts.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
     }
     for file in &p.proto_files {
         let set = file
             .extension()
             .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc");
         if set {
-            parts.push(format!("-protoset {}", quote(&file.display().to_string())));
+            parts.push(format!("-protoset {}", shell_quote(&file.display().to_string())));
         } else if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
             parts.push(format!(
                 "-import-path {} -proto {}",
-                quote(&dir.display().to_string()),
-                quote(&name.to_string_lossy())
+                shell_quote(&dir.display().to_string()),
+                shell_quote(&name.to_string_lossy())
             ));
         }
     }
-    parts.push(format!("-d {}", quote(&p.message_json)));
-    parts.push(quote(&p.address));
-    parts.push(format!("{}/{}", p.service, p.method));
+    parts.push(format!("-d {}", shell_quote(&p.message_json)));
+    parts.push(shell_quote(&p.address));
+    parts.push(shell_arg(&format!("{}/{}", p.service, p.method)));
     parts.join(" ")
 }
 
@@ -346,10 +347,6 @@ fn take_header(headers: &mut Vec<KeyValue>, name: &str) -> Option<String> {
 
 fn pretty_json(s: &str) -> String {
     funnel_domain::json::pretty(s).unwrap_or_else(|| s.to_string())
-}
-
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// Split a shell command into words, honouring quotes and `\` line breaks.
@@ -525,7 +522,7 @@ mod tests {
             tls: false,
             proto_files: vec!["/w/a.binpb".into(), "/w/b.proto".into()],
             service: "s.S".into(),
-            method: "M".into(),
+            method: "M;x".into(),
             message_json: r#"{"n":"it's"}"#.into(),
             metadata: vec![("authorization".into(), "Bearer t'1".into())],
             timeout: std::time::Duration::from_secs(1),
@@ -547,7 +544,7 @@ mod tests {
                 "-d",
                 r#"{"n":"it's"}"#,
                 "h:1",
-                "s.S/M"
+                "s.S/M;x"
             ]
         );
     }

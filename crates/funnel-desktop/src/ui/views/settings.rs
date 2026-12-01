@@ -137,7 +137,7 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
             toggle_row(
                 ui,
                 "Verify TLS certificates",
-                "Turn off only for self-signed local servers",
+                "REST only. Turn off only for self-signed local servers",
                 &mut s.verify_tls,
             );
             ui.add_space(18.0);

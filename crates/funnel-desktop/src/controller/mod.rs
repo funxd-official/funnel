@@ -555,14 +555,19 @@ impl Controller {
         state.toasts.retain(|t| t.created.elapsed() < t.ttl);
     }
 
-    /// Edits that can't be saved yet (a merge is open) would be lost by
+    /// Edits that can't be saved (a merge is open, the disk is full) would be lost by
     /// quitting: the first try says so, a second one within 10 s quits.
     pub fn may_quit(&mut self, state: &mut AppState) -> bool {
-        let unsaved = state.tabs.iter().any(crate::state::Tab::is_dirty)
-            || !state.dirty.collections.is_empty()
-            || !state.dirty.suites.is_empty()
-            || !state.dirty.loads.is_empty();
-        if !(state.git.merging() && unsaved) {
+        let merging = state.git.merging();
+        let locked = state.git.files_locked();
+        if !locked {
+            self.flush(state);
+        }
+        let unsaved = state.dirty.has_files()
+            || !locked && state.dirty.envs
+            || merging && state.tabs.iter().any(crate::state::Tab::is_dirty);
+        // Git at work is waited for in `before_exit`.
+        if !unsaved || locked && !merging {
             return true;
         }
         if state.quit_asked.is_some_and(|t| t.elapsed() < UNDO_WINDOW) {
@@ -570,8 +575,16 @@ impl Controller {
         }
         state.quit_asked = Some(Instant::now());
         state.toasts.push(crate::state::Toast {
-            title: "Unsaved edits wait for the merge".into(),
-            detail: Some("Finish or abort the merge in Git to save them. Quit again to leave without them.".into()),
+            title: if merging {
+                "Unsaved edits wait for the merge".into()
+            } else {
+                "Some edits couldn't be saved".into()
+            },
+            detail: Some(if merging {
+                "Finish or abort the merge in Git to save them. Quit again to leave without them.".into()
+            } else {
+                "Check the disk and the folder's permissions. Quit again to leave without them.".into()
+            }),
             undo: None,
             action: None,
             created: Instant::now(),
@@ -659,6 +672,13 @@ impl Controller {
         }
     }
 
+    /// Save, and say whether it's safe to read the files again or to leave
+    /// them: false (the reason was shown) when an edit couldn't be written.
+    fn flush_or_stop(&mut self, state: &mut AppState) -> bool {
+        self.flush(state);
+        state.git.files_locked() || !state.dirty.has_files()
+    }
+
     /// Write every pending change: tab drafts into collections, then files.
     pub fn flush(&mut self, state: &mut AppState) {
         // While Git changes the workspace, edits wait in memory: writing
@@ -707,13 +727,11 @@ impl Controller {
             || !state.dirty.suites.is_empty()
             || !state.dirty.loads.is_empty()
             || state.dirty.envs;
-        for cid in std::mem::take(&mut state.dirty.collections) {
-            if let Some(c) = state.collection(cid) {
-                if let Err(e) = self.services.workspace.save(c) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
+        let mut ids = std::mem::take(&mut state.dirty.collections);
+        save_each(&mut ids, &mut errors, |id| {
+            state.collection(id).map_or(Ok(()), |c| self.services.workspace.save(c))
+        });
+        state.dirty.collections = ids;
         // Name the requests steps and load tests use, for people reading the files.
         let label = |state: &AppState, c: funnel_domain::CollectionId, r: funnel_domain::RequestId| {
             state
@@ -750,35 +768,38 @@ impl Controller {
                 test.request_name = name;
             }
         }
-        for id in std::mem::take(&mut state.dirty.suites) {
-            if let Some(suite) = state.tests.suite(id) {
-                if let Err(e) = self.services.tests.save_suite(suite) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
-        for id in std::mem::take(&mut state.dirty.loads) {
-            if let Some(test) = state.tests.load.test(id) {
-                if let Err(e) = self.services.load.save_test(test) {
-                    errors.push(e.to_string());
-                }
-            }
-        }
+        let mut ids = std::mem::take(&mut state.dirty.suites);
+        save_each(&mut ids, &mut errors, |id| {
+            let suite = state.tests.suite(id);
+            suite.map_or(Ok(()), |s| self.services.tests.save_suite(s))
+        });
+        state.dirty.suites = ids;
+        let mut ids = std::mem::take(&mut state.dirty.loads);
+        save_each(&mut ids, &mut errors, |id| {
+            let test = state.tests.load.test(id);
+            test.map_or(Ok(()), |t| self.services.load.save_test(t))
+        });
+        state.dirty.loads = ids;
         if std::mem::take(&mut state.dirty.envs) {
-            if let Err(e) = self.services.environments.save(&state.envs) {
-                errors.push(e.to_string());
-            }
             // Names (never values) go to the workspace so the team sees them.
-            if let Err(e) = self.services.workspace.save_env_template(&state.envs) {
-                errors.push(e.to_string());
+            for saved in [
+                self.services.environments.save(&state.envs),
+                self.services.workspace.save_env_template(&state.envs),
+            ] {
+                if let Err(e) = saved {
+                    errors.push(e.to_string());
+                    state.dirty.envs = true;
+                }
             }
         }
         if std::mem::take(&mut state.dirty.settings) {
             if let Err(e) = self.services.settings.save(&state.settings) {
                 errors.push(e.to_string());
+                state.dirty.settings = true;
             }
         }
-        state.dirty.since = None;
+        // What failed stays unsaved and is tried again.
+        state.dirty.since = (!errors.is_empty()).then(|| Instant::now() + Duration::from_secs(30));
         // The Changes list follows what was just saved.
         if wrote {
             self.git_refresh(state);
@@ -994,4 +1015,35 @@ fn move_tab(state: &mut AppState, from: usize, to: usize) {
     let tab = state.tabs.remove(from);
     state.tabs.insert(to.min(state.tabs.len()), tab);
     state.active = active.and_then(|id| state.tabs.iter().position(|t| t.id == id));
+}
+/// Save each item; those that fail stay in `ids`.
+fn save_each<T: Copy + Eq + std::hash::Hash>(
+    ids: &mut std::collections::HashSet<T>,
+    errors: &mut Vec<String>,
+    save: impl Fn(T) -> funnel_application::ports::StorageResult<()>,
+) {
+    ids.retain(|id| match save(*id) {
+        Ok(()) => false,
+        Err(e) => {
+            errors.push(e.to_string());
+            true
+        }
+    });
+}
+
+#[cfg(test)]
+mod save_tests {
+    #[test]
+    fn what_cant_be_saved_stays_unsaved() {
+        let mut ids = std::collections::HashSet::from([1, 2, 3]);
+        let mut errors = Vec::new();
+        super::save_each(&mut ids, &mut errors, |id| match id {
+            2 => Err(funnel_application::ports::StorageError("disk full".into())),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            (ids.into_iter().collect::<Vec<_>>(), errors),
+            (vec![2], vec!["disk full".to_string()])
+        );
+    }
 }

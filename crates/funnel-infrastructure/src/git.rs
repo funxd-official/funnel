@@ -526,6 +526,16 @@ fn unpushed(root: &Path, rev: &str) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Files a merge stopped on. `-z`: names as they are, not `"\303\234ber.md"`.
+fn conflicted(root: &Path) -> Vec<String> {
+    run(root, &["diff", "--name-only", "--diff-filter=U", "-z"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Where `within` sits in the repository: `""` or `"sub/dir/"`.
 fn prefix(within: &Path) -> GitResult<String> {
     run(within, &["rev-parse", "--show-prefix"])
@@ -703,11 +713,7 @@ impl GitPort for GitCli {
         let merging = run(root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
             .is_ok()
             .then(|| MergeInfo {
-                files: run(root, &["diff", "--name-only", "--diff-filter=U"])
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::to_string)
-                    .collect(),
+                files: conflicted(root),
                 theirs: upstream.clone().unwrap_or_else(|| "the remote".into()),
                 theirs_author: run(root, &["log", "-1", "--format=%an", "MERGE_HEAD"]).unwrap_or_default(),
             });
@@ -960,10 +966,10 @@ impl GitPort for GitCli {
             )
         };
         if let Err(e) = result {
-            let conflicted = run(root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let conflicted = conflicted(root);
             if !conflicted.is_empty() {
                 // The merge stays open: the conflicts are resolved in Funnel (26–28).
-                return Ok(PullOutcome::Conflicts(conflicted.lines().map(str::to_string).collect()));
+                return Ok(PullOutcome::Conflicts(conflicted));
             }
             return Err(e);
         }

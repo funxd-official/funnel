@@ -566,9 +566,9 @@ mod tests {
         let mut cut = http(200, r#"{"x":[1,"#);
         assert!(!not_bad.evaluate(&cut).passed);
         cut.truncated = true;
-        cut.raw = br#"{"x":[1],"id":"bad"}"#[..].into();
+        cut.raw = br#"{"x":[1],"id":"bad"}"#.to_vec().into();
         assert!(!not_bad.evaluate(&cut).passed);
-        cut.raw = br#"{"x":[1],"id":"good"}"#[..].into();
+        cut.raw = br#"{"x":[1],"id":"good"}"#.to_vec().into();
         assert!(not_bad.evaluate(&cut).passed);
         assert!(not_bad.evaluate(&http(200, "{}")).passed, "no such field");
     }

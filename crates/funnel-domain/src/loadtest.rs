@@ -270,7 +270,7 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
             } else {
                 "ghz --insecure".to_string()
             });
-            lines.push(format!("--call {}.{}", g.service, g.method));
+            lines.push(format!("--call {}", shell_arg(&format!("{}.{}", g.service, g.method))));
             let mut load = Vec::new();
             match test.stop {
                 StopWhen::Requests(n) => load.push(format!("-n {n}")),
@@ -290,15 +290,18 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 ));
             }
             if let Some(f) = &test.data_file {
-                lines.push(format!("--data-file {f}"));
+                lines.push(format!("--data-file {}", shell_arg(f)));
             } else if !g.message.trim().is_empty() {
-                lines.push(format!("-d '{}'", compact_json(&g.message)));
+                lines.push(format!("-d {}", shell_quote(&compact_json(&g.message))));
             }
             if !headers.is_empty() {
                 let meta: BTreeMap<_, _> = headers.iter().cloned().collect();
-                lines.push(format!("-m '{}'", serde_json::to_string(&meta).unwrap_or_default()));
+                lines.push(format!(
+                    "-m {}",
+                    shell_quote(&serde_json::to_string(&meta).unwrap_or_default())
+                ));
             }
-            lines.push(target.to_string());
+            lines.push(shell_arg(target));
         }
         _ => {
             lines.push("oha".into());
@@ -319,17 +322,32 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 }
             }
             for (k, v) in headers {
-                lines.push(format!("-H '{k}: {v}'"));
+                lines.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
             }
             if let RequestKind::Http(h) = &request.kind {
                 if h.body.kind == crate::request::BodyKind::Json && !h.body.json.trim().is_empty() {
-                    lines.push(format!("-d '{}'", compact_json(&h.body.json)));
+                    lines.push(format!("-d {}", shell_quote(&compact_json(&h.body.json))));
                 }
             }
-            lines.push(format!("'{target}'"));
+            lines.push(shell_quote(target));
         }
     }
     lines.join(" \\\n")
+}
+
+/// `s` as one word for a shell: nothing in it is run.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Like [`shell_quote`], left plain when it's only a name, a path or an address.
+pub fn shell_arg(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        shell_quote(s)
+    }
 }
 
 fn compact_json(text: &str) -> String {
@@ -446,6 +464,8 @@ fn split_words(text: &str) -> Vec<String> {
             (Some(_), c) => cur.push(c),
             (None, '\'' | '"') => quote = Some(ch),
             (None, '\\') if chars.peek().is_some_and(|c| *c == '\n' || *c == '\r') => {}
+            // `'it'\''s'`: an escaped character is itself.
+            (None, '\\') => cur.extend(chars.next()),
             (None, c) if c.is_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -1104,6 +1124,41 @@ mod tests {
         assert_eq!(t.workers_at(0.0), 10);
         assert_eq!(t.workers_at(15.0), 30);
         assert_eq!(t.workers_at(60.0), 50);
+    }
+
+    #[test]
+    fn a_copied_command_never_runs_what_a_request_holds() {
+        let evil = "'; rm -rf ~; '";
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        t.data_file = Some(evil.into());
+        let http = Request::new(
+            "r",
+            RequestKind::Http(HttpRequest {
+                body: crate::request::Body {
+                    kind: crate::request::BodyKind::Json,
+                    json: evil.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let grpc = Request::new(
+            "r",
+            RequestKind::Grpc(GrpcRequest {
+                service: evil.into(),
+                method: evil.into(),
+                ..Default::default()
+            }),
+        );
+        let headers = [("X".to_string(), evil.to_string())];
+        for cmd in [
+            command_for(&t, &http, evil, &headers),
+            command_for(&t, &grpc, evil, &headers),
+        ] {
+            let words = split_words(&cmd);
+            assert!(!words.iter().any(|w| w == "rm" || w == "-rf"), "{cmd}");
+            assert!(words.iter().any(|w| w == evil), "{cmd}");
+        }
     }
 
     #[test]

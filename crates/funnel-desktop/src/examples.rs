@@ -177,8 +177,9 @@ pub fn request_from(snap: &RequestSnapshot, base: &Request, name: &str) -> Reque
 pub fn examples_of(state: &mut AppState, request: RequestId) -> &[Example] {
     if !state.examples.contains_key(&request) {
         let file = request_file(&state.workspace.path, request);
-        let list = store::list(&file).unwrap_or_default();
+        let (list, problems) = store::list_readable(&file).unwrap_or_else(|e| (Vec::new(), vec![e]));
         state.examples.insert(request, list);
+        state.toast_unreadable(&problems.iter().map(ToString::to_string).collect::<Vec<_>>());
     }
     &state.examples[&request]
 }
@@ -349,7 +350,7 @@ mod tests {
             headers: vec![("content-type".into(), "application/json".into())],
             trailers: Vec::new(),
             body: body.into(),
-            raw: body.as_bytes().into(),
+            raw: body.as_bytes().to_vec().into(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing::default(),
@@ -367,7 +368,7 @@ mod tests {
         let mut png = response(200, "PNG…");
         png.headers = vec![("Content-Type".into(), "image/png".into())];
         assert!(!live(&png).can_save_as_example());
-        png.raw = b"\x89PNG\xff"[..].into();
+        png.raw = b"\x89PNG\xff".to_vec().into();
         assert_eq!(
             funnel_save_response::export::file_bytes(&live(&png)),
             b"\x89PNG\xff",

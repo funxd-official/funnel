@@ -371,3 +371,48 @@ fn crlf_from_a_teammate_conflicts_per_field() {
 fn uuid() -> String {
     funnel_domain::CollectionId::new().to_string()
 }
+
+/// Git writes `"\303\234ber.md"` for such a name unless told not to.
+#[test]
+fn a_conflict_in_a_file_with_a_non_ascii_name_can_be_settled() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+    let file = "Über.md";
+    let commit = |ws: &Path, text: &str| {
+        std::fs::write(ws.join(file), text).unwrap();
+        git.commit(ws, ws, text.trim()).unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    commit(&a, "start\n");
+    git.push(&a).unwrap();
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    commit(&b, "rina\n");
+    git.push(&b).unwrap();
+    commit(&a, "imam\n");
+
+    let PullOutcome::Conflicts(files) = git.pull(&a).unwrap() else {
+        panic!("a conflict");
+    };
+    assert_eq!(files, [file]);
+    let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&a, &merging).unwrap();
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    git.finish_merge(&a, &merge).unwrap();
+    assert_eq!(std::fs::read_to_string(a.join(file)).unwrap().trim(), "rina");
+    let _ = std::fs::remove_dir_all(base);
+}

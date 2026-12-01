@@ -156,8 +156,7 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
         .connect_timeout(timeout);
     if tls {
         endpoint = endpoint
-            // This computer's certificates too (a company's own), as for REST.
-            .tls_config(ClientTlsConfig::new().with_enabled_roots())
+            .tls_config(ClientTlsConfig::new().trust_anchors(crate::tls::roots().roots.iter().cloned()))
             .map_err(|e| RequestError::Tls {
                 host: host.clone(),
                 detail: error_chain(&e),

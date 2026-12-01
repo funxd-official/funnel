@@ -135,7 +135,14 @@ impl Controller {
         let emitter = self.runtime.emitter();
         self.runtime.spawn(async move {
             let progress_emitter = emitter.clone();
+            // Each update is a copy of the run so far: ten a second are enough.
+            let shown = std::sync::Mutex::new(None::<std::time::Instant>);
             let progress = move |run: &TestRun| {
+                let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+                if shown.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100)) {
+                    return;
+                }
+                *shown = Some(std::time::Instant::now());
                 progress_emitter.emit(AppEvent::TestProgress {
                     job,
                     run: run.clone(),

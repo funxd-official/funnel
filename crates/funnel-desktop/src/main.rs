@@ -47,7 +47,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings, Option<Stor
         loaded_settings.history_days,
     ));
     let requests = Arc::new(RequestService::new(
-        Arc::new(ReqwestHttpTransport),
+        Arc::new(ReqwestHttpTransport::default()),
         Arc::new(TonicGrpcTransport::new(protos.clone())),
         Arc::new(TungsteniteWsTransport),
         protos.clone(),

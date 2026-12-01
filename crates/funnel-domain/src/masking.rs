@@ -68,22 +68,75 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
         }
     }
     // Environment secrets wherever they were typed in literally.
-    let secrets: Vec<&String> = env.secret_values().iter().filter(|s| s.chars().count() >= 3).collect();
-    if secrets.is_empty() {
-        return r;
-    }
-    match serde_json::to_string(&r) {
-        Ok(mut text) => {
-            for s in secrets {
-                let escaped = serde_json::to_string(s).unwrap_or_default();
-                let inner = escaped.trim_matches('"');
-                if !inner.is_empty() {
-                    text = text.replace(inner, MASK);
-                }
-            }
-            serde_json::from_str(&text).unwrap_or(r)
+    each_text(&mut r, &mut |text| {
+        let masked = mask_text(text, env);
+        if masked != *text {
+            *text = masked;
         }
-        Err(_) => r,
+    });
+    r
+}
+
+/// Every text of a request the user writes.
+fn each_text(r: &mut Request, f: &mut impl FnMut(&mut String)) {
+    fn rows(list: &mut [KeyValue], f: &mut impl FnMut(&mut String)) {
+        for row in list {
+            f(&mut row.key);
+            f(&mut row.value);
+            f(&mut row.description);
+        }
+    }
+    f(&mut r.name);
+    f(&mut r.scripts.before);
+    f(&mut r.scripts.after);
+    for c in &mut r.captures {
+        f(&mut c.variable);
+        f(&mut c.path);
+    }
+    let auth = match &mut r.kind {
+        RequestKind::Http(h) => {
+            f(&mut h.url);
+            rows(&mut h.params, f);
+            rows(&mut h.headers, f);
+            f(&mut h.body.json);
+            f(&mut h.body.raw);
+            rows(&mut h.body.form, f);
+            for field in &mut h.body.multipart {
+                f(&mut field.key);
+                f(&mut field.value);
+            }
+            &mut h.auth
+        }
+        RequestKind::Grpc(g) => {
+            f(&mut g.address);
+            f(&mut g.service);
+            f(&mut g.method);
+            f(&mut g.message);
+            rows(&mut g.metadata, f);
+            &mut g.auth
+        }
+        RequestKind::WebSocket(w) => {
+            f(&mut w.url);
+            rows(&mut w.headers, f);
+            f(&mut w.compose);
+            w.saved_messages.iter_mut().for_each(f);
+            return;
+        }
+    };
+    match auth {
+        Auth::None => {}
+        Auth::Bearer { token, prefix } => {
+            f(token);
+            f(prefix);
+        }
+        Auth::Basic { username, password } => {
+            f(username);
+            f(password);
+        }
+        Auth::ApiKey { key, value, .. } => {
+            f(key);
+            f(value);
+        }
     }
 }
 
@@ -345,6 +398,18 @@ mod tests {
         assert_eq!(v["nested"]["accessToken"], MASK);
         assert_eq!(v["note"], MASK, "an env secret typed in literally");
         assert_eq!(h.url, "https://{{host}}/login", "variable names stay");
+    }
+
+    #[test]
+    fn a_secret_that_looks_like_part_of_the_file_hides_the_others_too() {
+        let mut s = env();
+        s.insert("word", "http", true);
+        s.insert("digits", "019", true);
+        let mut h = http("https://x/a");
+        h.body.raw = "note tok-123456".into();
+        let m = mask_secrets(&Request::new("r", RequestKind::Http(h)), &s);
+        let RequestKind::Http(h) = &m.kind else { panic!() };
+        assert_eq!(h.body.raw, format!("note {MASK}"));
     }
 
     #[test]

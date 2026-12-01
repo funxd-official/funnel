@@ -57,7 +57,7 @@ pub struct Response {
     pub body: String,
     /// Body exactly as received (HTTP), for Save response to file. Not kept in History.
     #[serde(skip)]
-    pub raw: Arc<[u8]>,
+    pub raw: Arc<Vec<u8>>,
     pub size_bytes: usize,
     #[serde(default)]
     pub truncated: bool,

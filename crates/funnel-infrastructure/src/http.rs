@@ -3,35 +3,76 @@ use async_trait::async_trait;
 use funnel_application::ports::{HttpTransport, Phase, PreparedBody, PreparedHttp, PreparedPart, ProgressSink};
 use funnel_domain::url::host_of;
 use funnel_domain::{RequestError, Response, ResponseStatus, Timing};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// HTTP/1.1 + HTTP/2 over rustls.
 #[derive(Default)]
-pub struct ReqwestHttpTransport;
+pub struct ReqwestHttpTransport {
+    /// By (follow redirects, verify TLS): building one reads the system's
+    /// certificates, which takes a fifth of a second.
+    clients: Mutex<HashMap<(bool, bool), reqwest::Client>>,
+}
+
+impl ReqwestHttpTransport {
+    fn client(&self, follow_redirects: bool, verify_tls: bool) -> Result<reqwest::Client, RequestError> {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = clients.get(&(follow_redirects, verify_tls)) {
+            return Ok(c.clone());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(if follow_redirects {
+                reqwest::redirect::Policy::limited(5)
+            } else {
+                reqwest::redirect::Policy::none()
+            })
+            .danger_accept_invalid_certs(!verify_tls)
+            // Every send connects anew, so its timing says what it took.
+            .pool_max_idle_per_host(0)
+            .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| RequestError::Other(error_chain(&e)))?;
+        clients.insert((follow_redirects, verify_tls), client.clone());
+        Ok(client)
+    }
+}
+
+/// A bigger body is not read: it would fill the memory.
+const BODY_LIMIT: usize = 200 * 1024 * 1024;
+
+/// The whole body, unless it's over `limit`.
+async fn read_body(
+    mut resp: reqwest::Response,
+    limit: usize,
+    host: &str,
+    timeout_secs: u32,
+) -> Result<Vec<u8>, RequestError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| map_error(e, host, timeout_secs))? {
+        if body.len() + chunk.len() > limit {
+            return Err(RequestError::Other(format!(
+                "The response is over {} MB, so Funnel stopped reading it. Use Copy as cURL to download it.",
+                limit / 1024 / 1024
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 #[async_trait]
 impl HttpTransport for ReqwestHttpTransport {
     async fn send(&self, p: PreparedHttp, progress: ProgressSink) -> Result<Response, RequestError> {
         let host = host_of(&p.url);
         let timeout_secs = p.timeout.as_secs() as u32;
-        let client = reqwest::Client::builder()
-            .timeout(p.timeout)
-            .redirect(if p.follow_redirects {
-                reqwest::redirect::Policy::limited(5)
-            } else {
-                reqwest::redirect::Policy::none()
-            })
-            .danger_accept_invalid_certs(!p.verify_tls)
-            .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| RequestError::Other(error_chain(&e)))?;
-
+        let client = self.client(p.follow_redirects, p.verify_tls)?;
         let method = reqwest::Method::from_bytes(p.method.as_bytes())
             .map_err(|_| RequestError::InvalidTarget(format!("Unknown method {}", p.method)))?;
         let url = reqwest::Url::parse(&p.url)
             .map_err(|e| RequestError::InvalidTarget(format!("{} is not a valid URL ({e}).", p.url)))?;
 
-        let mut builder = client.request(method, url);
+        let mut builder = client.request(method, url).timeout(p.timeout);
         for (k, v) in &p.headers {
             builder = builder.header(k, v);
         }
@@ -67,7 +108,7 @@ impl HttpTransport for ReqwestHttpTransport {
             .collect();
 
         phase("Reading body", None);
-        let bytes = resp.bytes().await.map_err(|e| map_error(e, &host, timeout_secs))?;
+        let bytes = read_body(resp, BODY_LIMIT, &host, timeout_secs).await?;
         let total = ms(started);
         phase("Reading body", Some(total - ttfb));
 
@@ -80,8 +121,8 @@ impl HttpTransport for ReqwestHttpTransport {
             headers,
             trailers: Vec::new(),
             body,
-            raw: bytes[..].into(),
             size_bytes: bytes.len(),
+            raw: bytes.into(),
             truncated,
             timing: Timing {
                 total_ms: total,
@@ -160,6 +201,13 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn a_body_over_the_limit_is_not_read_into_memory() {
+        let of = |n: usize| reqwest::Response::from(http::Response::new(vec![b'x'; n]));
+        assert_eq!(read_body(of(10), 10, "h", 1).await.unwrap().len(), 10);
+        assert!(read_body(of(11), 10, "h", 1).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_closed_port_is_not_a_tls_problem_whatever_the_url_says() {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/tls/certificates", free.local_addr().unwrap());
@@ -197,7 +245,10 @@ mod tests {
                 follow_redirects: false,
                 verify_tls: true,
             };
-            let resp = ReqwestHttpTransport.send(request, Arc::new(|_| {})).await.unwrap();
+            let resp = ReqwestHttpTransport::default()
+                .send(request, Arc::new(|_| {}))
+                .await
+                .unwrap();
             assert!(resp.raw[..] == sent[..], "{} bytes", sent.len());
         }
     }

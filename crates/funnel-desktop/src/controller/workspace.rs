@@ -81,7 +81,9 @@ impl Controller {
             current: (0, 0),
             git_branch: None,
         };
-        self.flush(state);
+        if !self.flush_or_stop(state) {
+            return;
+        }
         let parts = (self.services.open_workspace)(&d.path);
         if d.copy {
             let mut collections = state.collections.clone();
@@ -140,8 +142,7 @@ impl Controller {
     /// Read collections and tests again. Unsaved edits are saved first;
     /// open tabs show the version on disk, or close if it's gone.
     pub(super) fn reload_from_disk(&mut self, state: &mut AppState) -> bool {
-        self.flush(state);
-        self.load_from_disk(state)
+        self.flush_or_stop(state) && self.load_from_disk(state)
     }
 
     /// Read collections, tests and load tests as they are on disk now.

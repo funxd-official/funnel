@@ -237,8 +237,8 @@ impl Controller {
         }
         let root = root.unwrap_or_default();
         // What's on screen goes to disk first, so Git sees it.
-        if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) {
-            self.flush(state);
+        if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) && !self.flush_or_stop(state) {
+            return;
         }
         // Signed out (22.7): nothing reaches the remote until signing in.
         let remote_op = matches!(op, GitOp::Push | GitOp::Pull | GitOp::PullPush | GitOp::Fetch { .. });
@@ -814,7 +814,9 @@ impl Controller {
             return;
         }
         let Some(root) = self.git_root(state) else { return };
-        self.flush(state);
+        if !self.flush_or_stop(state) {
+            return;
+        }
         let workspace = self.services.paths.workspace_dir.clone();
         match self.services.git.restore_version(&root, &workspace, &hash) {
             Ok(before) if before.is_empty() => state.toast("That commit didn't change anything in the workspace."),
@@ -1469,7 +1471,9 @@ impl Controller {
             });
             return;
         }
-        self.flush(state);
+        if !self.flush_or_stop(state) {
+            return;
+        }
         let parts = (self.services.open_workspace)(&folder);
         self.services.workspace = parts.workspace;
         self.services.tests = parts.tests;

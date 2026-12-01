@@ -43,29 +43,43 @@ pub fn examples_dir(request_file: &Path) -> PathBuf {
     request_file.with_file_name(format!("{stem}.examples"))
 }
 
-/// All examples of a request, oldest first (sidebar order).
+/// The examples that can be read, oldest first (sidebar order).
 pub fn list(request_file: &Path) -> Result<Vec<Example>, StoreError> {
+    list_readable(request_file).map(|(list, _)| list)
+}
+
+/// Like [`list`], and what's wrong with the files that can't be read.
+pub fn list_readable(request_file: &Path) -> Result<(Vec<Example>, Vec<StoreError>), StoreError> {
     let dir = examples_dir(request_file);
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(io_err(&dir)(e)),
     };
-    let mut out = Vec::new();
+    let (mut out, mut problems) = (Vec::new(), Vec::new());
     for entry in entries {
         let path = entry.map_err(io_err(&dir))?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
             continue;
         }
-        let text = fs::read_to_string(&path).map_err(io_err(&path))?;
-        let ex: Example = serde_yaml::from_str(&text).map_err(|source| StoreError::Parse {
-            path: path.clone(),
-            source,
-        })?;
-        out.push(ex);
+        let read = fs::read_to_string(&path).map_err(io_err(&path)).and_then(|text| {
+            serde_yaml::from_str::<Example>(&text).map_err(|source| StoreError::Parse {
+                path: path.clone(),
+                source,
+            })
+        });
+        match read {
+            // The file's own name, never the one written in it: that could
+            // point at another file (`../…`), to be overwritten or deleted.
+            Ok(mut ex) => {
+                ex.id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                out.push(ex);
+            }
+            Err(e) => problems.push(e),
+        }
     }
     out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.name.cmp(&b.name)));
-    Ok(out)
+    Ok((out, problems))
 }
 
 /// "Save as example": builds the example with a default name and writes it.
@@ -197,6 +211,27 @@ mod tests {
         assert_eq!(list(&rf).unwrap().len(), 1);
         write(&rf, &gone).unwrap(); // Undo
         assert_eq!(list(&rf).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_id_in_the_file_cant_reach_another_file_and_a_bad_file_hides_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rf = tmp.path().join("a/b/r.yaml");
+        fs::create_dir_all(rf.parent().unwrap()).unwrap();
+        let victim = tmp.path().join("victim.yaml");
+        fs::write(&victim, "precious").unwrap();
+        let ex = save_as_example(&rf, req(), resp(201)).unwrap();
+        let file = examples_dir(&rf).join(format!("{}.yaml", ex.id));
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace(&format!("id: {}", ex.id), "id: ../../../victim")).unwrap();
+        fs::write(examples_dir(&rf).join("bad.yaml"), "<<<<<<< HEAD\n").unwrap();
+
+        let (all, problems) = list_readable(&rf).unwrap();
+        assert_eq!(all[0].id, ex.id);
+        assert_eq!(problems.len(), 1);
+        assert!(delete(&rf, "../../../victim").is_err());
+        delete(&rf, &ex.id).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
     }
 
     #[test]

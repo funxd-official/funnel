@@ -143,7 +143,7 @@ mod tests {
                 headers: Vec::new(),
                 trailers: Vec::new(),
                 size_bytes: body.len(),
-                raw: body.as_bytes().into(),
+                raw: body.as_bytes().to_vec().into(),
                 body,
                 truncated: false,
                 timing: Timing::default(),

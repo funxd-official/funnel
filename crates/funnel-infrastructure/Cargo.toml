@@ -17,13 +17,16 @@ chrono.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "multipart", "gzip"] }
-tonic = { version = "0.12", features = ["tls", "tls-native-roots", "tls-webpki-roots"] }
+tonic = { version = "0.12", features = ["tls"] }
 prost = "0.13"
 prost-types = "0.13"
 prost-reflect = { version = "0.14", features = ["serde"] }
 protox = "0.7"
 http = "1"
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false }
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 directories = "5"

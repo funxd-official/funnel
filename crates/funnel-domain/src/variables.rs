@@ -51,7 +51,9 @@ impl VariableScope {
     pub fn insert(&mut self, name: impl Into<String>, value: impl Into<String>, secret: bool) {
         let value = value.into();
         if secret && !value.is_empty() {
-            self.secrets.push(value.clone());
+            // Longest first: hiding `abc` inside `abc-def` would leave `-def`.
+            let at = self.secrets.partition_point(|s| s.len() >= value.len());
+            self.secrets.insert(at, value.clone());
         }
         self.values.insert(name.into(), value);
     }
@@ -115,6 +117,14 @@ pub fn mask_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_that_starts_another_leaves_nothing_of_it() {
+        let mut s = VariableScope::new();
+        s.insert("a", "token", true);
+        s.insert("b", "token-very-private-123456", true);
+        assert!(!s.mask("x token-very-private-123456").contains("private"));
+    }
 
     #[test]
     fn splits_and_resolves() {

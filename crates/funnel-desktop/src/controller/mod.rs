@@ -361,12 +361,7 @@ impl Controller {
             Action::OpenNewBranch => self.open_new_branch(state),
             Action::ConfirmNewBranch => self.confirm_new_branch(state),
             Action::ConfirmGitSwitch => self.confirm_git_switch(state),
-            // No key: whatever account the open dialog points at.
-            Action::LoadRepos { key, query } if key.is_empty() => {
-                let _ = query;
-                self.load_repos_for_dialog(state)
-            }
-            Action::LoadRepos { key, query } => self.load_repos(key, query),
+            Action::LoadRepos => self.load_repos_for_dialog(state),
             Action::ChooseCloneFolder => self.choose_clone_folder(state),
             Action::ConfirmClone => self.confirm_clone(state),
             Action::SaveEnvValues => self.save_env_values(state),

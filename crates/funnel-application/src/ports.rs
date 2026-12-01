@@ -577,7 +577,6 @@ pub trait GitHostApi: Send + Sync {
         provider: funnel_domain::accounts::Provider,
         server: &str,
         token: &str,
-        query: &str,
     ) -> Result<Vec<HostRepo>, HostError>;
     /// What runs at a self-hosted address, e.g. `Bitbucket Data Center 8.19`
     /// (checked as the URL is typed, 21.1b).

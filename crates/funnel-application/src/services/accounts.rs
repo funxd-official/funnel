@@ -195,14 +195,14 @@ impl AccountService {
     }
 
     /// The account's repositories, Funnel ones first.
-    pub async fn repos(&self, key: &str, query: &str) -> Result<Vec<HostRepo>, HostError> {
+    pub async fn repos(&self, key: &str) -> Result<Vec<HostRepo>, HostError> {
         let account = self
             .list()
             .into_iter()
             .find(|a| a.key() == key)
             .ok_or_else(|| HostError::Other("That account isn't on this computer any more.".into()))?;
         let token = self.tokens.get(key).ok_or(HostError::Unauthorized)?;
-        let mut repos = self.api.repos(account.provider, &account.server, &token, query).await;
+        let mut repos = self.api.repos(account.provider, &account.server, &token).await;
         if let Err(HostError::Unauthorized) = repos {
             self.mark_expired_if(key, &token);
         }
@@ -281,7 +281,7 @@ mod tests {
                 _ => Err(HostError::Unauthorized),
             }
         }
-        async fn repos(&self, _: Provider, _: &str, _: &str, _: &str) -> Result<Vec<HostRepo>, HostError> {
+        async fn repos(&self, _: Provider, _: &str, _: &str) -> Result<Vec<HostRepo>, HostError> {
             let repo = |p: &str, f| HostRepo {
                 path: p.into(),
                 clone_url: String::new(),
@@ -374,7 +374,7 @@ mod tests {
     fn funnel_repositories_come_first() {
         let s = service();
         let a = block(s.sign_in_with_token(Provider::GitHub, "github.com", "good", SignInMethod::Token)).unwrap();
-        let repos = block(s.repos(&a.key(), "")).unwrap();
+        let repos = block(s.repos(&a.key())).unwrap();
         assert_eq!(repos[0].path, "a/funnel");
     }
 }

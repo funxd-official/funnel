@@ -1000,10 +1000,7 @@ impl Screenshot {
                     d.clone_pick = None;
                     d.repos = Default::default();
                 }
-                out.push(Action::LoadRepos {
-                    key: String::new(),
-                    query: String::new(),
-                });
+                out.push(Action::LoadRepos);
             }
             s if s.starts_with("gitcloneurl:") => {
                 if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {

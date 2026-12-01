@@ -115,7 +115,7 @@ impl HttpGitHosts {
     }
 
     /// Bitbucket Data Center: repositories the token can read.
-    async fn dc_repos(&self, server: &str, token: &str, query: &str) -> Result<Vec<HostRepo>, HostError> {
+    async fn dc_repos(&self, server: &str, token: &str) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(Provider::Bitbucket, server);
         let items = self
             .pages(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
@@ -137,7 +137,6 @@ impl HttpGitHosts {
                     funnel: None,
                 }
             })
-            .filter(|r| query.is_empty() || r.path.to_lowercase().contains(query))
             .collect();
         let checks = repos.iter().take(CHECKED).map(|r| {
             let (project, slug) = r.path.split_once('/').unwrap_or_default();
@@ -269,24 +268,16 @@ impl GitHostApi for HttpGitHosts {
         Ok(HostUser { login, name })
     }
 
-    async fn repos(
-        &self,
-        provider: Provider,
-        server: &str,
-        token: &str,
-        query: &str,
-    ) -> Result<Vec<HostRepo>, HostError> {
+    async fn repos(&self, provider: Provider, server: &str, token: &str) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(provider, server);
-        let query = query.trim().to_lowercase();
         if data_center(provider, server) {
-            return self.dc_repos(server, token, &query).await;
+            return self.dc_repos(server, token).await;
         }
         let url = match provider {
             Provider::GitHub => format!("{base}/user/repos?per_page=100&sort=updated"),
-            Provider::GitLab => format!(
-                "{base}/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true&search={}",
-                urlencode(&query)
-            ),
+            Provider::GitLab => {
+                format!("{base}/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true")
+            }
             Provider::Bitbucket => format!("{base}/repositories?role=member&sort=-updated_on&pagelen=100"),
         };
         let items = self.pages(provider, server, &url, token).await?;
@@ -324,7 +315,7 @@ impl GitHostApi for HttpGitHosts {
                     funnel: None,
                 },
             })
-            .filter(|r| !r.path.is_empty() && (query.is_empty() || r.path.to_lowercase().contains(&query)))
+            .filter(|r| !r.path.is_empty())
             .collect();
 
         // Does it hold a Funnel workspace? Only the most recent few are asked.
@@ -549,7 +540,7 @@ mod tests {
             }
         });
         for provider in [Provider::GitHub, Provider::Bitbucket] {
-            let repos = HttpGitHosts::default().repos(provider, &server, "t", "").await.unwrap();
+            let repos = HttpGitHosts::default().repos(provider, &server, "t").await.unwrap();
             assert_eq!(repos.len(), 250, "{provider:?}");
             assert!(repos[249].path.ends_with("/r249"));
         }

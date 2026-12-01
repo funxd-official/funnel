@@ -306,10 +306,7 @@ pub enum Action {
     GitChooseConnectFolder,
     ConfirmGitConnect,
     /// Load an account's repositories (connect / clone).
-    LoadRepos {
-        key: String,
-        query: String,
-    },
+    LoadRepos,
     ChooseCloneFolder,
     ConfirmClone,
     /// 21.11: save the values typed in; Skip closes the dialog.

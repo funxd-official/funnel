@@ -1347,7 +1347,7 @@ impl Controller {
             loading: true,
             ..Default::default()
         };
-        self.load_repos(key, String::new());
+        self.load_repos(key);
     }
 
     /// The Branch dropdown: list what the repository has, in the background.

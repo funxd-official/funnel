@@ -39,11 +39,11 @@ impl Controller {
         }
     }
 
-    pub(super) fn load_repos(&mut self, key: String, query: String) {
+    pub(super) fn load_repos(&mut self, key: String) {
         let accounts = self.services.accounts.clone();
         let emit = self.runtime.emitter();
         self.runtime.spawn(async move {
-            let result = accounts.repos(&key, &query).await;
+            let result = accounts.repos(&key).await;
             emit.emit(AppEvent::Repos { key, result });
         });
     }

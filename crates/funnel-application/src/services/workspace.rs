@@ -23,6 +23,10 @@ impl WorkspaceService {
         self.repo.load_readable()
     }
 
+    pub fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        self.repo.restore_from_git(collection)
+    }
+
     pub fn save(&self, collection: &Collection) -> StorageResult<()> {
         self.repo.save(collection)
     }

@@ -270,6 +270,7 @@ mod tests {
             headers: vec![("X-Session".into(), "abc".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: Default::default(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing::default(),

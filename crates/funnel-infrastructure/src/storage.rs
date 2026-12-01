@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `collections/shop.3f9a1c2e.yaml`: enough to find the file, without the
 /// whole path of this computer in the message.
@@ -157,6 +158,51 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> StorageResult<()> {
     write_atomic(path, &bytes)
 }
 
+/// Every file that can be read, and what's wrong with the others.
+fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> (Vec<T>, Vec<String>) {
+    let (mut out, mut problems) = (Vec::new(), Vec::new());
+    let merging = crate::paths::merge_in_progress(workspace);
+    for path in paths {
+        let read = fs::read_to_string(&path)
+            .map_err(|e| err(&file_label(&path), e))
+            .and_then(|text| {
+                // Conflict markers are expected during a merge: your side
+                // shows until it's finished. Without a merge they're damage.
+                let text = ours_side(&text).filter(|_| merging).unwrap_or(text);
+                serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))
+            });
+        match read {
+            Ok(item) => out.push(item),
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    (out, problems)
+}
+
+/// Read a file Funnel saves over later. One that can't be read is moved
+/// aside first, so starting from the defaults never destroys it.
+fn read_or_set_aside<T: DeserializeOwned + Default>(path: &Path, locked: &AtomicBool) -> StorageResult<T> {
+    read_json(path).map_err(|e| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let kept = format!("{name}.{}.bad", chrono::Utc::now().format("%Y%m%d-%H%M%S%3f"));
+        match fs::rename(path, path.with_file_name(&kept)) {
+            Ok(()) => StorageError(format!("{e}. The file was kept as {kept}")),
+            Err(_) => {
+                locked.store(true, Ordering::Relaxed);
+                StorageError(format!("{e}. Changes won't be saved until Funnel is restarted"))
+            }
+        }
+    })
+}
+
+/// Save, unless the file couldn't be read nor moved aside.
+fn write_unless_locked<T: Serialize>(path: &Path, value: &T, locked: &AtomicBool) -> StorageResult<()> {
+    if locked.load(Ordering::Relaxed) {
+        return Err(err(&file_label(path), "it couldn't be read, so it isn't overwritten"));
+    }
+    write_json(path, value)
+}
+
 // ------------------------------------------------------------ collections
 
 /// The workspace YAML formats, read from text (e.g. an older version from Git).
@@ -233,27 +279,17 @@ impl CollectionRepository for YamlCollectionRepository {
     }
 
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
-        let (mut out, mut problems) = (Vec::new(), Vec::new());
         let local: LocalPaths = read_json(&self.local_paths)?;
-        let merging = crate::paths::merge_in_progress(&self.root);
-        for path in self.collection_files() {
-            let read = fs::read_to_string(&path)
-                .map_err(|e| err("Can't read collection", e))
-                .and_then(|text| {
-                    // Conflict markers are expected during a merge: your side
-                    // shows until it's finished. Without a merge they're damage.
-                    let text = ours_side(&text).filter(|_| merging).unwrap_or(text);
-                    serde_yaml::from_str::<Collection>(&text).map_err(|e| err(&file_label(&path), e))
-                });
-            match read {
-                Ok(mut collection) => {
-                    self.restore_paths(&mut collection, &local);
-                    out.push(collection);
-                }
-                Err(e) => problems.push(e.to_string()),
-            }
+        let (mut out, problems) = read_readable::<Collection>(self.collection_files(), &self.root);
+        for collection in &mut out {
+            self.restore_paths(collection, &local);
         }
         Ok((out, problems))
+    }
+
+    fn restore_from_git(&self, mut collection: Collection) -> StorageResult<Collection> {
+        self.restore_paths(&mut collection, &read_json(&self.local_paths)?);
+        Ok(collection)
     }
 
     fn save(&self, collection: &Collection) -> StorageResult<()> {
@@ -343,12 +379,14 @@ impl YamlCollectionRepository {
         let cid = collection.id;
         for_each_path(&mut collection.nodes, &mut |rid, field, value| {
             let path = Path::new(value.as_str());
-            if value.is_empty() || !is_machine_path(path) {
+            // Only a value this computer holds locally is trusted as a template.
+            let template = field.starts_with("multipart:") && value.contains("{{");
+            if value.is_empty() || !(template || is_machine_path(path)) {
                 return;
             }
             match path.strip_prefix(&self.root) {
-                Ok(rel) => *value = rel.to_string_lossy().replace('\\', "/"),
-                Err(_) => {
+                Ok(rel) if !template => *value = rel.to_string_lossy().replace('\\', "/"),
+                _ => {
                     local.insert(format!("{cid}/{rid}/{field}"), std::mem::take(value));
                 }
             }
@@ -368,14 +406,15 @@ impl YamlCollectionRepository {
     fn restore_paths(&self, collection: &mut Collection, local: &LocalPaths) {
         let cid = collection.id;
         for_each_path(&mut collection.nodes, &mut |_, field, value| {
-            if value.is_empty() || value.contains("{{") {
-                return;
-            }
             // An upload's file goes to the server, and the YAML may come from
             // someone else's repository: from there only a file inside the
-            // workspace. This computer's own outside picks come from `local`.
-            if field.starts_with("multipart:") && !inside_workspace(Path::new(value.as_str())) {
+            // workspace, and no {{variable}} (a script in it could point that
+            // anywhere). This computer's own picks come from `local`.
+            if field.starts_with("multipart:") && (value.contains("{{") || !inside_workspace(Path::new(value.as_str())))
+            {
                 value.clear();
+            }
+            if value.is_empty() || value.contains("{{") {
                 return;
             }
             if !is_machine_path(Path::new(value.as_str())) {
@@ -597,6 +636,7 @@ fn files_of(dir: &Path, id: &str) -> Vec<PathBuf> {
 /// Suites as `workspace/tests/<name>.<id>.yaml` (shared through Git like
 /// collections); run reports as JSON lines in the local data folder.
 pub struct FileTestRepository {
+    workspace: PathBuf,
     suites_dir: PathBuf,
     runs_file: PathBuf,
 }
@@ -605,6 +645,7 @@ impl FileTestRepository {
     pub fn new(workspace: PathBuf, runs_file: PathBuf) -> Self {
         Self {
             suites_dir: workspace.join("tests"),
+            workspace,
             runs_file,
         }
     }
@@ -615,9 +656,9 @@ impl FileTestRepository {
 }
 
 impl TestRepository for FileTestRepository {
-    fn load_suites(&self) -> StorageResult<Vec<TestSuite>> {
+    fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)> {
         let Ok(entries) = fs::read_dir(&self.suites_dir) else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
@@ -625,12 +666,7 @@ impl TestRepository for FileTestRepository {
             .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
             .collect();
         paths.sort();
-        let mut out = Vec::new();
-        for path in paths {
-            let text = fs::read_to_string(&path).map_err(|e| err("Can't read test suite", e))?;
-            out.push(serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?);
-        }
-        Ok(out)
+        Ok(read_readable(paths, &self.workspace))
     }
 
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
@@ -705,9 +741,9 @@ impl FileLoadRepository {
 }
 
 impl LoadRepository for FileLoadRepository {
-    fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
+    fn load_tests(&self) -> StorageResult<(Vec<LoadTest>, Vec<String>)> {
         let Ok(entries) = fs::read_dir(self.dir()) else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
@@ -716,19 +752,17 @@ impl LoadRepository for FileLoadRepository {
             .collect();
         paths.sort();
         let local: LocalPaths = read_json(&self.local_paths())?;
-        let mut out = Vec::new();
-        for path in paths {
-            let text = fs::read_to_string(&path).map_err(|e| err("Can't read load test", e))?;
-            let mut test: LoadTest = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
+        let (mut out, problems) = read_readable::<LoadTest>(paths, &self.workspace);
+        for test in &mut out {
             // Its rows are sent to the server: from the YAML, only a file
             // inside the workspace; this computer's outside pick from `local`.
             test.data_file = test
                 .data_file
-                .filter(|f| f.contains("{{") || inside_workspace(Path::new(f)))
+                .take()
+                .filter(|f| inside_workspace(Path::new(f)))
                 .or_else(|| local.get(&test.id.to_string()).cloned());
-            out.push(test);
         }
-        Ok(out)
+        Ok((out, problems))
     }
 
     fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
@@ -847,21 +881,25 @@ impl LoadRepository for FileLoadRepository {
 
 pub struct JsonEnvironmentRepository {
     path: PathBuf,
+    locked: AtomicBool,
 }
 
 impl JsonEnvironmentRepository {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            locked: AtomicBool::new(false),
+        }
     }
 }
 
 impl EnvironmentRepository for JsonEnvironmentRepository {
     fn load(&self) -> StorageResult<EnvironmentSet> {
-        read_json(&self.path)
+        read_or_set_aside(&self.path, &self.locked)
     }
 
     fn save(&self, set: &EnvironmentSet) -> StorageResult<()> {
-        write_json(&self.path, set)
+        write_unless_locked(&self.path, set, &self.locked)
     }
 }
 
@@ -951,45 +989,50 @@ impl HistoryRepository for JsonlHistoryRepository {
 
 pub struct JsonSettingsRepository {
     path: PathBuf,
+    locked: AtomicBool,
 }
 
 impl JsonSettingsRepository {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            locked: AtomicBool::new(false),
+        }
     }
 }
 
 impl SettingsRepository for JsonSettingsRepository {
     fn load(&self) -> StorageResult<Settings> {
-        read_json(&self.path)
+        read_or_set_aside(&self.path, &self.locked)
     }
 
     fn save(&self, settings: &Settings) -> StorageResult<()> {
-        write_json(&self.path, settings)
+        write_unless_locked(&self.path, settings, &self.locked)
     }
 }
 
 /// Settings › Accounts, as JSON in the config folder (no tokens).
 pub struct JsonAccountRepository {
     path: PathBuf,
+    locked: AtomicBool,
 }
 
 impl JsonAccountRepository {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            locked: AtomicBool::new(false),
+        }
     }
 }
 
 impl funnel_application::ports::AccountRepository for JsonAccountRepository {
     fn load(&self) -> StorageResult<Vec<funnel_domain::accounts::Account>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        read_json(&self.path)
+        read_or_set_aside(&self.path, &self.locked)
     }
 
     fn save(&self, accounts: &[funnel_domain::accounts::Account]) -> StorageResult<()> {
-        write_json(&self.path, &accounts)
+        write_unless_locked(&self.path, &accounts, &self.locked)
     }
 }
 
@@ -1408,6 +1451,20 @@ mod tests {
         let values: Vec<&str> = h.body.multipart.iter().map(|f| f.value.as_str()).collect();
         assert_eq!(values, ["", "{{upload}}", ""], "{yaml}");
 
+        // …or at whatever a script in it sets: also when put back from Git.
+        let evil = yaml.replacen("/Users/you/.ssh/id_rsa", "/etc/{{n}}", 1);
+        fs::write(&file, &evil).unwrap();
+        for c in [
+            repo.load_all().unwrap().remove(0),
+            repo.restore_from_git(YamlFormat.parse_collection(&evil).unwrap())
+                .unwrap(),
+        ] {
+            let RequestKind::Http(h) = &c.requests()[0].kind else {
+                panic!()
+            };
+            assert_eq!(h.body.multipart[0].value, "", "{evil}");
+        }
+
         // A file inside the workspace still works, and so does this
         // computer's own pick outside it.
         let mut http = HttpRequest::default();
@@ -1425,13 +1482,34 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_file_is_kept_before_it_is_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environments.json");
+        fs::write(&path, "{\"environments\": [").unwrap();
+        let repo = JsonEnvironmentRepository::new(path.clone());
+        assert!(repo.load().unwrap_err().to_string().contains(".bad"));
+        repo.save(&EnvironmentSet::default()).unwrap();
+        let kept = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().ends_with(".bad"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{\"environments\": [");
+        assert!(repo.load().is_ok());
+
+        // It can be neither read nor moved: left alone.
+        let locked = AtomicBool::new(true);
+        assert!(write_unless_locked(&path, &1, &locked).is_err());
+    }
+
+    #[test]
     fn a_shared_load_test_cant_read_a_data_file_outside_the_workspace() {
         let base = std::env::temp_dir().join(format!("funnel-data-{}", CollectionId::new()));
         let ws = base.join("ws");
         let repo = FileLoadRepository::new(ws.clone(), base.join("load_runs.jsonl"));
         let mut t = LoadTest::new("x", CollectionId::new(), funnel_domain::RequestId::new());
         let set = |t: &mut LoadTest, f: &str| t.data_file = Some(f.to_string());
-        let loaded = |repo: &FileLoadRepository| repo.load_tests().unwrap()[0].data_file.clone();
+        let loaded = |repo: &FileLoadRepository| repo.load_tests().unwrap().0[0].data_file.clone();
 
         // This computer's own pick outside the workspace: kept here, not in the YAML.
         set(&mut t, "/Users/you/rows.csv");
@@ -1450,7 +1528,12 @@ mod tests {
 
         // From someone else's YAML: nothing outside the workspace is read.
         let file = repo.files_with_id(t.id)[0].clone();
-        for evil in ["/Users/you/.aws/credentials", "../../.ssh/id_rsa", "data/../../x.csv"] {
+        for evil in [
+            "/Users/you/{{n}}",
+            "/Users/you/.aws/credentials",
+            "../../.ssh/id_rsa",
+            "data/../../x.csv",
+        ] {
             let yaml = fs::read_to_string(&file).unwrap();
             let at = yaml.find("data_file:").unwrap();
             let end = at + yaml[at..].find('\n').unwrap();
@@ -1513,7 +1596,14 @@ mod tests {
         });
         suite.steps.push(step);
         repo.save_suite(&suite).unwrap();
-        assert_eq!(repo.load_suites().unwrap(), vec![suite.clone()]);
+        assert_eq!(repo.load_suites().unwrap(), (vec![suite.clone()], vec![]));
+        // A conflicted neighbour is named; it doesn't hide this one.
+        let bad = root.join("ws/tests/bad.yaml");
+        fs::write(&bad, "<<<<<<< HEAD\nname: a\n=======\nname: b\n>>>>>>> x\n").unwrap();
+        let (read, problems) = repo.load_suites().unwrap();
+        assert_eq!(read, vec![suite.clone()]);
+        assert!(problems.len() == 1 && problems[0].contains("bad.yaml"), "{problems:?}");
+        fs::remove_file(&bad).unwrap();
 
         for n in 1..=3 {
             let run = TestRun {
@@ -1534,7 +1624,7 @@ mod tests {
         assert_eq!(numbers, [2, 3], "only the newest runs are kept");
 
         repo.delete_suite(suite.id).unwrap();
-        assert!(repo.load_suites().unwrap().is_empty());
+        assert!(repo.load_suites().unwrap().0.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 }

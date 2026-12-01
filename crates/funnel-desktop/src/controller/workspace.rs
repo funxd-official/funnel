@@ -37,7 +37,7 @@ impl Controller {
         let parts = (self.services.open_workspace)(&path);
         let existing = (
             parts.workspace.load_all().map(|c| c.len()).unwrap_or(0),
-            parts.tests.load_suites().len(),
+            parts.tests.load_suites().0.len(),
         );
         let current = (state.collections.len(), state.tests.suites.len());
         state.dialog = Some(Dialog::SwitchWorkspace(SwitchWorkspaceDialog {
@@ -149,15 +149,10 @@ impl Controller {
         // A file this version can't read (damaged, or written by a newer
         // Funnel) is left out, as at start-up; the rest still shows what's on
         // disk now, so nothing older gets saved over a teammate's changes.
-        let collections = match self.services.workspace.load_readable() {
-            Ok((c, problems)) => {
-                if !problems.is_empty() {
-                    state.toast_error(format!("Some collections couldn't be read: {}", problems.join(" · ")));
-                }
-                c
-            }
+        let (collections, mut problems) = match self.services.workspace.load_readable() {
+            Ok(read) => read,
             Err(e) => {
-                state.toast_error(format!("Some collections couldn't be read: {e}"));
+                state.toast_error(format!("Some files couldn't be read: {e}"));
                 return false;
             }
         };
@@ -165,12 +160,17 @@ impl Controller {
         // Read again when next shown: Git or another workspace may have changed them.
         state.examples.clear();
         self.sync_tabs_with_collections(state);
-        state.tests.suites = self.services.tests.load_suites();
+        let (suites, bad) = self.services.tests.load_suites();
+        state.tests.suites = suites;
+        problems.extend(bad);
         if state.tests.selected.is_some_and(|id| state.tests.suite(id).is_none()) {
             state.tests.selected = None;
         }
         state.tests.report = None;
-        state.tests.load.tests = self.services.load.load_tests();
+        let (load_tests, bad) = self.services.load.load_tests();
+        state.tests.load.tests = load_tests;
+        problems.extend(bad);
+        state.toast_unreadable(&problems);
         if state
             .tests
             .load

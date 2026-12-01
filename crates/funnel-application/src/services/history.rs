@@ -53,6 +53,7 @@ impl HistoryService {
     pub fn record(&self, mut entry: HistoryEntry) {
         cut(&mut entry.sent.body, BODY_LIMIT);
         if let HistoryOutcome::Response(r) = &mut entry.outcome {
+            r.raw = Default::default();
             if cut(&mut r.body, BODY_LIMIT) {
                 r.truncated = true;
             }
@@ -142,6 +143,7 @@ mod tests {
                 headers: Vec::new(),
                 trailers: Vec::new(),
                 size_bytes: body.len(),
+                raw: body.as_bytes().into(),
                 body,
                 truncated: false,
                 timing: Timing::default(),
@@ -160,7 +162,7 @@ mod tests {
         let HistoryOutcome::Response(r) = &first.outcome else {
             panic!()
         };
-        assert!(r.truncated && r.body.len() <= BODY_LIMIT);
+        assert!(r.truncated && r.body.len() <= BODY_LIMIT && r.raw.is_empty());
         assert_eq!(r.size_bytes, 2 * BODY_LIMIT, "the real size stays");
 
         assert_eq!(history.take_write_error().as_deref(), Some("disk full"));

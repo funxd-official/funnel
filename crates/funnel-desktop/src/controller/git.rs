@@ -143,7 +143,8 @@ impl Controller {
                 // be read from disk, so show your version of them meanwhile.
                 let mut shown = Vec::new();
                 for f in &files {
-                    if let Some(c) = self.services.git.merge_ours_collection(f) {
+                    let ours = self.services.git.merge_ours_collection(f);
+                    if let Some(c) = ours.and_then(|c| self.services.workspace.restore_from_git(c).ok()) {
                         shown.push(c.name.clone());
                         if state.collection(c.id).is_none() {
                             state.collections.push(c);
@@ -1009,6 +1010,11 @@ impl Controller {
 
     // ------------------------------------------------------------ discard
 
+    fn committed_collection(&self, root: &Path, file: &str) -> Option<funnel_domain::Collection> {
+        let c = self.services.git.committed_collection(root, file)?;
+        self.services.workspace.restore_from_git(c).ok()
+    }
+
     /// Put one item back as it is in the last commit. Requests, tests and
     /// collections are changed in the app (so other edits in the same file
     /// stay); other files are restored by Git. Undo brings the change back.
@@ -1030,7 +1036,7 @@ impl Controller {
                 let Some(before) = state.collection(*collection).cloned() else {
                     return;
                 };
-                let committed = self.services.git.committed_collection(&root, &change.file);
+                let committed = self.committed_collection(&root, &change.file);
                 let mut after = before.clone();
                 let key = NodeKey::Request(*request);
                 let old = committed.as_ref().and_then(|c| {
@@ -1071,7 +1077,7 @@ impl Controller {
                     Some(Undo::Collection(before))
                 }
                 ChangeKind::Deleted => {
-                    let Some(c) = self.services.git.committed_collection(&root, &change.file) else {
+                    let Some(c) = self.committed_collection(&root, &change.file) else {
                         return;
                     };
                     let id = c.id;
@@ -1082,7 +1088,7 @@ impl Controller {
                 ChangeKind::Modified => {
                     let (Some(before), Some(committed)) = (
                         state.collection(*id).cloned(),
-                        self.services.git.committed_collection(&root, &change.file),
+                        self.committed_collection(&root, &change.file),
                     ) else {
                         return;
                     };

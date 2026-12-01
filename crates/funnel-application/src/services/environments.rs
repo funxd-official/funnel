@@ -1,4 +1,4 @@
-use crate::ports::{EnvironmentRepository, SecretStore, StorageResult};
+use crate::ports::{EnvironmentRepository, SecretStore, StorageError, StorageResult};
 use funnel_domain::{EnvironmentId, EnvironmentSet};
 use std::sync::Arc;
 
@@ -14,8 +14,12 @@ impl EnvironmentService {
         Self { repo, secrets }
     }
 
-    pub fn load(&self) -> EnvironmentSet {
-        let mut set = self.repo.load().unwrap_or_default();
+    /// The saved environments, or an empty set and why they couldn't be read.
+    pub fn load(&self) -> (EnvironmentSet, Option<StorageError>) {
+        let (mut set, problem) = match self.repo.load() {
+            Ok(set) => (set, None),
+            Err(e) => (EnvironmentSet::default(), Some(e)),
+        };
         let env_ids: Vec<EnvironmentId> = set.environments.iter().map(|e| e.id).collect();
         for var in set.variables.iter_mut().filter(|v| v.secret) {
             for env in &env_ids {
@@ -27,7 +31,7 @@ impl EnvironmentService {
                 var.global = value;
             }
         }
-        set
+        (set, problem)
     }
 
     pub fn save(&self, set: &EnvironmentSet) -> StorageResult<()> {
@@ -66,7 +70,6 @@ fn global_key(variable: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::StorageError;
     use funnel_domain::Variable;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -111,7 +114,7 @@ mod tests {
 
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].value_in(env), "");
-        assert_eq!(service.load().variables[0].value_in(env), "hunter2");
+        assert_eq!(service.load().0.variables[0].value_in(env), "hunter2");
     }
 
     #[test]
@@ -129,6 +132,6 @@ mod tests {
         });
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].global, "");
-        assert_eq!(service.load().variables[0].global, "k-123");
+        assert_eq!(service.load().0.variables[0].global, "k-123");
     }
 }

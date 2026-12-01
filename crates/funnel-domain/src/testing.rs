@@ -524,6 +524,7 @@ mod tests {
             headers: vec![("Content-Type".into(), "application/json".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: Default::default(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing {

@@ -407,6 +407,13 @@ impl AppState {
         });
     }
 
+    /// Name the workspace files that were left out because they can't be read.
+    pub fn toast_unreadable(&mut self, problems: &[String]) {
+        if !problems.is_empty() {
+            self.toast_error(format!("Some files couldn't be read: {}", problems.join(" · ")));
+        }
+    }
+
     /// How many requests are in flight or connected (status bar "● N running").
     pub fn running_count(&self) -> usize {
         self.tabs

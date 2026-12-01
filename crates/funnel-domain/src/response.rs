@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ResponseStatus {
@@ -54,6 +55,9 @@ pub struct Response {
     /// Body as text (pretty-printed when it is JSON). Very large bodies are
     /// cut at the display limit; `size_bytes` keeps the real size.
     pub body: String,
+    /// Body exactly as received (HTTP), for Save response to file. Not kept in History.
+    #[serde(skip)]
+    pub raw: Arc<[u8]>,
     pub size_bytes: usize,
     #[serde(default)]
     pub truncated: bool,

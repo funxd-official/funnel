@@ -80,6 +80,7 @@ impl HttpTransport for ReqwestHttpTransport {
             headers,
             trailers: Vec::new(),
             body,
+            raw: bytes[..].into(),
             size_bytes: bytes.len(),
             truncated,
             timing: Timing {
@@ -148,4 +149,44 @@ pub(crate) fn map_error(e: &reqwest::Error, host: &str, timeout_secs: u32) -> Re
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    /// What the server sent is kept byte for byte, whatever is shown.
+    #[tokio::test]
+    async fn the_body_is_kept_as_received() {
+        let big = vec![b'x'; funnel_domain::Settings::DISPLAY_LIMIT_BYTES + 1];
+        for sent in [
+            b"\x89PNG\r\n\x1a\n\xff\x00".to_vec(),
+            br#"{"b":1,"a":12345678901234567890123}"#.to_vec(),
+            big,
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let body = sent.clone();
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+            });
+            let request = PreparedHttp {
+                method: "GET".into(),
+                url,
+                headers: Vec::new(),
+                body: PreparedBody::None,
+                timeout: std::time::Duration::from_secs(10),
+                follow_redirects: false,
+                verify_tls: true,
+            };
+            let resp = ReqwestHttpTransport.send(request, Arc::new(|_| {})).await.unwrap();
+            assert!(resp.raw[..] == sent[..], "{} bytes", sent.len());
+        }
+    }
 }

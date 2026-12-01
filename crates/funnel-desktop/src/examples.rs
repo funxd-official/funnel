@@ -69,9 +69,8 @@ pub fn snapshot(req: &Request) -> Option<RequestSnapshot> {
     }
 }
 
-/// The response after Send. Funnel keeps the body as text (JSON
-/// pretty-printed), so that is the "raw" body; the content-type tells a
-/// binary one apart.
+/// The response after Send: the body as shown (text, JSON pretty-printed) and
+/// as received.
 pub fn live(resp: &Response) -> LiveResponse {
     let content_type = resp
         .headers
@@ -93,7 +92,7 @@ pub fn live(resp: &Response) -> LiveResponse {
     };
     LiveResponse {
         snapshot,
-        raw: resp.body.clone().into_bytes(),
+        raw: resp.raw.to_vec(),
         content_type,
     }
 }
@@ -111,6 +110,7 @@ pub fn menu_live(resp: &Response) -> LiveResponse {
         status: resp.status.clone(),
         trailers: Vec::new(),
         body: String::new(),
+        raw: Default::default(),
         size_bytes: 0,
         truncated: false,
         timing: Default::default(),
@@ -349,6 +349,7 @@ mod tests {
             headers: vec![("content-type".into(), "application/json".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: body.as_bytes().into(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing::default(),
@@ -366,6 +367,12 @@ mod tests {
         let mut png = response(200, "PNG…");
         png.headers = vec![("Content-Type".into(), "image/png".into())];
         assert!(!live(&png).can_save_as_example());
+        png.raw = b"\x89PNG\xff"[..].into();
+        assert_eq!(
+            funnel_save_response::export::file_bytes(&live(&png)),
+            b"\x89PNG\xff",
+            "saved as received"
+        );
         assert!(live(&response(201, "{}")).can_save_as_example());
     }
 

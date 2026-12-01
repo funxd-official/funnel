@@ -476,7 +476,7 @@ def git_flow_cases(tmp, platform=None):
     merge = field(s, "git_merge")
     results.append((name(7, "Pull & push stops on a conflict per field (not raw markers)"),
                     "Shop Backend" in merge and "Create session · url" in merge and ", 1, 1," in merge
-                    and "Some collections couldn't be read" not in field(s, "toasts"), s, d))
+                    and "Some files couldn't be read" not in field(s, "toasts"), s, d))
     s = app("a", "git,gitwait,x,gitabort,gitwait,x,dump")
     results.append((name(8, "Abort pull puts everything back"),
                     field(s, "git_merge") == "None" and "Pull undone" in field(s, "toasts")

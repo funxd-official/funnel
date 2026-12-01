@@ -83,8 +83,11 @@ impl TestService {
         Some(self.scripts.run(phase, &input))
     }
 
-    pub fn load_suites(&self) -> Vec<TestSuite> {
-        self.repo.load_suites().unwrap_or_default()
+    /// Every suite that can be read, and what's wrong with the others.
+    pub fn load_suites(&self) -> (Vec<TestSuite>, Vec<String>) {
+        self.repo
+            .load_suites()
+            .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]))
     }
 
     pub fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
@@ -315,6 +318,7 @@ mod runner_tests {
                 headers: Vec::new(),
                 trailers: Vec::new(),
                 body: body.into(),
+                raw: Default::default(),
                 size_bytes: body.len(),
                 truncated: false,
                 timing: Timing {
@@ -383,8 +387,8 @@ mod runner_tests {
     struct NoRepo;
 
     impl TestRepository for NoRepo {
-        fn load_suites(&self) -> StorageResult<Vec<TestSuite>> {
-            Ok(Vec::new())
+        fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_suite(&self, _: &TestSuite) -> StorageResult<()> {
             Ok(())

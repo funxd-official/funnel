@@ -183,6 +183,11 @@ pub trait CollectionRepository: Send + Sync {
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         self.load_all().map(|c| (c, Vec::new()))
     }
+    /// A collection read from a Git version of its file, with the paths a
+    /// file on disk gets when it loads (and the same limits on them).
+    fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        Ok(collection)
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
@@ -210,7 +215,8 @@ pub trait ScriptRunner: Send + Sync {
 
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
-    fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;
+    /// Every suite that can be read, and what's wrong with the others.
+    fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)>;
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()>;
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()>;
     /// Oldest first.
@@ -604,7 +610,8 @@ pub trait LoadTransport: Send + Sync {
 
 /// Load tests (YAML in the workspace) and their reports (local).
 pub trait LoadRepository: Send + Sync {
-    fn load_tests(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadTest>>;
+    /// Every load test that can be read, and what's wrong with the others.
+    fn load_tests(&self) -> StorageResult<(Vec<funnel_domain::loadtest::LoadTest>, Vec<String>)>;
     fn save_test(&self, test: &funnel_domain::loadtest::LoadTest) -> StorageResult<()>;
     fn delete_test(&self, id: funnel_domain::loadtest::LoadTestId) -> StorageResult<()>;
     /// Oldest first.

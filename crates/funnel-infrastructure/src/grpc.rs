@@ -115,6 +115,7 @@ impl GrpcTransport for TonicGrpcTransport {
                     headers: Vec::new(),
                     trailers: metadata_pairs(&metadata),
                     body: to_json(&msg),
+                    raw: Default::default(),
                     size_bytes: size,
                     truncated: false,
                     timing,
@@ -178,6 +179,7 @@ fn status_to_result(status: Status, host: &str, timing: Timing, timeout_secs: u3
                 "message": status.message(),
             }))
             .unwrap_or_default(),
+            raw: Default::default(),
             size_bytes: status.message().len(),
             truncated: false,
             timing,

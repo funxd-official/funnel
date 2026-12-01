@@ -18,6 +18,7 @@ mod state;
 mod ui;
 
 use funnel_application::import::ImportService;
+use funnel_application::ports::StorageError;
 use funnel_application::{
     AccountService, EnvironmentService, GitService, HistoryService, LoadService, RequestService, SettingsService,
     TestService, WorkspaceService,
@@ -30,7 +31,7 @@ use funnel_infrastructure::{
 };
 use std::sync::Arc;
 
-fn build_services() -> (services::Services, funnel_domain::Settings) {
+fn build_services() -> (services::Services, funnel_domain::Settings, Option<StorageError>) {
     let mut paths = AppPaths::resolve();
     let protos = Arc::new(ProtoxRegistry::new());
     // (search folders are set below, once the settings are read)
@@ -38,7 +39,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
     let settings = SettingsService::new(Arc::new(JsonSettingsRepository::new(
         paths.config_dir.join("settings.json"),
     )));
-    let loaded_settings = settings.load();
+    let (loaded_settings, settings_problem) = settings.load();
     paths.use_saved_workspace(loaded_settings.workspace_dir.as_deref());
     protos.set_search_folders(loaded_settings.proto_folders.clone());
     let history = Arc::new(HistoryService::new(
@@ -137,14 +138,14 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         paths,
         open_workspace,
     };
-    (services, loaded_settings)
+    (services, loaded_settings, settings_problem)
 }
 
 fn main() -> eframe::Result {
     let Some(_one_funnel) = single_instance::claim(&AppPaths::resolve().data_dir) else {
         return Ok(());
     };
-    let (services, settings) = build_services();
+    let (services, settings, settings_problem) = build_services();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])
@@ -172,13 +173,14 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::theme::install(&cc.egui_ctx);
             let runtime = runtime::Runtime::new(cc.egui_ctx.clone());
-            let (collections, load_error) = match services.workspace.load_readable() {
-                Ok((c, problems)) => (c, Some(problems.join(" · ")).filter(|p| !p.is_empty())),
-                Err(e) => (Vec::new(), Some(e.to_string())),
+            let (collections, mut problems) = match services.workspace.load_readable() {
+                Ok(read) => read,
+                Err(e) => (Vec::new(), vec![e.to_string()]),
             };
-            let envs = services.environments.load();
+            let (envs, envs_problem) = services.environments.load();
             let mut state = state::AppState::new(collections, envs, settings, platform::user_at_host());
-            state.tests.suites = services.tests.load_suites();
+            let (suites, bad_suites) = services.tests.load_suites();
+            state.tests.suites = suites;
             state.workspace = state::WorkspaceInfo::read(&services.paths);
             state.git.merge_on_disk = funnel_infrastructure::paths::merge_in_progress(&services.paths.workspace_dir);
             state.restore_tree();
@@ -187,10 +189,13 @@ fn main() -> eframe::Result {
                 state.mark_settings_dirty();
             }
             state.tests.runs = services.tests.load_runs();
-            state.tests.load.tests = services.load.load_tests();
+            let (load_tests, bad_load_tests) = services.load.load_tests();
+            state.tests.load.tests = load_tests;
             state.tests.load.runs = services.load.load_runs();
-            if let Some(e) = load_error {
-                state.toast_error(format!("Some collections couldn't be read: {e}"));
+            problems.extend(bad_suites.into_iter().chain(bad_load_tests));
+            state.toast_unreadable(&problems);
+            for e in [settings_problem, envs_problem].into_iter().flatten() {
+                state.toast_error(e.to_string());
             }
             let mut controller = controller::Controller::new(services, runtime);
             controller.sync_env_template(&mut state);

@@ -54,8 +54,11 @@ impl LoadService {
         }
     }
 
-    pub fn load_tests(&self) -> Vec<LoadTest> {
-        self.repo.load_tests().unwrap_or_default()
+    /// Every load test that can be read, and what's wrong with the others.
+    pub fn load_tests(&self) -> (Vec<LoadTest>, Vec<String>) {
+        self.repo
+            .load_tests()
+            .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]))
     }
 
     pub fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
@@ -429,8 +432,8 @@ mod load_tests {
 
     struct Repo;
     impl LoadRepository for Repo {
-        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
-            Ok(vec![])
+        fn load_tests(&self) -> StorageResult<(Vec<LoadTest>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
             Ok(())
@@ -452,8 +455,8 @@ mod load_tests {
     /// Every write fails, as on a full disk.
     struct FullDisk;
     impl LoadRepository for FullDisk {
-        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
-            Ok(vec![])
+        fn load_tests(&self) -> StorageResult<(Vec<LoadTest>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
             Ok(())

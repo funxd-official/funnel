@@ -284,7 +284,7 @@ impl Controller {
         let RunState::Done(resp) = &tab.view.run else {
             return;
         };
-        // The body as Funnel has it (JSON pretty-printed); the extension follows the content-type.
+        // The body as received; the extension follows the content-type.
         let live = crate::examples::live(resp);
         if let Some(path) = funnel_save_response::ui::pick_save_path(&live) {
             match funnel_save_response::export::save_to(&path, &live) {

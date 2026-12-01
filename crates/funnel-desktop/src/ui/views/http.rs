@@ -205,8 +205,8 @@ fn left_pane(
         },
     );
     if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
-            req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Some(pretty) = funnel_domain::json::pretty(&req.body.json) {
+            req.body.json = pretty;
         }
     }
     egui::ScrollArea::vertical()
@@ -365,11 +365,9 @@ fn body_pane(ui: &mut Ui, req: &mut HttpRequest, format_on_paste: bool) {
                 code_editor(ui, "body_json", &mut req.body.json, Lang::Json, 220.0);
             });
             // A big jump in length means a paste: pretty-print it.
-            if format_on_paste && req.body.json.len() > before + 20 {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
-                    if !req.body.json.contains('\n') {
-                        req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
-                    }
+            if format_on_paste && req.body.json.len() > before + 20 && !req.body.json.contains('\n') {
+                if let Some(pretty) = funnel_domain::json::pretty(&req.body.json) {
+                    req.body.json = pretty;
                 }
             }
             json_status(ui, &req.body.json);

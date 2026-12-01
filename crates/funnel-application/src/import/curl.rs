@@ -1,6 +1,6 @@
 //! cURL ↔ request conversion: paste a command to import, "Copy as cURL" to export.
 
-use crate::ports::{PreparedBody, PreparedHttp, PreparedPart};
+use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
 use funnel_domain::{url, Auth, Body, BodyKind, HttpMethod, HttpRequest, KeyValue, MultipartField};
 
 /// Flags that don't change the request itself.
@@ -310,15 +310,42 @@ fn no_file(value: String) -> Result<String, String> {
     Ok(value)
 }
 
+/// "Copy as grpcurl" for a resolved call.
+pub fn to_grpcurl(p: &PreparedGrpc) -> String {
+    let mut parts = vec!["grpcurl".to_string()];
+    if !p.tls {
+        parts.push("-plaintext".into());
+    }
+    for (k, v) in &p.metadata {
+        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+    }
+    for file in &p.proto_files {
+        let set = file
+            .extension()
+            .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc");
+        if set {
+            parts.push(format!("-protoset {}", quote(&file.display().to_string())));
+        } else if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+            parts.push(format!(
+                "-import-path {} -proto {}",
+                quote(&dir.display().to_string()),
+                quote(&name.to_string_lossy())
+            ));
+        }
+    }
+    parts.push(format!("-d {}", quote(&p.message_json)));
+    parts.push(quote(&p.address));
+    parts.push(format!("{}/{}", p.service, p.method));
+    parts.join(" ")
+}
+
 fn take_header(headers: &mut Vec<KeyValue>, name: &str) -> Option<String> {
     let pos = headers.iter().position(|h| h.key.eq_ignore_ascii_case(name))?;
     Some(headers.remove(pos).value)
 }
 
 fn pretty_json(s: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(s)
-        .and_then(|v| serde_json::to_string_pretty(&v))
-        .unwrap_or_else(|_| s.to_string())
+    funnel_domain::json::pretty(s).unwrap_or_else(|| s.to_string())
 }
 
 fn quote(s: &str) -> String {
@@ -489,6 +516,40 @@ mod tests {
             let e = parse(command).unwrap_err();
             assert!(e.contains(says), "{command}: {e}");
         }
+    }
+
+    #[test]
+    fn a_grpcurl_command_is_complete_and_quoted() {
+        let p = PreparedGrpc {
+            address: "h:1".into(),
+            tls: false,
+            proto_files: vec!["/w/a.binpb".into(), "/w/b.proto".into()],
+            service: "s.S".into(),
+            method: "M".into(),
+            message_json: r#"{"n":"it's"}"#.into(),
+            metadata: vec![("authorization".into(), "Bearer t'1".into())],
+            timeout: std::time::Duration::from_secs(1),
+            max_message_bytes: 1,
+        };
+        assert_eq!(
+            shell_words(&to_grpcurl(&p)).unwrap(),
+            [
+                "grpcurl",
+                "-plaintext",
+                "-H",
+                "authorization: Bearer t'1",
+                "-protoset",
+                "/w/a.binpb",
+                "-import-path",
+                "/w",
+                "-proto",
+                "b.proto",
+                "-d",
+                r#"{"n":"it's"}"#,
+                "h:1",
+                "s.S/M"
+            ]
+        );
     }
 
     #[test]

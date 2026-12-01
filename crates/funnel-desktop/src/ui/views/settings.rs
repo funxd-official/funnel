@@ -140,12 +140,6 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
                 "Turn off only for self-signed local servers",
                 &mut s.verify_tls,
             );
-            toggle_row(
-                ui,
-                "Send cookies",
-                "Reuse cookies from earlier responses",
-                &mut s.send_cookies,
-            );
             ui.add_space(18.0);
             caption(ui, "WebSocket");
             ui.add_space(4.0);
@@ -409,7 +403,6 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.timeout_secs = d.timeout_secs;
             s.follow_redirects = d.follow_redirects;
             s.verify_tls = d.verify_tls;
-            s.send_cookies = d.send_cookies;
             s.grpc_max_message_mb = d.grpc_max_message_mb;
             s.ws_keep_messages = d.ws_keep_messages;
             s.schema_check = d.schema_check;

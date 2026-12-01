@@ -222,7 +222,8 @@ impl Assertion {
             (_, Op::Succeeds) => response.status.is_success(),
             (None, Op::Exists) => false,
             (Some(_), Op::Exists) => true,
-            (None, Op::NotEquals) => true,
+            // A body that isn't JSON says nothing about its fields.
+            (None, Op::NotEquals) => !matches!(self.target, Target::Body(_)) || response.json().is_some(),
             (None, _) => false,
             (Some(a), op) => compare(&self.target, &response.status, a, op, self.expected.trim()),
         };
@@ -244,7 +245,7 @@ fn actual(target: &Target, response: &Response) -> Option<String> {
         Target::Status => Some(response.status.short()),
         Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64)),
         Target::Body(path) => {
-            let json: Value = serde_json::from_str(&response.body).ok()?;
+            let json = response.json()?;
             lookup(&json, path).map(value_text)
         }
         Target::Header(name) => response
@@ -330,7 +331,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn value(&self, response: &Response) -> Option<String> {
-        let json: Value = serde_json::from_str(&response.body).ok()?;
+        let json = response.json()?;
         lookup(&json, &self.path).map(value_text)
     }
 }
@@ -552,6 +553,24 @@ mod tests {
             enabled: true,
         }
         .evaluate(r)
+    }
+
+    #[test]
+    fn a_cut_body_is_checked_whole_and_an_unreadable_one_never_passes() {
+        let not_bad = Assertion {
+            target: Target::Body("id".into()),
+            op: Op::NotEquals,
+            expected: "bad".into(),
+            enabled: true,
+        };
+        let mut cut = http(200, r#"{"x":[1,"#);
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.truncated = true;
+        cut.raw = br#"{"x":[1],"id":"bad"}"#[..].into();
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.raw = br#"{"x":[1],"id":"good"}"#[..].into();
+        assert!(not_bad.evaluate(&cut).passed);
+        assert!(not_bad.evaluate(&http(200, "{}")).passed, "no such field");
     }
 
     #[test]

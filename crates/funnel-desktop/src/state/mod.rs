@@ -91,7 +91,7 @@ pub enum HistoryPane {
 
 #[derive(Default)]
 pub struct HistoryState {
-    pub entries: Vec<HistoryEntry>,
+    pub entries: Vec<std::sync::Arc<HistoryEntry>>,
     pub revision: u64,
     pub selected: Option<HistoryId>,
     pub filter: HistoryFilter,

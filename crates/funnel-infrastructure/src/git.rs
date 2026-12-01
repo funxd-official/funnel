@@ -2,6 +2,8 @@
 //! pull use the same sign-in as the terminal (SSH keys, credential manager).
 //! Nothing ever waits for a password prompt: Git is told not to ask.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
 use funnel_application::ports::{
     BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo,
@@ -110,7 +112,7 @@ impl GitCli {
                         if user.is_empty() {
                             format!("Authorization: Bearer {token}")
                         } else {
-                            format!("Authorization: Basic {}", base64(format!("{user}:{token}").as_bytes()))
+                            format!("Authorization: Basic {}", BASE64.encode(format!("{user}:{token}")))
                         },
                     );
             }
@@ -304,23 +306,6 @@ fn without_progress(stderr: &[u8]) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join("\n")
         .into_bytes()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// Written by "Connect" when it starts a new repository.
@@ -1303,13 +1288,6 @@ mod tests {
                       Total 3 (delta 0), reused 0 (delta 0)\nfatal: the remote end hung up unexpectedly\n";
         let left = String::from_utf8(without_progress(stderr.as_bytes())).unwrap();
         assert_eq!(left, "fatal: the remote end hung up unexpectedly");
-    }
-
-    #[test]
-    fn base64_matches_the_standard() {
-        assert_eq!(base64(b"x-access-token:abc"), "eC1hY2Nlc3MtdG9rZW46YWJj");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"a"), "YQ==");
     }
 
     #[test]

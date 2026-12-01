@@ -1,7 +1,7 @@
 //! Load test targets: one prepared request, sent many times over shared
 //! connections (one keep-alive reqwest pool, or N gRPC channels).
 
-use crate::grpc::{code_name, connect, DynamicCodec};
+use crate::grpc::{code_name, connect, metadata, DynamicCodec, Metadata};
 use crate::http::{map_error, multipart};
 use crate::proto::{parse_message, ProtoxRegistry};
 use async_trait::async_trait;
@@ -13,7 +13,6 @@ use prost_reflect::DynamicMessage;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::Channel;
 
 pub struct NativeLoadTransport {
@@ -74,11 +73,7 @@ impl LoadTransport for NativeLoadTransport {
                 line: i.line,
                 message: i.message,
             })?;
-            let metadata: Vec<_> = p
-                .metadata
-                .iter()
-                .filter_map(|(k, v)| Some((MetadataKey::from_str(k).ok()?, MetadataValue::from_str(v).ok()?)))
-                .collect();
+            let metadata = metadata(&p.metadata)?;
             calls.push((message, metadata));
         }
         let mut channels = Vec::new();
@@ -124,14 +119,18 @@ impl LoadTarget for HttpTarget {
         };
         let host = host_of(&p.url);
         let secs = p.timeout.as_secs() as u32;
-        let resp = match builder.send().await {
+        let mut resp = match builder.send().await {
             Ok(r) => r,
-            Err(e) => return CallResult::Failed(map_error(&e, &host, secs).sentence()),
+            Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
         };
         let status = resp.status();
         // The whole body counts: the time is until the last byte.
-        if let Err(e) = resp.bytes().await {
-            return CallResult::Failed(map_error(&e, &host, secs).sentence());
+        loop {
+            match resp.chunk().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
+            }
         }
         CallResult::Answered {
             status: format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default())
@@ -141,12 +140,6 @@ impl LoadTarget for HttpTarget {
         }
     }
 }
-
-/// gRPC metadata, parsed once.
-type Metadata = Vec<(
-    MetadataKey<tonic::metadata::Ascii>,
-    MetadataValue<tonic::metadata::Ascii>,
-)>;
 
 struct GrpcTarget {
     channels: Vec<Channel>,

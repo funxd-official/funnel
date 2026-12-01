@@ -5,12 +5,11 @@ use funnel_domain::Settings;
 pub fn display_text(bytes: &[u8]) -> (String, bool) {
     let limit = Settings::DISPLAY_LIMIT_BYTES;
     if bytes.len() <= limit {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
-            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                return (pretty, false);
-            }
-        }
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+        let text = String::from_utf8_lossy(bytes);
+        return (
+            funnel_domain::json::pretty(&text).unwrap_or_else(|| text.into_owned()),
+            false,
+        );
     }
     (String::from_utf8_lossy(&bytes[..limit]).into_owned(), true)
 }

@@ -12,6 +12,7 @@ pub mod environment;
 pub mod file_names;
 pub mod history;
 pub mod ids;
+pub mod json;
 pub mod loadtest;
 pub mod masking;
 pub mod merge;

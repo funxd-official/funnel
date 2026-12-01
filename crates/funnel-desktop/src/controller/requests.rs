@@ -5,7 +5,7 @@ use crate::runtime::AppEvent;
 use crate::state::{AppState, Dialog, RunState, StatusKind, TabId, WsDir, WsStatus};
 use funnel_application::import::curl;
 use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
-use funnel_application::services::prepare::prepare_http;
+use funnel_application::services::prepare::{prepare_grpc, prepare_http};
 use funnel_application::SendContext;
 use funnel_domain::env_save::{self, SaveOutcome};
 use funnel_domain::{RequestError, RequestKind, Response};
@@ -72,7 +72,8 @@ impl Controller {
         let name = request.name.clone();
         let mut scope = state.envs.scope();
         for (k, v) in local {
-            scope.insert(k, v, false);
+            let secret = funnel_domain::environment::looks_secret(&k);
+            scope.insert(k, v, secret);
         }
         let ctx = SendContext {
             scope,
@@ -251,30 +252,13 @@ impl Controller {
         let RequestKind::Grpc(g) = &tab.draft.kind else {
             return;
         };
-        let scope = state.envs.scope();
-        let resolve = |s: &str| scope.interpolate(s).0;
-        let mut parts = vec!["grpcurl".to_string()];
-        if !g.tls {
-            parts.push("-plaintext".into());
-        }
-        for m in g.metadata.iter().filter(|m| m.enabled) {
-            parts.push(format!("-H '{}: {}'", m.key, resolve(&m.value)));
-        }
-        for file in &g.proto_files {
-            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-                parts.push(format!(
-                    "-import-path '{}' -proto '{}'",
-                    dir.display(),
-                    name.to_string_lossy()
-                ));
+        match prepare_grpc(g, &state.envs.scope(), &state.settings) {
+            Ok(p) => {
+                ctx.copy_text(curl::to_grpcurl(&p));
+                state.toast("Copied as grpcurl");
             }
+            Err(e) => state.toast_error(e.sentence()),
         }
-        let body = compact_json(&resolve(&g.message)).replace('\'', r"'\''");
-        parts.push(format!("-d '{body}'"));
-        parts.push(resolve(&g.address));
-        parts.push(format!("{}/{}", g.service, g.method));
-        ctx.copy_text(parts.join(" "));
-        state.toast("Copied as grpcurl");
     }
 
     pub(super) fn save_response(&mut self, state: &mut AppState, tab_id: TabId) {

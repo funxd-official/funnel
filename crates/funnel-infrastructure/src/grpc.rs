@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
+use tonic::metadata::{Ascii, MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Status};
 
@@ -77,10 +77,8 @@ impl GrpcTransport for TonicGrpcTransport {
         client.ready().await.map_err(|e| RequestError::Other(error_chain(&e)))?;
 
         let mut request = tonic::Request::new(message);
-        for (k, v) in &call.metadata {
-            if let (Ok(key), Ok(value)) = (MetadataKey::from_str(k), MetadataValue::from_str(v)) {
-                request.metadata_mut().insert(key, value);
-            }
+        for (key, value) in metadata(&call.metadata)? {
+            request.metadata_mut().insert(key, value);
         }
         let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", call.service, call.method))
             .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;
@@ -130,6 +128,25 @@ impl GrpcTransport for TonicGrpcTransport {
     }
 }
 
+/// gRPC metadata, parsed.
+pub(crate) type Metadata = Vec<(MetadataKey<Ascii>, MetadataValue<Ascii>)>;
+
+/// Metadata ready to send; a row that can't be sent is named, not dropped.
+pub(crate) fn metadata(pairs: &[(String, String)]) -> Result<Metadata, RequestError> {
+    pairs
+        .iter()
+        .map(|(k, v)| match (MetadataKey::from_str(k), MetadataValue::from_str(v)) {
+            (Ok(key), Ok(value)) => Ok((key, value)),
+            (Err(_), _) => Err(RequestError::InvalidTarget(format!(
+                "\"{k}\" can't be a metadata name."
+            ))),
+            _ => Err(RequestError::InvalidTarget(format!(
+                "The value of metadata \"{k}\" has characters that can't be sent."
+            ))),
+        })
+        .collect()
+}
+
 /// Open a channel to `address` (host:port), mapping failures to plain errors.
 pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Result<Channel, RequestError> {
     let host = address.to_string();
@@ -139,7 +156,8 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
         .connect_timeout(timeout);
     if tls {
         endpoint = endpoint
-            .tls_config(ClientTlsConfig::new().with_webpki_roots())
+            // This computer's certificates too (a company's own), as for REST.
+            .tls_config(ClientTlsConfig::new().with_enabled_roots())
             .map_err(|e| RequestError::Tls {
                 host: host.clone(),
                 detail: error_chain(&e),

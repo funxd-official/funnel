@@ -50,7 +50,7 @@ impl HttpTransport for ReqwestHttpTransport {
             })
         };
         phase("Waiting for response", None);
-        let resp = builder.send().await.map_err(|e| map_error(&e, &host, timeout_secs))?;
+        let resp = builder.send().await.map_err(|e| map_error(e, &host, timeout_secs))?;
         let ttfb = ms(started);
         phase("Waiting for response", Some(ttfb));
 
@@ -67,7 +67,7 @@ impl HttpTransport for ReqwestHttpTransport {
             .collect();
 
         phase("Reading body", None);
-        let bytes = resp.bytes().await.map_err(|e| map_error(&e, &host, timeout_secs))?;
+        let bytes = resp.bytes().await.map_err(|e| map_error(e, &host, timeout_secs))?;
         let total = ms(started);
         phase("Reading body", Some(total - ttfb));
 
@@ -121,8 +121,10 @@ pub(crate) async fn multipart(parts: Vec<PreparedPart>) -> Result<reqwest::multi
     Ok(form)
 }
 
-pub(crate) fn map_error(e: &reqwest::Error, host: &str, timeout_secs: u32) -> RequestError {
-    let detail = error_chain(e);
+pub(crate) fn map_error(e: reqwest::Error, host: &str, timeout_secs: u32) -> RequestError {
+    // The URL's own words (`/certificates`) say nothing about what failed.
+    let e = e.without_url();
+    let detail = error_chain(&e);
     if e.is_timeout() {
         return RequestError::Timeout {
             after_secs: timeout_secs,
@@ -156,6 +158,16 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_closed_port_is_not_a_tls_problem_whatever_the_url_says() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tls/certificates", free.local_addr().unwrap());
+        drop(free);
+        let e = reqwest::get(url).await.unwrap_err();
+        let mapped = map_error(e, "h", 1);
+        assert!(matches!(mapped, RequestError::Unreachable { .. }), "{mapped:?}");
+    }
 
     /// What the server sent is kept byte for byte, whatever is shown.
     #[tokio::test]

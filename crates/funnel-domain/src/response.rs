@@ -64,6 +64,17 @@ pub struct Response {
     pub timing: Timing,
 }
 
+impl Response {
+    /// The body as JSON, from the received bytes when the shown text is cut.
+    pub fn json(&self) -> Option<serde_json::Value> {
+        if self.truncated && !self.raw.is_empty() {
+            serde_json::from_slice(&self.raw).ok()
+        } else {
+            serde_json::from_str(&self.body).ok()
+        }
+    }
+}
+
 /// Why a request produced no response. Each variant maps to one status banner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RequestError {

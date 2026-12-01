@@ -361,8 +361,8 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         out.push(Action::FillExample(tab_id));
     }
     if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.message) {
-            req.message = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Some(pretty) = funnel_domain::json::pretty(&req.message) {
+            req.message = pretty;
         }
     }
 

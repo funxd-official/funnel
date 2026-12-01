@@ -55,8 +55,31 @@ impl EnvironmentService {
                 self.secrets.set(&global_key(&var.name), &global)?;
             }
         }
-        self.repo.save(&public)
+        // What was saved before and isn't a secret any more (deleted, renamed)
+        // leaves the keychain too. Undo writes the values again.
+        let gone = self.repo.load().map(|old| keys(&old)).unwrap_or_default();
+        self.repo.save(&public)?;
+        let kept = keys(&public);
+        for key in gone.iter().filter(|k| !kept.contains(k)) {
+            self.secrets.delete(key);
+        }
+        Ok(())
     }
+}
+
+/// Every keychain key a set can have.
+fn keys(set: &EnvironmentSet) -> Vec<String> {
+    set.variables
+        .iter()
+        .filter(|v| v.secret)
+        .flat_map(|v| {
+            v.values
+                .keys()
+                .map(|env| secret_key(&v.name, *env))
+                .chain([global_key(&v.name)])
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn secret_key(variable: &str, env: EnvironmentId) -> String {
@@ -115,6 +138,32 @@ mod tests {
         service.save(&set).unwrap();
         assert_eq!(repo.0.lock().unwrap().variables[0].value_in(env), "");
         assert_eq!(service.load().0.variables[0].value_in(env), "hunter2");
+    }
+
+    #[test]
+    fn a_deleted_secret_doesnt_come_back() {
+        let secrets = Arc::new(MemSecrets::default());
+        let service = EnvironmentService::new(Arc::new(MemRepo::default()), secrets.clone());
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("Staging");
+        let mut token = Variable::new("token");
+        token.secret = true;
+        token.values.insert(env, "old".into());
+        set.variables.push(token);
+        service.save(&set).unwrap();
+        let before = set.clone();
+
+        set.variables.clear();
+        service.save(&set).unwrap();
+        assert_eq!(secrets.get(&secret_key("token", env)), None);
+        // Undo.
+        service.save(&before).unwrap();
+        assert_eq!(service.load().0.variables[0].value_in(env), "old");
+        // Its environment goes: the value too.
+        let mut set = before;
+        set.remove_environment(env);
+        service.save(&set).unwrap();
+        assert_eq!(secrets.get(&secret_key("token", env)), None);
     }
 
     #[test]

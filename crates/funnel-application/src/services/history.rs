@@ -25,7 +25,7 @@ fn cut(text: &mut String, limit: usize) -> bool {
 /// Use case: keep a searchable log of every request that reached a server.
 pub struct HistoryService {
     repo: Arc<dyn HistoryRepository>,
-    entries: Mutex<Vec<HistoryEntry>>,
+    entries: Mutex<Vec<Arc<HistoryEntry>>>,
     /// Bumped on every change so the UI can refresh cheaply.
     revision: Mutex<u64>,
     /// Why the last entry couldn't be written to disk (shown once).
@@ -44,7 +44,7 @@ impl HistoryService {
         entries.truncate(MAX_ENTRIES);
         Self {
             repo,
-            entries: Mutex::new(entries),
+            entries: Mutex::new(entries.into_iter().map(Arc::new).collect()),
             revision: Mutex::new(0),
             write_error: Mutex::new(None),
         }
@@ -64,14 +64,14 @@ impl HistoryService {
         if let Err(e) = self.repo.append(&entry) {
             *self.write_error.lock().expect("history lock") = Some(e.to_string());
         }
-        entries.insert(0, entry);
+        entries.insert(0, Arc::new(entry));
         entries.truncate(MAX_ENTRIES);
         drop(entries);
         *self.revision.lock().expect("history lock") += 1;
     }
 
-    /// Newest first.
-    pub fn list(&self) -> Vec<HistoryEntry> {
+    /// Newest first. Shared, not copied: bodies can add up to 100 MB.
+    pub fn list(&self) -> Vec<Arc<HistoryEntry>> {
         self.entries.lock().expect("history lock").clone()
     }
 
@@ -84,7 +84,7 @@ impl HistoryService {
         *self.revision.lock().expect("history lock")
     }
 
-    pub fn get(&self, id: HistoryId) -> Option<HistoryEntry> {
+    pub fn get(&self, id: HistoryId) -> Option<Arc<HistoryEntry>> {
         self.entries
             .lock()
             .expect("history lock")

@@ -3,6 +3,7 @@
 
 use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
 use funnel_domain::request::DerivedHeader;
+use funnel_domain::url::encode;
 use funnel_domain::{ApiKeyLocation, Auth, BodyKind, GrpcRequest, HttpRequest, RequestError, Settings, VariableScope};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -82,9 +83,11 @@ pub fn prepare_http(
         location: ApiKeyLocation::Query,
     } = &req.auth
     {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let (k, v) = (r.resolve(key), r.resolve(value));
-        url = format!("{url}{sep}{k}={v}");
+        let (k, v) = (encode(&r.resolve(key)), encode(&r.resolve(value)));
+        // Before any `#fragment`, which is never sent.
+        let at = url.find('#').unwrap_or(url.len());
+        let sep = if url[..at].contains('?') { '&' } else { '?' };
+        url.insert_str(at, &format!("{sep}{k}={v}"));
     }
 
     let body = match req.body.kind {
@@ -257,6 +260,21 @@ mod tests {
         assert_eq!(url(next), format!("http://{next}"));
         assert_eq!(url("a.dev?u=http://b"), "http://a.dev?u=http://b");
         assert_eq!(url("https://a.dev/x"), "https://a.dev/x");
+    }
+
+    #[test]
+    fn an_api_key_in_the_query_is_one_parameter_and_is_sent() {
+        let req = HttpRequest {
+            url: "http://x/a?p=1#top".into(),
+            auth: Auth::ApiKey {
+                key: "k".into(),
+                value: "a+b&c=d".into(),
+                location: ApiKeyLocation::Query,
+            },
+            ..Default::default()
+        };
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert_eq!(p.url, "http://x/a?p=1&k=a%2Bb%26c%3Dd#top");
     }
 
     #[test]

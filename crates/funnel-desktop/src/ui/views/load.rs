@@ -872,10 +872,7 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
             }
         },
     );
-    let source = match live {
-        Some(run) if run.error.is_none() => Source::Live(run),
-        _ => Source::Starting,
-    };
+    let source = Source::Live(live.filter(|run| run.error.is_none()));
     load_terminal::show(ui, state, source, out, |ui| {
         ScrollArea::vertical()
             .id_salt("load_live")

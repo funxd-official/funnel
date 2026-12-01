@@ -9,7 +9,7 @@ use crate::ui::kit::{elided, muted, secondary_button};
 use crate::ui::theme::{c, font, stroke};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align, Align2, Color32, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui};
-use funnel_domain::loadtest::{LoadRun, LoadSummary, Tick};
+use funnel_domain::loadtest::{LoadRun, LoadSummary};
 use funnel_domain::report::Report;
 use funnel_domain::response::format_ms;
 
@@ -19,26 +19,21 @@ const DEFAULT_H: f32 = 240.0;
 /// Dragged lower than this, it closes.
 const MIN_H: f32 = 100.0;
 
+const WAITING: &str = "Waiting for the first calls…";
+
 pub enum Source<'a> {
-    /// No numbers yet.
-    Starting,
-    Live(&'a LoadRun),
+    /// `None`: no numbers yet.
+    Live(Option<&'a LoadRun>),
     Report(&'a LoadRun),
 }
 
 /// The page (`page`) with the Terminal under it.
 pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>, page: impl FnOnce(&mut Ui)) {
-    let report = match &source {
-        Source::Report(run) => {
-            // Nothing was sent: nothing to show.
-            if run.summary.count == 0 {
-                page(ui);
-                return;
-            }
-            true
-        }
-        _ => false,
-    };
+    // Nothing was sent: nothing to show.
+    if matches!(&source, Source::Report(run) if run.summary.count == 0) {
+        page(ui);
+        return;
+    }
     let area = ui.available_rect_before_wrap();
     let id = egui::Id::new("load_terminal");
     let open = state.tests.load.terminal_open;
@@ -69,15 +64,13 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), BAR_H));
     let body = Rect::from_min_max(pos2(panel.left(), bar.bottom()), panel.max);
     let last = match &source {
-        Source::Starting => "Waiting for the first calls…".to_string(),
-        Source::Live(run) => match run.summary.timeline.split_last() {
-            Some((tick, rest)) => line(rest.len(), tick).text,
-            None => "Waiting for the first calls…".to_string(),
-        },
         Source::Report(run) => finished(run),
+        Source::Live(run) => run
+            .and_then(|r| seconds(&r.summary).checked_sub(1).map(|i| line(&r.summary, i).text))
+            .unwrap_or_else(|| WAITING.into()),
     };
     ui.data_mut(|d| d.insert_temp(egui::Id::new("terminal_last"), last.clone()));
-    title_row(ui, bar, open, report, &source, &last, out);
+    title_row(ui, bar, open, &source, &last, out);
     if open && body.height() >= 1.0 {
         ui.painter()
             .hline(panel.x_range(), bar.bottom() + 0.5, stroke(1.0, c::LINE));
@@ -91,7 +84,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     ui.allocate_rect(area, Sense::hover());
 }
 
-fn title_row(ui: &mut Ui, bar: Rect, open: bool, report: bool, source: &Source, last: &str, out: &mut Vec<Action>) {
+fn title_row(ui: &mut Ui, bar: Rect, open: bool, source: &Source, last: &str, out: &mut Vec<Action>) {
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar.shrink2(vec2(PAD as f32, 0.0)))
@@ -114,18 +107,18 @@ fn title_row(ui: &mut Ui, bar: Rect, open: bool, report: bool, source: &Source, 
             out.push(Action::ShowTerminal(!open));
         }
         if open {
-            let copy = match source {
-                Source::Report(run) => Some(Action::ExportReport(
-                    crate::actions::ReportRun::Load(run.id),
-                    crate::actions::ReportFormat::Terminal,
-                )),
-                Source::Live(run) if !run.summary.timeline.is_empty() => Some(Action::Copy(live_text(&run.summary))),
-                _ => None,
+            let some = match source {
+                Source::Report(_) => true,
+                Source::Live(run) => run.is_some_and(|r| seconds(&r.summary) > 0),
             };
-            if let Some(copy) = copy {
-                if secondary_button(ui, "Copy").clicked() {
-                    out.push(copy);
-                }
+            if some && secondary_button(ui, "Copy").clicked() {
+                out.push(match source {
+                    Source::Report(run) => Action::ExportReport(
+                        crate::actions::ReportRun::Load(run.id),
+                        crate::actions::ReportFormat::Terminal,
+                    ),
+                    Source::Live(run) => Action::Copy(run.map(|r| live_text(&r.summary)).unwrap_or_default()),
+                });
             }
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -133,7 +126,7 @@ fn title_row(ui: &mut Ui, bar: Rect, open: bool, report: bool, source: &Source, 
             if !open {
                 let g = elided(ui, last, font::mono(12.0), c::SOFT, w);
                 ui.add(egui::Label::new(g).selectable(false));
-            } else if report {
+            } else if matches!(source, Source::Report(_)) {
                 muted(ui, "Command and numbers, as ghz / oha print them");
             } else {
                 muted(ui, "One line per second, newest at the bottom");
@@ -146,21 +139,21 @@ fn title_row(ui: &mut Ui, bar: Rect, open: bool, report: bool, source: &Source, 
 fn text(ui: &mut Ui, source: &Source) {
     let rows: Vec<LayoutJob> = match source {
         Source::Report(run) => report_lines(run),
-        _ => Vec::new(),
+        Source::Live(_) => Vec::new(),
     };
-    let (n, salt, live) = match source {
-        Source::Starting => {
+    let (run, n, live) = match source {
+        Source::Report(run) => (*run, rows.len(), false),
+        Source::Live(Some(run)) if seconds(&run.summary) > 0 => (*run, seconds(&run.summary), true),
+        Source::Live(_) => {
             ui.painter().text(
                 ui.max_rect().left_top() + vec2(PAD as f32, 12.0),
                 Align2::LEFT_TOP,
-                "Waiting for the first calls…",
+                WAITING,
                 font::mono(12.0),
                 c::DIM,
             );
             return;
         }
-        Source::Live(run) => (run.summary.timeline.len(), run.id, true),
-        Source::Report(run) => (rows.len(), run.id, false),
     };
     Frame::new()
         .inner_margin(Margin {
@@ -173,15 +166,12 @@ fn text(ui: &mut Ui, source: &Source) {
             ui.spacing_mut().item_spacing.y = 4.0;
             let row_h = ui.fonts(|f| f.row_height(&font::mono(12.0)));
             ScrollArea::both()
-                .id_salt(("load_terminal", salt, live))
+                .id_salt(("load_terminal", run.id, live))
                 .auto_shrink([false, false])
                 .stick_to_bottom(live)
                 .show_rows(ui, row_h, n, |ui, range| {
                     for i in range {
-                        let job = match source {
-                            Source::Live(run) => line(i, &run.summary.timeline[i]),
-                            _ => rows[i].clone(),
-                        };
+                        let job = if live { line(&run.summary, i) } else { rows[i].clone() };
                         ui.add(egui::Label::new(job).extend().selectable(true));
                     }
                 });
@@ -237,10 +227,24 @@ fn part(job: &mut LayoutJob, text: &str, color: Color32) {
     job.append(text, 0.0, TextFormat::simple(font::mono(12.0), color));
 }
 
+/// The seconds that are over, with time for their calls to finish (as long as
+/// they take, up to 3 s): one still filling up would read as a drop in speed.
+fn seconds(s: &LoadSummary) -> usize {
+    if s.timeline.is_empty() {
+        return 0;
+    }
+    ((s.duration_ms - s.percentile(95).min(3000.0)) / 1000.0).max(0.0) as usize
+}
+
 /// `1:20   412 requests, 2 failed  503 Service Unavailable`
-fn line(second: usize, tick: &Tick) -> LayoutJob {
+fn line(s: &LoadSummary, second: usize) -> LayoutJob {
     let mut job = LayoutJob::default();
     part(&mut job, &format!("{}   ", clock(second as u64)), c::MUTED);
+    // Later than any call that finished: a server that hangs is not "all OK".
+    let Some(tick) = s.timeline.get(second) else {
+        part(&mut job, "no answers yet", c::ACCENT);
+        return job;
+    };
     let requests = if tick.calls == 1 { "request" } else { "requests" };
     part(&mut job, &format!("{} {requests}", count(tick.calls)), c::TEXT);
     if tick.failed > 0 {
@@ -248,11 +252,8 @@ fn line(second: usize, tick: &Tick) -> LayoutJob {
         part(&mut job, &format!("{} failed", count(tick.failed)), c::ERR);
         if let Some(e) = &tick.error {
             // One line each, whatever the message has.
-            part(
-                &mut job,
-                &format!("  {}", e.split_whitespace().collect::<Vec<_>>().join(" ")),
-                c::SOFT,
-            );
+            let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
+            part(&mut job, &format!("  {e}"), c::SOFT);
         }
     } else if tick.calls > 0 {
         part(&mut job, ", all OK", c::SOFT);
@@ -261,7 +262,7 @@ fn line(second: usize, tick: &Tick) -> LayoutJob {
 }
 
 fn live_text(s: &LoadSummary) -> String {
-    let lines: Vec<String> = s.timeline.iter().enumerate().map(|(i, t)| line(i, t).text).collect();
+    let lines: Vec<String> = (0..seconds(s)).map(|i| line(s, i).text).collect();
     lines.join("\n")
 }
 
@@ -316,22 +317,31 @@ mod tests {
             p99_ms: None,
             error: error.map(Into::into),
         };
-        assert_eq!(line(80, &tick(1412, 0, None)).text, "1:20   1,412 requests, all OK");
-        assert_eq!(
-            line(0, &tick(1, 1, Some("503\nbusy"))).text,
-            "0:00   1 request, 1 failed  503 busy"
-        );
-        assert_eq!(line(5, &tick(0, 0, None)).text, "0:05   0 requests");
-        let s = LoadSummary {
-            timeline: vec![tick(2, 0, None), tick(3, 1, None)],
+        let mut s = LoadSummary {
+            timeline: vec![
+                tick(1412, 0, None),
+                tick(1, 1, Some("503\nbusy")),
+                tick(0, 0, None),
+                tick(9, 0, None),
+            ],
+            duration_ms: 3900.0,
             ..Default::default()
         };
-        assert_eq!(live_text(&s), "0:00   2 requests, all OK\n0:01   3 requests, 1 failed");
+        let three = "0:00   1,412 requests, all OK\n0:01   1 request, 1 failed  503 busy\n0:02   0 requests";
+        assert_eq!(live_text(&s), three, "not the second still filling up");
+        // Calls take 950 ms: those of the last second are still coming in.
+        s.percentiles = vec![(95, 950.0)];
+        assert_eq!(seconds(&s), 2);
+        // The server hangs.
+        s.duration_ms = 7000.0;
+        assert!(live_text(&s).ends_with("0:03   9 requests, all OK\n0:04   no answers yet\n0:05   no answers yet"));
+        s.timeline.clear();
+        assert_eq!(seconds(&s), 0, "waiting for the first calls");
     }
 
     use crate::state::RunningLoad;
     use egui::{Event, PointerButton};
-    use funnel_domain::loadtest::{CallResult, LoadRunId, LoadStats, LoadTest};
+    use funnel_domain::loadtest::{CallResult, LoadRunId, LoadStats, LoadTest, Tick};
 
     fn frame(ctx: &egui::Context, state: &mut AppState, time: f64, events: Vec<Event>) {
         let mut out = Vec::new();

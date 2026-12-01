@@ -188,6 +188,45 @@ fn is_descriptor_set(path: &Path) -> bool {
         .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc")
 }
 
+/// Google's standard error details, which few servers' own files import.
+pub(crate) fn error_details() -> &'static DescriptorPool {
+    const SOURCE: &str = r#"syntax = "proto3"; package google.rpc; import "google/protobuf/duration.proto";
+        message ErrorInfo { string reason = 1; string domain = 2; map<string, string> metadata = 3; }
+        message RetryInfo { google.protobuf.Duration retry_delay = 1; }
+        message DebugInfo { repeated string stack_entries = 1; string detail = 2; }
+        message QuotaFailure { message Violation { string subject = 1; string description = 2; }
+            repeated Violation violations = 1; }
+        message PreconditionFailure { message Violation { string type = 1; string subject = 2; string description = 3; }
+            repeated Violation violations = 1; }
+        message BadRequest { message FieldViolation { string field = 1; string description = 2; string reason = 3; }
+            repeated FieldViolation field_violations = 1; }
+        message RequestInfo { string request_id = 1; string serving_data = 2; }
+        message ResourceInfo { string resource_type = 1; string resource_name = 2; string owner = 3; string description = 4; }
+        message Help { message Link { string description = 1; string url = 2; } repeated Link links = 1; }
+        message LocalizedMessage { string locale = 1; string message = 2; }"#;
+    struct Own;
+    impl protox::file::FileResolver for Own {
+        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+            match name {
+                "google/rpc/error_details.proto" => protox::file::File::from_source(name, SOURCE),
+                _ => Err(protox::Error::file_not_found(name)),
+            }
+        }
+    }
+    static POOL: std::sync::OnceLock<DescriptorPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut resolver = protox::file::ChainFileResolver::new();
+        resolver.add(Own);
+        resolver.add(protox::file::GoogleFileResolver::new());
+        let mut compiler = protox::Compiler::with_file_resolver(resolver);
+        compiler.include_imports(true);
+        compiler
+            .open_file("google/rpc/error_details.proto")
+            .expect("Funnel's own proto compiles");
+        compiler.descriptor_pool()
+    })
+}
+
 /// JSON → protobuf message, reporting the line of the first problem.
 pub fn parse_message(desc: MessageDescriptor, json: &str) -> Result<DynamicMessage, SchemaIssue> {
     let text = if json.trim().is_empty() { "{}" } else { json };

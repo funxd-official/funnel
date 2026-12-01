@@ -1,7 +1,7 @@
 //! Load test targets: one prepared request, sent many times over shared
 //! connections (one keep-alive reqwest pool, or N gRPC channels).
 
-use crate::grpc::{code_name, connect, metadata, DynamicCodec, Metadata};
+use crate::grpc::{code_name, connect, metadata, request, timed_out, DynamicCodec};
 use crate::http::{map_error, multipart};
 use crate::proto::{parse_message, ProtoxRegistry};
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use prost_reflect::DynamicMessage;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
 
 pub struct NativeLoadTransport {
@@ -147,7 +148,7 @@ struct GrpcTarget {
     channels: Vec<Channel>,
     next: AtomicUsize,
     /// One message (and metadata) per data row.
-    calls: Vec<(DynamicMessage, Metadata)>,
+    calls: Vec<(DynamicMessage, MetadataMap)>,
     path: http::uri::PathAndQuery,
     codec: DynamicCodec,
     timeout: std::time::Duration,
@@ -172,22 +173,19 @@ impl LoadTarget for GrpcTarget {
             );
         }
         let (message, metadata) = &self.calls[variant % self.calls.len()];
-        let mut request = tonic::Request::new(message.clone());
-        for (k, v) in metadata {
-            request.metadata_mut().insert(k.clone(), v.clone());
-        }
+        let request = request(message.clone(), metadata.clone(), self.timeout);
+        let too_slow = || {
+            let after_secs = self.timeout.as_secs() as u32;
+            CallResult::Failed(RequestError::Timeout { after_secs }.sentence())
+        };
         match tokio::time::timeout(
             self.timeout,
             client.unary(request, self.path.clone(), self.codec.clone()),
         )
         .await
         {
-            Err(_) => CallResult::Failed(
-                RequestError::Timeout {
-                    after_secs: self.timeout.as_secs() as u32,
-                }
-                .sentence(),
-            ),
+            Err(_) => too_slow(),
+            Ok(Err(status)) if timed_out(&status) => too_slow(),
             Ok(Ok(_)) => CallResult::Answered {
                 status: "OK".into(),
                 ok: true,

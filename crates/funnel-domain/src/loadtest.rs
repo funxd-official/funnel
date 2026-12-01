@@ -485,6 +485,14 @@ fn split_words(text: &str) -> Vec<String> {
 /// Rows of a CSV data file, keyed by the header row. Each column becomes a
 /// `{{variable}}` for one call. Quoted fields may hold commas and `""`.
 pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let text = crate::without_bom(text);
+    // Excel writes `;` where the decimal sign is a comma.
+    let first = text.lines().next().unwrap_or_default();
+    let comma = if first.contains(';') && !first.contains(',') {
+        ';'
+    } else {
+        ','
+    };
     let mut records = Vec::new();
     let (mut field, mut record, mut quoted) = (String::new(), Vec::new(), false);
     let mut chars = text.chars().peekable();
@@ -497,7 +505,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
             (true, '"') => quoted = false,
             (true, c) => field.push(c),
             (false, '"') if field.is_empty() => quoted = true,
-            (false, ',') => record.push(std::mem::take(&mut field)),
+            (false, c) if c == comma => record.push(std::mem::take(&mut field)),
             (false, '\r') => {}
             (false, '\n') => {
                 record.push(std::mem::take(&mut field));
@@ -1113,6 +1121,20 @@ mod tests {
         assert_eq!(rows[0]["note"], "hi, there");
         assert_eq!(rows[1]["note"], "say \"x\"");
         assert!(parse_csv("a,b\n").is_err());
+    }
+
+    #[test]
+    fn csv_files_from_excel_are_read() {
+        for text in ["\u{feff}user,pw\r\nana,1\r\n", "\u{feff}user;pw\r\nana;1\r\n"] {
+            let rows = parse_csv(text).unwrap();
+            assert_eq!(
+                (rows[0]["user"].as_str(), rows[0]["pw"].as_str()),
+                ("ana", "1"),
+                "{text:?}"
+            );
+        }
+        let rows = parse_csv("user,list\nana,a;b\n").unwrap();
+        assert_eq!(rows[0]["list"], "a;b");
     }
 
     #[test]

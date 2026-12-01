@@ -183,7 +183,9 @@ impl Controller {
                 contents: if path.extension().is_some_and(|e| e == "proto") {
                     Ok(String::new()) // protox reads these itself
                 } else {
-                    std::fs::read_to_string(path).map_err(|e| format!("Can't read this file: {e}"))
+                    std::fs::read_to_string(path)
+                        .map(|t| funnel_domain::without_bom(&t).to_string())
+                        .map_err(|e| format!("Can't read this file: {e}"))
                 },
             })
             .collect();

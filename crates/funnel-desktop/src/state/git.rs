@@ -30,6 +30,8 @@ pub enum GitOp {
     Pull,
     /// Pull, then push (after a rejected push, 22.1).
     PullPush,
+    /// Write the chosen versions and commit the merge.
+    FinishMerge(Vec<funnel_domain::merge::MergeFile>),
     /// `quiet`: the automatic fetch, which only reports in the sidebar.
     Fetch {
         quiet: bool,
@@ -72,6 +74,7 @@ impl GitOp {
             GitOp::Push => "Pushing…".into(),
             GitOp::Pull => "Pulling…".into(),
             GitOp::PullPush => "Pulling, then pushing…".into(),
+            GitOp::FinishMerge(_) => "Finishing the merge…".into(),
             GitOp::Fetch { .. } => "Checking the remote…".into(),
             GitOp::Switch { branch, .. } => format!("Switching to {branch}…"),
             GitOp::NewBranch { branch, .. } => format!("Creating {branch}…"),

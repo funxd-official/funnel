@@ -65,7 +65,7 @@ impl Controller {
         state.tests.report = None;
     }
 
-    pub(super) fn run_load_test(&mut self, state: &mut AppState, id: LoadTestId) {
+    pub(super) fn run_load_test(&mut self, state: &mut AppState, id: LoadTestId, confirmed: bool) {
         if state.tests.load.running.is_some() {
             state.toast("A load test is already running. Stop it first.");
             return;
@@ -78,6 +78,15 @@ impl Controller {
             state.toast_error("The request this load test uses isn't in your collections any more. Pick another.");
             return;
         };
+        if let Some(env) = super::requests::protected_env(state).filter(|_| !confirmed) {
+            state.dialog = Some(crate::state::Dialog::ConfirmRun {
+                name: test.name,
+                env,
+                what: "This sends real load to it.".into(),
+                run: crate::actions::Action::ConfirmedRunLoadTest(id),
+            });
+            return;
+        }
         let ctx = send_context(state);
         let number = state.tests.load.next_number(id);
         let job = state.next_job_id();

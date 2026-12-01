@@ -243,6 +243,31 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             });
             d.also_reports = also;
         }
+        Some(Dialog::ConfirmRun { name, env, what, run }) => {
+            let run = run.clone();
+            close = modal(
+                ctx,
+                "prod_run",
+                440.0,
+                &format!("Run {name} on {env}?"),
+                Some(&format!("{env} is protected. {what}")),
+                |ui| {
+                    ui.add_space(6.0);
+                    footer(
+                        ui,
+                        |_| {},
+                        |ui| {
+                            if danger_button(ui, "Run anyway").clicked() {
+                                out.push(run);
+                            }
+                            if secondary_button(ui, "Cancel").clicked() {
+                                out.push(Action::CloseDialog);
+                            }
+                        },
+                    );
+                },
+            );
+        }
         Some(Dialog::ConfirmProduction {
             tab,
             method,

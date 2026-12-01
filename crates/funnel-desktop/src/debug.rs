@@ -474,6 +474,12 @@ impl Screenshot {
                 }
             }
             "sendraw" => out.extend(state.active_tab().map(|t| Action::SendWithoutScripts(t.id))),
+            // "Run anyway" on a protected environment.
+            "runanyway" => {
+                if let Some(crate::state::Dialog::ConfirmRun { run, .. }) = &state.dialog {
+                    out.push(run.clone());
+                }
+            }
             // The Production dialog's "Send anyway".
             "sendanyway" => {
                 if let Some(crate::state::Dialog::ConfirmProduction { tab, scripts, .. }) = &state.dialog {
@@ -1376,6 +1382,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                 .collect::<Vec<_>>()
         ),
         Some(Dialog::Delete(d)) => format!("delete \"{}\" impact={:?}", d.title, d.impact),
+        Some(Dialog::ConfirmRun { name, env, .. }) => format!("confirm-run {name} {env}"),
         Some(Dialog::ConfirmProduction { method, env, .. }) => format!("confirm-production {method} {env}"),
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),

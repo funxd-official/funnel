@@ -412,15 +412,19 @@ pub(super) fn on_finished(
     }
 }
 
-/// Write what the request's Capture rules found into `env`, and say so.
-/// The values are marked `auto`, from the request `from`, with the time.
+/// The active environment's name, when it's protected and sending to it asks.
+pub(super) fn protected_env(state: &AppState) -> Option<String> {
+    let env = state.envs.active_env().filter(|e| e.protected)?;
+    state.settings.confirm_production.then(|| env.name.clone())
+}
+
 /// A change sent to a protected environment asks first: shows the dialog and
 /// returns true when it does.
 fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Request, scripts: bool) -> bool {
-    if !state.settings.confirm_production || !request.is_mutating() {
+    if !request.is_mutating() {
         return false;
     }
-    let Some(env) = state.envs.active_env().filter(|e| e.protected) else {
+    let Some(env) = protected_env(state) else {
         return false;
     };
     let method = match &request.kind {
@@ -430,12 +434,14 @@ fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Req
     state.dialog = Some(Dialog::ConfirmProduction {
         tab,
         method,
-        env: env.name.clone(),
+        env,
         scripts,
     });
     true
 }
 
+/// Write what the request's Capture rules found into `env`, and say so.
+/// The values are marked `auto`, from the request `from`, with the time.
 pub(super) fn apply_captures(
     state: &mut AppState,
     saves: Vec<SaveOutcome>,

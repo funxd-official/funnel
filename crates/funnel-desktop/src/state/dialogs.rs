@@ -7,6 +7,14 @@ use std::path::PathBuf;
 pub enum Dialog {
     Import(ImportDialog),
     Delete(DeleteDialog),
+    /// A test or load test on a protected environment: what it does there,
+    /// and the action that runs it.
+    ConfirmRun {
+        name: String,
+        env: String,
+        what: String,
+        run: crate::actions::Action,
+    },
     ConfirmProduction {
         tab: TabId,
         method: String,

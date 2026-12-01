@@ -669,7 +669,12 @@ fn start_row(
         primary_button_enabled(&mut ui, &format!("Start load test {}", shortcut("↵")), ready)
     };
     if resp.clicked() && ready {
-        out.push(Action::RunLoadTest(test.id));
+        // Its own red button says what it does.
+        out.push(if protected {
+            Action::ConfirmedRunLoadTest(test.id)
+        } else {
+            Action::RunLoadTest(test.id)
+        });
     }
     let (text, color) = match (&preview.problem, protected, busy) {
         (Some(p), _, _) => (p.clone(), c::ERR),

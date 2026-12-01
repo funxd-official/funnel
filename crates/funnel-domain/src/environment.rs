@@ -593,15 +593,26 @@ impl EnvironmentSet {
     /// Import `KEY=value` lines (a `.env` file) into one environment.
     pub fn import_dotenv(&mut self, env: EnvironmentId, text: &str) -> usize {
         let mut count = 0;
-        for line in text.lines() {
+        let mut rest = crate::without_bom(text);
+        while !rest.is_empty() {
+            let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+            let here = rest;
+            rest = after;
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let line = line.strip_prefix("export ").unwrap_or(line);
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
+            let key = key.strip_prefix("export ").unwrap_or(key);
+            // A quoted value (a key, a certificate) can go on over more lines.
+            let raw = here.split_once('=').map_or("", |(_, v)| v);
+            let mut value = value;
+            if let Some(end) = quoted_end(raw).filter(|end| *end > line_len(raw)) {
+                value = &raw[..end];
+                rest = raw[end..].split_once('\n').map_or("", |(_, after)| after);
+            }
             let key = key.trim();
             // `=x`, `MY KEY=x`: not a variable name.
             if !dotenv_key(key) {
@@ -662,7 +673,27 @@ fn dotenv_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// A `.env` value: `"double quoted"` (with `\"`, `\\`, `\n`, `\r`, `\t`),
+fn line_len(text: &str) -> usize {
+    text.find('\n').unwrap_or(text.len())
+}
+
+/// Where a value that starts with a quote ends, after its closing one.
+fn quoted_end(text: &str) -> Option<usize> {
+    let start = text.find(|c: char| c != ' ' && c != '\t')?;
+    let quote = text[start..].chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    for (i, c) in text[start + 1..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quote == '"' => escaped = true,
+            c if c == quote => return Some(start + 1 + i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A `.env` value: `"double quoted" (with `\"`, `\\`, `\n`, `\r`, `\t`),
 /// `'single quoted'` as written, or unquoted up to an inline ` # comment`.
 fn dotenv_value(raw: &str) -> String {
     if let Some(body) = raw.strip_prefix('"') {
@@ -1196,6 +1227,21 @@ mod tests {
         assert_ne!(copy.environments[0].id, staging);
         assert_eq!(copy.scope().get("token"), Some("t"));
         assert_eq!(set.for_workspace(None).variables.len(), 2);
+    }
+
+    #[test]
+    fn dotenv_values_over_several_lines_and_a_windows_file() {
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("x");
+        let text =
+            "\u{feff}HOST=a\r\nKEY=\"-----BEGIN\r\nab=c\r\n-----END\" # k\r\nB='one\ntwo'\nOPEN=\"never closed\nC=1\n";
+        assert_eq!(set.import_dotenv(env, text), 5);
+        let value = |n: &str| set.variables.iter().find(|v| v.name == n).unwrap().value_in(env);
+        assert_eq!(value("HOST"), "a");
+        assert_eq!(value("KEY").replace('\r', ""), "-----BEGIN\nab=c\n-----END");
+        assert_eq!(value("B"), "one\ntwo");
+        assert_eq!(value("OPEN"), "never closed");
+        assert_eq!(value("C"), "1", "an open quote doesn't take the rest of the file");
     }
 
     #[test]

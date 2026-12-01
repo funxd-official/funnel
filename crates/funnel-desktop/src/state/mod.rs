@@ -158,6 +158,8 @@ pub struct Dirty {
     pub suites: HashSet<funnel_domain::testing::SuiteId>,
     pub loads: HashSet<funnel_domain::loadtest::LoadTestId>,
     pub envs: bool,
+    /// Environment names not in the shared file yet (the values are saved).
+    pub names: bool,
     pub settings: bool,
     pub since: Option<Instant>,
 }

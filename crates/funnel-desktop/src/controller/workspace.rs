@@ -149,6 +149,7 @@ impl Controller {
         self.services.paths.workspace_dir = dir;
         let (envs, problem) = self.services.environments.load();
         state.envs = envs;
+        state.dirty.names = false;
         state.env_view = Default::default();
         if let Some(e) = problem {
             state.toast_error(e.to_string());

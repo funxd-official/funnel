@@ -215,6 +215,9 @@ pub enum Action {
     SelectLoadTest(LoadTestId),
     OpenLoadRun(LoadRunId),
     RunLoadTest(LoadTestId),
+    /// Asked about the protected environment, and confirmed.
+    ConfirmedRunSuite(SuiteId),
+    ConfirmedRunLoadTest(LoadTestId),
     StopLoadTest,
     /// Fill the form from the pasted ghz / oha / hey command.
     ApplyLoadCommand(LoadTestId),

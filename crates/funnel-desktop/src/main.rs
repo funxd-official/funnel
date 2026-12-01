@@ -31,6 +31,11 @@ use funnel_infrastructure::{
 };
 use std::sync::Arc;
 
+fn environments_file(data_dir: &std::path::Path, workspace: &std::path::Path) -> std::path::PathBuf {
+    let key = funnel_infrastructure::paths::workspace_key(workspace);
+    data_dir.join("environments").join(format!("{key}.json"))
+}
+
 /// Environment values of one workspace: another one's requests never see them.
 fn environments_of(
     data_dir: &std::path::Path,
@@ -38,7 +43,7 @@ fn environments_of(
     secrets: &Arc<dyn funnel_application::ports::SecretStore>,
 ) -> EnvironmentService {
     let key = funnel_infrastructure::paths::workspace_key(workspace);
-    let file = data_dir.join("environments").join(format!("{key}.json"));
+    let file = environments_file(data_dir, workspace);
     EnvironmentService::new(Arc::new(JsonEnvironmentRepository::new(file)), secrets.clone(), &key)
 }
 
@@ -63,8 +68,12 @@ fn move_shared_environments(
         return Err(e);
     }
     let open = &paths.workspace_dir;
-    environments_of(&paths.data_dir, open, secrets).save(&set)?;
-    for dir in recent.iter().filter(|d| *d != open) {
+    // One that has its file already (the last try stopped halfway) keeps it.
+    let waits = |dir: &std::path::Path| !environments_file(&paths.data_dir, dir).exists();
+    if waits(open) {
+        environments_of(&paths.data_dir, open, secrets).save(&set)?;
+    }
+    for dir in recent.iter().filter(|d| *d != open && waits(d)) {
         let repo = YamlCollectionRepository::new(dir.clone(), paths.data_dir.join("local-paths.json"));
         // Not readable now (an unplugged disk): it starts with no values.
         if let Ok(Some(names)) = funnel_application::ports::CollectionRepository::load_env_template(&repo) {
@@ -299,7 +308,9 @@ mod tests {
         // Deleting it in one workspace leaves the other's secret alone.
         open(&b).save(&Default::default()).unwrap();
         assert_eq!(open(&paths.workspace_dir).load().0, set);
-        // Only once: what was deleted since doesn't come back.
+        // Not again, also when the last try stopped halfway: what was
+        // deleted since doesn't come back.
+        std::fs::remove_file(paths.data_dir.join("environments/moved")).unwrap();
         move_shared_environments(&paths, std::slice::from_ref(&b), &secrets).unwrap();
         assert!(open(&b).load().0.variables.is_empty());
     }

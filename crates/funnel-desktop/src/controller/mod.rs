@@ -235,12 +235,20 @@ impl Controller {
             } => self.add_to_suite(state, collection, request, suite),
             Action::SelectSuite(id) => self.select_suite(state, id),
             Action::OpenRun(id) => self.open_run(state, id),
-            Action::RunSuite(id) => self.run_suite(state, id),
+            Action::RunSuite(id) => self.run_suite(state, id, false),
+            Action::ConfirmedRunSuite(id) => {
+                state.dialog = None;
+                self.run_suite(state, id, true)
+            }
+            Action::ConfirmedRunLoadTest(id) => {
+                state.dialog = None;
+                self.run_load_test(state, id, true)
+            }
             Action::StopTestRun => self.stop_test_run(state),
             Action::NewLoadTest(target) => self.new_load_test(state, target),
             Action::SelectLoadTest(id) => self.select_load_test(state, id),
             Action::OpenLoadRun(id) => self.open_load_run(state, id),
-            Action::RunLoadTest(id) => self.run_load_test(state, id),
+            Action::RunLoadTest(id) => self.run_load_test(state, id, false),
             Action::StopLoadTest => self.stop_load_test(state),
             Action::ApplyLoadCommand(id) => self.apply_load_command(state, id),
             Action::ChooseLoadDataFile(id) => self.choose_load_data_file(state, id),
@@ -781,15 +789,17 @@ impl Controller {
         });
         state.dirty.loads = ids;
         if std::mem::take(&mut state.dirty.envs) {
-            // Names (never values) go to the workspace so the team sees them.
-            for saved in [
-                self.services.environments.save(&state.envs),
-                self.services.workspace.save_env_template(&state.envs),
-            ] {
-                if let Err(e) = saved {
-                    errors.push(e.to_string());
-                    state.dirty.envs = true;
-                }
+            state.dirty.names = true;
+            if let Err(e) = self.services.environments.save(&state.envs) {
+                errors.push(e.to_string());
+                state.dirty.envs = true;
+            }
+        }
+        // Names (never values) go to the workspace so the team sees them.
+        if std::mem::take(&mut state.dirty.names) {
+            if let Err(e) = self.services.workspace.save_env_template(&state.envs) {
+                errors.push(e.to_string());
+                state.dirty.names = true;
             }
         }
         if std::mem::take(&mut state.dirty.settings) {

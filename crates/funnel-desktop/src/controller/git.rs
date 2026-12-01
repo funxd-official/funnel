@@ -253,8 +253,8 @@ impl Controller {
             }
             return;
         }
-        // Only the background check may run while a merge is open.
-        if state.git.merging() && !matches!(op, GitOp::Fetch { .. }) {
+        // Only the background check and its end may run while a merge is open.
+        if state.git.merging() && !matches!(op, GitOp::Fetch { .. } | GitOp::FinishMerge(_)) {
             state.toast_error("Finish or abort the merge first.");
             return;
         }
@@ -325,6 +325,9 @@ impl Controller {
                             .map(|()| format!("Pushed {} to {remote}{on}", commits(ahead)))
                     }
                 }),
+                GitOp::FinishMerge(files) => git
+                    .finish_merge(&root, files)
+                    .map(|()| "Merge finished. Your changes and theirs are both in.".to_string()),
                 GitOp::Fetch { .. } => git.fetch(&root).map(|()| String::new()),
                 GitOp::Switch { branch, remote, mode } => git
                     .switch_with(&root, &workspace, branch, remote.as_deref(), *mode)
@@ -389,6 +392,21 @@ impl Controller {
                 // The remote is back: run the push that waited (state 41).
                 let ahead = state.git.repo().map_or(0, |r| r.ahead);
                 if state.git.fetch_error.is_none() && state.git.push_queued && ahead > 0 {
+                    self.git_refresh(state);
+                    self.git_start_op(state, GitOp::Push);
+                    return;
+                }
+            }
+            (GitOp::FinishMerge(_), Ok(message)) => {
+                state.git.merge = None;
+                // Until the repository is read again, it's no longer merging.
+                if let Some(snap) = &mut state.git.snapshot {
+                    snap.state.merging = None;
+                    snap.state.ahead += 1;
+                }
+                self.reload_after_git(state);
+                state.toast(message);
+                if std::mem::take(&mut state.git.push_after_pull) {
                     self.git_refresh(state);
                     self.git_start_op(state, GitOp::Push);
                     return;
@@ -623,32 +641,13 @@ impl Controller {
         if self.git_wait_first(state) {
             return;
         }
-        let (Some(root), Some(m)) = (self.git_root(state), &state.git.merge) else {
-            return;
-        };
+        let Some(m) = &state.git.merge else { return };
         if m.unresolved() > 0 {
             state.toast_error(format!("Resolve {} first.", plural(m.unresolved(), "conflict")));
             return;
         }
-        match self.services.git.finish_merge(&root, &m.files) {
-            Ok(()) => {
-                state.git.merge = None;
-                // Until the repository is read again, it's no longer merging.
-                if let Some(snap) = &mut state.git.snapshot {
-                    snap.state.merging = None;
-                    snap.state.ahead += 1;
-                }
-                self.reload_after_git(state);
-                state.toast("Merge finished. Your changes and theirs are both in.");
-                if std::mem::take(&mut state.git.push_after_pull) {
-                    self.git_refresh(state);
-                    self.git_start_op(state, GitOp::Push);
-                    return;
-                }
-            }
-            Err(e) => state.toast_error(e.0),
-        }
-        self.git_refresh(state);
+        let files = m.files.clone();
+        self.git_start_op(state, GitOp::FinishMerge(files));
     }
 
     pub(super) fn git_abort_merge(&mut self, state: &mut AppState) {
@@ -1583,6 +1582,7 @@ fn op_name(op: &GitOp) -> &'static str {
         GitOp::Push => "Push",
         GitOp::Pull => "Pull",
         GitOp::PullPush => "Pull & push",
+        GitOp::FinishMerge(_) => "The merge",
         GitOp::Clone { .. } => "Open from Git",
         GitOp::Fetch { .. } => "Fetch",
         GitOp::Switch { .. } => "Switching branch",

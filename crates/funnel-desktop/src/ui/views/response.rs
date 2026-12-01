@@ -979,8 +979,9 @@ fn failed(
                     None,
                     out,
                 );
-            } else {
-                check_row(ui, "Do you need a VPN or proxy?", "System proxy", None, out);
+            } else if matches!(draft.kind, RequestKind::Http(_)) {
+                // The system's proxy settings aren't read.
+                check_row(ui, "Do you need a VPN or proxy?", "HTTPS_PROXY", None, out);
             }
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());

@@ -220,6 +220,9 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
     }
     req.sync_params_from_url();
 
+    // The browser's own list: Funnel asks for what it can open.
+    req.headers.retain(|h| !h.key.eq_ignore_ascii_case("accept-encoding"));
+
     // Promote "Authorization: Bearer …" to the Auth tab so it can use variables.
     if let Some(pos) = req.headers.iter().position(|h| {
         h.key.eq_ignore_ascii_case("authorization") && h.value.to_ascii_lowercase().starts_with("bearer ")
@@ -731,7 +734,7 @@ mod tests {
     #[test]
     fn form_settings_are_not_part_of_the_value_and_an_empty_header_is_left_out() {
         let req = parse(
-            r#"curl https://x.dev -H 'Expect:' -H 'X-A;' -F 'data={"a":";x"};type=application/json' -F 'f=@a b.csv;type=text/csv;filename=z' -F 'q="a;type=b \"c";type=x' -F 'r="a"b' --form-string 's=<x;type=y'"#,
+            r#"curl https://x.dev -H 'Expect:' -H 'X-A;' -H 'Accept-Encoding: gzip, br, zstd' -F 'data={"a":";x"};type=application/json' -F 'f=@a b.csv;type=text/csv;filename=z' -F 'q="a;type=b \"c";type=x' -F 'r="a"b' --form-string 's=<x;type=y'"#,
         )
         .unwrap();
         let headers: Vec<_> = req.headers.iter().map(|h| h.key.as_str()).collect();

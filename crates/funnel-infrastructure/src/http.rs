@@ -114,7 +114,8 @@ impl HttpTransport for ReqwestHttpTransport {
         let total = ms(started);
         phase("Reading body", Some(total - ttfb));
 
-        let (body, truncated) = display_text(&bytes);
+        let content_type = headers.iter().find(|(k, _)| k == "content-type");
+        let (body, truncated) = display_text(&bytes, content_type.map_or("", |(_, v)| v));
         Ok(Response {
             status: ResponseStatus::Http {
                 code: status.as_u16(),
@@ -252,6 +253,38 @@ mod tests {
                 .await
                 .unwrap();
             assert!(resp.raw[..] == sent[..], "{} bytes", sent.len());
+        }
+    }
+
+    /// `{"a":1}`, compressed by Node's zlib.
+    #[tokio::test]
+    async fn compressed_bodies_are_opened() {
+        let brotli = b"\x0b\x03\x80{\"a\":1}\x03".to_vec();
+        let deflate = b"\x78\x9c\xab\x56\x4a\x54\xb2\x32\xac\x05\x00\x08\x2a\x02\x09".to_vec();
+        for (encoding, body) in [("br", brotli), ("deflate", deflate)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-encoding: {encoding}\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+            });
+            let request = PreparedHttp {
+                method: "GET".into(),
+                url,
+                headers: Vec::new(),
+                body: PreparedBody::None,
+                timeout: std::time::Duration::from_secs(10),
+                follow_redirects: false,
+                verify_tls: true,
+            };
+            let sent = ReqwestHttpTransport::default().send(request, Arc::new(|_| {})).await;
+            assert_eq!(sent.unwrap().raw[..], *b"{\"a\":1}", "{encoding}");
         }
     }
 

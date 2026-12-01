@@ -4195,6 +4195,11 @@ def tool_cases(tmp, platform=None):
 
 
 def main():
+    # A Windows console (cp1252) can't print the app's "≤" or "·": the
+    # summary would stop at the first one, hiding the cases after it.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--offline", action="store_true", help="skip cases that need the internet")
     ap.add_argument("-k", default="", help="only cases whose name contains this text")

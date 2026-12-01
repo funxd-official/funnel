@@ -633,15 +633,10 @@ fn done(
             let lang = Lang::guess(&resp.body);
             let json = lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_));
             let mut menu = |ui: &mut Ui, line: usize| {
-                let value = match json {
-                    true => {
-                        let value = line_menu(ui, resp, key, line, tab_id, out);
-                        crate::ui::shell::menu::sep(ui);
-                        value
-                    }
-                    false => None,
-                };
-                tools_menu(ui, resp, &request.name, value, out);
+                if json {
+                    line_menu(ui, resp, key, line, tab_id, out);
+                }
+                tools_menu(ui, resp, &request.name, out);
             };
             code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
         }
@@ -676,8 +671,7 @@ fn done(
 }
 
 /// Right-click on a line of a JSON body: copy its value, or save it to a
-/// variable (once, or on every send). Returns the line's value when it is
-/// Base64 worth decoding.
+/// variable (once, or on every send), or decode its Base64.
 fn line_menu(
     ui: &mut Ui,
     resp: &Response,
@@ -685,7 +679,7 @@ fn line_menu(
     line: usize,
     tab_id: TabId,
     out: &mut Vec<Action>,
-) -> Option<String> {
+) {
     ui.spacing_mut().item_spacing.y = 0.0;
     // Worked out once per opened menu, not every frame.
     let id = egui::Id::new(("line_path", key, line));
@@ -699,7 +693,8 @@ fn line_menu(
     };
     let Some(path) = path else {
         crate::ui::shell::menu::item(ui, "No value on this line", "", false);
-        return None;
+        crate::ui::shell::menu::sep(ui);
+        return;
     };
     // The heading fits the menu: a long path keeps its end.
     let shown: String = if path.chars().count() > 38 {
@@ -727,27 +722,27 @@ fn line_menu(
     if crate::ui::shell::menu::item(ui, "Capture on every send", "", true) {
         out.push(Action::AddSaveRule(tab_id, path.clone()));
     }
+    crate::ui::shell::menu::sep(ui);
+    // Only whether it is, not the value: it can be large, and this is kept.
     let id = id.with("base64");
-    match ui.data(|d| d.get_temp::<Option<String>>(id)) {
-        Some(value) => value,
+    let value = || env_save::value_of(env_save::SaveFrom::Body, &path, resp);
+    let is_base64 = match ui.data(|d| d.get_temp::<bool>(id)) {
+        Some(known) => known,
         None => {
-            let value = env_save::value_of(env_save::SaveFrom::Body, &path, resp)
-                .filter(|v| funnel_domain::tools::looks_like_base64(v));
-            ui.data_mut(|d| d.insert_temp(id, value.clone()));
-            value
+            let is = value().is_some_and(|v| funnel_domain::tools::looks_like_base64(&v));
+            ui.data_mut(|d| d.insert_temp(id, is));
+            is
         }
+    };
+    if is_base64 && crate::ui::shell::menu::item(ui, "Decode Base64", "", true) {
+        out.extend(value().map(|v| Action::Tool(crate::state::ToolAction::DecodeValue(v))));
     }
 }
 
 /// The ways from a response into Tools.
-fn tools_menu(ui: &mut Ui, resp: &Response, name: &str, base64: Option<String>, out: &mut Vec<Action>) {
+fn tools_menu(ui: &mut Ui, resp: &Response, name: &str, out: &mut Vec<Action>) {
     use crate::state::ToolAction;
     ui.spacing_mut().item_spacing.y = 0.0;
-    if let Some(value) = base64 {
-        if crate::ui::shell::menu::item(ui, "Decode Base64", "", true) {
-            out.push(Action::Tool(ToolAction::DecodeValue(value)));
-        }
-    }
     if crate::ui::shell::menu::item(ui, "Open body in Text Diff", "", !resp.body.is_empty()) {
         out.push(Action::Tool(ToolAction::DiffBody(
             resp.body.clone(),

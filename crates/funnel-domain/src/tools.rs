@@ -210,7 +210,8 @@ pub fn format_sql(text: &str) -> Result<String, Problem> {
     // `\'` is an escape in some dialects and a plain backslash in others.
     let spans = sql_literals(text, false).or_else(|p| sql_literals(text, true).map_err(|_| p))?;
     // The formatter never sees what is quoted: it doesn't know every
-    // dialect's quotes and would put spaces inside them.
+    // dialect's quotes and would put spaces inside them. A plain string
+    // stands in (a name would make it read the whole rest of a long line).
     let mut mark = "funnel_q".to_string();
     while text.contains(&mark) {
         mark.push('q');
@@ -220,10 +221,15 @@ pub fn format_sql(text: &str) -> Result<String, Problem> {
     let mut at = 0;
     for (n, span) in spans.iter().enumerate() {
         hidden.extend(&chars[at..span.start]);
-        hidden.push_str(&format!("{mark}{n}_"));
+        hidden.push_str(&format!("'{mark}{n}'"));
         at = span.end;
     }
     hidden.extend(&chars[at..]);
+    // The formatter reads each name up to the next space: a long line without
+    // any takes it seconds, so it gets some (a list is spaced out anyway).
+    if hidden.split_whitespace().any(|run| run.len() > 2_000) {
+        hidden = hidden.replace(',', ", ");
+    }
     let options = sqlformat::FormatOptions {
         uppercase: Some(true),
         ..Default::default()
@@ -236,7 +242,7 @@ pub fn format_sql(text: &str) -> Result<String, Problem> {
     let mut out = String::with_capacity(tidy.len());
     let mut rest = tidy.as_str();
     for (n, span) in spans.iter().enumerate() {
-        let name = format!("{mark}{n}_");
+        let name = format!("'{mark}{n}'");
         let Some((before, after)) = rest.split_once(&name) else {
             return Ok(text.to_string());
         };
@@ -274,6 +280,7 @@ fn sql_literals(text: &str, backslash: bool) -> Result<Vec<Range<usize>>, Proble
     let find = |from: usize, needle: &[char]| (from..chars.len()).find(|&i| chars[i..].starts_with(needle));
     let mut spans = Vec::new();
     let mut open = Vec::new();
+    let mut braces = true;
     let mut i = 0;
     while i < chars.len() {
         let start = i;
@@ -296,12 +303,14 @@ fn sql_literals(text: &str, backslash: bool) -> Result<Vec<Range<usize>>, Proble
                 Some(end) => i = end + 1,
                 None => return Err(problem("comment", "Unclosed comment", i)),
             },
-            '{' if chars.get(i + 1) == Some(&'{') => {
-                if let Some(end) = find(i + 2, &['}', '}']) {
+            '{' if braces && chars.get(i + 1) == Some(&'{') => match find(i + 2, &['}', '}']) {
+                Some(end) => {
                     i = end + 1;
                     spans.push(start..end + 2);
                 }
-            }
+                // None further on either.
+                None => braces = false,
+            },
             // PostgreSQL: $$ … $$ and $tag$ … $tag$.
             '$' => {
                 let end = (i + 1..chars.len()).find(|&k| !(chars[k].is_alphanumeric() || chars[k] == '_'));
@@ -323,8 +332,24 @@ fn sql_literals(text: &str, backslash: bool) -> Result<Vec<Range<usize>>, Proble
     }
     match open.pop() {
         Some(at) => Err(problem("bracket", "Unclosed bracket", at)),
-        None => Ok(spans),
+        None => Ok(whole_names(&chars, spans)),
     }
+}
+
+/// With what they are written together with: `N'x'`, `'it''s'`, `o."name"`.
+fn whole_names(chars: &[char], spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let joined = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '.');
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        let before = chars[..span.start].iter().rev().take_while(|c| joined(c)).count();
+        let after = chars[span.end..].iter().take_while(|c| joined(c)).count();
+        let span = span.start - before..span.end + after;
+        match out.last_mut() {
+            Some(last) if span.start <= last.end => last.end = span.end,
+            _ => out.push(span),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- diff
@@ -827,9 +852,24 @@ mod tests {
         ] {
             assert!(tidy.contains(part), "{part}: {tidy}");
         }
+        let tidy = format_sql("select o.\"a b\",{{t}}.x,\"c\".\"d\" from {{t}}").unwrap();
+        for part in ["o.\"a b\"", "{{t}}.x", "\"c\".\"d\""] {
+            assert!(tidy.contains(part), "{part}: {tidy}");
+        }
         let many: Vec<String> = (0..25).map(|i| format!("'v{i}'")).collect();
         let tidy = format_sql(&format!("select {}", many.join(","))).unwrap();
         assert!(many.iter().all(|v| tidy.contains(v)), "{tidy}");
+    }
+
+    #[test]
+    fn a_long_line_of_values_is_quick() {
+        let rows = vec!["(1,'a',2.5)"; 8000].join(",");
+        let begun = std::time::Instant::now();
+        assert!(format_sql(&format!("insert into t values {rows}")).is_ok());
+        let names = vec!["(a,b_c,d)"; 3200].join(",");
+        assert!(format_sql(&format!("insert into t values {names}")).is_ok());
+        assert!(format_sql(&"{{ ".repeat(20_000)).is_ok());
+        assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
     }
 
     #[test]

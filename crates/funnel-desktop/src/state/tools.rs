@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 /// (the editor lays out all of it on every frame).
 pub const EDIT_LIMIT: usize = 256 * 1024;
 
+/// SQL up to this size is tidied at once; longer SQL by Compare, in the
+/// background (a long line without spaces takes the formatter seconds).
+pub const SQL_LIMIT: usize = 32 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
     #[default]
@@ -87,8 +91,8 @@ pub enum ToolAction {
     Pasted(Slot),
     Changed(Slot),
     Clear(Slot),
-    /// Put back what a Clear or Put replaced: text and name.
-    Restore(Slot, String, String),
+    /// Put back what a Clear or Put replaced.
+    Restore(Arc<Replaced>),
     /// Put the cursor at this character.
     GoTo(Slot, usize),
     Cancel,
@@ -103,13 +107,22 @@ pub enum ToolAction {
     OpenAsFile,
 }
 
+/// What an input held, for Undo. Shared: the toast is cloned every frame.
+#[derive(Debug)]
+pub struct Replaced {
+    pub slot: Slot,
+    pub input: Input,
+    /// Which way Base64 text went.
+    pub decode: bool,
+}
+
 /// A banner over an input.
 #[derive(Clone, Debug)]
 pub struct Note {
     pub error: bool,
     pub label: &'static str,
     pub sentence: String,
-    pub action: Option<(&'static str, ToolAction)>,
+    pub action: Option<(String, ToolAction)>,
     /// The character it is about.
     pub at: Option<usize>,
 }
@@ -132,8 +145,8 @@ impl Note {
         }
     }
 
-    pub fn action(mut self, label: &'static str, action: ToolAction) -> Self {
-        self.action = Some((label, action));
+    pub fn action(mut self, label: impl Into<String>, action: ToolAction) -> Self {
+        self.action = Some((label.into(), action));
         self
     }
 }
@@ -409,8 +422,9 @@ pub struct ToolsState {
     pub split: Option<f32>,
     /// Put the cursor here on the next frame.
     pub focus: Option<(Slot, usize)>,
-    /// The clipboard was asked for, to go here.
-    pub pasting: Option<Slot>,
+    /// The clipboard was asked for, to go here. It never comes when it has
+    /// no text, so this holds only for a moment.
+    pub pasting: Option<(Slot, Instant)>,
 }
 
 impl ToolsState {
@@ -423,6 +437,14 @@ impl ToolsState {
             Slot::Decode => &mut self.decode.input,
             Slot::Encode => return None,
         })
+    }
+
+    /// Where the clipboard that was just asked for goes.
+    pub fn take_pasting(&mut self) -> Option<Slot> {
+        self.pasting
+            .take()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+            .map(|(slot, _)| slot)
     }
 
     /// Where a paste or a dropped file goes when nothing has the cursor.

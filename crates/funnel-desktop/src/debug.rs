@@ -160,27 +160,27 @@ impl Screenshot {
             "tools" => out.push(Action::Section(Section::Tools)),
             // tool:SLOT — the tool that holds it, as from the sidebar.
             s if s.starts_with("tool:") => {
-                out.extend(tool_slot(&s[5..]).map(|slot| tool_action(ToolAction::Show(tool_of(slot)))))
+                out.extend(tool_slot(&s[5..]).map(|slot| Action::Tool(ToolAction::Show(tool_of(slot)))))
             }
             // toolfile:SLOT:PATH — Open file… without the dialog.
             s if s.starts_with("toolfile:") => {
                 if let Some((slot, path)) = s[9..].split_once(':') {
                     out.extend(
-                        tool_slot(slot).map(|slot| tool_action(ToolAction::OpenFile(slot, PathBuf::from(path)))),
+                        tool_slot(slot).map(|slot| Action::Tool(ToolAction::OpenFile(slot, PathBuf::from(path)))),
                     );
                 }
             }
             // toolpaste:SLOT:PATH — the Paste link, with the file's text as the clipboard.
             s if s.starts_with("toolpaste:") => {
                 if let Some((slot, path)) = s[10..].split_once(':') {
-                    state.tools.pasting = tool_slot(slot);
+                    state.tools.pasting = tool_slot(slot).map(|slot| (slot, Instant::now()));
                     let text = std::fs::read_to_string(path).unwrap_or_default();
                     self.pending.push(egui::Event::Paste(text));
                 }
             }
             // toolclear:SLOT — the Clear link.
             s if s.starts_with("toolclear:") => {
-                out.extend(tool_slot(&s[10..]).map(|slot| tool_action(ToolAction::Clear(slot))))
+                out.extend(tool_slot(&s[10..]).map(|slot| Action::Tool(ToolAction::Clear(slot))))
             }
             // toolfocus:SLOT — put the cursor in that editor.
             s if s.starts_with("toolfocus:") => state.tools.focus = tool_slot(&s[10..]).map(|slot| (slot, 0)),
@@ -189,7 +189,7 @@ impl Screenshot {
                 let kind = funnel_domain::tools::FileType::ALL
                     .into_iter()
                     .find(|k| k.extension() == &s[9..]);
-                out.push(tool_action(ToolAction::SetKind(kind)));
+                out.push(Action::Tool(ToolAction::SetKind(kind)));
             }
             // toolname:NAME — type the file name.
             s if s.starts_with("toolname:") => state.tools.decode.name = s[9..].to_string(),
@@ -200,10 +200,10 @@ impl Screenshot {
                     crate::state::Slot::Codec if state.tools.codec.note.is_some() => state.tools.codec.note.clone(),
                     slot => state.tools.input_mut(slot).and_then(|i| i.note.clone()),
                 });
-                out.extend(note.and_then(|n| n.action).map(|(_, a)| tool_action(a)));
+                out.extend(note.and_then(|n| n.action).map(|(_, a)| Action::Tool(a)));
             }
             // toolastext — Compare as text under "No differences".
-            "toolastext" => out.push(tool_action(ToolAction::AsText)),
+            "toolastext" => out.push(Action::Tool(ToolAction::AsText)),
             // drop:A;B — files dropped on the window.
             s if s.starts_with("drop:") => self.drops = s[5..].split(';').map(PathBuf::from).collect(),
             // toastaction — the button on the newest toast (Undo after Clear).
@@ -2231,10 +2231,6 @@ fn env_page_lines(state: &AppState, ctx: &egui::Context) -> String {
     )
 }
 
-fn tool_action(action: ToolAction) -> Action {
-    Action::Tool(action)
-}
-
 fn tool_slot(name: &str) -> Option<crate::state::Slot> {
     use crate::state::Slot;
     Some(match name {
@@ -2264,7 +2260,7 @@ fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
     let start = |s: &str| s.chars().take(400).collect::<String>();
     let note = |n: &Option<Note>| {
         n.as_ref().map(|n| {
-            let link = n.action.as_ref().map_or("", |(l, _)| *l);
+            let link = n.action.as_ref().map_or("", |(l, _)| l.as_str());
             format!("{}: {} [{link}]", n.label, n.sentence)
         })
     };

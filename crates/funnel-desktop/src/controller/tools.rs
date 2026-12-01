@@ -5,9 +5,10 @@ use super::Controller;
 use crate::actions::Action;
 use crate::runtime::AppEvent;
 use crate::state::{
-    AppState, Busy, CodecTool, DiffMode, DiffResult, Input, Loaded, Note, Section, Slot, Toast, Tool, ToolAction,
-    EDIT_LIMIT,
+    AppState, Busy, CodecTool, DiffMode, DiffResult, Input, Loaded, Note, Replaced, Section, Slot, Toast, Tool,
+    ToolAction, EDIT_LIMIT, SQL_LIMIT,
 };
+use crate::ui::kit::Lang;
 use funnel_domain::response::format_bytes;
 use funnel_domain::tools::{self, FileType, Problem};
 use funnel_domain::Settings;
@@ -22,7 +23,7 @@ pub enum ToolEvent {
     Compared(u64, Box<Compared>),
     Read(u64, Slot, PathBuf, Result<Vec<u8>, ReadError>),
     Decoded(u64, Result<Opened, Problem>),
-    Encoded(u64, Slot, String, Box<Opened>),
+    Encoded(u64, String, Box<Opened>),
 }
 
 pub enum Compared {
@@ -214,6 +215,7 @@ impl Controller {
             ToolAction::Show(tool) => {
                 state.section = Section::Tools;
                 state.tools.tool = tool;
+                state.tools.pasting = None;
                 let typing = tool != Tool::Encode && !(tool == Tool::TextDiff && state.tools.diff.result.is_some());
                 if typing {
                     state.tools.focus = Some((state.tools.open_slot(), 0));
@@ -300,7 +302,7 @@ impl Controller {
                 }
             }
             ToolAction::Paste(slot) => {
-                state.tools.pasting = Some(slot);
+                state.tools.pasting = Some((slot, Instant::now()));
                 self.runtime
                     .ctx()
                     .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -323,12 +325,16 @@ impl Controller {
                     self.put(state, slot, String::new(), String::new());
                 }
             }
-            ToolAction::Restore(slot, text, name) => {
-                state.tools.diff.result = None;
-                if let Some(input) = state.tools.input_mut(slot) {
-                    *input = Input { text, name, note: None };
+            ToolAction::Restore(old) => {
+                match old.slot {
+                    Slot::Left | Slot::Right => state.tools.diff.result = None,
+                    Slot::Codec => state.tools.codec.decode = old.decode,
+                    Slot::Decode | Slot::Encode => {}
                 }
-                self.changed(state, slot);
+                if let Some(input) = state.tools.input_mut(old.slot) {
+                    *input = old.input.clone();
+                }
+                self.changed(state, old.slot);
             }
             ToolAction::GoTo(slot, at) => state.tools.focus = Some((slot, at)),
             ToolAction::Cancel => {
@@ -355,7 +361,15 @@ impl Controller {
             ToolAction::DiffBody(text, name, cut) => {
                 state.section = Section::Tools;
                 state.tools.tool = Tool::TextDiff;
-                state.tools.diff.result = None;
+                let diff = &mut state.tools.diff;
+                diff.result = None;
+                // HTML or plain text isn't broken JSON.
+                if diff.mode == DiffMode::Json && Lang::guess(&text) != Lang::Json {
+                    diff.mode = DiffMode::Text;
+                    for input in [&mut diff.left, &mut diff.right] {
+                        input.note = input.note.take().filter(|n| n.at.is_none());
+                    }
+                }
                 let slot = state.tools.open_slot();
                 self.put(state, slot, text, name);
                 if let Some(input) = state.tools.input_mut(slot).filter(|i| cut && !i.blocked()) {
@@ -377,10 +391,9 @@ impl Controller {
                 };
                 state.section = Section::Tools;
                 state.tools.tool = tool;
-                if is_text {
-                    state.tools.codec.decode = true;
-                }
-                self.put(state, slot, value, String::new());
+                let was = state.tools.codec.decode;
+                state.tools.codec.decode |= is_text;
+                self.replace(state, slot, value, String::new(), was);
             }
             ToolAction::OpenAsFile => {
                 let value = state.tools.codec.input.text.clone();
@@ -401,6 +414,12 @@ impl Controller {
 
     /// Replace a slot's text; what was there can be brought back.
     fn put(&mut self, state: &mut AppState, slot: Slot, text: String, name: String) {
+        let decode = state.tools.codec.decode;
+        self.replace(state, slot, text, name, decode);
+    }
+
+    /// [`Self::put`], with the way Base64 text went before.
+    fn replace(&mut self, state: &mut AppState, slot: Slot, text: String, name: String, decode: bool) {
         let limit = limit_of(state, slot);
         let Some(input) = state.tools.input_mut(slot) else {
             return;
@@ -425,13 +444,22 @@ impl Controller {
                 undo: None,
                 action: Some((
                     "Undo".into(),
-                    Action::Tool(ToolAction::Restore(slot, old.text, old.name)),
+                    Action::Tool(ToolAction::Restore(Arc::new(Replaced {
+                        slot,
+                        input: Input { note: None, ..old },
+                        decode,
+                    }))),
                 )),
                 created: Instant::now(),
                 ttl: Duration::from_secs(8),
                 error: false,
                 links: Vec::new(),
             });
+        }
+        if slot == Slot::Decode {
+            // Another file: not the type and name picked for the one before.
+            state.tools.decode.kind = None;
+            state.tools.decode.name.clear();
         }
         if matches!(slot, Slot::Left | Slot::Right) {
             state.tools.diff.result = None;
@@ -515,9 +543,7 @@ impl Controller {
                 Ok(bytes)
             };
             emit.emit(AppEvent::Tool(match (slot, read()) {
-                (Slot::Encode, Ok(bytes)) => {
-                    ToolEvent::Encoded(job, slot, file_name(&path), Box::new(Opened::new(bytes)))
-                }
+                (Slot::Encode, Ok(bytes)) => ToolEvent::Encoded(job, file_name(&path), Box::new(Opened::new(bytes))),
                 (_, result) => ToolEvent::Read(job, slot, path, result),
             }));
         });
@@ -608,8 +634,8 @@ impl Controller {
                     Err(p) => decode.input.note = Some(problem_note(p, Slot::Decode)),
                 }
             }
-            ToolEvent::Encoded(job, slot, name, opened) => {
-                if !finished_reading(state, job, slot) {
+            ToolEvent::Encoded(job, name, opened) => {
+                if !finished_reading(state, job, Slot::Encode) {
                     return;
                 }
                 let loaded = opened.load(self.runtime.ctx());
@@ -675,7 +701,7 @@ fn finished_reading(state: &mut AppState, job: u64, slot: Slot) -> bool {
 
 /// Tidy one side in place, or say why it can't be. Large text waits for
 /// Compare, which does it in the background, unless it is `asked` for; large
-/// SQL always waits (its formatter is slow).
+/// SQL always waits.
 fn format_side(state: &mut AppState, slot: Slot, asked: bool) {
     let mode = state.tools.diff.mode;
     let Some(input) = state.tools.input_mut(slot) else {
@@ -684,7 +710,12 @@ fn format_side(state: &mut AppState, slot: Slot, asked: bool) {
     if mode == DiffMode::Text || input.text.trim().is_empty() {
         return;
     }
-    if input.text.len() > EDIT_LIMIT && !(asked && mode == DiffMode::Json) {
+    let limit = match mode {
+        DiffMode::Sql => SQL_LIMIT,
+        _ if asked => TEXT_LIMIT,
+        _ => EDIT_LIMIT,
+    };
+    if input.text.len() > limit {
         return;
     }
     match tidy(mode, &input.text) {
@@ -810,5 +841,99 @@ mod tests {
         let broken = Opened::new(b"\x89PNG\r\n\x1a\nnope".to_vec());
         assert_eq!((broken.kind, broken.size), (Some(FileType::Png), None));
         assert!(broken.preview.is_none());
+    }
+
+    /// A controller over throw-away folders.
+    fn app() -> (Controller, AppState) {
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        HOME.get_or_init(|| {
+            let home = tempfile::tempdir().unwrap();
+            std::env::set_var("FUNNEL_HOME", home.path());
+            std::env::set_var("FUNNEL_SECRETS", "memory");
+            home
+        });
+        let (services, settings) = crate::build_services();
+        let runtime = crate::runtime::Runtime::new(egui::Context::default());
+        let state = AppState::new(Vec::new(), Default::default(), settings, String::new());
+        (Controller::new(services, runtime), state)
+    }
+
+    /// Let the background finish what the tool on screen started.
+    fn finish(c: &mut Controller, state: &mut AppState) {
+        let begun = Instant::now();
+        while state.tools.is_busy() {
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            for event in c.runtime.drain() {
+                if let AppEvent::Tool(event) = event {
+                    c.on_tool_event(state, event);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn undo(c: &mut Controller, state: &mut AppState) {
+        match state.toasts.pop().and_then(|t| t.action) {
+            Some((_, Action::Tool(action))) => c.tool(state, action),
+            _ => panic!("nothing to undo"),
+        }
+    }
+
+    #[test]
+    fn undo_brings_back_the_direction_and_leaves_other_tools_alone() {
+        let (mut c, mut state) = app();
+        state.tools.diff.result = Some(DiffResult::new(tools::compare("a", "b"), None));
+        state.tools.codec.input.text = "hello".into();
+        c.tool(
+            &mut state,
+            ToolAction::DecodeValue(tools::encode(b"{\"user\":\"dina\"}")),
+        );
+        assert!(state.tools.codec.decode);
+        assert_eq!(state.tools.codec.output, "{\"user\":\"dina\"}");
+        undo(&mut c, &mut state);
+        assert!(!state.tools.codec.decode && !state.tools.codec.input.blocked());
+        assert_eq!(state.tools.codec.output, tools::encode(b"hello"));
+        assert!(state.tools.diff.result.is_some());
+    }
+
+    #[test]
+    fn another_file_has_its_own_type_and_name() {
+        let (mut c, mut state) = app();
+        let put = |text: String| ToolAction::Put(Slot::Decode, text, "Pasted".into());
+        state.tools.tool = Tool::Decode;
+        c.tool(&mut state, put(tools::encode(b"%PDF-1.7 ...")));
+        finish(&mut c, &mut state);
+        c.tool(&mut state, ToolAction::SetKind(Some(FileType::Xlsx)));
+        state.tools.decode.name = "Laporan.xlsx".into();
+        c.tool(&mut state, put(tools::encode(b"GIF89a......")));
+        finish(&mut c, &mut state);
+        assert_eq!(state.tools.decode.kind(), FileType::Gif);
+        assert_eq!(state.tools.decode.name, "decoded.gif");
+    }
+
+    #[test]
+    fn two_responses_are_compared_whatever_they_are() {
+        for (one, two, mode) in [
+            ("<p>a</p>", "<p>b</p>", DiffMode::Text),
+            ("{\"a\":1}", "{\"a\":2}", DiffMode::Json),
+        ] {
+            let (mut c, mut state) = app();
+            let body = |text: &str| ToolAction::DiffBody(text.into(), "Get page".into(), false);
+            c.tool(&mut state, body(one));
+            assert!(state.tools.diff.result.is_none() && !state.tools.is_busy());
+            c.tool(&mut state, body(two));
+            finish(&mut c, &mut state);
+            assert_eq!(state.tools.diff.mode, mode);
+            assert_eq!(state.tools.diff.result.as_ref().map(|r| r.comparison.changed), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_tool_that_is_left_forgets_the_paste_it_asked_for() {
+        let (mut c, mut state) = app();
+        c.tool(&mut state, ToolAction::Paste(Slot::Right));
+        assert!(state.tools.pasting.is_some());
+        c.tool(&mut state, ToolAction::Show(Tool::Codec));
+        assert!(state.tools.pasting.is_none());
     }
 }

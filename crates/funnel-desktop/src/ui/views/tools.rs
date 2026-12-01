@@ -5,7 +5,7 @@ use super::common::{pane_header, split_resizable, Side, PAD};
 use crate::actions::Action;
 use crate::state::{
     AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Marked, Note, Slot, Tool,
-    ToolAction, ToolsState, EDIT_LIMIT,
+    ToolAction, ToolsState, EDIT_LIMIT, SQL_LIMIT,
 };
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{
@@ -41,7 +41,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
 /// The Paste links, and ⌘V while nothing has the cursor.
 fn stray_paste(ui: &Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
     let idle = ui.ctx().memory(|m| m.focused().is_none());
-    if tools.pasting.is_none() && !idle {
+    let arrived = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    if !arrived {
+        return;
+    }
+    let asked = tools.take_pasting();
+    if asked.is_none() && !idle {
         return;
     }
     let pasted = ui.input_mut(|i| {
@@ -52,7 +57,7 @@ fn stray_paste(ui: &Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
         }
     });
     if let Some(text) = pasted {
-        let slot = tools.pasting.take().unwrap_or_else(|| tools.open_slot());
+        let slot = asked.unwrap_or_else(|| tools.open_slot());
         out.push(ToolAction::Put(slot, text, "Pasted".into()));
     }
 }
@@ -185,7 +190,7 @@ fn note_banner(ui: &mut Ui, note: &Note, out: &mut Vec<ToolAction>) {
                 note.label,
                 &note.sentence,
                 None,
-                action.map(|(l, _)| *l),
+                action.map(|(l, _)| l.as_str()),
                 false,
             );
             if let Some((_, action)) = action.filter(|_| o.action) {
@@ -251,11 +256,7 @@ fn editor(
         ui.add_space(if wrap { 0.0 } else { 8.0 });
     }
     if input.text.len() > EDIT_LIMIT {
-        let pane = ui.interact(
-            ui.available_rect_before_wrap(),
-            ui.id().with(("tool_large", slot as u8)),
-            Sense::click(),
-        );
+        let pane = pane_behind(ui, ("tool_large", slot as u8));
         let mut paste = false;
         let mut items = |ui: &mut Ui, _line: usize| paste |= input_items(ui, &input.text, slot, out);
         Frame::new().inner_margin(Margin::symmetric(PAD, 0)).show(ui, |ui| {
@@ -315,7 +316,7 @@ fn editor(
 /// A result to read, select and right-click, anywhere in its pane.
 fn result_text(ui: &mut Ui, id: &str, text: &str, base64: bool, items: &mut dyn FnMut(&mut Ui)) {
     // The text only reaches as far down as its last line.
-    let pane = ui.interact(ui.available_rect_before_wrap(), ui.id().with(id), Sense::click());
+    let pane = pane_behind(ui, id);
     let mut menu = |ui: &mut Ui, _line: usize| {
         ui.spacing_mut().item_spacing.y = 0.0;
         items(ui);
@@ -384,7 +385,7 @@ fn input_items(ui: &mut Ui, text: &str, slot: Slot, out: &mut Vec<ToolAction>) -
 }
 
 /// The space behind what a pane shows, to right-click.
-fn pane_behind(ui: &Ui, id: &str) -> egui::Response {
+fn pane_behind(ui: &Ui, id: impl std::hash::Hash) -> egui::Response {
     ui.interact(ui.available_rect_before_wrap(), ui.id().with(id), Sense::click())
 }
 
@@ -494,7 +495,7 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             let can_format = match mode {
                 DiffMode::Json => true,
                 // Large SQL is tidied by Compare, in the background.
-                DiffMode::Sql => length <= EDIT_LIMIT,
+                DiffMode::Sql => length <= SQL_LIMIT,
                 DiffMode::Text => false,
             };
             if can_format {
@@ -727,7 +728,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
         )
     });
     marking &= held;
-    let selected = result.marked_text();
+    let has_marked = marked.is_some_and(|m| m.from != m.to);
     area.show_rows(ui, LINE_HEIGHT, result.items.len(), |ui, range| {
         // Marking past the top or bottom scrolls; the pointer stays on a row.
         let seen = ui.clip_rect();
@@ -818,10 +819,8 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                     widest = widest.max(w1 + room - left.width()).max(w2 + room - right.width());
                     resp.context_menu(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        if let Some(text) = &selected {
-                            if menu::item(ui, "Copy selection", &shortcut("C"), true) {
-                                out.push(ToolAction::CopyText(text.clone()));
-                            }
+                        if has_marked && menu::item(ui, "Copy selection", &shortcut("C"), true) {
+                            out.extend(result.marked_text().map(ToolAction::CopyText));
                         }
                         for (label, cell) in [("Copy left line", &row.left), ("Copy right line", &row.right)] {
                             let Some(cell) = cell else { continue };
@@ -847,15 +846,9 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     }
     (result.marked, result.marking) = (marked, marking);
     // ⌘C, unless a text field has the keyboard.
-    if let Some(text) = selected.filter(|_| ui.memory(|m| m.focused().is_none())) {
-        let copy = ui.input_mut(|i| {
-            let before = i.events.len();
-            i.events.retain(|e| !matches!(e, egui::Event::Copy));
-            i.events.len() < before
-        });
-        if copy {
-            out.push(ToolAction::CopyText(text));
-        }
+    let copy = ui.input(|i| i.events.contains(&egui::Event::Copy));
+    if copy && has_marked && ui.memory(|m| m.focused().is_none()) {
+        out.extend(result.marked_text().map(ToolAction::CopyText));
     }
     blank.context_menu(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1135,7 +1128,7 @@ fn decoded(ui: &mut Ui, tool: &mut DecodeTool, out: &mut Vec<ToolAction>) {
                             k.extension()
                         ),
                     )
-                    .action(use_label(d), ToolAction::SetKind(None));
+                    .action(format!("Use {}", d.label()), ToolAction::SetKind(None));
                     note_banner(ui, &note, out);
                 }
                 (None, None) => {
@@ -1201,20 +1194,6 @@ fn decoded(ui: &mut Ui, tool: &mut DecodeTool, out: &mut Vec<ToolAction>) {
         out.push(ToolAction::Save);
     }
     tool.name = name;
-}
-
-/// `Use PDF`.
-fn use_label(kind: FileType) -> &'static str {
-    match kind {
-        FileType::Png => "Use PNG",
-        FileType::Jpg => "Use JPG",
-        FileType::Gif => "Use GIF",
-        FileType::Webp => "Use WebP",
-        FileType::Pdf => "Use PDF",
-        FileType::Xlsx => "Use XLSX",
-        FileType::Xls => "Use XLS",
-        FileType::Other => "Use Auto",
-    }
 }
 
 fn column(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui)) {
@@ -1485,13 +1464,25 @@ mod tests {
             "{out:?}"
         );
         // The Paste link of the other side.
-        state.tools.pasting = Some(Slot::Right);
+        state.tools.pasting = Some((Slot::Right, std::time::Instant::now()));
         let out = frame(&ctx, &mut state, paste());
         assert!(
             matches!(out[..], [Action::Tool(ToolAction::Put(Slot::Right, ..))]),
             "{out:?}"
         );
         assert_eq!(state.tools.diff.left.text, "[1]");
+        // One that never came (an image was copied) is forgotten.
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        state.tools.pasting = Some((Slot::Right, long_ago));
+        state.tools.focus = Some((Slot::Left, 0));
+        frame(&ctx, &mut state, vec![]);
+        let out = frame(&ctx, &mut state, paste());
+        assert!(
+            matches!(out[..], [Action::Tool(ToolAction::Pasted(Slot::Left))]),
+            "{out:?}"
+        );
+        assert_eq!(state.tools.pasting, None);
+        state.tools.diff.left.text = "[1]".into();
         // Nothing has the cursor.
         let (ctx, mut state) = start(Tool::Decode);
         frame(&ctx, &mut state, vec![]);

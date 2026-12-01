@@ -310,6 +310,7 @@ impl Screenshot {
             })),
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
+            s if s.starts_with("terminal:") => out.push(Action::ShowTerminal(&s[9..] == "open")),
             // exportreport:pdf|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
@@ -1758,6 +1759,12 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         state.settings.response_below, state.settings.pane_split_below
     ));
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
+    lines.push(format!(
+        "terminal_open={} terminal_height={:?}\nterminal_last={:?}",
+        state.tests.load.terminal_open,
+        state.settings.terminal_height,
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("terminal_last")))
+    ));
     lines.push(format!(
         "load_command={}",
         state

@@ -68,6 +68,10 @@ pub enum Action {
     ReopenClosedTab,
     /// The sidebar was dragged to this width (`None` = back to the default).
     SetSidebarWidth(Option<f32>),
+    /// Open or close the Terminal under a load test.
+    ShowTerminal(bool),
+    /// The Terminal was dragged to this height (`None` = back to the default).
+    SetTerminalHeight(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

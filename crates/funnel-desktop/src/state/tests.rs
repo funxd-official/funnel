@@ -41,6 +41,8 @@ pub struct LoadState {
     pub paste: String,
     /// The selected test resolved in the active environment (computed each frame).
     pub preview: Option<LoadPreview>,
+    /// The Terminal under a run or its report is open.
+    pub terminal_open: bool,
 }
 
 pub struct RunningLoad {

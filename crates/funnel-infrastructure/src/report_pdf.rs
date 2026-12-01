@@ -1172,6 +1172,7 @@ mod tests {
                         failed: 5,
                         p95_ms: 150.0 + (i * 53 % 80) as f64,
                         p99_ms: Some(190.0 + (i * 53 % 80) as f64),
+                        error: None,
                     })
                     .collect(),
             },

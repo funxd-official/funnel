@@ -882,6 +882,7 @@ mod tests {
                     failed: 5,
                     p95_ms: 200.0,
                     p99_ms: Some(260.0),
+                    error: None,
                 }],
             },
             cancelled: false,

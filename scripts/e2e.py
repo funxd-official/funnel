@@ -3658,6 +3658,12 @@ def load_cases(tmp, online):
     results.append(("62 Load test Stop ends the run and keeps a report",
                     "#2 Stopped" in field(s, "load_runs") and "running=false" in s, s, home))
 
+    s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,x,x,terminal:open,x,dump:live,stopload,loadwait,x,dump")
+    live = read(os.path.join(home, "state-live.txt"))
+    results.append(("62b The Terminal has a line per second, then says how the test ended",
+                    " requests" in field(live, "terminal_last") and "terminal_open=true" in live
+                    and "Stopped after" in field(s, "terminal_last"), s, home))
+
     if online:
         h = os.path.join(tmp, "load-grpc")
         s = run_app(h, "sample,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")

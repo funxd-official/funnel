@@ -51,6 +51,8 @@ pub struct Settings {
     pub reopen_tabs: bool,
     /// Width of the sidebar as dragged (`None` = the default).
     pub sidebar_width: Option<f32>,
+    /// Height of a load test's Terminal as dragged (`None` = the default).
+    pub terminal_height: Option<f32>,
     // Updates (37.1)
     pub update_channel: crate::update::Channel,
     /// Check at launch and every 6 hours.
@@ -144,6 +146,7 @@ impl Default for Settings {
             pane_split_below: None,
             reopen_tabs: true,
             sidebar_width: None,
+            terminal_height: None,
             update_channel: crate::update::Channel::Stable,
             update_auto_check: true,
             update_auto_download: true,

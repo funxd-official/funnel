@@ -402,6 +402,53 @@ def git_cases(tmp):
     return results
 
 
+def discard_eol_cases(tmp):
+    """Discard in a repository without .gitattributes, with core.autocrlf=true
+    (what Git for Windows sets): the file comes back as committed, and the
+    next save doesn't make it look changed again."""
+    results = []
+    h = os.path.join(tmp, "discard_eol")
+    ws = os.path.join(h, "workspace")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", ws, *args], capture_output=True,
+                              encoding="utf-8", errors="replace").stdout
+
+    def collection():
+        return glob.glob(os.path.join(ws, "collections", "*.yaml"))[0]
+
+    run_app(h, "sample,x")
+    git("init", "-q")
+    for k, v in (("user.name", "e2e"), ("user.email", "e2e@x"), ("core.autocrlf", "true")):
+        git("config", k, v)
+    git("add", "-A")
+    git("commit", "-q", "-m", "one")
+    f = collection()
+    committed = git("show", "HEAD:" + os.path.relpath(f, ws).replace(os.sep, "/"))
+    # Another tool rewrites the file: the same collection, only quoted
+    # differently. That is listed as a file, and Discard hands it to Git.
+    text = open(f, encoding="utf-8", newline="").read()
+    open(f, "w", encoding="utf-8", newline="").write(text.replace("\nname: Shop Backend\n", '\nname: "Shop Backend"\n', 1))
+
+    s = run_app(h, "git,gitwait,x,dump")
+    results.append(("DE1 A file only written differently is listed as reformatted",
+                    "Reformatted" in field(s, "git_changes") and '"Shop Backend"' in read(f)
+                    and not os.path.exists(os.path.join(ws, ".gitattributes")), s, h))
+
+    s = run_app(h, "git,gitwait,x,gitsel:0,gitdiscard,gitwait,x,dump")
+    raw = open(f, "rb").read()
+    results.append(("DE2 Discard puts the file back exactly as committed",
+                    "git_changes=[]" in s and git("status", "--porcelain") == ""
+                    and raw.decode("utf-8") == committed, s, h))
+
+    # The app saves the collection again: edit a request, then discard that edit.
+    s = run_app(h, "tab:1,seturl:{{api}}/get?user=EOL,x,x,git,gitwait,x,gitsel:0,gitdiscard,gitwait,x,dump")
+    results.append(("DE3 Negative: after Discard, saving the collection again shows no phantom change",
+                    "git_changes=[]" in s and git("status", "--porcelain") == ""
+                    and b"\r\n" not in open(f, "rb").read(), s + "\nstatus=" + git("status", "--porcelain"), h))
+    return results
+
+
 def git_flow_cases(tmp, platform=None):
     """The whole Git flow (screens 21–28): accounts, push outcomes, branches,
     conflicts, restore and opening a collection from Git. With
@@ -2430,6 +2477,29 @@ def safety_cases(tmp):
     add("S8 Edge: a data file picked on this computer outside the workspace works after restart, not in the YAML",
         sent("/user/SECRETROW") and rows not in yaml and "rows.csv" in read(os.path.join(d, "s8", "load-local-paths.json")),
         s, "s8")
+
+    # A pasted command names the data file as a shell would: in quotes, or
+    # with its space escaped. Windows backslashes stay what they are.
+    def spaced_rows(home, name):
+        p = os.path.join(d, home, "workspace", "my data", "users.csv")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("user\n%s\n" % name)
+        return p
+    # S8b a quoted path with a space
+    p = spaced_rows("s8b", "QUOTEDROW")
+    data_home("s8b", '"%s"' % p)
+    s = run_app(os.path.join(d, "s8b"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8b", "tests"))
+    add("S8b Edge: a pasted data file in quotes with a space (Windows backslashes) is read and saved relative",
+        sent("/user/QUOTEDROW") and "my data/users.csv" in yaml and p not in yaml, s, "s8b")
+    # S8c the same path with its space escaped (\ ), not quoted
+    p = spaced_rows("s8c", "ESCAPEDROW")
+    data_home("s8c", p.replace(" ", "\\ "))
+    s = run_app(os.path.join(d, "s8c"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8c", "tests"))
+    add("S8c Edge: a pasted data file with an escaped space is read and saved relative",
+        sent("/user/ESCAPEDROW") and "my data/users.csv" in yaml, s, "s8c")
     got.clear()
 
     # S9 History hides a typed-in password (the server still gets it).
@@ -4298,6 +4368,8 @@ def main():
         results += group("load", lambda: load_cases(tmp, not args.offline))
     if not args.k or args.k.lower() in ("git", "gitpanel"):
         results += group("git", lambda: git_cases(tmp))
+    if not args.k or args.k.lower() in ("git", "discard", "eol", "crlf", "windows", "negative"):
+        results += group("discard_eol", lambda: discard_eol_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
         results += group("git_flow", lambda: git_flow_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):

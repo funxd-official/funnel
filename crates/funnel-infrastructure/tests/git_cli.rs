@@ -539,6 +539,77 @@ fn only_the_named_file_and_branch_are_touched_and_conflicts_stay_out() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Both gave the collection (so its file) another name.
+#[test]
+fn a_collection_two_people_renamed_can_be_settled() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    for choice in [Choice::Ours, Choice::Theirs] {
+        let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .current_dir(&remote)
+            .status()
+            .unwrap()
+            .success());
+        let url = remote.to_string_lossy().to_string();
+        let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+        git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+        let repo_a = repo(&a, &base, "a");
+        let mut c = Collection::new("Shop");
+        for i in 0..6 {
+            let request = RequestKind::Http(HttpRequest::default());
+            c.nodes.push(Node::Request(Request::new(format!("Req {i}"), request)));
+        }
+        repo_a.save(&c).unwrap();
+        git.commit(&a, &a, "base").unwrap();
+        git.push(&a).unwrap();
+        let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+        git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+        let rename = |ws: &Path, repo: &YamlCollectionRepository, name: &str, at: usize| {
+            let mut c = repo.load_all().unwrap().remove(0);
+            c.name = name.into();
+            if let Node::Request(r) = &mut c.nodes[at] {
+                r.name = format!("{} by {name}", r.name);
+            }
+            repo.save(&c).unwrap();
+            git.commit(ws, ws, name).unwrap();
+        };
+        rename(&b, &repo(&b, &base, "b"), "Toko", 1);
+        git.push(&b).unwrap();
+        rename(&a, &repo_a, "Store", 4);
+
+        let PullOutcome::Conflicts(files) = git.pull(&a).unwrap() else {
+            panic!("a conflict");
+        };
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (shown, problems) = repo_a.load_readable().unwrap();
+        assert!(
+            problems.is_empty() && shown.iter().any(|c| c.name == "Store"),
+            "{problems:?}"
+        );
+        let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+        let mut merge = git.merge_files(&a, &merging).unwrap();
+        assert_eq!(merge[0].total(), 1, "only the name");
+        merge[0].conflict_mut(0).unwrap().choice = Some(choice.clone());
+        git.finish_merge(&a, &merge).unwrap();
+        let merged = repo_a.load_all().unwrap();
+        assert_eq!(merged.len(), 1);
+        let name = if choice == Choice::Ours { "Store" } else { "Toko" };
+        assert_eq!((merged[0].name.as_str(), merged[0].id), (name, c.id));
+        let names: Vec<_> = merged[0].requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names[1], "Req 1 by Toko", "both edits are in it");
+        assert_eq!(names[4], "Req 4 by Store");
+        git.push(&a).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// Two people reload a server's schema: the same `.binpb` on both sides.
 #[test]
 fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {

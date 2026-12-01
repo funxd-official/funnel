@@ -535,11 +535,49 @@ fn unpushed(root: &Path, rev: &str) -> HashSet<String> {
 
 /// Files a merge stopped on. `-z`: names as they are, not `"\303\234ber.md"`.
 fn conflicted(root: &Path) -> Vec<String> {
+    let hidden = renamed_twice(root);
     run(root, &["diff", "--name-only", "--diff-filter=U", "-z"])
         .unwrap_or_default()
         .split('\0')
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && !hidden.iter().any(|h| h == p))
         .map(str::to_string)
+        .collect()
+}
+
+/// When both sides renamed a file, Git stops on three names: the old one,
+/// yours and theirs, the last two holding the same merged text. It is settled
+/// as yours; these are the others.
+fn renamed_twice(root: &Path) -> Vec<String> {
+    let text = run(root, &["ls-files", "--unmerged", "-z"]).unwrap_or_default();
+    // `<mode> <blob> <stage>\t<path>`
+    let mut stages: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = Default::default();
+    for entry in text.split('\0') {
+        if let Some((info, path)) = entry.split_once('\t') {
+            let mut info = info.split(' ').skip(1);
+            let (blob, stage) = (info.next().unwrap_or_default(), info.next().unwrap_or_default());
+            stages.entry(path).or_default().push((stage, blob));
+        }
+    }
+    let only = |stage: &str| {
+        let alone = move |s: &&Vec<(&str, &str)>| matches!(s[..], [(at, _)] if at == stage);
+        stages
+            .iter()
+            .filter(move |(_, s)| alone(s))
+            .map(|(path, s)| (*path, s[0].1))
+            .collect::<Vec<_>>()
+    };
+    let ours = only("2");
+    let theirs: Vec<_> = only("3")
+        .into_iter()
+        .filter(|(_, blob)| ours.iter().any(|(_, b)| b == blob))
+        .collect();
+    if theirs.is_empty() {
+        return Vec::new();
+    }
+    theirs
+        .into_iter()
+        .chain(only("1"))
+        .map(|(path, _)| path.to_string())
         .collect()
 }
 
@@ -1258,7 +1296,14 @@ impl GitPort for GitCli {
     fn conflict(&self, root: &Path, path: &str) -> GitResult<MergeFile> {
         let paths = [path.to_string()];
         let ours = self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten();
-        let theirs = self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten();
+        let mut theirs = self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten();
+        if theirs.is_none()
+            && !renamed_twice(root).is_empty()
+            && self.read_files(root, Version::Commit(":1"), &paths)? == [None]
+        {
+            // Renamed by both: theirs is under their name, with the same text.
+            theirs = ours.clone();
+        }
         let is_text = |b: &Option<Vec<u8>>| b.as_ref().is_none_or(|b| std::str::from_utf8(b).is_ok());
         if !is_text(&ours) || !is_text(&theirs) {
             return Ok(MergeFile::of_binary(path, ours.is_none(), theirs.is_none()));
@@ -1274,6 +1319,7 @@ impl GitPort for GitCli {
     }
 
     fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()> {
+        let renamed = renamed_twice(root);
         for (path, merged) in files {
             let full = root.join(path);
             match merged {
@@ -1287,6 +1333,12 @@ impl GitPort for GitCli {
                 Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", &literal(path)])?),
             }
             run(root, &["add", "--all", "--", &literal(path)])?;
+        }
+        for path in renamed {
+            run(
+                root,
+                &["rm", "--quiet", "--force", "--ignore-unmatch", "--", &literal(&path)],
+            )?;
         }
         run(root, &["commit", "--no-edit", "--quiet"])?;
         Ok(())

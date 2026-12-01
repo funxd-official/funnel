@@ -654,23 +654,9 @@ fn slug(name: &str) -> String {
 /// `text` with Git's conflict markers resolved to your side; `None` when it
 /// has none.
 fn ours_side(text: &str) -> Option<String> {
-    if !text.lines().any(|l| l.starts_with("<<<<<<< ")) {
-        return None;
-    }
-    let (mut out, mut in_conflict, mut keep) = (String::with_capacity(text.len()), false, true);
-    for line in text.lines() {
-        if line.starts_with("<<<<<<< ") {
-            in_conflict = true;
-        } else if in_conflict && (line.starts_with("||||||| ") || line.trim_end() == "=======") {
-            keep = false;
-        } else if in_conflict && line.starts_with(">>>>>>> ") {
-            (in_conflict, keep) = (false, true);
-        } else if keep {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    Some(out)
+    let merge = funnel_domain::merge::MergeFile::read("", Some(text), None, None);
+    let marked = funnel_domain::merge::parse_markers(text).is_some();
+    marked.then(|| merge.side(true) + "\n")
 }
 
 /// The id in a file name. A v7 id starts with the time, the same for 65

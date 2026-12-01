@@ -261,7 +261,7 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
     let equal = || {
         actual == expected_unquoted
             || matches!((target, status), (Target::Status, ResponseStatus::Grpc { code, .. }) if expected_unquoted == code.to_string())
-            || matches!((actual.parse::<f64>(), expected_unquoted.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+            || matches!((plain_number(actual), plain_number(expected_unquoted)), (Some(a), Some(b)) if a == b)
     };
     let numbers = || Some((actual.parse::<f64>().ok()?, expected_unquoted.parse::<f64>().ok()?));
     match op {
@@ -272,6 +272,16 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
         Op::GreaterThan => numbers().is_some_and(|(a, b)| a > b),
         Op::Succeeds | Op::Exists => true,
     }
+}
+
+/// A number `f64` holds exactly. Longer ones are ids, and `007` or `+62` are
+/// text: those are only equal when written the same.
+fn plain_number(s: &str) -> Option<f64> {
+    let digits = s.strip_prefix('-').unwrap_or(s).as_bytes();
+    let id_like = digits.first() == Some(&b'+')
+        || digits.first() == Some(&b'0') && digits.get(1).is_some_and(u8::is_ascii_digit)
+        || digits.iter().filter(|b| b.is_ascii_digit()).count() > 15;
+    (!id_like).then(|| s.parse().ok()).flatten()
 }
 
 /// `data.items[0].id`, `$.user.name`, `items.0.id`. Keys may contain any
@@ -542,6 +552,26 @@ mod tests {
             enabled: true,
         }
         .evaluate(r)
+    }
+
+    #[test]
+    fn equals_tells_ids_apart_but_not_the_same_number_written_differently() {
+        let passes = |body: &str, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, body))
+            .passed
+        };
+        assert!(passes(r#"{"id":1.0}"#, "1"));
+        assert!(passes(r#"{"id":1234567890123456789}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":9007199254740992}"#, "9007199254740993"));
+        assert!(!passes(r#"{"id":"1234567890123456788"}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":"007"}"#, "7"));
+        assert!(!passes(r#"{"id":"+62812"}"#, "62812"));
     }
 
     #[test]

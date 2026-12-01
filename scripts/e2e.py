@@ -2550,7 +2550,7 @@ def deep_cases(tmp, platform=None):
         ("04 Test: an impossible response-time check fails",
          "sample,tab:1,seturl:%s/slow,timeout:10,x,newtest,close,addtest:1,asserttime:1,x,runtest,x,x,x,x,x,x,x,dump" % base,
          lambda h, s: "Failed" in field(s, "run_cases")),
-        ("05 cURL: -X, -u, several -H, --data-raw; unknown flags ignored",
+        ("05 cURL: -X, -u, several -H, --data-raw; flags that change nothing are ignored",
          "pastefile:%s,x,dump" % curl_rich,
          lambda h, s: field(s, "req").startswith("PUT %s/put" % base) and "X-A=1; X-B=2" in field(s, "req")
          and '"a": 1' in field(s, "req") and 'username: "alice"' in field(s, "req")),

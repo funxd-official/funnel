@@ -1,7 +1,80 @@
 //! cURL ↔ request conversion: paste a command to import, "Copy as cURL" to export.
 
 use crate::ports::{PreparedBody, PreparedHttp, PreparedPart};
-use funnel_domain::{Auth, Body, BodyKind, HttpMethod, HttpRequest, KeyValue, MultipartField};
+use funnel_domain::{url, Auth, Body, BodyKind, HttpMethod, HttpRequest, KeyValue, MultipartField};
+
+/// Flags that don't change the request itself.
+const IGNORED: [&str; 48] = [
+    "-s",
+    "--silent",
+    "-S",
+    "--show-error",
+    "-v",
+    "--verbose",
+    "-i",
+    "--include",
+    "-f",
+    "--fail",
+    "--fail-with-body",
+    "-N",
+    "--no-buffer",
+    "-g",
+    "--globoff",
+    "-#",
+    "--progress-bar",
+    "--no-progress-meter",
+    "--compressed",
+    "-0",
+    "--http1.0",
+    "--http1.1",
+    "--http2",
+    "--http2-prior-knowledge",
+    "--http3",
+    "-1",
+    "--tlsv1",
+    "--tlsv1.0",
+    "--tlsv1.1",
+    "--tlsv1.2",
+    "--tlsv1.3",
+    "-4",
+    "--ipv4",
+    "-6",
+    "--ipv6",
+    "-O",
+    "--remote-name",
+    "-J",
+    "--remote-header-name",
+    "-j",
+    "--junk-session-cookies",
+    "-q",
+    "--disable",
+    "--basic",
+    "--path-as-is",
+    "--create-dirs",
+    "--ssl-no-revoke",
+    "--no-keepalive",
+];
+const IGNORED_WITH_VALUE: [&str; 19] = [
+    "-o",
+    "--output",
+    "-w",
+    "--write-out",
+    "--connect-timeout",
+    "--retry",
+    "--retry-delay",
+    "--retry-max-time",
+    "--max-redirs",
+    "-x",
+    "--proxy",
+    "-U",
+    "--proxy-user",
+    "-c",
+    "--cookie-jar",
+    "--cacert",
+    "--capath",
+    "--limit-rate",
+    "--keepalive-time",
+];
 
 pub fn looks_like_curl(text: &str) -> bool {
     text.trim_start().starts_with("curl ")
@@ -18,69 +91,114 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
     let mut method: Option<HttpMethod> = None;
     let mut data: Vec<String> = Vec::new();
     let mut form: Vec<MultipartField> = Vec::new();
-    let mut url: Option<String> = None;
+    let mut target: Option<String> = None;
+    let (mut data_in_url, mut json) = (false, false);
 
     while let Some(word) = it.next() {
-        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value."));
-        match word.as_str() {
-            "-X" | "--request" => {
-                let m = value(&word)?;
-                method = Some(HttpMethod::parse(&m).ok_or(format!("Unknown method {m}."))?);
+        // `-XPOST`, `-sSL`: each letter is a flag, until one takes the rest
+        // of the word (or the next word) as its value.
+        let mut letters = match word.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() && !rest.starts_with('-') => rest,
+            _ => "",
+        };
+        let mut flag = word.clone();
+        loop {
+            if let Some(c) = letters.chars().next() {
+                flag = format!("-{c}");
+                letters = &letters[c.len_utf8()..];
             }
-            "-H" | "--header" => {
-                let h = value(&word)?;
-                if let Some((k, v)) = h.split_once(':') {
-                    req.headers.push(KeyValue::new(k.trim(), v.trim()));
-                } else if let Some(k) = h.trim().strip_suffix(';') {
-                    // `Name;` sends the header with an empty value.
-                    req.headers.push(KeyValue::new(k.trim(), ""));
+            let mut value = |name: &str| match std::mem::take(&mut letters) {
+                "" => it.next().ok_or_else(|| format!("{name} needs a value.")),
+                rest => Ok(rest.to_string()),
+            };
+            match flag.as_str() {
+                "-X" | "--request" => {
+                    let m = value(&flag)?;
+                    method = Some(HttpMethod::parse(&m).ok_or(format!("Unknown method {m}."))?);
                 }
-            }
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--data-urlencode" => {
-                data.push(value(&word)?)
-            }
-            "-F" | "--form" => {
-                let f = value(&word)?;
-                if let Some((k, v)) = f.split_once('=') {
-                    let is_file = v.starts_with('@');
-                    form.push(MultipartField {
-                        enabled: true,
-                        key: k.into(),
-                        value: v.trim_start_matches('@').into(),
-                        is_file,
+                "-H" | "--header" => {
+                    let h = value(&flag)?;
+                    if let Some((k, v)) = h.split_once(':') {
+                        req.headers.push(KeyValue::new(k.trim(), v.trim()));
+                    } else if let Some(k) = h.trim().strip_suffix(';') {
+                        // `Name;` sends the header with an empty value.
+                        req.headers.push(KeyValue::new(k.trim(), ""));
+                    }
+                }
+                "--data-raw" => data.push(value(&flag)?),
+                "-d" | "--data" | "--data-binary" | "--data-ascii" => data.push(no_file(value(&flag)?)?),
+                "--json" => {
+                    json = true;
+                    data.push(no_file(value(&flag)?)?);
+                }
+                // `name=text`, `=text` or `text`: only the text is encoded.
+                "--data-urlencode" => {
+                    let v = no_file(value(&flag)?)?;
+                    data.push(match v.split_once('=') {
+                        Some(("", text)) => url::encode(text),
+                        Some((name, text)) => format!("{name}={}", url::encode(text)),
+                        None => url::encode(&v),
                     });
                 }
-            }
-            "-u" | "--user" => {
-                let u = value(&word)?;
-                let (username, password) = u.split_once(':').unwrap_or((&u, ""));
-                req.auth = Auth::Basic {
-                    username: username.into(),
-                    password: password.into(),
-                };
-            }
-            "--url" => url = Some(value(&word)?),
-            "-k" | "--insecure" => req.options.verify_tls = false,
-            "-L" | "--location" => req.options.follow_redirects = true,
-            "-I" | "--head" => method = Some(HttpMethod::Head),
-            "-m" | "--max-time" => {
-                req.options.timeout_secs = value(&word)?.parse::<f64>().ok().map(|s| s.ceil() as u32)
-            }
-            "-A" | "--user-agent" => req.headers.push(KeyValue::new("User-Agent", value(&word)?)),
-            "-b" | "--cookie" => req.headers.push(KeyValue::new("Cookie", value(&word)?)),
-            "-o" | "--output" | "-w" | "--write-out" | "--connect-timeout" | "--retry" => {
-                value(&word)?;
-            }
-            w if w.starts_with('-') => {} // flags without values: --compressed, -s, -v …
-            _ => {
-                if url.is_none() {
-                    url = Some(word)
+                "-F" | "--form" | "--form-string" => {
+                    let f = value(&flag)?;
+                    if let Some((k, v)) = f.split_once('=') {
+                        let is_file = flag != "--form-string" && v.starts_with('@');
+                        form.push(MultipartField {
+                            enabled: true,
+                            key: k.into(),
+                            value: if is_file { v.trim_start_matches('@') } else { v }.into(),
+                            is_file,
+                        });
+                    }
                 }
+                "-u" | "--user" => {
+                    let u = value(&flag)?;
+                    let (username, password) = u.split_once(':').unwrap_or((&u, ""));
+                    req.auth = Auth::Basic {
+                        username: username.into(),
+                        password: password.into(),
+                    };
+                }
+                "--url" => target = Some(value(&flag)?),
+                "-G" | "--get" => data_in_url = true,
+                "-k" | "--insecure" => req.options.verify_tls = false,
+                "-L" | "--location" | "--location-trusted" => req.options.follow_redirects = true,
+                "-I" | "--head" => method = Some(HttpMethod::Head),
+                "-m" | "--max-time" => {
+                    req.options.timeout_secs = value(&flag)?.parse::<f64>().ok().map(|s| s.ceil() as u32)
+                }
+                "-A" | "--user-agent" => req.headers.push(KeyValue::new("User-Agent", value(&flag)?)),
+                "-e" | "--referer" => req.headers.push(KeyValue::new("Referer", value(&flag)?)),
+                "-b" | "--cookie" => req.headers.push(KeyValue::new("Cookie", value(&flag)?)),
+                // How this computer runs curl, not what is sent.
+                f if IGNORED_WITH_VALUE.contains(&f) => {
+                    value(&flag)?;
+                }
+                f if IGNORED.contains(&f) => {}
+                f if f.starts_with('-') => return Err(format!("{f} isn't supported here. Remove it and try again.")),
+                _ => {
+                    if target.is_none() {
+                        target = Some(flag.clone())
+                    }
+                }
+            }
+            if letters.is_empty() {
+                break;
             }
         }
     }
 
-    req.url = url.ok_or("The command has no URL.")?;
+    req.url = target.ok_or("The command has no URL.")?;
+    if data_in_url && !data.is_empty() {
+        let (base, fragment) = match req.url.split_once('#') {
+            Some((base, f)) => (base, format!("#{f}")),
+            None => (req.url.as_str(), String::new()),
+        };
+        let sep = if base.contains('?') { '&' } else { '?' };
+        req.url = format!("{base}{sep}{}{fragment}", data.join("&"));
+        data.clear();
+    }
     req.sync_params_from_url();
 
     // Promote "Authorization: Bearer …" to the Auth tab so it can use variables.
@@ -95,26 +213,34 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
     }
 
     if !form.is_empty() {
+        // The boundary is made when it's sent.
+        take_header(&mut req.headers, "content-type");
         req.body = Body {
             kind: BodyKind::Multipart,
             multipart: form,
             ..Default::default()
         };
     } else if !data.is_empty() {
-        let joined = data.join("&");
-        let content_type = take_header(&mut req.headers, "content-type").unwrap_or_default();
-        req.body = if serde_json::from_str::<serde_json::Value>(&joined).is_ok() {
+        let joined = data.join(if json { "" } else { "&" });
+        let header = take_header(&mut req.headers, "content-type");
+        let content_type = header.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let is_form = content_type.contains("x-www-form-urlencoded");
+        let json_type = json || content_type.is_empty() || content_type.contains("json");
+        req.body = if json_type && serde_json::from_str::<serde_json::Value>(&joined).is_ok() {
             Body {
                 kind: BodyKind::Json,
                 json: pretty_json(&joined),
                 ..Default::default()
             }
-        } else if content_type.contains("x-www-form-urlencoded") || content_type.is_empty() && joined.contains('=') {
+        } else if is_form || !json && content_type.is_empty() && joined.contains('=') {
             Body {
                 kind: BodyKind::Form,
+                // Funnel encodes the fields when it sends them.
                 form: joined
                     .split('&')
-                    .filter_map(|p| p.split_once('=').map(|(k, v)| KeyValue::new(k, v)))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.split_once('=').unwrap_or((p, "")))
+                    .map(|(k, v)| KeyValue::new(url::decode(k), url::decode(v)))
                     .collect(),
                 ..Default::default()
             }
@@ -125,6 +251,14 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 ..Default::default()
             }
         };
+        let sent = header.or(json.then(|| "application/json".into()));
+        // Kept only when it isn't what Funnel sets for this body anyway.
+        if let Some(ct) = sent.filter(|ct| !req.body.content_type().is_some_and(|own| own.eq_ignore_ascii_case(ct))) {
+            req.headers.push(KeyValue::new("Content-Type", ct));
+        }
+        if json && !req.headers.iter().any(|h| h.key.eq_ignore_ascii_case("accept")) {
+            req.headers.push(KeyValue::new("Accept", "application/json"));
+        }
     }
 
     req.method = method.unwrap_or(if req.body.kind == BodyKind::None {
@@ -168,9 +302,17 @@ pub fn to_curl(p: &PreparedHttp) -> String {
     parts.join(" \\\n  ")
 }
 
+/// `@file`: curl would read it; there's nothing to paste it from here.
+fn no_file(value: String) -> Result<String, String> {
+    if value.starts_with('@') {
+        return Err(format!("The body is in a file ({value}). Paste its text instead."));
+    }
+    Ok(value)
+}
+
 fn take_header(headers: &mut Vec<KeyValue>, name: &str) -> Option<String> {
     let pos = headers.iter().position(|h| h.key.eq_ignore_ascii_case(name))?;
-    Some(headers.remove(pos).value.to_ascii_lowercase())
+    Some(headers.remove(pos).value)
 }
 
 fn pretty_json(s: &str) -> String {
@@ -293,6 +435,60 @@ mod tests {
         assert_eq!(form.method, HttpMethod::Post);
         assert_eq!(form.body.kind, BodyKind::Form);
         assert_eq!(form.body.form.len(), 2);
+    }
+
+    #[test]
+    fn means_what_curl_means() {
+        let ct = |r: &HttpRequest| {
+            let h = r.headers.iter().find(|h| h.key == "Content-Type");
+            h.map(|h| h.value.clone())
+        };
+        let form = |r: &HttpRequest| -> Vec<(String, String)> {
+            r.body.form.iter().map(|f| (f.key.clone(), f.value.clone())).collect()
+        };
+        assert_eq!(
+            parse("curl -XDELETE https://x.dev/1").unwrap().method,
+            HttpMethod::Delete
+        );
+        let r = parse("curl -sSLXPUT https://x.dev/1 -ubob:pw").unwrap();
+        assert_eq!(r.method, HttpMethod::Put);
+        assert!(r.options.follow_redirects && matches!(r.auth, Auth::Basic { ref password, .. } if password == "pw"));
+        assert_eq!(
+            parse("curl -x http://proxy:8080 https://x.dev").unwrap().url,
+            "https://x.dev"
+        );
+
+        let r = parse("curl -G 'https://x.dev/s?a=1#top' -d q=1 --data-urlencode 'r=a b&c'").unwrap();
+        assert_eq!(r.method, HttpMethod::Get);
+        assert_eq!(r.url, "https://x.dev/s?a=1&q=1&r=a%20b%26c#top");
+        let r = parse("curl https://x.dev -d 'q=a%20b&x=c%26d' --data-urlencode 'z=50% & {{v}}'").unwrap();
+        let want = [("q", "a b"), ("x", "c&d"), ("z", "50% & {{v}}")];
+        assert_eq!(form(&r), want.map(|(k, v)| (k.to_string(), v.to_string())));
+
+        let r = parse("curl https://x.dev -H 'content-type: application/xml' -d '<a/>'").unwrap();
+        assert_eq!((r.body.kind, ct(&r)), (BodyKind::Raw, Some("application/xml".into())));
+        let r = parse("curl https://x.dev -H 'Content-Type: application/vnd.api+json' -d '{}'").unwrap();
+        assert_eq!(
+            (r.body.kind, ct(&r)),
+            (BodyKind::Json, Some("application/vnd.api+json".into()))
+        );
+        let r = parse("curl https://x.dev --json '{\"a\":1}'").unwrap();
+        assert_eq!(
+            (r.method, r.body.kind, ct(&r)),
+            (HttpMethod::Post, BodyKind::Json, None)
+        );
+        let r = parse("curl https://x.dev -H 'Content-Type: multipart/form-data' -F a=b").unwrap();
+        assert_eq!(ct(&r), None, "the boundary is Funnel's");
+
+        for (command, says) in [
+            ("curl https://x.dev -d @body.json", "@body.json"),
+            ("curl --cert me.pem https://x.dev", "--cert"),
+            ("curl https://x.dev -T up.bin", "-T"),
+            ("curl https://x.dev -X", "needs a value"),
+        ] {
+            let e = parse(command).unwrap_err();
+            assert!(e.contains(says), "{command}: {e}");
+        }
     }
 
     #[test]

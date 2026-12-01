@@ -51,7 +51,8 @@ pub fn prepare_http(
     if url.is_empty() {
         return Err(RequestError::InvalidTarget("Enter a URL to send this request.".into()));
     }
-    if !url.contains("://") {
+    // A URL inside the query (`?next=https://…`) isn't this one's scheme.
+    if !url.split_once("://").is_some_and(|(s, _)| !s.contains(['/', '?', '#'])) {
         url = format!("http://{url}");
     }
 
@@ -241,6 +242,21 @@ mod tests {
             .contains(&("Authorization".into(), "Bearer secret-token".into())));
         assert_eq!(p.body, PreparedBody::Bytes(br#"{"t":"secret-token"}"#.to_vec()));
         assert_eq!(p.timeout, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_url_without_a_scheme_gets_one_whatever_its_query_holds() {
+        let url = |u: &str| {
+            let req = HttpRequest {
+                url: u.into(),
+                ..Default::default()
+            };
+            prepare_http(&req, &scope(), &Settings::default()).unwrap().url
+        };
+        let next = "localhost:8080/login?next=https://a.com";
+        assert_eq!(url(next), format!("http://{next}"));
+        assert_eq!(url("a.dev?u=http://b"), "http://a.dev?u=http://b");
+        assert_eq!(url("https://a.dev/x"), "https://a.dev/x");
     }
 
     #[test]

@@ -230,6 +230,15 @@ impl ImportService {
                     let mut folder = Folder::new(&c.name);
                     folder.children = c.nodes.clone();
                     target.nodes.push(Node::Folder(folder));
+                    // For every environment, like the collection had them; a
+                    // value already here stays.
+                    for (key, value, secret) in &c.variables {
+                        if !envs.variables.iter().any(|v| &v.name == key) {
+                            let var = upsert_variable(envs, key, *secret);
+                            var.in_globals = true;
+                            var.global = value.clone();
+                        }
+                    }
                 }
                 Payload::Curl(req) => {
                     let name = curl_request_name(req);
@@ -429,8 +438,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
             kind: SourceKind::Postman,
             title: name,
             detail: format!("Collection · {} requests · {} folders", c.request_count, c.folder_count),
-            warning: (c.script_count > 0)
-                .then(|| format!("{} scripts can't be imported and are skipped", c.script_count)),
+            warning: postman_warning(&c),
             error: None,
             payload: Payload::Postman(c),
         }
@@ -451,6 +459,23 @@ fn detect_file(file: ImportFile) -> ImportSource {
             "This JSON isn’t a collection or an environment Funnel can read.".into(),
         )
     }
+}
+
+/// What of a collection won't come along, for the Import dialog.
+fn postman_warning(c: &postman::PostmanCollection) -> Option<String> {
+    let mut parts = Vec::new();
+    if c.script_count > 0 {
+        parts.push(format!("{} scripts can't be imported and are skipped", c.script_count));
+    }
+    if !c.skipped.is_empty() {
+        let more = match c.skipped.len().saturating_sub(3) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let first: Vec<&str> = c.skipped.iter().take(3).map(String::as_str).collect();
+        parts.push(format!("Not supported: {}{more}", first.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// One request per method, grouped `file › service`. Importing the same
@@ -685,6 +710,25 @@ mod tests {
             files.iter().all(|f| f == &vec![PathBuf::from("/ws/protos/rs.binpb")]),
             "{files:?}"
         );
+    }
+
+    #[test]
+    fn a_collections_variables_become_globals_and_never_replace_a_value() {
+        let import = ImportService::new(Arc::new(FakeRegistry));
+        let sources = import.detect(vec![ImportFile {
+            path: "shop.json".into(),
+            contents: Ok(r#"{"info": {"name": "Shop", "schema": "postman"}, "item": [],
+                "variable": [{"key": "baseUrl", "value": "https://a.dev"}, {"key": "mine", "value": "theirs"}]}"#
+                .into()),
+        }]);
+        let mut envs = EnvironmentSet::default();
+        let env = envs.add_environment("Staging");
+        envs.set_value(env, "mine", "kept");
+        import.apply(&sources, &mut Collection::new("c"), &mut envs);
+        let scope = envs.scope();
+        assert_eq!(scope.get("baseUrl"), Some("https://a.dev"));
+        let mine = envs.variables.iter().find(|v| v.name == "mine").unwrap();
+        assert_eq!((mine.value_in(env), mine.global.as_str()), ("kept", ""));
     }
 
     #[test]

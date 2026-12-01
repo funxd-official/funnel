@@ -405,7 +405,7 @@ impl Controller {
             .collection(cid)
             .map(|c| c.folders().into_iter().map(|(id, _, _)| id).collect())
             .unwrap_or_default();
-        let envs_before = state.envs.environments.len();
+        let envs_before = (state.envs.environments.len(), state.envs.variables.len());
 
         let mut summary = funnel_application::import::ImportSummary::default();
         {
@@ -425,7 +425,7 @@ impl Controller {
             }
         }
         state.mark_collection_dirty(cid);
-        if state.envs.environments.len() != envs_before {
+        if (state.envs.environments.len(), state.envs.variables.len()) != envs_before {
             state.mark_envs_dirty();
         }
         state.section = Section::Collections;

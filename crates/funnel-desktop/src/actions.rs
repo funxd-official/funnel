@@ -341,6 +341,8 @@ pub enum Action {
     ShowAuth(TabId),
     /// A cURL command was pasted into the URL field and filled the request.
     FilledFromCurl,
+    /// A pasted cURL command that can't be read, and why.
+    CurlRefused(String),
     /// Open a workspace cloned while a test ran: `(folder, owner/repo)`.
     OpenCloned(std::path::PathBuf, String),
 

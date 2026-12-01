@@ -13,6 +13,10 @@ pub struct PostmanCollection {
     pub folder_count: usize,
     /// Pre-request / test scripts Funnel cannot run; reported as notes.
     pub script_count: usize,
+    /// The collection's own variables: name, value, secret.
+    pub variables: Vec<(String, String, bool)>,
+    /// What Funnel doesn't have, as "what (where)"; reported as notes.
+    pub skipped: Vec<String>,
 }
 
 pub struct PostmanEnvironment {
@@ -41,15 +45,13 @@ pub fn parse_collection(v: &Value) -> PostmanCollection {
         request_count: 0,
         folder_count: 0,
         script_count: count_scripts(v),
+        variables: parse_variables(v.get("variable")),
+        skipped: Vec::new(),
     };
-    let collection_auth = v.get("auth").map(parse_auth);
+    let name = out.name.clone();
+    let collection_auth = v.get("auth").map(|a| parse_auth(a, &name, &mut out.skipped));
     if let Some(items) = v.get("item").and_then(Value::as_array) {
-        out.nodes = parse_items(
-            items,
-            collection_auth.as_ref(),
-            &mut out.request_count,
-            &mut out.folder_count,
-        );
+        out.nodes = parse_items(items, collection_auth.as_ref(), &mut out);
     }
     out
 }
@@ -57,25 +59,28 @@ pub fn parse_collection(v: &Value) -> PostmanCollection {
 pub fn parse_environment(v: &Value) -> PostmanEnvironment {
     PostmanEnvironment {
         name: v.get("name").and_then(Value::as_str).unwrap_or("Imported").to_string(),
-        values: v["values"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|e| e.get("enabled").and_then(Value::as_bool).unwrap_or(true))
-                    .filter_map(|e| {
-                        let key = e.get("key")?.as_str()?.to_string();
-                        let value = value_to_string(e.get("value"));
-                        let secret = e.get("type").and_then(Value::as_str) == Some("secret")
-                            || funnel_domain::environment::looks_secret(&key);
-                        Some((key, value, secret))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        values: parse_variables(v.get("values")),
     }
 }
 
-fn parse_items(items: &[Value], inherited: Option<&Auth>, requests: &mut usize, folders: &mut usize) -> Vec<Node> {
+/// Name, value, secret; turned-off ones are left out.
+fn parse_variables(list: Option<&Value>) -> Vec<(String, String, bool)> {
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .filter(|e| !e.get("disabled").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|e| {
+            let key = e.get("key")?.as_str()?.to_string();
+            let value = value_to_string(e.get("value"));
+            let secret = e.get("type").and_then(Value::as_str) == Some("secret")
+                || funnel_domain::environment::looks_secret(&key);
+            Some((key, value, secret))
+        })
+        .collect()
+}
+
+fn parse_items(items: &[Value], inherited: Option<&Auth>, out: &mut PostmanCollection) -> Vec<Node> {
     items
         .iter()
         .filter_map(|item| {
@@ -85,23 +90,21 @@ fn parse_items(items: &[Value], inherited: Option<&Auth>, requests: &mut usize, 
                 .unwrap_or("Untitled")
                 .to_string();
             if let Some(children) = item.get("item").and_then(Value::as_array) {
-                *folders += 1;
-                let auth = item.get("auth").map(parse_auth);
+                out.folder_count += 1;
+                let auth = item.get("auth").map(|a| parse_auth(a, &name, &mut out.skipped));
                 let mut folder = Folder::new(name);
-                folder.children = parse_items(children, auth.as_ref().or(inherited), requests, folders);
+                folder.children = parse_items(children, auth.as_ref().or(inherited), out);
                 return Some(Node::Folder(folder));
             }
             let req = item.get("request")?;
-            *requests += 1;
-            Some(Node::Request(Request::new(
-                name,
-                RequestKind::Http(parse_request(req, inherited)),
-            )))
+            out.request_count += 1;
+            let http = parse_request(req, inherited, &name, &mut out.skipped);
+            Some(Node::Request(Request::new(name, RequestKind::Http(http))))
         })
         .collect()
 }
 
-fn parse_request(r: &Value, inherited: Option<&Auth>) -> HttpRequest {
+fn parse_request(r: &Value, inherited: Option<&Auth>, name: &str, skipped: &mut Vec<String>) -> HttpRequest {
     // A request can be just a URL string.
     if let Some(url) = r.as_str() {
         let mut h = HttpRequest {
@@ -113,19 +116,28 @@ fn parse_request(r: &Value, inherited: Option<&Auth>) -> HttpRequest {
     }
     let url = match r.get("url") {
         Some(Value::String(s)) => s.clone(),
-        Some(u) => u.get("raw").and_then(Value::as_str).unwrap_or_default().to_string(),
+        Some(u) => fill_path(
+            u.get("raw").and_then(Value::as_str).unwrap_or_default(),
+            &kv_list(u.get("variable")),
+        ),
         None => String::new(),
     };
     let mut req = HttpRequest {
         method: r
             .get("method")
             .and_then(Value::as_str)
-            .and_then(HttpMethod::parse)
+            .and_then(|m| {
+                let known = HttpMethod::parse(m);
+                if known.is_none() {
+                    skipped.push(format!("method {m} ({name})"));
+                }
+                known
+            })
             .unwrap_or(HttpMethod::Get),
         url,
         headers: kv_list(r.get("header")),
         auth: match r.get("auth") {
-            Some(a) => parse_auth(a),
+            Some(a) => parse_auth(a, name, skipped),
             None => inherited.cloned().unwrap_or_default(),
         },
         ..Default::default()
@@ -133,9 +145,15 @@ fn parse_request(r: &Value, inherited: Option<&Auth>) -> HttpRequest {
     req.sync_params_from_url();
     if let Some(body) = r.get("body") {
         req.body = parse_body(body);
-        // Funnel sets Content-Type itself.
-        if req.body.kind != BodyKind::None {
-            req.headers.retain(|h| !h.key.eq_ignore_ascii_case("content-type"));
+        if let Some(mode @ ("graphql" | "file")) = body.get("mode").and_then(Value::as_str) {
+            skipped.push(format!("{mode} body ({name})"));
+        }
+        // Funnel sets its own Content-Type; another one stays.
+        if let Some(own) = req.body.content_type() {
+            let multipart = req.body.kind == BodyKind::Multipart;
+            req.headers.retain(|h| {
+                !h.key.eq_ignore_ascii_case("content-type") || !multipart && !h.value.eq_ignore_ascii_case(own)
+            });
         }
     }
     req
@@ -177,16 +195,18 @@ fn parse_body(b: &Value) -> Body {
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .map(|f| MultipartField {
-                            enabled: !f.get("disabled").and_then(Value::as_bool).unwrap_or(false),
-                            key: f.get("key").and_then(Value::as_str).unwrap_or_default().into(),
-                            is_file: f.get("type").and_then(Value::as_str) == Some("file"),
-                            value: f
-                                .get("value")
-                                .or_else(|| f.get("src"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .into(),
+                        .map(|f| {
+                            let is_file = f.get("type").and_then(Value::as_str) == Some("file");
+                            MultipartField {
+                                enabled: !f.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+                                key: f.get("key").and_then(Value::as_str).unwrap_or_default().into(),
+                                is_file,
+                                // Someone else's collection never picks a file on this computer.
+                                value: match f.get("value").and_then(Value::as_str) {
+                                    Some(v) if !is_file => v.into(),
+                                    _ => String::new(),
+                                },
+                            }
                         })
                         .collect()
                 })
@@ -197,7 +217,23 @@ fn parse_body(b: &Value) -> Body {
     }
 }
 
-fn parse_auth(a: &Value) -> Auth {
+/// `/users/:id` with the values Postman keeps next to the URL; one without
+/// a value stays for the user to fill.
+fn fill_path(raw: &str, variables: &[KeyValue]) -> String {
+    let end = raw.find(['?', '#']).unwrap_or(raw.len());
+    let path: Vec<&str> = raw[..end]
+        .split('/')
+        .map(|seg| {
+            let value = seg
+                .strip_prefix(':')
+                .and_then(|name| variables.iter().find(|v| v.key == name));
+            value.map_or(seg, |v| if v.value.is_empty() { seg } else { &v.value })
+        })
+        .collect();
+    path.join("/") + &raw[end..]
+}
+
+fn parse_auth(a: &Value, name: &str, skipped: &mut Vec<String>) -> Auth {
     let param = |name: &str| -> String {
         let kind = a.get("type").and_then(Value::as_str).unwrap_or_default();
         a.get(kind)
@@ -224,6 +260,10 @@ fn parse_auth(a: &Value) -> Auth {
                 ApiKeyLocation::Header
             },
         },
+        Some(kind) if kind != "noauth" => {
+            skipped.push(format!("{kind} auth ({name})"));
+            Auth::None
+        }
         _ => Auth::None,
     }
 }
@@ -321,5 +361,55 @@ mod tests {
         assert_eq!(h.body.kind, BodyKind::Json);
         assert!(h.headers.is_empty());
         assert!(matches!(h.auth, Auth::Bearer { .. }), "inherits collection auth");
+    }
+
+    #[test]
+    fn what_a_collection_holds_is_kept_or_named() {
+        let v: Value = serde_json::from_str(
+            r#"{
+              "info": {"name": "Shop", "schema": "postman"},
+              "variable": [{"key": "baseUrl", "value": "https://a.dev"}, {"key": "old", "value": "x", "disabled": true},
+                           {"key": "api_token", "value": "s3"}],
+              "item": [
+                {"name": "get", "request": {"method": "GET", "url": {"raw": "{{baseUrl}}/u/:id/:other?x=:id",
+                  "variable": [{"key": "id", "value": "7"}, {"key": "other", "value": ""}]}}},
+                {"name": "vnd", "request": {"method": "POST", "url": "x",
+                  "header": [{"key": "Content-Type", "value": "application/vnd.api+json"}],
+                  "body": {"mode": "raw", "raw": "{}"}}},
+                {"name": "up", "request": {"method": "POST", "url": "x", "body": {"mode": "formdata", "formdata": [
+                  {"key": "f", "type": "file", "src": "/etc/hosts"}, {"key": "g", "type": "file", "value": "/etc/hosts"},
+                  {"key": "t", "type": "text", "value": "kept"}]}}},
+                {"name": "odd", "request": {"method": "PURGE", "url": "x", "auth": {"type": "oauth2"},
+                  "body": {"mode": "graphql"}}},
+                {"name": "open", "request": {"method": "GET", "url": "x", "auth": {"type": "noauth"}}}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let c = parse_collection(&v);
+        let http = |i: usize| match &c.nodes[i] {
+            Node::Request(r) => match &r.kind {
+                RequestKind::Http(h) => h.clone(),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        assert_eq!(
+            c.variables,
+            [
+                ("baseUrl".to_string(), "https://a.dev".to_string(), false),
+                ("api_token".to_string(), "s3".to_string(), true)
+            ]
+        );
+        assert_eq!(http(0).url, "{{baseUrl}}/u/7/:other?x=:id");
+        assert_eq!(http(1).headers[0].value, "application/vnd.api+json");
+        let values: Vec<String> = http(2).body.multipart.into_iter().map(|f| f.value).collect();
+        assert_eq!(values, ["", "", "kept"], "no file of this computer is picked");
+        let mut skipped = c.skipped.clone();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            ["graphql body (odd)", "method PURGE (odd)", "oauth2 auth (odd)"]
+        );
     }
 }

@@ -487,6 +487,7 @@ impl Controller {
             Action::OpenRunningJob => self.open_running_job(state),
             Action::OpenCloned(folder, repo) => self.open_cloned_workspace(state, folder, repo),
             Action::FilledFromCurl => state.toast("Filled in from the cURL command: method, URL, headers and body."),
+            Action::CurlRefused(why) => state.toast_error(why),
             Action::ShowAuth(id) => {
                 if let Some(t) = state.tab_mut(id) {
                     t.view.http_pane = crate::state::HttpPane::Auth;

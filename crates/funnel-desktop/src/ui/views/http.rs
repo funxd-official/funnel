@@ -73,6 +73,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         return;
     };
     let mut from_curl = false;
+    let mut refused = None;
     let mut on_send = |cancel: bool| {
         out.push(if cancel {
             Action::Cancel(tab_id)
@@ -99,7 +100,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                         *req = parsed;
                         from_curl = true;
                     }
-                    _ => req.sync_params_from_url(),
+                    Some(Err(why)) => refused = Some(why),
+                    None => req.sync_params_from_url(),
                 }
             }
         });
@@ -107,6 +109,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     if save {
         out.push(Action::SaveExampleTab(tab_id));
     }
+    out.extend(refused.map(Action::CurlRefused));
     if from_curl {
         // The headers' JSON text was of the old request.
         tab.view.kv_json = None;

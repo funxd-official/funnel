@@ -3500,6 +3500,12 @@ def report_cases(tmp):
     add("R4 CSV has one row per request",
         rows[:1] == ["time_ms,step,status,latency_ms,bytes,error"] and len(rows) == 301
         and sum(",503 Service Unavailable," in r for r in rows) == 12, s, "r1")
+    s5 = app("r5b", load + "exportreport:terminal,x,dump")
+    copied = glob.glob(os.path.join(d, "**", "terminal.txt"), recursive=True)
+    text = read(copied[0]) if copied else ""
+    add("R5b Copy terminal output reads like oha, its secrets masked",
+        "Terminal output copied" in field(s5, "toasts") and text.startswith("❯ oha") and "\nSummary:\n  Count:        300\n" in text
+        and "Response time histogram:" in text and "[503 Service Unavailable]" in text and "b2xkOm9sZA" not in text, s5, "r5b")
     add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
     add("R6 The command panel on the load test page masks the same way",
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),

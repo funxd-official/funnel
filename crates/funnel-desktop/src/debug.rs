@@ -310,13 +310,14 @@ impl Screenshot {
             })),
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
-            // exportreport:pdf|json|csv|summary — the open report.
+            // exportreport:pdf|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
                 let format = match &s[13..] {
                     "json" => ReportFormat::Json,
                     "csv" => ReportFormat::Csv,
                     "summary" => ReportFormat::Summary,
+                    "terminal" => ReportFormat::Terminal,
                     _ => ReportFormat::Pdf,
                 };
                 out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));

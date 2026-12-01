@@ -22,6 +22,8 @@ pub enum ReportFormat {
     Csv,
     /// Plain text for chat, to the clipboard.
     Summary,
+    /// A load test as `ghz` / `oha` print it, to the clipboard.
+    Terminal,
 }
 
 impl ReportFormat {
@@ -30,7 +32,7 @@ impl ReportFormat {
             ReportFormat::Pdf => "pdf",
             ReportFormat::Json => "json",
             ReportFormat::Csv => "csv",
-            ReportFormat::Summary => "txt",
+            ReportFormat::Summary | ReportFormat::Terminal => "txt",
         }
     }
 }

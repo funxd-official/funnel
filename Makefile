@@ -31,10 +31,12 @@ test-live: ## Live HTTP / gRPC / WebSocket / reflection tests (needs internet)
 
 e2e: ## Every feature in the real app, scripted (opens windows; needs internet)
 	$(CARGO) build -p $(APP) --features screenshot
+	$(CARGO) build -p funnel-infrastructure --example grpc_server
 	python3 scripts/e2e.py
 
 e2e-offline: ## Same, only the cases that need no internet
 	$(CARGO) build -p $(APP) --features screenshot
+	$(CARGO) build -p funnel-infrastructure --example grpc_server
 	python3 scripts/e2e.py --offline
 
 reflect: ## List a gRPC server's services: make reflect ADDR=localhost:8081

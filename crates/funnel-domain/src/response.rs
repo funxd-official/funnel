@@ -110,7 +110,19 @@ impl RequestError {
     /// Plain sentence explaining what happened.
     pub fn sentence(&self) -> String {
         match self {
-            RequestError::Unreachable { host, .. } => format!("{host} refused the connection."),
+            RequestError::Unreachable { host, detail } => {
+                let detail = detail.to_ascii_lowercase();
+                let has = |words: &[&str]| words.iter().any(|w| detail.contains(w));
+                if has(&["refused"]) {
+                    format!("{host} refused the connection.")
+                } else if has(&["reset", "closed", "broken pipe"]) {
+                    format!("{host} closed the connection.")
+                } else if has(&["dns error", "failed to lookup"]) {
+                    format!("{host} wasn't found.")
+                } else {
+                    format!("Can't connect to {host}.")
+                }
+            }
             RequestError::Offline { host } => {
                 format!("No internet connection. Requests to {host} are paused.")
             }
@@ -155,5 +167,33 @@ pub fn format_ms(ms: f64) -> String {
         format!("{} ms", ms.round() as i64)
     } else {
         format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_connection_says_what_happened() {
+        for (detail, sentence) in [
+            (
+                "tcp connect error: Connection refused (os error 61)",
+                "h refused the connection.",
+            ),
+            (
+                "the target machine actively refused it. (os error 10061)",
+                "h refused the connection.",
+            ),
+            ("Connection reset by peer (os error 54)", "h closed the connection."),
+            ("dns error: failed to lookup address information", "h wasn't found."),
+            ("Connection timed out (os error 60)", "Can't connect to h."),
+        ] {
+            let error = RequestError::Unreachable {
+                host: "h".into(),
+                detail: detail.into(),
+            };
+            assert_eq!(error.sentence(), sentence);
+        }
     }
 }

@@ -16,6 +16,7 @@ Opens real windows for a few seconds each; leave the machine alone while it runs
 """
 
 import argparse
+import atexit
 import glob
 import http.server
 import json
@@ -28,7 +29,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "funnel" + (".exe" if os.name == "nt" else ""))
+EXE = ".exe" if os.name == "nt" else ""
+BIN = os.path.join(ROOT, "target", "debug", "funnel" + EXE)
+GRPC_BIN = os.path.join(ROOT, "target", "debug", "examples", "grpc_server" + EXE)
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
 
 
@@ -36,6 +39,8 @@ class LocalServer(http.server.ThreadingHTTPServer):
     # On Windows this option lets two processes share a port, and requests
     # reach the server of whichever e2e run got there: not what it means here.
     allow_reuse_address = os.name != "nt"
+    # The default, 5, drops connections of a load test that opens 10 at once.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         # The app hanging up mid-answer (Stop, a cut-off call) is expected.
@@ -47,6 +52,22 @@ class Case:
     def __init__(self, name, script, check, online=False, wait=800):
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
 
+
+def grpc_server(tmp):
+    """Start the gRPC server of these cases: HelloService over TLS, with
+    reflection. Returns its address and its certificate."""
+    cert, key = os.path.join(tmp, "cert.pem"), os.path.join(tmp, "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE",
+                    "-keyout", key, "-out", cert],
+                   check=True, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen([GRPC_BIN, cert, key], stdout=subprocess.PIPE, text=True)
+    atexit.register(server.kill)
+    return "localhost:" + server.stdout.readline().strip(), cert
+
+
+# What `{grpc}` in a script stands for, and the certificate the app then trusts.
+GRPC = ("", "")
 
 # Sessions that panicked, exited badly or hung: (what, script, details, home).
 CRASHES = []
@@ -62,6 +83,9 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     except FileNotFoundError:
         pass
     extra = env or {}
+    if "{grpc}" in script:
+        script = script.replace("{grpc}", GRPC[0])
+        extra = dict(extra, SSL_CERT_FILE=GRPC[1])
     env = dict(
         os.environ,
         FUNNEL_HOME=home,
@@ -130,8 +154,8 @@ CASES = [
     Case("02 REST GET", "sample,tab:1,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
     Case("03 REST POST", "sample,tab:2,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
     Case("04 REST DELETE", "sample,tab:3,send,x,x,x,dump", lambda h, s: field(s, "response").startswith("200"), online=True),
-    Case("05 gRPC unary (proto)", "sample,tab:0,send,x,x,x,x,dump",
-         lambda h, s: '"hello Funnel"' in field(s, "response"), online=True),
+    Case("05 gRPC unary (proto)", "sample,tab:0,setaddr:{grpc},send,x,x,x,x,dump",
+         lambda h, s: '"hello Funnel"' in field(s, "response")),
     Case("06 WebSocket connect, send, echo", "sample,tab:4,send,x,x,x,x,send,x,x,dump",
          lambda h, s: field(s, "ws_log").count("subscribe") >= 2, online=True),
     Case("07 Cancel with Esc", "pastefile:%s,x,send,key:Escape,x,dump" % fx("slow.txt"),
@@ -150,8 +174,8 @@ CASES = [
          lambda h, s: "Qa" in env_values(h) and "secret123" not in env_values(h)),
     Case("12 Paste cURL and send", "pastefile:%s,x,send,x,x,dump" % fx("curl.txt"),
          lambda h, s: "POST /post" in s and field(s, "response").startswith("200"), online=True),
-    Case("13 Import from server (reflection, TLS)", "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,send,x,x,dump",
-         lambda h, s: "Sum" in s and field(s, "response").startswith("OK"), online=True),
+    Case("13 Import from server (reflection, TLS)", "import,servertls,server:{grpc},waitserver,x,apply,x,send,x,x,dump",
+         lambda h, s: "SayHello" in s and field(s, "response").startswith("OK")),
     Case("14 Import from a server that is down", "import,server:localhost:1,x,x,apply,x,dump",
          lambda h, s: field(s, "dialog").startswith("import") and "collection Imported" not in s),
     Case("14b Race: closing Import before the server answers writes nothing",
@@ -195,8 +219,8 @@ CASES = [
          "sample,tab:1,kvjson:on,kvjsonfile:%s,x,dump" % fx("metadata.json"),
          lambda h, s: "x-retries=3" in field(s, "kv_rows") and field(s, "kv_rows").count("x-tenant") == 2),
     Case("69 gRPC with JSON metadata still sends",
-         "sample,tab:0,kvjson:on,kvjsonfile:%s,x,send,x,x,x,dump" % fx("metadata.json"),
-         lambda h, s: '"hello Funnel"' in field(s, "response"), online=True),
+         "sample,tab:0,setaddr:{grpc},kvjson:on,kvjsonfile:%s,x,send,x,x,x,dump" % fx("metadata.json"),
+         lambda h, s: '"hello Funnel"' in field(s, "response")),
     Case("71 OS in Light Mode keeps Funnel's dark text fields",
          "sample,tab:0,systemlight,x,dump",
          lambda h, s: field(s, "text_field_bg") == "[35, 36, 39, 255]"),
@@ -223,7 +247,7 @@ CASES = [
     # ---- history & tests
     Case("28 History resend", "sample,tab:1,send,x,x,history,resend,x,x,dump",
          lambda h, s: field(s, "history") == "2", online=True),
-    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,testwait,x,dump",
+    Case("29 Test run passes and is saved", "sample,tab:0,setaddr:{grpc},x,x,addtest:1,addtest:2,addtest:0,runtest,x,testwait,x,dump",
          lambda h, s: "all passed" in field(s, "runs") and yaml_in(h, "tests")
          and os.path.exists(os.path.join(h, "test_runs.jsonl")), online=True),
     Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,testwait,x,dump",
@@ -255,7 +279,7 @@ def leaked_paths(home):
     return out
 
 
-def privacy_cases(tmp, online):
+def privacy_cases(tmp):
     """The shared YAML never holds a path from this computer."""
     results = []
     h = os.path.join(tmp, "privacy")
@@ -287,7 +311,7 @@ def privacy_cases(tmp, online):
     return results
 
 
-def workspace_cases(tmp, online):
+def workspace_cases(tmp):
     """Sharing through Git, in order: each step builds on the previous one."""
     results = []
     repo = os.path.join(tmp, "git", "repo")
@@ -308,10 +332,9 @@ def workspace_cases(tmp, online):
                     and bool(glob.glob(os.path.join(repo, "tests", "*.yaml")))
                     and has_path(read(os.path.join(a, "settings.json")), repo), s, a))
 
-    if online:
-        s = run_app(a, "tab:0,send,x,x,x,x,dump")
-        results.append(("33 Restart keeps workspace, gRPC still works",
-                        repo in field(s, "workspace") and '"hello Funnel"' in field(s, "response"), s, a))
+    s = run_app(a, "tab:0,setaddr:{grpc},send,x,x,x,x,dump")
+    results.append(("33 Restart keeps workspace, gRPC still works",
+                    repo in field(s, "workspace") and '"hello Funnel"' in field(s, "response"), s, a))
 
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "Funnel collections")
@@ -1093,7 +1116,7 @@ def example_cases(tmp):
     return results
 
 
-def audit_cases(tmp, online):
+def audit_cases(tmp):
     """Collections that fold, Reload schema from server, History's limits and
     masking, and a collection from a newer Funnel after a reload: positive,
     negative and edge cases."""
@@ -1143,15 +1166,14 @@ def audit_cases(tmp, online):
     results.append(("A10 Edge: a server's schema with no address asks for the address",
                     "Type the server's address first" in field(s, "toasts") and raw(schema) == before,
                     s, home))
-    if online:
-        home = os.path.join(d, "s2")
-        # A success toast leaves after 3 s: look once a second for a while.
-        s = run_app(home, "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,x,reloadschema,"
-                    + ",".join("dump:r%d" % i for i in range(10)) + ",dump")
-        seen = "".join(read(p) for p in glob.glob(os.path.join(home, "state-r*.txt")))
-        results.append(("A11 Reload from a running server (reflection, TLS)",
-                        ("already up to date" in seen or "Schema reloaded from" in seen) and "Couldn't" not in seen,
-                        s, home))
+    home = os.path.join(d, "s2")
+    # A success toast leaves after 3 s: look once a second for a while.
+    s = run_app(home, "import,servertls,server:{grpc},waitserver,x,apply,x,x,reloadschema,"
+                + ",".join("dump:r%d" % i for i in range(10)) + ",dump")
+    seen = "".join(read(p) for p in glob.glob(os.path.join(home, "state-r*.txt")))
+    results.append(("A11 Reload from a running server (reflection, TLS)",
+                    ("already up to date" in seen or "Schema reloaded from" in seen) and "Couldn't" not in seen,
+                    s, home))
 
     # --- History: masked headers, shorter bodies, a write that fails
     curl = os.path.join(d, "auth-curl.txt")
@@ -3637,7 +3659,7 @@ def report_cases(tmp):
     return results
 
 
-def load_cases(tmp, online):
+def load_cases(tmp):
     """Load tests (screens 19–20) against a server on this machine."""
     results = []
     base = load_server()
@@ -3664,11 +3686,10 @@ def load_cases(tmp, online):
                     " requests" in field(live, "terminal_last") and "terminal_open=true" in live
                     and "Stopped after" in field(s, "terminal_last"), s, home))
 
-    if online:
-        h = os.path.join(tmp, "load-grpc")
-        s = run_app(h, "sample,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
-        results.append(("63 gRPC load test over shared connections",
-                        "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
+    h = os.path.join(tmp, "load-grpc")
+    s = run_app(h, "sample,tab:0,setaddr:{grpc},x,x,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
+    results.append(("63 gRPC load test over shared connections",
+                    "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
     return results
 
 
@@ -4222,7 +4243,11 @@ def main():
 
     if not os.path.exists(BIN):
         sys.exit("Build first: cargo build -p funnel-desktop --features screenshot")
+    if not os.path.exists(GRPC_BIN):
+        sys.exit("Build first: cargo build -p funnel-infrastructure --example grpc_server")
     tmp = tempfile.mkdtemp(prefix="funnel-e2e-")
+    global GRPC
+    GRPC = grpc_server(tmp)
     cases = [c for c in CASES if (not args.offline or not c.online) and args.k.lower() in c.name.lower()]
 
     def check(case):
@@ -4250,7 +4275,7 @@ def main():
                 print("   FAIL " + r[0], flush=True)
         return got
     if not args.k or args.k.lower() in ("workspace", "git"):
-        results += group("workspace", lambda: workspace_cases(tmp, not args.offline))
+        results += group("workspace", lambda: workspace_cases(tmp))
     if not args.k or args.k.lower() in ("envfile", "envfiles", "env", "export", "edge", "negative"):
         results += group("env_file", lambda: env_file_cases(tmp))
     if not args.k or args.k.lower() in ("banner", "response"):
@@ -4264,7 +4289,7 @@ def main():
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):
         results += group("update", lambda: update_cases(tmp))
     if not args.k or args.k.lower() in ("audit", "fold", "schema", "history", "edge", "negative"):
-        results += group("audit", lambda: audit_cases(tmp, not args.offline))
+        results += group("audit", lambda: audit_cases(tmp))
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += group("layout", lambda: layout_cases(tmp))
         results += group("minimize", lambda: minimize_cases(tmp))
@@ -4295,7 +4320,7 @@ def main():
     if not args.k or args.k.lower() in ("report", "reports", "load"):
         results += group("report", lambda: report_cases(tmp))
     if not args.k or args.k.lower() in ("load", "loadtest"):
-        results += group("load", lambda: load_cases(tmp, not args.offline))
+        results += group("load", lambda: load_cases(tmp))
     if not args.k or args.k.lower() in ("git", "gitpanel"):
         results += group("git", lambda: git_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
@@ -4328,7 +4353,7 @@ def main():
     if not args.k or args.k.lower() in ("tools", "toolswin"):
         results += group("tools (windows)", lambda: tool_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
-        results += group("privacy", lambda: privacy_cases(tmp, not args.offline))
+        results += group("privacy", lambda: privacy_cases(tmp))
 
     for what, script, details, home in CRASHES:
         results.append(("!! %s: %s" % (what, script[:90]), False, details, home))

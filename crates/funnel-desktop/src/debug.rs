@@ -9,7 +9,7 @@
 //! Coordinates in `click:`/`hover:` steps are points, not pixels.
 
 use crate::actions::Action;
-use crate::state::{AppState, DeleteTarget, Section, SettingsPage};
+use crate::state::{AppState, DeleteTarget, Section, SettingsPage, ToolAction};
 use funnel_application::services::git::SwitchMode;
 use funnel_domain::accounts::Provider;
 use funnel_domain::merge::Choice;
@@ -30,6 +30,8 @@ pub struct Screenshot {
     pending: Vec<egui::Event>,
     /// Multi-frame gestures (drag): one batch of events per frame.
     frames: std::collections::VecDeque<Vec<egui::Event>>,
+    /// Files dropped on the window (`drop:`).
+    drops: Vec<PathBuf>,
 }
 
 fn mark_id(name: &str) -> egui::Id {
@@ -57,6 +59,7 @@ impl Screenshot {
             requested: false,
             pending: Vec::new(),
             frames: Default::default(),
+            drops: Vec::new(),
         }
     }
 
@@ -84,6 +87,13 @@ impl Screenshot {
         // `loadwait` holds it while a load test runs, up to 60 s.
         if step == "loadwait"
             && state.tests.load.running.is_some()
+            && started.elapsed() < Duration::from_secs(60 + self.next_step as u64)
+        {
+            return;
+        }
+        // `testwait` holds it while a functional test runs, up to 60 s.
+        if step == "testwait"
+            && state.tests.running.is_some()
             && started.elapsed() < Duration::from_secs(60 + self.next_step as u64)
         {
             return;
@@ -116,6 +126,13 @@ impl Screenshot {
                 return;
             }
         }
+        // `toolwait` holds it while a tool compares, decodes or reads, up to 30 s.
+        if step == "toolwait"
+            && state.tools.is_busy()
+            && started.elapsed() < Duration::from_secs(30 + self.next_step as u64)
+        {
+            return;
+        }
         // `gitidle` also waits for the quiet check the Git page starts by
         // itself, for steps that would be refused while it runs.
         if step == "gitidle"
@@ -140,6 +157,57 @@ impl Screenshot {
             s if s.starts_with("icons:") => write_icons(std::path::Path::new(&s[6..])),
             "tests" => out.push(Action::Section(Section::Tests)),
             "git" => out.push(Action::Section(Section::Git)),
+            "tools" => out.push(Action::Section(Section::Tools)),
+            // tool:SLOT — the tool that holds it, as from the sidebar.
+            s if s.starts_with("tool:") => {
+                out.extend(tool_slot(&s[5..]).map(|slot| Action::Tool(ToolAction::Show(tool_of(slot)))))
+            }
+            // toolfile:SLOT:PATH — Open file… without the dialog.
+            s if s.starts_with("toolfile:") => {
+                if let Some((slot, path)) = s[9..].split_once(':') {
+                    out.extend(
+                        tool_slot(slot).map(|slot| Action::Tool(ToolAction::OpenFile(slot, PathBuf::from(path)))),
+                    );
+                }
+            }
+            // toolpaste:SLOT:PATH — the Paste link, with the file's text as the clipboard.
+            s if s.starts_with("toolpaste:") => {
+                if let Some((slot, path)) = s[10..].split_once(':') {
+                    state.tools.pasting = tool_slot(slot).map(|slot| (slot, Instant::now()));
+                    let text = std::fs::read_to_string(path).unwrap_or_default();
+                    self.pending.push(egui::Event::Paste(text));
+                }
+            }
+            // toolclear:SLOT — the Clear link.
+            s if s.starts_with("toolclear:") => {
+                out.extend(tool_slot(&s[10..]).map(|slot| Action::Tool(ToolAction::Clear(slot))))
+            }
+            // toolfocus:SLOT — put the cursor in that editor.
+            s if s.starts_with("toolfocus:") => state.tools.focus = tool_slot(&s[10..]).map(|slot| (slot, 0)),
+            // tooltype:EXT|auto — pick a type in Base64 to file.
+            s if s.starts_with("tooltype:") => {
+                let kind = funnel_domain::tools::FileType::ALL
+                    .into_iter()
+                    .find(|k| k.extension() == &s[9..]);
+                out.push(Action::Tool(ToolAction::SetKind(kind)));
+            }
+            // toolname:NAME — type the file name.
+            s if s.starts_with("toolname:") => state.tools.decode.name = s[9..].to_string(),
+            // toolbanner:SLOT — the link in that slot's banner.
+            s if s.starts_with("toolbanner:") => {
+                let note = tool_slot(&s[11..]).and_then(|slot| match slot {
+                    crate::state::Slot::Encode => state.tools.encode.note.clone(),
+                    crate::state::Slot::Codec if state.tools.codec.note.is_some() => state.tools.codec.note.clone(),
+                    slot => state.tools.input_mut(slot).and_then(|i| i.note.clone()),
+                });
+                out.extend(note.and_then(|n| n.action).map(|(_, a)| Action::Tool(a)));
+            }
+            // toolastext — Compare as text under "No differences".
+            "toolastext" => out.push(Action::Tool(ToolAction::AsText)),
+            // drop:A;B — files dropped on the window.
+            s if s.starts_with("drop:") => self.drops = s[5..].split(';').map(PathBuf::from).collect(),
+            // toastaction — the button on the newest toast (Undo after Clear).
+            "toastaction" => out.extend(state.toasts.last().and_then(|t| t.action.clone()).map(|(_, a)| a)),
             "palette" => out.push(Action::OpenPalette),
             "import" => out.push(Action::OpenImport(Vec::new())),
             "new" => out.push(Action::NewHttp),
@@ -242,13 +310,15 @@ impl Screenshot {
             })),
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
-            // exportreport:pdf|json|csv|summary — the open report.
+            s if s.starts_with("terminal:") => out.push(Action::ShowTerminal(&s[9..] == "open")),
+            // exportreport:pdf|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
                 let format = match &s[13..] {
                     "json" => ReportFormat::Json,
                     "csv" => ReportFormat::Csv,
                     "summary" => ReportFormat::Summary,
+                    "terminal" => ReportFormat::Terminal,
                     _ => ReportFormat::Pdf,
                 };
                 out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));
@@ -372,6 +442,10 @@ impl Screenshot {
                     }
                 }
             }
+            s if s.starts_with("renameenv:") => {
+                let id = state.envs.environments.iter().find(|e| e.name == s[10..]).map(|e| e.id);
+                out.extend(id.map(|id| Action::AskRename(crate::state::RenameTarget::Environment(id))));
+            }
             s if s.starts_with("renameto:") => {
                 if let Some(crate::state::Dialog::Rename(r)) = &mut state.dialog {
                     r.name = s[9..].to_string();
@@ -448,8 +522,178 @@ impl Screenshot {
                     state.mark_envs_dirty();
                 }
             }
+            // scriptfile:before|after:PATH — the request's script, read from a file.
+            s if s.starts_with("scriptfile:") => {
+                if let Some((phase, path)) = s[11..].split_once(':') {
+                    let code = std::fs::read_to_string(path).unwrap_or_default();
+                    if let Some(tab) = state.active_tab_mut() {
+                        match phase {
+                            "before" => tab.draft.scripts.before = code,
+                            _ => tab.draft.scripts.after = code,
+                        }
+                        tab.view.http_pane = crate::state::HttpPane::Capture;
+                        tab.view.grpc_pane = crate::state::GrpcPane::Capture;
+                    }
+                }
+            }
+            "sendraw" => out.extend(state.active_tab().map(|t| Action::SendWithoutScripts(t.id))),
+            // "Run anyway" on a protected environment.
+            "runanyway" => {
+                if let Some(crate::state::Dialog::ConfirmRun { run, .. }) = &state.dialog {
+                    out.push(run.clone());
+                }
+            }
+            // The Production dialog's "Send anyway".
+            "sendanyway" => {
+                if let Some(crate::state::Dialog::ConfirmProduction { tab, scripts, .. }) = &state.dialog {
+                    out.push(Action::ConfirmedSend {
+                        tab: *tab,
+                        scripts: *scripts,
+                    });
+                }
+            }
+            // fillscriptvar — the S1 banner's "Fill …" button.
+            "fillscriptvar" => out.extend(
+                state
+                    .active_tab()
+                    .and_then(|t| t.view.script_failed.as_ref()?.fill.clone())
+                    .map(Action::FillVariable),
+            ),
             "newenv" => out.push(Action::NewEnvironment),
+            "createenv" => out.push(Action::CreateEnvironment),
+            // envform:FIELD:VALUE — the New environment dialog (name, host, color, protected, usenow).
+            s if s.starts_with("envform:") => {
+                if let Some(crate::state::Dialog::NewEnvironment(d)) = &mut state.dialog {
+                    let (field, value) = s[8..].split_once(':').unwrap_or((&s[8..], ""));
+                    match field {
+                        "name" => d.name = value.into(),
+                        "color" => d.color = value.into(),
+                        "protected" => d.protected = value == "on",
+                        "usenow" => d.use_now = value == "on",
+                        _ => {}
+                    }
+                }
+            }
             "newvar" => out.push(Action::NewVariable),
+            "addvar" => out.push(Action::SaveNewVariable),
+            "cancelvar" => out.push(Action::CancelNewVariable),
+            // varform:FIELD:VALUE — the + Variable row (name, value, secret).
+            s if s.starts_with("varform:") => {
+                if let Some(d) = &mut state.env_view.new_var {
+                    let (field, value) = s[8..].split_once(':').unwrap_or((&s[8..], ""));
+                    match field {
+                        "name" => d.name = value.into(),
+                        "value" => d.value = value.into(),
+                        "secret" => d.secret = value == "on",
+                        _ => {}
+                    }
+                }
+            }
+            // viewenv:NAME (or viewenv:Globals) — click it in the sidebar.
+            s if s.starts_with("viewenv:") => {
+                let view = match &s[8..] {
+                    "Globals" => Some(crate::state::EnvView::Globals),
+                    name => state
+                        .envs
+                        .environments
+                        .iter()
+                        .find(|e| e.name == name)
+                        .map(|e| crate::state::EnvView::Env(e.id)),
+                };
+                out.extend(view.map(Action::ViewEnv));
+            }
+            // useenv:NAME — the title-bar dropdown (with the switch toast).
+            s if s.starts_with("useenv:") => {
+                let id = state.envs.environments.iter().find(|e| e.name == s[7..]).map(|e| e.id);
+                out.push(Action::UseEnv(id));
+            }
+            // toastlink:LABEL — a button on the newest toast that has it (Fill in, Undo…).
+            s if s.starts_with("toastlink:") => {
+                let action = state
+                    .toasts
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.links.iter().find(|(l, _)| l == &s[10..]).map(|(_, a)| a.clone()));
+                out.extend(action);
+            }
+            // setvalue:NAME=VALUE — type a value in the viewed environment (or Globals).
+            s if s.starts_with("setvalue:") => {
+                if let Some((name, value)) = s[9..].split_once('=') {
+                    let env = match crate::controller::viewed_env(state) {
+                        crate::state::EnvView::Env(id) => Some(id),
+                        crate::state::EnvView::Globals => None,
+                    };
+                    state.envs.type_value(env, name, value);
+                    state.mark_envs_dirty();
+                }
+            }
+            s if s.starts_with("selectvar:") => state.env_view.selected = Some(s[10..].to_string()),
+            s if s.starts_with("envsearch:") => state.env_view.search = s[10..].to_string(),
+            "bannerclose" => {
+                let view = crate::controller::viewed_env(state);
+                let n = match view {
+                    crate::state::EnvView::Env(id) => state.envs.to_fill(id).len(),
+                    crate::state::EnvView::Globals => state.envs.globals_to_fill().len(),
+                };
+                state.env_view.banner_closed = Some((view, n));
+            }
+            "quicklook" => out.push(Action::ToggleQuickLook),
+            // movetab:FROM:TO — Move left / right; dragtab:FROM:TO — a real drag with the mouse.
+            s if s.starts_with("movetab:") => {
+                let v: Vec<usize> = s[8..].split(':').filter_map(|n| n.parse().ok()).collect();
+                if let [from, to] = v[..] {
+                    out.push(Action::MoveTab { from, to });
+                }
+            }
+            // dbltab — a real double-click on the active tab.
+            "dbltab" => {
+                let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+                if let Some(r) = rects.zip(state.active).and_then(|(r, i)| r.get(i).copied()) {
+                    let pos = r.center() - egui::vec2(20.0, 0.0);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+                    for _ in 0..2 {
+                        self.frames.push_back(vec![button(true)]);
+                        self.frames.push_back(vec![button(false)]);
+                    }
+                }
+            }
+            // seltab:N — the ⋯ list's pick of the Nth open tab.
+            s if s.starts_with("seltab:") => {
+                if let Ok(i) = s[7..].parse::<usize>() {
+                    out.push(Action::ActivateTab(i));
+                }
+            }
+            s if s.starts_with("dragtab:") => {
+                let v: Vec<usize> = s[8..].split(':').filter_map(|n| n.parse().ok()).collect();
+                let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+                if let (Some(rects), &[from, to]) = (rects, &v[..]) {
+                    if let (Some(a), Some(b)) = (rects.get(from), rects.get(to)) {
+                        let (a, b) = (
+                            a.center(),
+                            b.center() + egui::vec2(if to > from { 30.0 } else { -30.0 }, 0.0),
+                        );
+                        let button = |pos, pressed| egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        };
+                        self.frames.push_back(vec![egui::Event::PointerMoved(a)]);
+                        self.frames.push_back(vec![button(a, true)]);
+                        for k in 1..=8 {
+                            self.frames
+                                .push_back(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
+                        }
+                        self.frames.push_back(vec![button(b, false)]);
+                    }
+                }
+            }
             "newtest" => out.push(Action::NewTestSuite),
             "clearhistory" => out.push(Action::ClearHistory),
             "fullbody" => {
@@ -486,6 +730,13 @@ impl Screenshot {
             }
             "minimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             "unminimize" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
+            // winsize:W:H — resize the window (layout checks at the minimum size).
+            s if s.starts_with("winsize:") => {
+                let mut it = s[8..].split(':').filter_map(|n| n.parse::<f32>().ok());
+                if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                }
+            }
             "newcol" => out.push(Action::NewCollection),
             // pastetext:PATH — paste the file's text into the focused field.
             s if s.starts_with("pastetext:") => {
@@ -751,10 +1002,7 @@ impl Screenshot {
                     d.clone_pick = None;
                     d.repos = Default::default();
                 }
-                out.push(Action::LoadRepos {
-                    key: String::new(),
-                    query: String::new(),
-                });
+                out.push(Action::LoadRepos);
             }
             s if s.starts_with("gitcloneurl:") => {
                 if let Some(crate::state::Dialog::GitConnect(d)) = &mut state.dialog {
@@ -1008,15 +1256,20 @@ impl Screenshot {
                     });
                 }
             }
+            // typetext:TEXT — type into the focused field.
+            s if s.starts_with("typetext:") => self.pending.push(egui::Event::Text(s[9..].to_string())),
             s if s.starts_with("key:") => {
                 let spec = &s[4..];
-                let (mods, name) = if let Some(rest) = spec.strip_prefix("cmd+") {
-                    (egui::Modifiers::COMMAND, rest)
-                } else if let Some(rest) = spec.strip_prefix("alt+") {
-                    (egui::Modifiers::ALT, rest)
-                } else {
-                    (egui::Modifiers::NONE, spec)
-                };
+                let (mut mods, mut name) = (egui::Modifiers::NONE, spec);
+                while let Some((prefix, rest)) = name.split_once('+').filter(|(_, rest)| !rest.is_empty()) {
+                    mods |= match prefix {
+                        "cmd" => egui::Modifiers::COMMAND,
+                        "alt" => egui::Modifiers::ALT,
+                        "shift" => egui::Modifiers::SHIFT,
+                        _ => break,
+                    };
+                    name = rest;
+                }
                 if let Some(key) = egui::Key::from_name(name) {
                     for pressed in [true, false] {
                         self.pending.push(egui::Event::Key {
@@ -1125,7 +1378,17 @@ impl Screenshot {
 
     /// Feed queued pointer events into egui's input (from `raw_input_hook`).
     pub fn inject(&mut self, raw: &mut egui::RawInput) {
+        // The script plays a user working in this window, so the window has
+        // the focus, as for anyone typing into it. Otherwise egui (0.31) sees
+        // no focused field while another app is in front (a terminal, an
+        // editor), and a run would depend on which window happens to be on top.
+        raw.focused = true;
         raw.events.append(&mut self.pending);
+        raw.dropped_files
+            .extend(self.drops.drain(..).map(|path| egui::DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            }));
         if let Some(batch) = self.frames.pop_front() {
             raw.events.extend(batch);
         }
@@ -1187,6 +1450,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                 .collect::<Vec<_>>()
         ),
         Some(Dialog::Delete(d)) => format!("delete \"{}\" impact={:?}", d.title, d.impact),
+        Some(Dialog::ConfirmRun { name, env, .. }) => format!("confirm-run {name} {env}"),
         Some(Dialog::ConfirmProduction { method, env, .. }) => format!("confirm-production {method} {env}"),
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
@@ -1199,6 +1463,10 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             d.problem()
         ),
         Some(Dialog::Unlock(d)) => format!("unlock file={} error={:?}", d.file, d.error),
+        Some(Dialog::NewEnvironment(d)) => format!(
+            "new-env name={:?} color={} protected={} use_now={} error={:?}",
+            d.name, d.color, d.protected, d.use_now, d.error
+        ),
         Some(Dialog::SaveVariable(d)) => format!(
             "save-variable path={} name={} every={}",
             d.path, d.name, d.every_send
@@ -1255,7 +1523,6 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::SwitchRepo(p)) => format!("switch-repo {}", p.display()),
         Some(Dialog::Disconnect) => "disconnect".into(),
-        Some(Dialog::CloseExample(_)) => "close-example".into(),
         Some(Dialog::FillEnv(d)) => format!(
             "fill-env repo={} missing={}",
             d.repo,
@@ -1271,6 +1538,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             state.tabs.iter().map(|t| t.draft.name.clone()).collect::<Vec<_>>()
         ),
         format!("active={:?}", state.active_tab().map(|t| t.draft.name.clone())),
+        format!(
+            "grpc_method={:?}",
+            state.active_tab().and_then(|t| match &t.draft.kind {
+                funnel_domain::RequestKind::Grpc(g) => Some(format!("{}/{}", g.service, g.method)),
+                _ => None,
+            })
+        ),
         format!(
             "selected={:?}",
             state
@@ -1315,6 +1589,36 @@ fn dump(state: &AppState, ctx: &egui::Context) {
                     s
                 })
                 .collect::<Vec<_>>()
+        ),
+        format!(
+            "toast_links={:?}",
+            state
+                .toasts
+                .iter()
+                .map(|t| t.links.iter().map(|l| l.0.clone()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        ),
+        env_page_lines(state, ctx),
+        tool_lines(state, ctx),
+        format!(
+            "panes={:?}",
+            state.active_tab().map(|t| (t.view.http_pane, t.view.response_pane))
+        ),
+        format!(
+            "console={:?} script_failed={:?}",
+            state
+                .active_tab()
+                .map(|t| t
+                    .view
+                    .console
+                    .iter()
+                    .map(|l| format!("{} {:?} {} | {}", l.phase, l.kind, l.text, l.detail))
+                    .collect::<Vec<_>>())
+                .unwrap_or_default(),
+            state
+                .active_tab()
+                .and_then(|t| t.view.script_failed.clone())
+                .map(|f| (f.message, f.line, f.fill)),
         ),
         format!("history={}", state.history.entries.len()),
         format!("focus={:?}", state.env_view.focus_variable),
@@ -1416,7 +1720,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         state
             .active_tab()
             .and_then(|t| t.example.as_ref())
-            .map(|e| e.editor.draft.name.clone())
+            .map(|e| e.view.example.name.clone())
     ));
     lines.push(format!(
         "tree_guide={:?}",
@@ -1455,6 +1759,12 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         state.settings.response_below, state.settings.pane_split_below
     ));
     lines.push(format!("popup_open={}", ctx.memory(|m| m.any_popup_open())));
+    lines.push(format!(
+        "terminal_open={} terminal_height={:?}\nterminal_last={:?}",
+        state.tests.load.terminal_open,
+        state.settings.terminal_height,
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("terminal_last")))
+    ));
     lines.push(format!(
         "load_command={}",
         state
@@ -1548,6 +1858,33 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .iter()
             .map(|c| format!("{}#{} {:?} {}", c.step, c.iteration, c.outcome, c.status))
             .collect::<Vec<_>>())
+    ));
+    lines.push(format!("active_tab_visible={}", {
+        let rects = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("tab_rects")));
+        let strip = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("tab_strip")));
+        match (rects.zip(state.active).and_then(|(r, i)| r.get(i).copied()), strip) {
+            (Some(r), Some(s)) => r.left() >= s.left() - 1.0 && r.right() <= s.right() + 1.0,
+            _ => false,
+        }
+    }));
+    lines.push(format!(
+        "run_checks={:?}",
+        state.tests.runs.first().map(|r| r
+            .cases
+            .iter()
+            .flat_map(|c| c
+                .assertions
+                .iter()
+                .map(move |a| format!("{}: {} {} {}", c.step, a.description, a.passed, a.actual)))
+            .collect::<Vec<_>>())
+    ));
+    lines.push(format!(
+        "run_errors={:?}",
+        state
+            .tests
+            .runs
+            .first()
+            .map(|r| r.cases.iter().filter_map(|c| c.error.clone()).collect::<Vec<_>>())
     ));
     lines.push(format!(
         "save_rules={:?}",
@@ -1829,4 +2166,188 @@ fn write_icons(dir: &std::path::Path) {
             }
         }
     }
+}
+
+/// The Env page as the scripts check it: what's viewed and active, the To
+/// fill counts, the rows (secrets as ••••), Used in, Quick look and Globals.
+fn env_page_lines(state: &AppState, ctx: &egui::Context) -> String {
+    use crate::state::EnvView;
+    let view = crate::controller::viewed_env(state);
+    let env = match view {
+        EnvView::Env(id) => Some(id),
+        EnvView::Globals => None,
+    };
+    let name = |id| state.envs.get(id).map(|e| e.name.clone()).unwrap_or_default();
+    let rows: Vec<String> = match view {
+        EnvView::Env(id) => state
+            .envs
+            .env_variables()
+            .map(|v| (v, v.value_in(id).to_string()))
+            .collect::<Vec<_>>(),
+        EnvView::Globals => state.envs.global_variables().map(|v| (v, v.global.clone())).collect(),
+    }
+    .into_iter()
+    .map(|(v, value)| {
+        let shown = if v.secret && !value.is_empty() {
+            "••••".to_string()
+        } else {
+            value
+        };
+        let mut s = format!("{}={}", v.name, shown);
+        if v.secret {
+            s.push_str(" (secret)");
+        }
+        if let Some(a) = env.and_then(|e| v.auto.get(&e)) {
+            s.push_str(&format!(" (auto from {})", a.from));
+        }
+        s
+    })
+    .collect();
+    let sidebar: Vec<String> = std::iter::once(format!("Globals:{}", state.envs.globals_to_fill().len()))
+        .chain(
+            state
+                .envs
+                .environments
+                .iter()
+                .map(|e| format!("{}:{}", e.name, state.envs.to_fill(e.id).len())),
+        )
+        .collect();
+    let selected = state.env_view.selected.clone().unwrap_or_default();
+    let used = crate::controller::variable_users(state, &selected);
+    let empty = match view {
+        EnvView::Env(id) => state.envs.to_fill(id).len(),
+        EnvView::Globals => state.envs.globals_to_fill().len(),
+    };
+    let banner_closed = state.env_view.banner_closed.is_some();
+    let banner_shown = empty > 0 && state.env_view.banner_closed != Some((view, empty));
+    let q = state.env_view.search.trim().to_lowercase();
+    let matches = rows.iter().filter(|r| r.to_lowercase().contains(&q)).count();
+    let colors: Vec<String> = state
+        .envs
+        .environments
+        .iter()
+        .map(|e| format!("{}:{}", e.name, e.color))
+        .collect();
+    let quick = ctx.memory(|m| m.area_rect(egui::Id::new("quick_look"))).is_some() && state.env_view.quick_look;
+    format!(
+        "env_view={} active={:?} rows={:?} sidebar_to_fill={:?} selected={selected} used_in={:?} banner_closed={banner_closed} banner_shown={banner_shown} matches={matches} new_var={:?} colors={:?}\nquick_look={quick} protected={:?}",
+        env.map_or("Globals".to_string(), name),
+        state.envs.active_env().map(|e| e.name.clone()),
+        rows,
+        sidebar,
+        used,
+        state.env_view.new_var.as_ref().map(|d| (d.name.clone(), d.error.clone())),
+        colors,
+        state.envs.environments.iter().filter(|e| e.protected).map(|e| e.name.clone()).collect::<Vec<_>>(),
+    )
+}
+
+fn tool_slot(name: &str) -> Option<crate::state::Slot> {
+    use crate::state::Slot;
+    Some(match name {
+        "left" => Slot::Left,
+        "right" => Slot::Right,
+        "codec" => Slot::Codec,
+        "decode" => Slot::Decode,
+        "encode" => Slot::Encode,
+        _ => return None,
+    })
+}
+
+fn tool_of(slot: crate::state::Slot) -> crate::state::Tool {
+    use crate::state::{Slot, Tool};
+    match slot {
+        Slot::Left | Slot::Right => Tool::TextDiff,
+        Slot::Codec => Tool::Codec,
+        Slot::Decode => Tool::Decode,
+        Slot::Encode => Tool::Encode,
+    }
+}
+
+/// Tools: each text (its start, when long), its name and banner, and what came of it.
+fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
+    use crate::state::{DiffItem, Input, Note};
+    let t = &state.tools;
+    let start = |s: &str| s.chars().take(400).collect::<String>();
+    let note = |n: &Option<Note>| {
+        n.as_ref().map(|n| {
+            let link = n.action.as_ref().map_or("", |(l, _)| l.as_str());
+            format!("{}: {} [{link}]", n.label, n.sentence)
+        })
+    };
+    let input = |name: &str, i: &Input| {
+        format!(
+            "tool_{name}={:?}\ntool_{name}_len={}\ntool_{name}_name={:?}\ntool_{name}_note={:?}",
+            start(&i.text),
+            i.text.len(),
+            i.name,
+            note(&i.note)
+        )
+    };
+    let result = t.diff.result.as_ref().map(|r| {
+        format!(
+            "changed={} added={} removed={} at={}/{} aligned={} folds={} rows={} same={:?}",
+            r.comparison.changed,
+            r.comparison.added,
+            r.comparison.removed,
+            r.at + 1,
+            r.stops.len(),
+            r.comparison.is_aligned(),
+            r.items.iter().filter(|i| matches!(i, DiffItem::Fold(..))).count(),
+            r.comparison.rows.len(),
+            r.same
+        )
+    });
+    let found = t.diff.result.as_ref().map(|r| start(&r.comparison.to_text()));
+    let loaded = |l: &Option<crate::state::Loaded>| {
+        l.as_ref().map(|l| {
+            format!(
+                "{:?} bytes={} size={:?} preview={}",
+                l.kind,
+                l.bytes.len(),
+                l.size,
+                l.preview.is_some()
+            )
+        })
+    };
+    let copied: Option<String> = ctx.data(|d| d.get_temp(egui::Id::new("tool_copied")));
+    [
+        format!("tool={:?} busy={} split={:?}", t.tool, t.is_busy(), t.split),
+        format!(
+            "tool_mode={:?} auto={} ignore_order={}",
+            t.diff.mode, t.diff.auto_format, t.diff.ignore_order
+        ),
+        input("left", &t.diff.left),
+        input("right", &t.diff.right),
+        format!("tool_result={result:?}"),
+        format!("tool_found={found:?}"),
+        format!(
+            "tool_marked={:?}",
+            t.diff.result.as_ref().and_then(|r| r.marked_text()).map(|m| start(&m))
+        ),
+        input("codec", &t.codec.input),
+        format!(
+            "tool_codec_output={:?}\ntool_codec_decode={}\ntool_codec_result={:?}",
+            start(&t.codec.output),
+            t.codec.decode,
+            note(&t.codec.note)
+        ),
+        input("decode", &t.decode.input),
+        format!("tool_decoded={:?}", loaded(&t.decode.loaded)),
+        format!("tool_decoded_as={:?} name={:?}", t.decode.kind(), t.decode.name),
+        format!(
+            "tool_encoded={:?} name={:?} note={:?}",
+            loaded(&t.encode.loaded),
+            t.encode.name,
+            note(&t.encode.note)
+        ),
+        format!(
+            "tool_output={:?} len={} lines={}",
+            start(&t.encode.output),
+            t.encode.output.len(),
+            t.encode.output.lines().count()
+        ),
+        format!("tool_copied={copied:?}"),
+    ]
+    .join("\n")
 }

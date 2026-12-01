@@ -92,7 +92,7 @@ pub fn applies_to(status: &ResponseStatus) -> bool {
 pub fn value_of(from: SaveFrom, path: &str, response: &Response) -> Option<String> {
     match from {
         SaveFrom::Body => {
-            let json: Value = serde_json::from_str(&response.body).ok()?;
+            let json = response.json()?;
             lookup(&json, path).map(value_text)
         }
         SaveFrom::Header => {
@@ -270,6 +270,7 @@ mod tests {
             headers: vec![("X-Session".into(), "abc".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: Default::default(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing::default(),

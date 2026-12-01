@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ResponseStatus {
@@ -54,10 +55,24 @@ pub struct Response {
     /// Body as text (pretty-printed when it is JSON). Very large bodies are
     /// cut at the display limit; `size_bytes` keeps the real size.
     pub body: String,
+    /// Body exactly as received (HTTP), for Save response to file. Not kept in History.
+    #[serde(skip)]
+    pub raw: Arc<Vec<u8>>,
     pub size_bytes: usize,
     #[serde(default)]
     pub truncated: bool,
     pub timing: Timing,
+}
+
+impl Response {
+    /// The body as JSON, from the received bytes when the shown text is cut.
+    pub fn json(&self) -> Option<serde_json::Value> {
+        if self.truncated && !self.raw.is_empty() {
+            serde_json::from_slice(&self.raw).ok()
+        } else {
+            serde_json::from_str(&self.body).ok()
+        }
+    }
 }
 
 /// Why a request produced no response. Each variant maps to one status banner.

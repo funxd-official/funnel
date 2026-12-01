@@ -33,6 +33,8 @@ pub enum AppEvent {
         job: u64,
         run: funnel_domain::TestRun,
         done: bool,
+        /// What the steps' scripts set, to save once the run is done.
+        writes: funnel_application::services::tests::ScriptWrites,
     },
     /// The repository was read again (job id of the refresh).
     GitSnapshot {
@@ -73,6 +75,7 @@ pub enum AppEvent {
         done: bool,
     },
     Update(UpdateEvent),
+    Tool(crate::controller::ToolEvent),
     /// A report export finished (or failed).
     ReportSaved(Box<crate::controller::ReportSaved>),
     /// Branches of a repository to open (Open from Git).

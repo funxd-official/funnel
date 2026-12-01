@@ -5,7 +5,7 @@ use crate::actions::Action;
 use crate::controller::Controller;
 use crate::state::{AppState, Dialog, ImportTarget};
 use crate::ui::kit::{
-    caption, dashed_rect, field_label, input_with_vars, primary_button, secondary_button, small_link,
+    caption, dashed_rect, field_label, input_with_vars, primary_button_enabled, secondary_button, small_link,
 };
 use crate::ui::theme::{c, font, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense};
@@ -209,7 +209,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     ui.label(RichText::new(&summary).font(font::sans(12.0)).color(c::SOFT));
                 },
                 |ui| {
-                    let resp = primary_button(ui, "Import all");
+                    let resp = primary_button_enabled(ui, "Import all", can_import);
                     if resp.clicked() && can_import {
                         out.push(Action::ApplyImport);
                     }
@@ -228,7 +228,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
 
 /// One detected source; true when its Remove was clicked.
 fn source_row(ui: &mut egui::Ui, s: &ImportSource) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    // The row cuts a long one.
+    if let Some(why) = s.error.as_ref().or(s.warning.as_ref()) {
+        row.on_hover_text(why);
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(vec2(12.0, 0.0)))

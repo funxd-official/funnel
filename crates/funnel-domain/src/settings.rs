@@ -10,7 +10,6 @@ pub struct Settings {
     pub timeout_secs: u32,
     pub follow_redirects: bool,
     pub verify_tls: bool,
-    pub send_cookies: bool,
     // gRPC
     pub grpc_max_message_mb: u32,
     // WebSocket
@@ -52,6 +51,8 @@ pub struct Settings {
     pub reopen_tabs: bool,
     /// Width of the sidebar as dragged (`None` = the default).
     pub sidebar_width: Option<f32>,
+    /// Height of a load test's Terminal as dragged (`None` = the default).
+    pub terminal_height: Option<f32>,
     // Updates (37.1)
     pub update_channel: crate::update::Channel,
     /// Check at launch and every 6 hours.
@@ -125,7 +126,6 @@ impl Default for Settings {
             timeout_secs: 20,
             follow_redirects: true,
             verify_tls: true,
-            send_cookies: true,
             grpc_max_message_mb: 4,
             ws_keep_messages: 10_000,
             schema_check: true,
@@ -146,6 +146,7 @@ impl Default for Settings {
             pane_split_below: None,
             reopen_tabs: true,
             sidebar_width: None,
+            terminal_height: None,
             update_channel: crate::update::Channel::Stable,
             update_auto_check: true,
             update_auto_download: true,

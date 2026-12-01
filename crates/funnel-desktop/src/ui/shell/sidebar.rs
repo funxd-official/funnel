@@ -4,6 +4,7 @@ use super::menu;
 use super::tree_dnd::{self, DragItem, DropRow};
 use super::tree_menu::{self, Target};
 use crate::actions::Action;
+use crate::state::EnvView;
 use crate::state::{AppState, HistoryFilter, Section, SettingsPage};
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{caption, dashed_rect, elided, input, primary_button, small_link};
@@ -20,7 +21,7 @@ const SIDEBAR_RANGE: std::ops::RangeInclusive<f32> = 200.0..=480.0;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
     let id = egui::Id::new("sidebar");
-    let resizable = state.section != Section::Settings;
+    let resizable = !matches!(state.section, Section::Settings | Section::Tools);
     let panel = if resizable {
         let handle = ctx.read_response(id.with("__resize"));
         // Double-click on the edge: back to the default width.
@@ -48,6 +49,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
             Section::History => history(ui, state, out),
             Section::Env => environments(ui, state, out),
             Section::Settings => settings(ui, state, out),
+            Section::Tools => tools(ui, state, out),
             Section::Tests => super::tests_sidebar::show(ui, state, out),
             Section::Git => super::git_sidebar::show(ui, state, out),
         }
@@ -288,7 +290,14 @@ fn collections(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 if !collapsed {
                     let open: Vec<(funnel_domain::RequestId, bool)> =
                         state.tabs.iter().map(|t| (t.request_id, t.is_dirty())).collect();
-                    nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
+                    // With the pointer in the collection but in no open folder,
+                    // the guide runs down from the collection's arrow.
+                    let (x, top) = (ui.cursor().min.x + 16.0, ui.cursor().min.y);
+                    let inner = nodes(ui, state, &col, &col.nodes, 0, &query, &open, &cx, out);
+                    let block = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().min.y);
+                    if !inner && ui.rect_contains_pointer(block) {
+                        guide(ui, x, top + 2.0, block.max.y - 2.0);
+                    }
                 }
                 ui.add_space(if collapsed { 2.0 } else { 8.0 });
             }
@@ -351,8 +360,16 @@ fn collection_header(
     resp.clicked()
 }
 
+/// The tree guide line down an open folder or collection the pointer is in.
+fn guide(ui: &Ui, x: f32, top: f32, bottom: f32) {
+    if bottom > top {
+        ui.painter()
+            .vline(x.round() + 0.5, top..=bottom, stroke(1.0, c::LINE_STRONG));
+    }
+}
+
 /// The tree's fold arrow: › closed, ⌄ open, drawn as lines so it stays crisp and readable.
-fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
+pub(crate) fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
     let (a, b) = (4.0, 2.2);
     let points = if collapsed {
         vec![center + vec2(-b, -a), center + vec2(b, 0.0), center + vec2(-b, a)]
@@ -453,7 +470,8 @@ fn nodes(
 ) -> bool {
     let mut guided = false;
     for node in list.iter().filter(|n| matches(n, query)) {
-        let indent = 12.0 + depth as f32 * 16.0;
+        // 8 px in from the collection's arrow, then 16 px a level.
+        let indent = 20.0 + depth as f32 * 16.0;
         match node {
             Node::Folder(f) => {
                 let key = f.id.to_string();
@@ -503,9 +521,7 @@ fn nodes(
                     // (only the innermost one, as in VS Code).
                     let block = Rect::from_x_y_ranges(rect.x_range(), rect.min.y..=ui.cursor().top());
                     if !inner && ui.rect_contains_pointer(block) {
-                        let x = (rect.min.x + indent + 4.0).round() + 0.5;
-                        ui.painter()
-                            .vline(x, rect.max.y + 2.0..=block.max.y - 2.0, stroke(1.0, c::LINE_STRONG));
+                        guide(ui, rect.min.x + indent + 4.0, rect.max.y + 2.0, block.max.y - 2.0);
                         #[cfg(feature = "screenshot")]
                         ui.data_mut(|d| d.insert_temp(egui::Id::new("tree_guide"), f.name.clone()));
                         guided = true;
@@ -852,78 +868,79 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     let mut search = std::mem::take(&mut state.env_view.search);
     header(ui, &mut search, "Search variables…", out);
     state.env_view.search = search;
+    let viewing = crate::controller::viewed_env(state);
 
+    // Globals: one value for every environment.
+    let globals = state.envs.global_variables().count();
+    let empty = state.envs.globals_to_fill().len();
+    let resp = env_row(
+        ui,
+        viewing == EnvView::Globals,
+        |p, rect| {
+            crate::ui::kit::icons::paint(
+                p,
+                crate::ui::kit::icons::Icon::Globe,
+                pos2(rect.min.x + 18.0, rect.center().y),
+                c::SOFT,
+            )
+        },
+        "Globals",
+        &format!("all environments · {}", crate::ui::kit::plural(globals, "variable")),
+        empty,
+    );
+    if resp.clicked() {
+        out.push(Action::ViewEnv(EnvView::Globals));
+    }
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         caption(ui, "Environments");
     });
     ui.add_space(6.0);
-    let count = crate::ui::kit::plural(state.envs.variables.len(), "variable");
+    if state.envs.environments.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("No environments yet")
+                    .font(font::sans(12.0))
+                    .color(c::MUTED),
+            );
+        });
+        ui.add_space(4.0);
+    }
+    let count = crate::ui::kit::plural(state.envs.env_variables().count(), "variable");
     for env in state.envs.environments.clone() {
         let active = state.envs.active == Some(env.id);
-        let missing = state.envs.missing_count(env.id);
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-        if active {
-            ui.painter().rect_filled(rect, 0, c::INPUT);
-            ui.painter()
-                .rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, c::ACCENT);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
-        }
-        let dot = if env.protected {
-            c::ERR
-        } else if active {
-            c::ACCENT
-        } else {
-            c::MUTED
-        };
-        ui.painter()
-            .circle_filled(pos2(rect.min.x + 16.0, rect.min.y + 16.0), 3.5, dot);
-        ui.painter().text(
-            pos2(rect.min.x + 32.0, rect.min.y + 16.0),
-            Align2::LEFT_CENTER,
-            &env.name,
-            font::sans(font::BODY),
-            c::TEXT,
-        );
         let sub = match (active, env.protected) {
             (true, true) => format!("active · protected · {count}"),
             (true, false) => format!("active · {count}"),
             (false, true) => format!("protected · {count}"),
             (false, false) => count.clone(),
         };
-        ui.painter().text(
-            pos2(rect.min.x + 32.0, rect.min.y + 33.0),
-            Align2::LEFT_CENTER,
-            sub,
-            font::sans(11.0),
-            c::DIM,
+        let dot = crate::ui::theme::env_dot(&env, active);
+        let resp = env_row(
+            ui,
+            viewing == EnvView::Env(env.id),
+            |p, rect| {
+                p.circle_filled(pos2(rect.min.x + 18.0, rect.min.y + 16.0), 3.5, dot);
+            },
+            &env.name,
+            &sub,
+            state.envs.to_fill(env.id).len(),
         );
-        // "to fill" (nothing set here yet, e.g. from the team) comes before
-        // "missing" (set elsewhere but not here), like the banners on the page.
-        let unfilled = state.envs.unfilled().len();
-        let badge = if unfilled > 0 {
-            Some((format!("{unfilled} to fill"), c::ACCENT))
-        } else if missing > 0 {
-            Some((format!("{missing} missing"), c::ERR))
-        } else {
-            None
-        };
-        if let Some((text, color)) = badge {
-            ui.painter().text(
-                pos2(rect.max.x - 12.0, rect.min.y + 16.0),
-                Align2::RIGHT_CENTER,
-                text,
-                font::sans(11.0),
-                color,
-            );
-        }
+        // Clicking views it; only the dropdown, ⌘E or Use this environment make it active.
         if resp.clicked() {
-            out.push(Action::SetActiveEnv(Some(env.id)));
+            out.push(Action::ViewEnv(EnvView::Env(env.id)));
         }
         let id = env.id;
-        resp.context_menu(|ui| menu::env_menu(ui, id, active, out));
-        let btn = egui::Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 20.0));
+        let rect = resp.rect;
+        resp.on_hover_text(if active {
+            "Active environment"
+        } else {
+            "View · Use this environment makes it active"
+        })
+        .context_menu(|ui| menu::env_menu(ui, id, active, out));
+        let btn = egui::Rect::from_center_size(rect.right_center() - vec2(16.0, 6.0), vec2(22.0, 20.0));
         menu::more_button(ui, rect, btn, false, ui.id().with(("env_more", id)), |ui| {
             menu::env_menu(ui, id, active, out)
         });
@@ -951,6 +968,52 @@ fn environments(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     });
 }
 
+/// One sidebar row of the Env page: icon or dot, name, meta below and an
+/// amber `N to fill` badge. The viewed one has a background and a 2 px
+/// accent line on the left.
+fn env_row(
+    ui: &mut Ui,
+    selected: bool,
+    mark: impl FnOnce(&egui::Painter, Rect),
+    name: &str,
+    meta: &str,
+    to_fill: usize,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 0, c::INPUT);
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, c::ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+    }
+    mark(p, rect);
+    p.text(
+        pos2(rect.min.x + 34.0, rect.min.y + 17.0),
+        Align2::LEFT_CENTER,
+        name,
+        font::sans(font::BODY + 0.5),
+        c::TEXT,
+    );
+    p.text(
+        pos2(rect.min.x + 34.0, rect.min.y + 35.0),
+        Align2::LEFT_CENTER,
+        meta,
+        font::sans(11.5),
+        c::MUTED,
+    );
+    if to_fill > 0 {
+        p.text(
+            pos2(rect.max.x - 12.0, rect.min.y + 17.0),
+            Align2::RIGHT_CENTER,
+            format!("{to_fill} to fill"),
+            font::sans(11.5),
+            c::ACCENT,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Dashed hint box pinned to the bottom of the sidebar, sized to its content.
 /// Returns the top of the box, so a list above can stop there.
 pub(super) fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) -> f32 {
@@ -972,6 +1035,64 @@ pub(super) fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) -> f32 {
     child.spacing_mut().item_spacing.y = 4.0;
     add(&mut child);
     hint.min.y
+}
+
+// ------------------------------------------------------------ tools
+
+fn tools(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    use crate::state::{Tool, ToolAction};
+    ui.add_space(10.0);
+    for (group, rows) in [
+        ("Text", &[(Tool::TextDiff, Icon::Tools)][..]),
+        (
+            "Base64",
+            &[
+                (Tool::Codec, Icon::Swap),
+                (Tool::Decode, Icon::File),
+                (Tool::Encode, Icon::Upload),
+            ],
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            caption(ui, group);
+        });
+        ui.add_space(4.0);
+        for &(tool, icon) in rows {
+            let active = state.tools.tool == tool;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, tool.title()));
+            #[cfg(feature = "screenshot")]
+            crate::debug::mark(ui.ctx(), tool.title(), rect);
+            if active {
+                ui.painter().rect_filled(rect, 0, c::INPUT);
+                ui.painter()
+                    .rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, c::ACCENT);
+            } else if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+            }
+            let color = if active { c::ACCENT } else { c::SOFT };
+            icons::paint(ui.painter(), icon, rect.left_center() + vec2(23.0, 0.0), color);
+            ui.painter().text(
+                rect.left_center() + vec2(42.0, 0.0),
+                Align2::LEFT_CENTER,
+                tool.title(),
+                font::sans(font::BODY),
+                if active { c::TEXT } else { c::SOFT },
+            );
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                out.push(Action::Tool(ToolAction::Show(tool)));
+            }
+        }
+        ui.add_space(8.0);
+    }
+    hint_box(ui, |ui| {
+        ui.label(
+            RichText::new("Nothing here is saved. Text and files stay in memory until you close Funnel.")
+                .font(font::sans(11.5))
+                .color(c::MUTED),
+        );
+    });
 }
 
 // ------------------------------------------------------------ settings

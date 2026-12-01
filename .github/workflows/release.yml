@@ -25,6 +25,9 @@ env:
 jobs:
   channel:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.pick.outputs.version }}
     steps:
@@ -46,6 +49,22 @@ jobs:
             *) on "$STABLE_BRANCH" || { echo "::error::Stable tag $TAG must be on $STABLE_BRANCH"; exit 1; } ;;
           esac
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # Nothing is built from code the build workflow (fmt, clippy, tests on
+      # macOS and Windows) hasn't passed: the tagged files must be exactly
+      # those of a successful run, a PR into uat or Run workflow by hand.
+      - name: The tagged code passed the build workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TREE=$(git rev-parse "$GITHUB_SHA^{tree}")
+          for sha in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?status=success&per_page=100" \
+                         --jq '.workflow_runs[].head_sha' | awk '!seen[$0]++'); do
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha 2>/dev/null)" = "$TREE" ]; then
+              echo "Passed the build workflow as $sha"; exit 0
+            fi
+          done
+          echo "::error::The code at $GITHUB_REF_NAME hasn't passed the build workflow (fmt, clippy, tests). Merge it through a PR into uat, or run Actions › build › Run workflow on this branch, then re-run this workflow."
+          exit 1
 
   macos:
     needs: channel

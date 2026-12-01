@@ -4,12 +4,13 @@ use crate::ui::kit::icons::{self, Icon};
 use crate::ui::theme::{c, font};
 use egui::{pos2, vec2, Align2, Frame, Rect, Sense, Ui};
 
-const ITEMS: [(Section, Icon, &str); 5] = [
+const ITEMS: [(Section, Icon, &str); 6] = [
     (Section::Collections, Icon::Collections, "Collections"),
     (Section::Tests, Icon::Tests, "Tests"),
     (Section::History, Icon::History, "History"),
     (Section::Env, Icon::Env, "Env"),
     (Section::Git, Icon::Git, "Git"),
+    (Section::Tools, Icon::Tools, "Tools"),
 ];
 
 pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {

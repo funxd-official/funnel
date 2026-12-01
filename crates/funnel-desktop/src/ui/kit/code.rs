@@ -13,6 +13,9 @@ pub const LINE_HEIGHT: f32 = 22.0;
 pub enum Lang {
     Json,
     Xml,
+    /// Request scripts.
+    Js,
+    Sql,
     Plain,
 }
 
@@ -64,6 +67,8 @@ pub fn highlight(text: &str, lang: Lang, font: &FontId) -> LayoutJob {
     match lang {
         Lang::Json => json_tokens(&mut job, text, font),
         Lang::Xml => xml_tokens(&mut job, text, font),
+        Lang::Js => js_tokens(&mut job, text, font),
+        Lang::Sql => sql_tokens(&mut job, text, font),
         Lang::Plain => {
             for seg in segments(text) {
                 match seg {
@@ -151,6 +156,157 @@ fn json_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
     flush(job, plain_start, bytes.len());
 }
 
+/// Scripts in the app's colours: strings green, numbers and literals amber,
+/// keywords purple, `funnel` / `console` cyan, comments dim.
+fn js_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    const KEYWORDS: [&str; 22] = [
+        "const", "let", "var", "if", "else", "return", "function", "throw", "new", "for", "while", "do", "try",
+        "catch", "finally", "of", "in", "typeof", "async", "await", "break", "continue",
+    ];
+    const LITERALS: [&str; 4] = ["true", "false", "null", "undefined"];
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let (len, color) = if rest.starts_with("//") {
+            (rest.find('\n').unwrap_or(rest.len()), c::DIM)
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            (body.find("*/").map_or(rest.len(), |e| e + 4), c::DIM)
+        } else if matches!(ch, '"' | '\'' | '`') {
+            let mut end = rest.len();
+            let mut escaped = false;
+            for (i, c2) in rest.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if c2 == '\\' {
+                    escaped = true;
+                } else if c2 == ch || (c2 == '\n' && ch != '`') {
+                    end = i + c2.len_utf8();
+                    break;
+                }
+            }
+            (end, c::OK)
+        } else if ch.is_ascii_digit() {
+            (
+                rest.find(|c2: char| !(c2.is_ascii_alphanumeric() || c2 == '.'))
+                    .unwrap_or(rest.len()),
+                c::ACCENT,
+            )
+        } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let end = rest
+                .find(|c2: char| !(c2.is_alphanumeric() || c2 == '_' || c2 == '$'))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            let color = if KEYWORDS.contains(&word) {
+                c::RPC
+            } else if LITERALS.contains(&word) {
+                c::ACCENT
+            } else if word == "funnel" || word == "console" {
+                c::INFO
+            } else {
+                c::TEXT
+            };
+            (end, color)
+        } else {
+            (ch.len_utf8(), c::TEXT)
+        };
+        job.append(&rest[..len], 0.0, fmt(font, color));
+        rest = &rest[len..];
+    }
+}
+
+/// SQL: keywords purple, strings green, numbers amber, comments dim.
+fn sql_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    const KEYWORDS: [&str; 62] = [
+        "ALL",
+        "ALTER",
+        "AND",
+        "AS",
+        "ASC",
+        "BETWEEN",
+        "BY",
+        "CASE",
+        "CREATE",
+        "CROSS",
+        "DELETE",
+        "DESC",
+        "DISTINCT",
+        "DROP",
+        "ELSE",
+        "END",
+        "EXCEPT",
+        "EXISTS",
+        "FALSE",
+        "FETCH",
+        "FROM",
+        "FULL",
+        "GROUP",
+        "HAVING",
+        "IN",
+        "INDEX",
+        "INNER",
+        "INSERT",
+        "INTERSECT",
+        "INTO",
+        "IS",
+        "JOIN",
+        "LEFT",
+        "LIKE",
+        "LIMIT",
+        "NATURAL",
+        "NOT",
+        "NULL",
+        "OFFSET",
+        "ON",
+        "OR",
+        "ORDER",
+        "OUTER",
+        "OVER",
+        "PARTITION",
+        "PRIMARY",
+        "RETURNING",
+        "RIGHT",
+        "ROWS",
+        "SELECT",
+        "SET",
+        "TABLE",
+        "THEN",
+        "TOP",
+        "TRUE",
+        "UNION",
+        "UPDATE",
+        "USING",
+        "VALUES",
+        "WHEN",
+        "WHERE",
+        "WITH",
+    ];
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let (len, color) = if rest.starts_with("--") {
+            (rest.find('\n').unwrap_or(rest.len()), c::DIM)
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            (body.find("*/").map_or(rest.len(), |e| e + 4), c::DIM)
+        } else if ch == '\'' {
+            (rest[1..].find('\'').map_or(rest.len(), |e| e + 2), c::OK)
+        } else if ch.is_ascii_digit() {
+            (
+                rest.find(|c2: char| !(c2.is_ascii_digit() || c2 == '.'))
+                    .unwrap_or(rest.len()),
+                c::ACCENT,
+            )
+        } else if ch.is_alphabetic() || ch == '_' {
+            let end = rest
+                .find(|c2: char| !(c2.is_alphanumeric() || c2 == '_'))
+                .unwrap_or(rest.len());
+            let keyword = KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&rest[..end]));
+            (end, if keyword { c::RPC } else { c::TEXT })
+        } else {
+            (ch.len_utf8(), c::TEXT)
+        };
+        job.append(&rest[..len], 0.0, fmt(font, color));
+        rest = &rest[len..];
+    }
+}
+
 fn xml_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
     let mut rest = text;
     while let Some(start) = rest.find('<') {
@@ -173,11 +329,66 @@ fn push_vars_fmt(job: &mut LayoutJob, text: &str, font: &FontId, base: Color32) 
     }
 }
 
-/// Editable code with a line-number gutter. Returns true when edited.
 /// Gutter-less editor that wraps long lines, for short messages (WebSocket composer).
 pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String, lang: Lang, height: f32) -> bool {
+    wrapped_editor(ui, id_salt, text, lang, height, Place::default())
+        .response
+        .changed()
+}
+
+/// Places in an editor's text, as char indices.
+#[derive(Clone, Copy, Default)]
+pub struct Place {
+    /// Take the keyboard with the cursor here.
+    pub go_to: Option<usize>,
+    /// Mark the character that is wrong.
+    pub wrong: Option<usize>,
+}
+
+impl Place {
+    fn before(self, ui: &Ui, id: Id) {
+        if let Some(at) = self.go_to {
+            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let cursor = egui::text::CCursor::new(at);
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    fn after(self, ui: &Ui, out: &egui::text_edit::TextEditOutput) {
+        let rect_at = |at: usize| {
+            let at = egui::text::CCursor::new(at);
+            let start = out.galley.pos_from_ccursor(at);
+            let end = out.galley.pos_from_ccursor(at + 1);
+            let width = if end.min.x > start.min.x {
+                end.min.x - start.min.x
+            } else {
+                7.0
+            };
+            egui::Rect::from_min_size(out.galley_pos + start.min.to_vec2(), Vec2::new(width, start.height()))
+        };
+        if let Some(at) = self.go_to {
+            ui.scroll_to_rect(rect_at(at).expand(30.0), None);
+        }
+        if let Some(at) = self.wrong {
+            let rect = rect_at(at);
+            let line = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
+            ui.painter().rect_filled(line, 0, crate::ui::theme::tint(c::ERR, 30));
+            ui.painter().rect_filled(rect, 2, crate::ui::theme::tint(c::ERR, 120));
+        }
+    }
+}
+
+pub fn wrapped_editor(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    text: &mut String,
+    lang: Lang,
+    height: f32,
+    place: Place,
+) -> egui::text_edit::TextEditOutput {
     let font = font::mono(font::BODY);
-    let mut changed = false;
     ScrollArea::vertical()
         .id_salt(Id::new(("msg", &id_salt)))
         .auto_shrink([false, false])
@@ -186,10 +397,14 @@ pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut Str
             let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
                 let mut job = highlight(s, lang, &font);
                 job.wrap.max_width = wrap;
+                // Base64 has no spaces to break at.
+                job.wrap.break_anywhere = lang == Lang::Plain && !s.contains(' ');
                 ui.fonts(|f| f.layout_job(job))
             };
-            changed = TextEdit::multiline(text)
-                .id_salt(Id::new(("msg-edit", &id_salt)))
+            let id = ui.make_persistent_id(Id::new(("msg-edit", &id_salt)));
+            place.before(ui, id);
+            let out = TextEdit::multiline(text)
+                .id(id)
                 .code_editor()
                 .font(font.clone())
                 .frame(false)
@@ -197,16 +412,30 @@ pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut Str
                 .desired_width(f32::INFINITY)
                 .min_size(Vec2::new(0.0, height))
                 .layouter(&mut layouter)
-                .show(ui)
-                .response
-                .changed();
-        });
-    changed
+                .show(ui);
+            place.after(ui, &out);
+            out
+        })
+        .inner
 }
 
+/// Editable code with a line-number gutter. Returns true when edited.
 pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String, lang: Lang, min_height: f32) -> bool {
+    numbered_editor(ui, id_salt, text, lang, min_height, Place::default())
+        .response
+        .changed()
+}
+
+/// [`code_editor`] that can go to a place in the text.
+pub fn numbered_editor(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    text: &mut String,
+    lang: Lang,
+    min_height: f32,
+    place: Place,
+) -> egui::text_edit::TextEditOutput {
     let font = font::mono(font::BODY);
-    let mut changed = false;
     let gutter = 34.0;
     ScrollArea::both()
         .id_salt(Id::new(("code", &id_salt)))
@@ -219,8 +448,10 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
                     let job = highlight(s, lang, &font);
                     ui.fonts(|f| f.layout_job(job))
                 };
+                let id = ui.make_persistent_id(Id::new(("code-edit", &id_salt)));
+                place.before(ui, id);
                 let out = TextEdit::multiline(text)
-                    .id_salt(Id::new(("code-edit", &id_salt)))
+                    .id(id)
                     .code_editor()
                     .font(font.clone())
                     .frame(false)
@@ -230,9 +461,10 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
                     .min_size(Vec2::new(0.0, min_height))
                     .layouter(&mut layouter)
                     .show(ui);
-                changed = out.response.changed();
+                place.after(ui, &out);
                 let mut line = 1;
-                let mut new_line = true;
+                // An empty text has a row too short for its number.
+                let mut new_line = !text.is_empty();
                 for row in &out.galley.rows {
                     if new_line {
                         let y = out.galley_pos.y + row.rect.center().y;
@@ -247,9 +479,11 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
                     }
                     new_line = row.ends_with_newline;
                 }
-            });
-        });
-    changed
+                out
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Read-only viewer for responses and history; renders only visible lines.

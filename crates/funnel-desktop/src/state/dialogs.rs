@@ -7,10 +7,20 @@ use std::path::PathBuf;
 pub enum Dialog {
     Import(ImportDialog),
     Delete(DeleteDialog),
+    /// A test or load test on a protected environment: what it does there,
+    /// and the action that runs it.
+    ConfirmRun {
+        name: String,
+        env: String,
+        what: String,
+        run: crate::actions::Action,
+    },
     ConfirmProduction {
         tab: TabId,
         method: String,
         env: String,
+        /// Send without scripts asks too, and keeps them off once confirmed.
+        scripts: bool,
     },
     Palette(PaletteState),
     Rename(RenameDialog),
@@ -41,10 +51,19 @@ pub enum Dialog {
     ExportEnv(ExportEnvDialog),
     /// A file's values are locked with a password: ask for it.
     Unlock(UnlockDialog),
-    /// An example tab with edits is being closed: Save, Discard or Cancel.
-    CloseExample(TabId),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
+    /// + New environment (B2).
+    NewEnvironment(NewEnvironmentDialog),
+}
+
+/// The New environment dialog: name, colour, protection and "use right away".
+pub struct NewEnvironmentDialog {
+    pub name: String,
+    pub color: String,
+    pub protected: bool,
+    pub use_now: bool,
+    pub error: Option<String>,
 }
 
 /// Save one value of a response into a variable of the active environment.
@@ -217,6 +236,8 @@ pub struct FillEnvDialog {
     pub values: std::collections::HashMap<(EnvironmentId, String), String>,
     /// Secret rows shown in plain text.
     pub shown: std::collections::HashSet<String>,
+    /// Requests using each variable, counted when the dialog opens.
+    pub users: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -458,13 +479,23 @@ pub struct ServerImport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
-    Request { collection: CollectionId, id: RequestId },
-    Folder { collection: CollectionId, id: FolderId },
+    Request {
+        collection: CollectionId,
+        id: RequestId,
+    },
+    Folder {
+        collection: CollectionId,
+        id: FolderId,
+    },
     Collection(CollectionId),
     Environment(EnvironmentId),
     Variable(String),
     TestSuite(SuiteId),
     LoadTest(funnel_domain::loadtest::LoadTestId),
+    /// One report under Recent runs.
+    Report(crate::actions::ReportRun),
+    /// Every report under Recent runs.
+    AllReports,
 }
 
 pub struct DeleteDialog {
@@ -473,6 +504,8 @@ pub struct DeleteDialog {
     pub body: String,
     pub impact: Vec<String>,
     pub not_affected: String,
+    /// Deleting a test that has reports: also delete them (ticked by hand).
+    pub also_reports: Option<bool>,
     pub confirm: String,
 }
 

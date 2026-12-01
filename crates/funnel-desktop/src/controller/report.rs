@@ -24,14 +24,26 @@ impl Controller {
             state.toast_error("That run isn't there any more.");
             return;
         };
-        if format == ReportFormat::Summary {
-            let text = report.summary_text();
+        let copied = match format {
+            ReportFormat::Summary => Some((
+                Some(report.summary_text()),
+                "summary.txt",
+                "Summary copied: paste it into a chat or a ticket.",
+            )),
+            ReportFormat::Terminal => Some((report.terminal_text(), "terminal.txt", "Terminal output copied.")),
+            _ => None,
+        };
+        if let Some((text, file, done)) = copied {
+            let Some(text) = text else {
+                state.toast_error("This run has no calls to show.");
+                return;
+            };
             // Scripted runs (e2e) can't read the clipboard: keep a copy too.
             if let Some(dir) = scripted_report_dir() {
-                let _ = std::fs::write(dir.join("summary.txt"), &text);
+                let _ = std::fs::write(dir.join(file), &text);
             }
             self.runtime.ctx().copy_text(text);
-            state.toast("Summary copied: paste it into a chat or a ticket.");
+            state.toast(done);
             return;
         }
         let name = report.file_name(format.extension());
@@ -103,6 +115,7 @@ impl Controller {
                     None => Err("That run isn't there any more.".into()),
                 },
                 ReportFormat::Summary => Ok((report.summary_text().into_bytes(), 0)),
+                ReportFormat::Terminal => Ok((report.terminal_text().unwrap_or_default().into_bytes(), 0)),
             };
             let result = bytes.and_then(|(b, pages)| {
                 std::fs::write(&path, &b)
@@ -208,8 +221,8 @@ fn test_variables(state: &AppState, run: &funnel_domain::TestRun) -> Vec<String>
     names
 }
 
-/// Scripted runs save reports here without a dialog (`FUNNEL_REPORT_DIR`).
-fn scripted_report_dir() -> Option<PathBuf> {
+/// Scripted runs save reports and decoded files here without a dialog (`FUNNEL_REPORT_DIR`).
+pub(super) fn scripted_report_dir() -> Option<PathBuf> {
     if !cfg!(feature = "screenshot") {
         return None;
     }

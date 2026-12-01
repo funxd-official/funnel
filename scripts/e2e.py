@@ -109,6 +109,11 @@ def toast_height(state):
     return float(m.group(2)) - float(m.group(1)) if m else None
 
 
+def env_values(home):
+    """Environment values: one file per workspace."""
+    return "".join(read(p) for p in sorted(glob.glob(os.path.join(home, "environments", "*.json"))))
+
+
 def yaml_in(home, kind="collections"):
     return "".join(read(p) for p in glob.glob(os.path.join(home, "workspace", kind, "*.yaml")))
 
@@ -142,8 +147,7 @@ CASES = [
     Case("10 Import Postman", "importfile:%s,x,apply,x,dump" % fx("postman.json"),
          lambda h, s: "List pets" in s and "Add pet" in s),
     Case("11 Import .env (secret goes to keychain)", "sample,importfile:%s,x,apply,x,dump" % fx(".env.qa"),
-         lambda h, s: "Qa" in read(os.path.join(h, "environments.json"))
-         and "secret123" not in read(os.path.join(h, "environments.json"))),
+         lambda h, s: "Qa" in env_values(h) and "secret123" not in env_values(h)),
     Case("12 Paste cURL and send", "pastefile:%s,x,send,x,x,dump" % fx("curl.txt"),
          lambda h, s: "POST /post" in s and field(s, "response").startswith("200"), online=True),
     Case("13 Import from server (reflection, TLS)", "import,servertls,server:grpcb.in:9001,waitserver,x,apply,x,send,x,x,dump",
@@ -205,8 +209,8 @@ CASES = [
     Case("74 Once Env has it, the Basic password variable is found",
          "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
          lambda h, s: field(s, "auth_missing") == "[]"),
-    Case("65 Delete an environment from its column header",
-         "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
+    Case("65 Delete an environment from its sidebar row's menu",
+         "sample,env,x,rclick:130:304,x,hover:208:443,click:208:443,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
     # ---- shortcuts & navigation
     Case("22 cmd+K palette", "sample,key:cmd+K,x,dump", lambda h, s: field(s, "dialog") == "palette"),
@@ -219,10 +223,10 @@ CASES = [
     # ---- history & tests
     Case("28 History resend", "sample,tab:1,send,x,x,history,resend,x,x,dump",
          lambda h, s: field(s, "history") == "2", online=True),
-    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,x,x,x,x,x,dump",
+    Case("29 Test run passes and is saved", "sample,addtest:1,addtest:2,addtest:0,runtest,x,testwait,x,dump",
          lambda h, s: "all passed" in field(s, "runs") and yaml_in(h, "tests")
          and os.path.exists(os.path.join(h, "test_runs.jsonl")), online=True),
-    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,x,x,x,x,dump",
+    Case("30 Test run reports a failed check", "sample,addtest:1,addtest:0,failcheck,runtest,x,testwait,x,dump",
          lambda h, s: "1 failed" in field(s, "runs"), online=True),
 ]
 
@@ -476,7 +480,7 @@ def git_flow_cases(tmp, platform=None):
     merge = field(s, "git_merge")
     results.append((name(7, "Pull & push stops on a conflict per field (not raw markers)"),
                     "Shop Backend" in merge and "Create session · url" in merge and ", 1, 1," in merge
-                    and "Some collections couldn't be read" not in field(s, "toasts"), s, d))
+                    and "Some files couldn't be read" not in field(s, "toasts"), s, d))
     s = app("a", "git,gitwait,x,gitabort,gitwait,x,dump")
     results.append((name(8, "Abort pull puts everything back"),
                     field(s, "git_merge") == "None" and "Pull undone" in field(s, "toasts")
@@ -813,7 +817,7 @@ def design_cases(tmp, platform=None):
         return ("D22%s.%d " % (tag, n)) + text
 
     s = run_app(a, "workspace:%s,confirmws,x,workspace:%s/workspace,confirmws,x,sample,git,x,gitconnect,x,gitconfirm,"
-                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,x,close,x,git,gitrefresh,"
+                   "gitwait,gitwho,gitwait,x,gitmsg:First,gitcommit,gitwait,x,env,newenv,envform:name:New environment,createenv,x,git,gitrefresh,"
                    "gitwait,x,gitsel:0,x,dump" % (b, a), env=env)
     results.append((name(5, "A new environment reads as one change with its variables (names only)"),
                     "A ENV New environment | New environment · 4 variables" in field(s, "git_changes"),
@@ -1190,6 +1194,51 @@ def audit_cases(tmp, online):
     return results
 
 
+def method_search_cases(tmp):
+    """gRPC method picker, type-ahead: typing while it's open narrows the list
+    and marks the first match, Enter picks it, Backspace takes a letter back."""
+    d = os.path.join(tmp, "method_search")
+    os.makedirs(d, exist_ok=True)
+
+    def pick(name, tab=0, typed="", middle=""):
+        home = os.path.join(d, name)
+        # Real key presses: one Text event per step, as a keyboard sends them.
+        keys = "".join("typetext:%s,x," % t for t in typed.split("|") if t) if typed else ""
+        s = run_app(home, "importfile:%s,x,apply,x,tab:%d,x,clickon:grpc-method,x,x,%s%skey:Enter,x,x,dump"
+                    % (fx("shop.proto"), tab, keys, middle))
+        return home, s
+
+    method = lambda s: field(s, "grpc_method")
+    cart, users = "shop.v1.CartService", "shop.v1.UserService"
+    results = []
+    add = lambda name, ok, s, home: results.append((name, ok, s, home))
+
+    home, s = pick("g1", typed="remove")
+    add("G1 Typing a method name, Enter picks it", method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    h, s = pick("g2", typed="userservice")
+    add("G2 Typing a service name: Enter picks that service's first method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g3", typed=" GET|CART ")
+    add("G3 Edge: typing ignores case and spaces around it, over several key presses",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h, s = pick("g4", tab=3, typed="nothing-like-this")
+    add("G4 Negative: with no match, Enter changes nothing", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g5", tab=3)
+    add("G5 Edge: Enter with nothing typed keeps the method", method(s) == 'Some("%s/GetUser")' % users, s, h)
+    h, s = pick("g6", typed="getu", middle="key:Backspace,x,")
+    add("G6 Edge: Backspace takes a letter back (getu -> get picks GetCart, not GetUser)",
+        method(s) == 'Some("%s/GetCart")' % cart, s, h)
+    h = os.path.join(d, "g7")
+    s = run_app(h, "importfile:%s,x,apply,x,tab:3,x,clickon:grpc-method,x,x,typetext:remove,x,click:1000:600,x,x,"
+                "clickon:grpc-method,x,x,key:Enter,x,x,dump" % fx("shop.proto"))
+    add("G7 Edge: closing the picker forgets what was typed; opened again, Enter keeps the method",
+        method(s) == 'Some("%s/GetUser")' % users, s, h)
+    s = run_app(home, "closeall,x,tab:0,x,dump")
+    add("G8 The picked method is saved: after a restart the request still uses it",
+        method(s) == 'Some("%s/RemoveItem")' % cart, s, home)
+    return results
+
+
 def minimize_cases(tmp):
     """Minimized, the window has no size on Windows: the app must not draw
     into that. A panic fails the run by itself (see CRASHES)."""
@@ -1273,6 +1322,25 @@ def tab_cases(tmp):
     s = app("t6", "x,dump")
     add("T6 Turned off in Settings, Funnel starts with no tabs",
         "reopen_tabs=false" in s and field(s, "tabs") == "[]", s, "t6")
+
+    s = app("t7", "sample,tab:1,x,x,dbltab,x,x,dump:dialog,key:cmd+A,typetext:Profile,key:Enter,x,x,dump")
+    dialog = read(os.path.join(d, "t7", "state-dialog.txt"))
+    add("T7 Double-click a tab to rename its request",
+        field(dialog, "dialog") == 'rename "Get user"' and "Profile" in field(s, "tabs")
+        and "Get user" not in field(s, "tabs") and field(s, "dialog") == "none", s + dialog, "t7")
+
+    many = "sample," + "new,x," * 14
+    s = app("t8", many + "x,dump")
+    add("T8 With many tabs the newest, active one is scrolled into sight",
+        field(s, "tabs").count('"') >= 28 and field(s, "active_tab_visible") == "true", s, "t8")
+    s = app("t9", many + "seltab:0,x,x,dump")
+    add("T9 Picking a tab out of sight (the ⋯ list) scrolls back to it",
+        field(s, "active_tab_visible") == "true" and field(s, "tabs").count('"') >= 28, s, "t9")
+    s = app("t10", "sample,closeall,x,dump:before,dbltab,x,x,dump")
+    add("T10 Edge: double-click with no tab open does nothing",
+        field(s, "dialog") == "none" and field(s, "tabs") == "[]"
+        and field(read(os.path.join(d, "t10", "state-before.txt")), "tabs") == "[]",
+        s, "t10")
     return results
 
 
@@ -2034,8 +2102,8 @@ def pointer_cases(tmp):
     run one at a time, so no other app window takes the mouse meanwhile."""
     home = os.path.join(tmp, "64")
     # The row's ⋯ menu must stay open while the pointer moves into it.
-    s = run_app(home, "sample,env,x,hover:1100:358,x,click:1240:360,x,hover:1180:390,hover:1095:416,x,"
-                      "click:1095:416,x,confirm,x,dump")
+    s = run_app(home, "sample,env,x,hover:1100:308,x,click:1238:308,x,hover:1180:340,hover:1096:365,x,"
+                      "click:1096:365,x,confirm,x,dump")
     results = [("64 Delete a variable from its row menu",
                 field(s, "variables") == '["host", "api", "token"]', s, home)]
     # The pointer on a request inside an open folder lines that folder up.
@@ -2486,7 +2554,7 @@ def deep_cases(tmp, platform=None):
         ("04 Test: an impossible response-time check fails",
          "sample,tab:1,seturl:%s/slow,timeout:10,x,newtest,close,addtest:1,asserttime:1,x,runtest,x,x,x,x,x,x,x,dump" % base,
          lambda h, s: "Failed" in field(s, "run_cases")),
-        ("05 cURL: -X, -u, several -H, --data-raw; unknown flags ignored",
+        ("05 cURL: -X, -u, several -H, --data-raw; flags that change nothing are ignored",
          "pastefile:%s,x,dump" % curl_rich,
          lambda h, s: field(s, "req").startswith("PUT %s/put" % base) and "X-A=1; X-B=2" in field(s, "req")
          and '"a": 1' in field(s, "req") and 'username: "alice"' in field(s, "req")),
@@ -2748,10 +2816,12 @@ def edge_cases(tmp, platform=None):
         ("23 Deleted collection leaves no file", "sample,deletecol:Shop Backend,x,confirm,x,x,x,x,x,x,x,x,x,x,x,dump",
          lambda h, s: "tree Shop Backend" not in s and yaml_in(h) == ""),
         # --- Environments
-        ("24 New environment gets a unique name", "sample,env,newenv,close,newenv,close,x,dump",
-         lambda h, s: len(set(json_list(field(s, "envs")))) == len(json_list(field(s, "envs")))),
-        ("25 Rename an environment to a taken name is refused", "sample,env,newenv,renameto:staging,x,dump",
-         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "New environment"]'
+        ("24 New environment refuses a taken name (any case) and stays open", "sample,env,newenv,envform:name:staging,createenv,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production"]'
+         and "There's already an environment called Staging." in field(s, "dialog")),
+        ("25 Rename an environment to a taken name is refused",
+         "sample,env,newenv,envform:name:QA,createenv,x,renameenv:QA,renameto:staging,x,dump",
+         lambda h, s: field(s, "envs") == '["Local", "Staging", "Production", "QA"]'
          and "already called" in field(s, "toasts")),
         ("26 Production: cancel doesn't send", "sample,tab:2,envname:Production,send,x,close,x,dump",
          lambda h, s: field(s, "history") == "0" and field(s, "dialog") == "none"),
@@ -2959,6 +3029,424 @@ def stability_cases(tmp):
     return results
 
 
+def env_page_cases(tmp):
+    """Environments, one per view (E1–E4, B1–B3): viewing vs using, Globals
+    (the environment wins a clash), To fill, the switch toast, the New
+    environment dialog, + Variable with its name rules, Quick look, Used in,
+    Capture's auto mark, where values and names are stored, and dragging tabs."""
+    results = []
+    d = os.path.join(tmp, "envpage")
+    base, got = capture_server()
+
+    def app(home, script, env=None):
+        return run_app(os.path.join(d, home), script, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def ev(s):
+        return field(s, "env_view")
+
+    def env_json(home):
+        return env_values(os.path.join(d, home))
+
+    def env_yaml(home):
+        p = os.path.join(d, home, "workspace", "environments.yaml")
+        return read(p) if os.path.exists(p) else ""
+
+    # --- Viewing vs using (E1, E2)
+    s = app("v1", "sample,env,viewenv:Production,x,dump")
+    add("EN1 Clicking an environment views it; the active one stays (one value column)",
+        ev(s).startswith('Production active=Some("Staging")') and field(s, "env") == 'Some("Staging")'
+        and "Now using" not in field(s, "toasts"), s, "v1")
+    s = app("v2", "sample,env,viewenv:Production,x,dump")
+    add("EN2 Edge: viewing a protected environment that isn't active shows its own To fill",
+        "banner_shown=true" in ev(s) and "Production:1" in ev(s), s, "v2")
+    s = app("v3", "sample,env,viewenv:Production,x,useenv:Production,x,dump")
+    add("EN3 Use this environment makes it active and says what to fill",
+        field(s, "env") == 'Some("Production")'
+        and "Now using Production — 1 to fill · Requests that use them will fail." in field(s, "toasts")
+        and field(s, "toast_links").endswith('["Fill in", "Undo"]]'), s, "v3")
+    s = app("v4", "sample,env,useenv:Production,x,toastlink:Undo,x,dump")
+    add("EN4 The toast's Undo goes back, without another toast",
+        field(s, "env") == 'Some("Staging")' and "Now using" not in field(s, "toasts"), s, "v4")
+    s = app("v5", "sample,tab:1,useenv:Production,x,toastlink:Fill in,x,dump")
+    add("EN5 The toast's Fill in opens that environment with the empty value focused",
+        field(s, "section") == "Env" and ev(s).startswith("Production") and "Now using" not in field(s, "toasts"),
+        s, "v5")
+    s = app("v6", "sample,tab:1,x,key:cmd+E,x,dump")
+    add("EN6 ⌘E switches with the same toast",
+        field(s, "env") == 'Some("Production")' and "Now using Production" in field(s, "toasts"), s, "v6")
+    s = app("v7", "sample,env,useenv:Local,x,dump")
+    add("EN7 Edge: switching to an environment with nothing to fill offers only Undo",
+        "Now using Local" in field(s, "toasts") and "to fill" not in field(s, "toasts")
+        and field(s, "toast_links").endswith('["Undo"]]'), s, "v7")
+    s = app("v8", "sample,env,useenv:Staging,x,dump")
+    add("EN8 Negative: choosing the environment already active says nothing",
+        "Now using" not in field(s, "toasts"), s, "v8")
+
+    # --- Globals
+    s = app("g1", "sample,env,viewenv:Globals,newvar,varform:name:timeout,varform:value:30s,addvar,x,"
+                  "tab:1,seturl:%s/{{timeout}},send,x,x,dump" % base)
+    add("EN9 A Globals variable is used by requests in any environment",
+        "timeout" in field(s, "variables")
+        and any(p == "/30s" for _, p, _ in got), s, "g1")
+    s = app("g2", "sample,env,setvalue:api=%s/env,viewenv:Globals,newvar,varform:name:api,varform:value:%s/glob,"
+                  "addvar,x,tab:1,seturl:{{api}}/clash,send,x,x,dump" % (base, base))
+    add("EN10 Name clash: the active environment's value wins over Globals",
+        any(p == "/env/clash" for _, p, _ in got) and not any(p == "/glob/clash" for _, p, _ in got), s, "g2")
+    s = app("g3", "sample,envname:Local,env,setvalue:api=,viewenv:Globals,newvar,varform:name:api,"
+                  "varform:value:%s/fallback,addvar,x,tab:1,seturl:{{api}}/x,send,x,x,dump" % base)
+    add("EN11 Edge: an environment with no value of its own falls back to Globals",
+        any(p == "/fallback/x" for _, p, _ in got), s, "g3")
+    s = app("g4", "sample,env,viewenv:Globals,newvar,varform:name:channel,addvar,x,dump")
+    add("EN12 A Globals variable with no value is counted in Globals only",
+        "Globals:1" in ev(s) and "Staging:0" in ev(s) and "banner_shown=true" in ev(s), s, "g4")
+    s = app("g5", "sample,env,viewenv:Globals,newvar,varform:name:gkey,varform:value:s3cr3t-g,"
+                  "varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN13 A secret Globals value stays out of the files",
+        "gkey=•••• (secret)" in ev(s) and "s3cr3t-g" not in env_json("g5") and "s3cr3t-g" not in env_yaml("g5"),
+        s, "g5")
+
+    # --- To fill
+    s = app("f1", "sample,env,viewenv:Production,setvalue:token=p-1,x,dump")
+    add("EN14 Filling the last empty value: badge and banner go away at 0",
+        "Production:0" in ev(s) and "banner_shown=false" in ev(s), s, "f1")
+    s = app("f2", "sample,env,viewenv:Production,bannerclose,x,dump:closed,newvar,varform:name:extra,addvar,x,dump")
+    closed = read(os.path.join(d, "f2", "state-closed.txt"))
+    add("EN15 × hides the banner until the count changes",
+        "banner_shown=false" in ev(closed) and "banner_shown=true" in ev(s) and "Production:2" in ev(s), s, "f2")
+    s = app("f3", "sample,env,newvar,varform:name:only_here,varform:value:v,addvar,x,dump")
+    add("EN16 A new variable is to fill in every other environment",
+        "Local:1" in ev(s) and "Production:2" in ev(s) and "Staging:0" in ev(s), s, "f3")
+
+    # --- New environment (B2)
+    s = app("b1", "sample,env,newenv,envform:name:UAT,envform:color:cyan,envform:protected:on,createenv,x,dump")
+    add("EN17 New environment: name, colour, protected, used right away; existing variables come along empty",
+        field(s, "env") == 'Some("UAT")' and "UAT:cyan" in ev(s) and '"UAT"' in ev(s).split("protected=")[-1]
+        and ev(s).startswith("UAT") and '"host="' in ev(s) and "Now using UAT" in field(s, "toasts"),
+        s, "b1")
+    s = app("b2", "sample,env,newenv,envform:name:SIT,envform:usenow:off,createenv,x,dump")
+    add("EN18 Without Use right away it's viewed, not active",
+        field(s, "env") == 'Some("Staging")' and ev(s).startswith("SIT") and "Created SIT" in field(s, "toasts")
+        and "SIT:4" in ev(s), s, "b2")
+    s = app("b3", "sample,env,newenv,envform:name:   ,createenv,x,dump")
+    add("EN19 Negative: an empty name is refused with a message",
+        "Give the environment a name." in field(s, "dialog") and field(s, "envs").count('"') == 6, s, "b3")
+    s = app("b4", "deleteallenvs,env,x,dump:empty,newenv,envform:name:Dev,createenv,x,dump")
+    empty = read(os.path.join(d, "b4", "state-empty.txt"))
+    add("EN20 Edge: with no environments the page shows the empty state and Globals; creating one works",
+        ev(empty).startswith("Globals") and field(empty, "envs") == "[]" and field(s, "env") == 'Some("Dev")', s, "b4")
+
+    # Real clicks on the dialog's option cards (the whole card switches it, once).
+    card, switch, use_now = "click:641:486", "click:831:486", "click:641:552"
+    s = app("c1", "sample,env,newenv,x,%s,x,dump" % card)
+    add("EN41 Clicking the Protected card turns protection on", "protected=true" in field(s, "dialog"), s, "c1")
+    s = app("c2", "sample,env,newenv,x,%s,x,dump" % switch)
+    add("EN42 Edge: clicking the switch inside the card flips it once, not twice",
+        "protected=true" in field(s, "dialog"), s, "c2")
+    s = app("c3", "sample,env,newenv,x,%s,x,%s,x,dump" % (card, card))
+    add("EN43 Edge: a second click on the card turns it off again", "protected=false" in field(s, "dialog"), s, "c3")
+    s = app("c4", "sample,env,newenv,x,%s,x,envform:name:QA,createenv,x,dump" % use_now)
+    add("EN44 Turning Use it right away off by clicking its card: created but not active",
+        field(s, "env") == 'Some("Staging")' and "QA" in field(s, "envs") and "Created QA" in field(s, "toasts"), s, "c4")
+
+    # --- + Variable (B3)
+    s = app("n1", "sample,env,newvar,varform:name:user_token,varform:value:abc,addvar,x,x,x,x,dump")
+    add("EN21 + Variable saves name and value; the name goes to the shared file, the value doesn't",
+        "user_token=abc" in ev(s) and "user_token" in env_yaml("n1") and "abc" not in env_yaml("n1")
+        and "abc" in env_json("n1"), s, "n1")
+    s = app("n2", "sample,env,newvar,varform:name:api_password,varform:value:x,addvar,x,dump")
+    add("EN22 Secret is never guessed from the name",
+        "api_password=x" in ev(s) and "api_password=x (secret)" not in ev(s), s, "n2")
+    s = app("n3", "sample,env,newvar,varform:name:pin,varform:value:4321,varform:secret:on,addvar,x,x,x,x,dump")
+    add("EN23 A ticked Secret is •••• and stays out of the files",
+        "pin=•••• (secret)" in ev(s) and "4321" not in env_json("n3") and "4321" not in env_yaml("n3"), s, "n3")
+    for i, (name, msg) in enumerate([
+        ("user token", "Use _ instead of a space: user_token"),
+        ("user-token", "Use letters, digits and _ only."),
+        ("host", "host already exists."),
+        ("", "Give the variable a name."),
+    ]):
+        h = "n4%d" % i
+        s = app(h, "sample,env,newvar,varform:name:%s,addvar,x,dump" % name)
+        add("EN24.%d Negative: %r is refused: %s" % (i + 1, name, msg),
+            msg in ev(s) and field(s, "variables").count('"') == 8, s, h)
+    s = app("n5", "sample,env,newvar,varform:name:tmp,cancelvar,x,dump")
+    add("EN25 Cancel leaves no variable", "tmp" not in field(s, "variables") and "new_var=None" in ev(s), s, "n5")
+
+    # --- Search, Used in, Capture
+    s = app("u1", "sample,env,envsearch:zzz,x,dump")
+    add("EN26 Edge: a search with no result matches nothing (the page offers + Variable)",
+        "matches=0" in ev(s), s, "u1")
+    s = app("u2", "sample,env,selectvar:api,x,dump")
+    add("EN27 Used in follows the selected row",
+        "selected=api" in ev(s) and "Get user" in ev(s).split("used_in=")[1], s, "u2")
+    s = app("u3", "sample,tab:1,seturl:{{ ws_host }}/x,x,env,selectvar:ws_host,x,dump")
+    add("EN28 Used in reads {{ name }} with spaces and an unsaved edit in a tab",
+        "Get user" in ev(s).split("used_in=")[1], s, "u3")
+    eb = edge_server()
+    s = app("u4", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,x,dump" % eb)
+    add("EN29 A value Capture wrote is marked auto, with the request it came from",
+        "token=•••• (secret) (auto from Get user)" in ev(s), s, "u4")
+    s = app("u5", "sample,tab:1,seturl:%s/token,saverule:token:data.token,send,x,x,env,setvalue:token=typed,x,dump" % eb)
+    add("EN30 Typing over it clears the auto mark", "(auto" not in ev(s), s, "u5")
+
+    # --- Quick look
+    s = app("q1", "sample,tab:1,x,quicklook,x,x,dump:open,key:Escape,x,dump")
+    opened = read(os.path.join(d, "q1", "state-open.txt"))
+    add("EN31 Quick look opens from a request and closes with Esc",
+        "quick_look=true" in opened and "quick_look=false" in s, s, "q1")
+    s = app("q2", "sample,history,x,quicklook,x,x,click:300:700,x,dump")
+    add("EN32 Quick look opens from History and closes on a click outside", "quick_look=false" in s, s, "q2")
+    s = app("q3", "sample,envname:Production,tab:1,x,quicklook,x,click:1055:231,x,typetext:p-tok,x,dump")
+    add("EN33 Quick look fills an empty value in place (it stays open)",
+        "Production:0" in ev(s) and "quick_look=true" in s, s, "q3")
+    # A real click on a value cell of the Environments page, then typing: the
+    # box opens focused (a focus on a box not drawn yet crashed AccessKit).
+    s = app("q4", "sample,env,x,x,click:800:259,x,x,typetext:/v2,x,x,dump")
+    vals = env_values(os.path.join(d, "q4"))
+    add("EN33b A click on a value opens it for typing; the typed text is kept",
+        "httpbin.org/v2" in vals or "/v2https://httpbin.org" in vals, s, "q4")
+
+    # --- Shared file
+    s = app("y1", "sample,env,newenv,envform:name:UAT,envform:color:green,createenv,x,viewenv:Globals,newvar,"
+                  "varform:name:timeout,varform:value:30s,addvar,x,x,x,x,dump")
+    y = env_yaml("y1")
+    add("EN34 environments.yaml keeps Globals and the colour, never values",
+        "globals:" in y and "timeout" in y and "color: green" in y and "30s" not in y, s + "\n" + y, "y1")
+
+    # --- Tabs left and right
+    s = app("t1", "sample,tab:0,tab:1,tab:2,x,dragtab:0:2,x,x,dump")
+    add("EN35 Drag a tab to the right with the mouse",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t1", "x,dump")
+    add("EN36 The new order is kept after a restart",
+        field(s, "tabs") == '["Get user", "Create session", "SayHello"]', s, "t1")
+    s = app("t2", "sample,tab:0,tab:1,tab:2,x,dragtab:2:0,x,x,dump")
+    add("EN37 Drag the last tab to the front",
+        field(s, "tabs") == '["Create session", "SayHello", "Get user"]', s, "t2")
+    s = app("t3", "sample,tab:0,tab:1,x,dragtab:1:1,x,x,dump")
+    add("EN38 Edge: a drag that ends on itself changes nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t3")
+    s = app("t4", "sample,tab:0,tab:1,tab:2,x,movetab:0:1,movetab:2:5,x,dump")
+    add("EN39 Move right from the menu; a move past the end puts it last",
+        field(s, "tabs") == '["Get user", "SayHello", "Create session"]', s, "t4")
+    s = app("t5", "sample,tab:0,tab:1,x,movetab:9:0,x,dump")
+    add("EN40 Negative: moving a tab that isn't there does nothing", field(s, "tabs") == '["SayHello", "Get user"]', s, "t5")
+    return results
+
+
+def header_server():
+    """A local server that answers JSON and keeps what it got, headers
+    included: (method, path, headers, body). /status/N answers with N."""
+    import threading
+    got = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            got.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()},
+                        self.rfile.read(n) if n else b""))
+            code = int(self.path.split("/status/")[1].split("?")[0]) if "/status/" in self.path else 200
+            body = b'{"ok":true,"data":{"token":"t-77","items":[1,2,3]}}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def script_cases(tmp):
+    """Request scripts (funnel.*, what Postman's pm offers): Before request
+    changes, skips or stops a send; After response tests and saves; the
+    Console, the S1 failure state, secrets, limits and where scripts are saved."""
+    import hashlib
+    import hmac as hmac_mod
+    results = []
+    d = os.path.join(tmp, "scripts")
+    js = os.path.join(d, "js")
+    os.makedirs(js, exist_ok=True)
+    base, got = header_server()
+
+    def script(name, code):
+        path = os.path.join(js, name + ".js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        return path
+
+    def app(home, steps, wait=800):
+        return run_app(os.path.join(d, home), steps, wait)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def hits(tag):
+        return [g for g in got if tag in g[1]]
+
+    def setup(tag, before=None, after=None, path=None):
+        steps = "sample,tab:1,seturl:%s/%s," % (base, path or tag)
+        if before:
+            steps += "scriptfile:before:%s," % script(tag + "-before", before)
+        if after:
+            steps += "scriptfile:after:%s," % script(tag + "-after", after)
+        return steps
+
+    # --- Before request
+    s = app("b1", setup("b1", before="funnel.env.set('ts', 'T-42');", path="b1/{{ts}}") + "x,send,x,x,dump")
+    add("SC1 A Before request script sets a value the request then uses",
+        [g[1] for g in hits("/b1/")] == ["/b1/T-42"] and "before Set {{ts}} = T-42 | → Staging" in field(s, "console"), s, "b1")
+
+    secret = "const ts = Date.now();\nconst s = funnel.env.get('client_secret');\nif (!s) {\n  throw new Error('client_secret is empty');\n}\n"
+    s = app("b2", setup("b2", before=secret) + "x,send,x,x,dump")
+    add("SC2 Negative: a Before request script that throws stops the request (S1)",
+        hits("/b2") == [] and "before Error Error: client_secret is empty | before.js:4" in field(s, "console")
+        and "request NotSent Not sent" in field(s, "console")
+        and field(s, "status") == "Last request not sent"
+        and "Some((\"Error: client_secret is empty\", Some(4), Some(\"client_secret\")))" in s
+        and "(Capture, Console)" in field(s, "panes"), s, "b2")
+
+    s = app("b3", setup("b3", before=secret) + "x,send,x,x,sendraw,x,x,dump")
+    add("SC3 Send without scripts sends it anyway",
+        len(hits("/b3")) == 1 and "request Note Sent without scripts" in field(s, "console") and "script_failed=None" in s, s, "b3")
+
+    s = app("b4", setup("b4", before=secret) + "x,send,x,x,fillscriptvar,x,dump")
+    add("SC4 Fill client_secret opens Env with that value focused",
+        field(s, "section") == "Env" and field(s, "env_view").startswith("Staging active=Some(\"Staging\")"), s, "b4")
+
+    s = app("b5", setup("b5", before="funnel.execution.skipRequest();") + "x,send,x,x,dump")
+    add("SC5 skipRequest: not sent, no error",
+        hits("/b5") == [] and "request NotSent Skipped by the script" in field(s, "console") and "script_failed=None" in s
+        and field(s, "status") == "Request skipped by its script", s, "b5")
+
+    sign = ("const sig = funnel.crypto.hmacSha256('k', 'b6');\n"
+            "funnel.request.headers.upsert({ key: 'X-Signature', value: sig });\n"
+            "funnel.request.headers.add('X-Trace: 7');\n"
+            "funnel.request.headers.remove('x-client');\n"
+            "funnel.variables.set('nonce', 'n-1');\n"
+            "funnel.request.url = funnel.request.url + '?nonce={{nonce}}';\n")
+    s = app("b6", setup("b6", before=sign) + "x,send,x,x,dump")
+    want = hmac_mod.new(b"k", b"b6", hashlib.sha256).hexdigest()
+    h6 = hits("/b6")
+    add("SC6 A Before request script changes this send: signature header, removed header, URL with a send-only variable",
+        len(h6) == 1 and h6[0][1] == "/b6?nonce=n-1" and h6[0][2].get("x-signature") == want
+        and h6[0][2].get("x-trace") == "7" and "x-client" not in h6[0][2], s, "b6")
+    add("SC7 Edge: the request in the tab stays as written; the send-only variable isn't saved",
+        "%s/b6 |" % base in field(s, "req") and "X-Client=funnel" in field(s, "req")
+        and "nonce" not in field(s, "variables"), s, "b6")
+
+    # --- After response
+    tests = ("const b = funnel.response.json();\n"
+             "funnel.env.set('token', b.data.token);\n"
+             "funnel.test('status 200', () => funnel.response.to.have.status(200));\n"
+             "funnel.test('three items', () => funnel.expect(b.data.items).to.have.lengthOf(3));\n"
+             "funnel.test('wrong', () => {\n  funnel.expect(b.ok).to.equal(false);\n});\n"
+             "funnel.test.skip('later', () => {});\n")
+    s = app("a1", setup("a1", after=tests) + "x,send,x,x,x,env,x,dump")
+    c = field(s, "console")
+    add("SC8 After response: passing, failing (with its line) and skipped tests in the Console",
+        "after Pass status 200" in c and "after Pass three items" in c
+        and "after Fail wrong | expected true to equal false (line 6)" in c and "after Skip later | skipped" in c, s, "a1")
+    add("SC9 The value it saved is marked auto, from the request",
+        "token=•••• (secret) (auto from Get user)" in field(s, "env_view"), s, "a1")
+    s = app("a2", setup("a2", after=tests) + "x,send,x,x,x,dump")
+    add("SC10 A failing test opens the Console; the response is still there",
+        "(Capture, Console)" in field(s, "panes") and field(s, "response").startswith("200"), s, "a2")
+    s = app("a3", setup("a3", after="funnel.test('fine', () => funnel.response.to.be.ok);") + "x,send,x,x,x,dump")
+    add("SC11 Edge: when every test passes the response body stays in front",
+        "after Pass fine" in field(s, "console") and "Body)" in field(s, "panes"), s, "a3")
+    s = app("a4", setup("a4", after="funnel.test('server error', () => funnel.response.to.have.status(500));",
+                        path="status/500") + "x,send,x,x,x,dump")
+    add("SC12 Edge: After response runs on an error status too",
+        "after Pass server error" in field(s, "console") and field(s, "response").startswith("500"), s, "a4")
+    s = app("a5", "sample,tab:1,seturl:http://127.0.0.1:9/x,scriptfile:after:%s,x,send,x,x,x,x,dump"
+            % script("a5", "console.log('ran');"))
+    add("SC13 Negative: no After response when nothing answered",
+        "ran" not in field(s, "console") and field(s, "error") != "", s, "a5")
+    s = app("a6", setup("a6", after="funnel.request.url = 'x';") + "x,send,x,x,x,dump")
+    add("SC14 Negative: changing the request after the response is refused; the response stays",
+        "TypeError: 'url' is read-only" in field(s, "console") and field(s, "response").startswith("200"), s, "a6")
+
+    # --- Variables, secrets, limits
+    s = app("v1", setup("v1", before="funnel.globals.set('region', 'id');\nconsole.log(funnel.env.get('missing'));") + "x,send,x,x,env,viewenv:Globals,x,dump")
+    add("SC15 globals.set saves to Globals; a missing variable reads as undefined",
+        "region=id" in field(s, "env_view") and "before Log undefined" in field(s, "console"), s, "v1")
+    s = app("v2", setup("v2", before="console.log('token is', funnel.env.get('token'));") + "envname:Staging,env,setvalue:token=tok-SECRET-9,x,tab:1,x,send,x,x,dump")
+    add("SC16 A secret logged by a script shows as •••• in the Console",
+        "tok-SECRET-9" not in field(s, "console") and "token is" in field(s, "console"), s, "v2")
+    s = app("v3", setup("v3", before="while (true) {}") + "x,send,x,x,x,x,dump")
+    add("SC17 Negative: an endless loop is stopped and nothing is sent",
+        hits("/v3") == [] and "Stopped: the script ran longer than 2 s." in field(s, "console"), s, "v3")
+    s = app("v4", setup("v4", before="funnel.env.set('a', ;") + "x,send,x,x,dump")
+    add("SC18 Negative: a syntax error stops the request and says so",
+        hits("/v4") == [] and "SyntaxError" in field(s, "console"), s, "v4")
+    s = app("v5", "sample,tab:1,seturl:%s/v5,x,send,x,x,dump" % base)
+    add("SC19 Edge: without scripts the Console stays empty and the send is unchanged",
+        len(hits("/v5")) == 1 and field(s, "console").startswith("[]"), s, "v5")
+    s = app("v6", setup("v6", before="console.log(funnel.crypto.sha256('abc'), funnel.crypto.base64Decode(funnel.crypto.base64Encode('hé')), funnel.info.requestName, funnel.info.environment);") + "x,send,x,x,dump")
+    add("SC20 crypto and info: sha256, base64 round trip with unicode, request and environment names",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad hé Get user Staging" in field(s, "console"), s, "v6")
+
+    # --- Saved with the request
+    s = app("y1", setup("y1", before="funnel.env.set('ts', 1);", after="funnel.test('t', () => {});") + "x,x,x,x,x,dump")
+    y = yaml_in(os.path.join(d, "y1"))
+    s2 = app("y1", "tab:1,x,send,x,x,dump")
+    add("SC21 Scripts are saved in the collection file and still run after a restart",
+        "scripts:" in y and "before: funnel.env.set('ts', 1);" in y and "after Pass t |" in field(s2, "console"), s2 + "\n" + y[:400], "y1")
+    # --- Scripts run in Tests too, like from the editor
+    sign = "funnel.env.set('sig', 'S-' + 'ok');"
+    check = "funnel.test('status is 200', () => funnel.response.to.have.status(200));"
+    s = app("t1", setup("t1", before=sign, after=check, path="t1/{{sig}}") + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC24 A test step runs its request's scripts: Before signs it, After tests become checks",
+        [g[1] for g in hits("/t1/")] == ["/t1/S-ok"]
+        and "0: Script: status is 200 true" in field(s, "run_checks")
+        and "all passed" in field(s, "runs")
+        and "sig=S-ok" in field(s, "variables_values"), s, "t1")
+
+    wrong = "funnel.test('two is one', () => funnel.expect(2).to.equal(1));"
+    s = app("t2", setup("t2", after=wrong) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC25 Negative: a failing funnel.test fails the step, with its message",
+        "0#1 Failed 200" in field(s, "run_cases") and "0: Script: two is one false" in field(s, "run_checks")
+        and "1 failed" in field(s, "runs"), s, "t2")
+
+    s = app("t3", setup("t3", before=secret) + "x,addtest:1,runtest,x,testwait,x,dump")
+    add("SC26 Negative: a Before script that throws fails the step without sending it",
+        hits("/t3") == [] and "0#1 Failed" in field(s, "run_cases")
+        and "Before request script failed: Error: client_secret is empty (before.js:4)" in field(s, "run_errors"), s, "t3")
+
+    # --- Production protection still holds with scripts in the way
+    post = "funnel.request.method = 'POST';"
+    s = app("p1", setup("p1", before=post) + "envname:Production,x,send,x,x,dump")
+    asked_first = hits("/p1") == []
+    s2 = app("p1b", setup("p1", before=post) + "envname:Production,x,send,x,x,sendanyway,x,x,dump")
+    add("SC22 Negative: a script that turns GET into POST still asks before sending to Production",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and [g[0] for g in hits("/p1")] == ["POST"], s + s2, "p1")
+
+    # Create session needs {{token}}, empty in Production until filled here.
+    steps = "sample,env,viewenv:Production,setvalue:token=t-1,tab:2,seturl:%s/p2,scriptfile:before:%s,envname:Production,x," % (
+        base, script("p2-before", secret))
+    s = app("p2", steps + "send,x,sendanyway,x,x,sendraw,x,x,dump")
+    asked_first = hits("/p2") == []
+    s2 = app("p2b", steps + "send,x,sendanyway,x,x,sendraw,x,sendanyway,x,x,dump")
+    add("SC23 Negative: Send without scripts asks before a POST to Production too",
+        field(s, "dialog").startswith("confirm-production POST") and asked_first
+        and len(hits("/p2")) == 1 and "request Note Sent without scripts" in field(s2, "console"), s + s2, "p2")
+
+    return results
+
+
 def report_cases(tmp):
     """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
     test against a local server, the chat summary, a functional run's
@@ -3012,6 +3500,12 @@ def report_cases(tmp):
     add("R4 CSV has one row per request",
         rows[:1] == ["time_ms,step,status,latency_ms,bytes,error"] and len(rows) == 301
         and sum(",503 Service Unavailable," in r for r in rows) == 12, s, "r1")
+    s5 = app("r5b", load + "exportreport:terminal,x,dump")
+    copied = glob.glob(os.path.join(d, "**", "terminal.txt"), recursive=True)
+    text = read(copied[0]) if copied else ""
+    add("R5b Copy terminal output reads like oha, its secrets masked",
+        "Terminal output copied" in field(s5, "toasts") and text.startswith("❯ oha") and "\nSummary:\n  Count:        300\n" in text
+        and "Response time histogram:" in text and "[503 Service Unavailable]" in text and "b2xkOm9sZA" not in text, s5, "r5b")
     add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
     add("R6 The command panel on the load test page masks the same way",
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
@@ -3164,11 +3658,551 @@ def load_cases(tmp, online):
     results.append(("62 Load test Stop ends the run and keeps a report",
                     "#2 Stopped" in field(s, "load_runs") and "running=false" in s, s, home))
 
+    s = run_app(home, "tests,x,loadconfig,loadcmd:oha -z 60s -c 4,x,runload,x,x,x,x,terminal:open,x,dump:live,stopload,loadwait,x,dump")
+    live = read(os.path.join(home, "state-live.txt"))
+    results.append(("62b The Terminal has a line per second, then says how the test ended",
+                    " requests" in field(live, "terminal_last") and "terminal_open=true" in live
+                    and "Stopped after" in field(s, "terminal_last"), s, home))
+
     if online:
         h = os.path.join(tmp, "load-grpc")
         s = run_app(h, "sample,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
         results.append(("63 gRPC load test over shared connections",
                         "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
+    return results
+
+
+def tool_server():
+    """A local server for the ways from a response into Tools; keeps the paths it was asked for."""
+    import base64
+    import threading
+    import time
+    got = []
+    png = base64.b64encode(tiny_png(2, 1)).decode()
+    bodies = {
+        # Pretty-printed: line 2 is text, line 3 a plain word, line 4 an image.
+        "/values": ("application/json", '{"a":{"b_text":"%s","c_word":"test","d_file":"%s"}}'
+                    % (base64.b64encode(b'{"user":"dina"}').decode(), png)),
+        "/one": ("application/json", '{"a":{"status":"pending"}}'),
+        "/two": ("application/json", '{"a":{"status":"paid"}}'),
+        "/three": ("application/json", '{"a":{"status":"sent"}}'),
+        "/html": ("text/html", "<html>\n<body>hi</body>\n</html>"),
+        "/huge": ("text/plain", "".join("line %07d\n" % i for i in range(500_000))),  # 6.5 MB
+        "/slow": ("application/json", '{"slow":true}'),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            got.append(self.path)
+            if self.path == "/slow":
+                time.sleep(4)
+            ctype, body = bodies.get(self.path, ("application/json", '{"ok":true}'))
+            body = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = LocalServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % server.server_address[1], got
+
+
+def tiny_png(width, height):
+    """A valid RGB image without any library."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\0" + b"\xe4\xac\x59" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def rust_text(text):
+    """How state.txt writes a string."""
+    for a, b in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")):
+        text = text.replace(a, b)
+    return '"%s"' % text
+
+
+def tool_cases(tmp, platform=None):
+    """Tools: Text Diff (JSON, SQL, text), Base64 text, Base64 to file and
+    File to Base64; every way in, limits, wrong input, and that nothing is saved."""
+    import base64
+    import io
+    import zipfile
+    results = []
+    d = os.path.join(tmp, "tools" + (platform or ""))
+    src, out_dir = os.path.join(d, "src"), os.path.join(d, "saved")
+    os.makedirs(src, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    base, got = tool_server()
+    tag = " (windows)" if platform else ""
+    b64 = lambda data: base64.b64encode(data).decode()
+
+    def file(name, data):
+        path = os.path.join(src, name)
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return path
+
+    def app(home, script, wait=800):
+        # "Save as…" writes here instead of opening a dialog.
+        env = {"FUNNEL_REPORT_DIR": os.path.join(out_dir, home)}
+        os.makedirs(env["FUNNEL_REPORT_DIR"], exist_ok=True)
+        if platform:
+            env["FUNNEL_PLATFORM"] = platform
+        return run_app(os.path.join(d, home), script, wait, env=env)
+
+    def add(name, ok, s, home):
+        results.append((name + tag, bool(ok), s, os.path.join(d, home)))
+
+    def kept(home, name):
+        return read(os.path.join(d, home, "state-%s.txt" % name))
+
+    def saved(home, name):
+        try:
+            with open(os.path.join(out_dir, home, name), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def part(s, key, inside):
+        """`inside=` within a line such as tool_result=Some("changed=1 …")."""
+        m = re.search(r"\b%s=(\S+)" % inside, field(s, key))
+        return m.group(1).rstrip('")') if m else ""
+
+    def two(left, right, after="key:cmd+Enter,toolwait,x,", before=""):
+        return ("tools,x,%stoolfile:left:%s,toolfile:right:%s,x,toolwait,%sdump" % (before, left, right, after))
+
+    counts = lambda s: tuple(part(s, "tool_result", k) for k in ("changed", "added", "removed"))
+    left_json = '{"id":"ord_8F2K","status":"pending","total":1.10,"items":[{"qty":2,"sku":"KG"}],"retry":30}'
+    right_json = '{"status":"paid","id":"ord_8F2K","items":[{"sku":"KG","qty":3}],"total":1.10,"note":"x"}'
+    A, B = file("a.json", left_json), file("b.json", right_json)
+
+    # ---- ways in
+    s = app("i1", "sample,click:32:378,x,x,dump")
+    add("T1 The Tools icon opens Text Diff", field(s, "section") == "Tools" and field(s, "tool").startswith("TextDiff"), s, "i1")
+    s = app("i2", "tools,x,clickon:Base64 text,x,dump:codec,clickon:Base64 to file,x,dump:decode,"
+                  "clickon:File to Base64,x,dump:encode,clickon:Text Diff,x,dump")
+    add("T2 The sidebar switches between the four tools",
+        field(kept("i2", "codec"), "tool").startswith("Codec") and field(kept("i2", "decode"), "tool").startswith("Decode")
+        and field(kept("i2", "encode"), "tool").startswith("Encode") and field(s, "tool").startswith("TextDiff"), s, "i2")
+    s = app("i3", "sample,palette,x,typetext:File to Base64,x,key:Enter,x,dump")
+    add("T3 Command palette: Tools: File to Base64",
+        field(s, "section") == "Tools" and field(s, "tool").startswith("Encode") and field(s, "dialog") == "none", s, "i3")
+    s = app("i4", "sample,tool:decode,x,tab:0,x,dump:away,tools,x,dump")
+    add("T4 Tools opens on the tool used last", 
+        field(kept("i4", "away"), "section") == "Collections" and field(s, "section") == "Tools"
+        and field(s, "tool").startswith("Decode"), s, "i4")
+    s = app("i5", "sample,tab:1,seturl:%s/never-sent,tools,x,key:cmd+Enter,x,x,tool:codec,x,key:cmd+Enter,x,x,dump" % base)
+    add("T5 Cmd+Enter in Tools never sends the request behind it", "/never-sent" not in got, s, "i5")
+    s = app("i6", "sample,tab:1,seturl:%s/slow,send,tools,key:Escape,x,x,x,x,x,x,dump" % base)
+    add("T6 Esc in Tools doesn't cancel a request being sent", field(s, "response").startswith("200"), s, "i6")
+    s = app("i7", "tools,x,drop:%s;%s,x,toolwait,x,dump:diff,tab:0,sample,x,tab:0,x,drop:%s,x,x,dump" % (A, B, fx("orders.proto")))
+    diff = kept("i7", "diff")
+    add("T7 Two files dropped on Text Diff fill both sides; elsewhere a drop still opens Import",
+        field(diff, "tool_left_name") == '"a.json"' and field(diff, "tool_right_name") == '"b.json"'
+        and field(diff, "dialog") == "none" and field(s, "dialog").startswith("import"), s + diff, "i7")
+
+    # ---- Text Diff: JSON
+    s = app("d1", two(A, B))
+    add("T10 JSON: opened files are tidied, key order and exact numbers kept",
+        '\\n  \\"total\\": 1.10' in field(s, "tool_left")
+        and field(s, "tool_left").index("status") < field(s, "tool_left").index("total"), s, "d1")
+    add("T11 JSON: the differences are counted, key order ignored",
+        counts(s) == ("2", "1", "1") and part(s, "tool_result", "at") == "1/4", s, "d1")
+    add("T12 JSON: the result has - and + lines",
+        '\\n-   \\"status\\": \\"pending\\"' in field(s, "tool_found")
+        and '\\n+   \\"status\\": \\"paid\\"' in field(s, "tool_found"), s, "d1")
+    order_l, order_r = file("ol.json", '{"a":1,"b":2}'), file("or.json", '{ "b": 2, "a": 1 }')
+    s = app("d2", two(order_l, order_r, "key:cmd+Enter,toolwait,x,dump:same,clickon:Ignore key order,x,toolwait,x,"))
+    same = kept("d2", "same")
+    add("T13 Only the order differs: says so; with Ignore key order off it compares again",
+        "Only spacing and key order differ." in field(same, "tool_result")
+        and "same=None" in field(s, "tool_result") and "ignore_order=false" in field(s, "tool_mode"), s + same, "d2")
+    s = app("d3", two(order_l, order_r, "key:cmd+Enter,toolwait,x,toolastext,x,toolwait,x,"))
+    add("T14 Compare as text shows what the formatting hid",
+        field(s, "tool_mode").startswith("Text") and "same=None" in field(s, "tool_result"), s, "d3")
+    s = app("d4", two(A, A))
+    add("T15 The same file twice: no differences", "Both sides are the same." in field(s, "tool_result"), s, "d4")
+    bad = file("bad.json", '{\n  "id": "é"\n  "tier": 1\n}')
+    s = app("d5", two(bad, B, "x,dump:bad,key:cmd+Enter,x,x,"))
+    note = field(kept("d5", "bad"), "tool_left_note")
+    add("T16 Negative: broken JSON says the line and column, and the text stays as it was",
+        "Invalid JSON: Line 3, column 3: expected" in note and field(s, "tool_left") == rust_text('{\n  "id": "é"\n  "tier": 1\n}'),
+        s, "d5")
+    add("T17 Negative: it can't be compared as JSON", field(s, "tool_result") == "None", s, "d5")
+    s = app("d6", two(bad, B, "x,toolbanner:left,x,toolwait,x,"))
+    add("T18 The banner's Compare as text compares it anyway",
+        field(s, "tool_mode").startswith("Text") and field(s, "tool_result") != "None", s, "d6")
+    s = app("d7", two(bad, B, "x,toolfocus:left,x,typetext:z,x,"))
+    add("T19 Typing takes the banner away", field(s, "tool_left_note") == "None" and field(s, "tool_left").startswith('"z{'), s, "d7")
+    s = app("d8", "tools,x,clickon:Auto format,x," + two(order_l, B, "")[len("tools,x,"):])
+    add("T20 Auto format off: the text stays as it was opened",
+        "auto=false" in field(s, "tool_mode") and field(s, "tool_left") == rust_text('{"a":1,"b":2}'), s, "d8")
+    s = app("d9", "tools,x,clickon:Auto format,x,toolfile:left:%s,x,toolwait,key:cmd+shift+F,x,dump" % order_l)
+    add("T21 Shift+Cmd+F formats on demand", field(s, "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}'), s, "d9")
+
+    # ---- editing
+    s = app("e1", "tools,x,x,typetext:[1],x,typetext: ,x,typetext:2,x,dump")
+    add("T22 Opening Tools puts the cursor on the left; typing goes there", field(s, "tool_left") == '"[1] 2"', s, "e1")
+    s = app("e2", "tools,x,x,pastetext:%s,x,x,dump" % order_l)
+    add("T23 A paste in the editor is tidied and named",
+        field(s, "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}') and field(s, "tool_left_name") == '"Pasted"', s, "e2")
+    s = app("e3", "tools,x,x,typetext:[7],x,toolpaste:right:%s,x,x,dump" % order_l)
+    add("T24 The right side's Paste link doesn't touch the left, which has the cursor",
+        field(s, "tool_left") == '"[7]"' and '\\"a\\": 1' in field(s, "tool_right"), s, "e3")
+    s = app("e4", two(A, B, "toolclear:left,x,dump:cleared,toastaction,x,"))
+    cleared = kept("e4", "cleared")
+    add("T25 Clear empties a side and Undo brings it back, name included",
+        field(cleared, "tool_left") == '""' and "Left side cleared" in field(cleared, "toasts")
+        and "ord_8F2K" in field(s, "tool_left") and field(s, "tool_left_name") == '"a.json"', s + cleared, "e4")
+    s = app("e5", two(A, B, "toolfile:left:%s,x,toolwait,x,dump:new,toastaction,x," % order_l))
+    add("T26 Opening another file over a side can be undone too",
+        field(kept("e5", "new"), "tool_left_name") == '"ol.json"' and field(s, "tool_left_name") == '"a.json"', s, "e5")
+    s = app("e6", two(A, B, "key:F6,x,dump:swapped,key:cmd+Enter,toolwait,x,dump:result,key:F6,x,toolwait,x,"))
+    swapped, result = kept("e6", "swapped"), kept("e6", "result")
+    add("T27 F6 swaps the sides, also in the result (which is compared again)",
+        field(swapped, "tool_left_name") == '"b.json"' and counts(result) == ("2", "1", "1")
+        and '\\n-   \\"note\\"' in field(result, "tool_found") and '\\n+   \\"note\\"' in field(s, "tool_found"), s, "e6")
+    s = app("e7", two(A, B, "key:cmd+Enter,toolwait,x,dump:result,key:cmd+Enter,x,x,typetext:z,x,"))
+    add("T28 Cmd+Enter goes back to editing, with the cursor on the left",
+        field(kept("e7", "result"), "tool_result") != "None" and field(s, "tool_result") == "None"
+        and field(s, "tool_left").startswith('"z{'), s, "e7")
+    s = app("e8", "tools,x,toolfile:left:%s,x,toolwait,key:cmd+Enter,x,clickon:tool-compare,x,dump" % A)
+    add("T29 Negative: one side empty compares nothing", field(s, "tool_result") == "None", s, "e8")
+    s = app("e9", two(A, B, "clickon:tool-compare,x,toolwait,x,dump:result,clickon:tool-edit,x,"))
+    add("T30 The Compare and Edit buttons do the same",
+        counts(kept("e9", "result")) == ("2", "1", "1") and field(s, "tool_result") == "None", s, "e9")
+
+    # ---- moving around the result
+    s = app("n1", two(A, B, "key:cmd+Enter,toolwait,x,key:F7,x,dump:next,key:shift+F7,x,key:shift+F7,x,dump:wrapped,"
+                            "clickon:tool-next,x,clickon:tool-next,x,dump:clicked,clickon:tool-previous,x,"))
+    at = lambda name: part(kept("n1", name), "tool_result", "at")
+    add("T31 F7, Shift+F7 and the arrows step through the differences and wrap around",
+        (at("next"), at("wrapped"), at("clicked"), part(s, "tool_result", "at")) == ("2/4", "4/4", "2/4", "1/4"), s, "n1")
+    s = app("n2", two(A, B, "key:cmd+Enter,toolwait,x,key:cmd+shift+R,x,"))
+    add("T32 Shift+Cmd+R copies the result",
+        field(s, "tool_copied").startswith('Some("  {') and "Copied to clipboard" in field(s, "toasts"), s, "n2")
+    lines = ["line %d" % i for i in range(60)]
+    other = list(lines)
+    other[30] = "line 30 changed"
+    L1, L2 = file("l1.txt", "\n".join(lines)), file("l2.txt", "\n".join(other))
+    text_mode = "clickon:seg-Text,x,"
+    s = app("n3", two(L1, L2, "key:cmd+Enter,toolwait,x,x,dump:folded,clickon:tool-fold,x,", text_mode))
+    folded = kept("n3", "folded")
+    add("T33 Unchanged lines fold, and a click opens them",
+        part(folded, "tool_result", "folds") == "2" and part(s, "tool_result", "folds") == "1"
+        and counts(s) == ("1", "0", "0"), s + folded, "n3")
+
+    # ---- SQL and text
+    q1 = file("q1.sql", "select o.id , c.email from orders o where o.status='pending' limit 50")
+    q2 = file("q2.sql", "SELECT o.id, c.email\nFROM orders o\nWHERE o.status = 'paid' LIMIT 100")
+    sql_mode = "clickon:seg-SQL,x,"
+    s = app("q1", two(q1, q2, before=sql_mode))
+    add("T40 SQL: both sides are tidied, so only real changes show",
+        field(s, "tool_left").startswith(rust_text("SELECT\n  o.id,\n  c.email\nFROM")[:-1]) and counts(s) == ("2", "0", "0"), s, "q1")
+    q3 = file("q3.sql", "SELECT O.ID from x")
+    q4 = file("q4.sql", "select O.ID\nFROM x")
+    s = app("q2", two(q3, q4, before=sql_mode))
+    add("T41 SQL: keyword case and spacing alone are no difference", "Both sides are the same." in field(s, "tool_result"), s, "q2")
+    open_quote = file("q5.sql", "SELECT id\nFROM o\nWHERE o.status = 'pending")
+    s = app("q3", two(open_quote, q2, "x,", sql_mode))
+    add("T42 Negative: a quote that never closes says where",
+        "Unclosed quote: Line 3, column 18" in field(s, "tool_left_note"), s, "q3")
+    dialects = file("q6.sql", "SELECT $$it's$$, 'it''s', 'C:\\', \"a'b\", `c\"d` -- it's\nFROM t WHERE a = {{id}} AND b = :b")
+    s = app("q4", two(dialects, q2, before=sql_mode))
+    add("T43 Edge: dialect quotes, comments and {{variables}} aren't errors and keep their text",
+        field(s, "tool_left_note") == "None" and field(s, "tool_result") != "None" and "{{id}}" in field(s, "tool_left")
+        and "$$it's$$" in field(s, "tool_left") and "'it''s'" in field(s, "tool_left"), s, "q4")
+    s = app("q5", two(bad, B, "x,dump:json,clickon:seg-Text,x,"))
+    add("T44 Switching the mode takes a JSON error away",
+        "Invalid JSON" in field(kept("q5", "json"), "tool_left_note") and field(s, "tool_left_note") == "None", s, "q5")
+    crlf, lf = file("crlf.txt", b"a\r\nb\r\n"), file("lf.txt", b"a\nb\n")
+    s = app("x1", two(crlf, lf, before=text_mode))
+    add("T45 Text: line endings alone are no difference", "Only line endings differ." in field(s, "tool_result"), s, "x1")
+    odd = file("odd.txt", "Ünï ☕ 日本\n\ttab\n" + "x" * 5000)
+    odd2 = file("odd2.txt", "Ünï ☕ 中国\n\ttab\n" + "x" * 4999 + "y")
+    s = app("x2", two(odd, odd2, before=text_mode))
+    add("T46 Edge: Unicode, tabs and a 5,000-character line compare without trouble", counts(s) == ("2", "0", "0"), s, "x2")
+    bom = file("bom.json", b"\xef\xbb\xbf" + b'{"a":1}')
+    s = app("x3", two(bom, order_l, ""))
+    add("T47 Edge: a byte-order mark is dropped", field(s, "tool_left") == rust_text('{\n  "a": 1\n}'), s, "x3")
+
+    # ---- limits
+    many = ["{ \"id\": %d }" % i for i in range(60_000)]
+    few = list(many)
+    few[40_000] = "{ \"id\": -1 }"
+    M1, M2 = file("m1.txt", "\n".join(many)), file("m2.txt", "\n".join(few))
+    s = app("l1", two(M1, M2, "key:cmd+Enter,x,toolwait,x,x,", text_mode))
+    add("T50 One change in 60,000 lines still lines up",
+        "aligned=true" in field(s, "tool_result") and counts(s) == ("1", "0", "0"), s, "l1")
+    W1 = file("w1.txt", "\n".join("a%d" % i for i in range(2100)))
+    W2 = file("w2.txt", "\n".join("b%d" % i for i in range(2100)))
+    s = app("l2", two(W1, W2, "key:cmd+Enter,x,toolwait,x,", text_mode))
+    add("T51 Edge: too many different lines aren't aligned, but are shown",
+        "aligned=false" in field(s, "tool_result") and counts(s) == ("0", "2100", "2100")
+        and part(s, "tool_result", "at") == "1/1", s, "l2")
+    big = file("big.txt", b"x" * (5 * 1024 * 1024 + 1))
+    s = app("l3", two(big, B, "x,"))
+    add("T52 Negative: a text file over 5 MB is refused, with its size",
+        "Too large: big.txt is 5.0 MB. Text Diff opens files up to 5.0 MB. [Choose another" in field(s, "tool_left_note")
+        and field(s, "tool_left") == '""', s, "l3")
+    s = app("l3b", "tools,x,x,pastetext:%s,x,x,dump" % big)
+    add("T52a Negative: pasting over 5 MB with the cursor in the editor is refused too",
+        "Too large: The text is 5.0 MB. The limit is 5.0 MB." in field(s, "tool_left_note")
+        and field(s, "tool_left") == '""', s, "l3b")
+    picture = file("logo.png", tiny_png(3, 2))
+    s = app("l4", two(picture, B, "x,"))
+    add("T53 Negative: a file that isn't text says so", "Not text: logo.png isn't UTF-8 text." in field(s, "tool_left_note"), s, "l4")
+    s = app("l5", two(os.path.join(src, "gone.json"), B, "x,"))
+    add("T54 Negative: a file that isn't there says why", "Couldn't open" in field(s, "toasts"), s, "l5")
+    empty = file("empty.txt", b"")
+    s = app("l6", two(empty, B, "key:cmd+Enter,x,"))
+    add("T55 Edge: an empty file opens and compares nothing", field(s, "tool_result") == "None" and field(s, "dialog") == "none", s, "l6")
+    deep = file("deep.json", "[" * 5000 + "]" * 5000)
+    s = app("l7", two(deep, B, "x,"))
+    add("T56 Edge: JSON nested 5,000 deep is refused, not a crash", "nested too deeply" in field(s, "tool_left_note"), s, "l7")
+
+    # ---- Base64 text
+    words = '{"user":"dina"}\nKirim ☕'
+    plain = file("plain.txt", words)
+    out = lambda s: field(s, "tool_codec_output")
+    to_decode = "tool:codec,x,clickon:seg-Decode,x,"
+    s = app("c1", "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+shift+R,x,dump" % plain)
+    add("T60 Encode: text on the left becomes Base64 on the right; Shift+Cmd+R copies it",
+        out(s) == rust_text(b64(words.encode())) and field(s, "tool_codec_decode") == "false"
+        and field(s, "tool_copied") == 'Some("%s")' % b64(words.encode()), s, "c1")
+    coded = file("coded.txt", b64(words.encode()))
+    s = app("c2", to_decode + "toolpaste:codec:%s,x,x,dump" % coded)
+    add("T61 Decode: Base64 on the left becomes text on the right, Unicode included",
+        out(s) == rust_text(words) and field(s, "tool_codec_decode") == "true", s, "c2")
+    s = app("c3", "tool:codec,x,x,typetext:h,x,typetext:i,x,dump:hi,key:F6,x,dump:swapped,clickon:tool-swap,x,dump")
+    hi, swapped = kept("c3", "hi"), kept("c3", "swapped")
+    add("T62 Typing works at once; F6 and Swap turn the result into the input and back",
+        out(hi) == '"aGk="' and field(swapped, "tool_codec") == '"aGk="' and out(swapped) == '"hi"'
+        and field(swapped, "tool_codec_decode") == "true"
+        and field(s, "tool_codec") == '"hi"' and out(s) == '"aGk="', s + hi + swapped, "c3")
+    for i, (what, text, want) in enumerate([
+            ("URL-safe", "Pj4_Pz8-", ">>???>"), ("a data URL", "data:text/plain;base64,aGk=", "hi"),
+            ("wrapped lines", "aG\r\nVs\n bG8=", "hello"), ("no padding", "aGVsbG8", "hello")]):
+        f = file("form%d.txt" % i, text)
+        s = app("c4%d" % i, to_decode + "toolpaste:codec:%s,x,x,dump" % f)
+        add("T63 Decode takes " + what, out(s) == rust_text(want), s, "c4%d" % i)
+    wrong = file("wrong.txt", "YWJj\nYW%j")
+    s = app("c5", to_decode + "toolpaste:codec:%s,x,x,toolbanner:codec,x,x,typetext:Z,x,dump:typed,"
+                              "toolpaste:codec:%s,x,x,dump" % (wrong, wrong))
+    add("T64 Negative: a wrong character is placed, and Go to it puts the cursor before it",
+        "Not Base64: Character 8 (line 2, column 3): \\\"%\\\" isn't allowed. [Go to it]" in field(s, "tool_codec_note")
+        and field(kept("c5", "typed"), "tool_codec") == rust_text("YWJj\nYWZ%j"), s, "c5")
+    s = app("c6", to_decode + "toolpaste:codec:%s,x,x,dump:ok,toolfocus:codec,x,typetext:%%,x,key:F6,x,dump" % coded)
+    add("T65 Negative: an error empties the old result, and there is nothing to swap",
+        out(kept("c6", "ok")) == rust_text(words) and out(s) == '""'
+        and field(s, "tool_codec_decode") == "true" and field(s, "tool_codec").startswith('"%'), s, "c6")
+    cut = file("cut.txt", "YWJjY")
+    s = app("c7", to_decode + "toolpaste:codec:%s,x,x,dump:cut,clickon:seg-Encode,x,x,dump" % cut)
+    add("T66 Negative: Base64 that stops early says so; picking Encode keeps the text and works it out again",
+        "Cut short" in field(kept("c7", "cut"), "tool_codec_note") and field(s, "tool_codec") == '"YWJjY"'
+        and field(s, "tool_codec_note") == "None" and out(s) == rust_text(b64(b"YWJjY")), s, "c7")
+    image = file("image.b64", b64(tiny_png(3, 2)))
+    s = app("c8", to_decode + "toolpaste:codec:%s,x,x,dump:note,toolbanner:codec,x,toolwait,x,dump" % image)
+    add("T67 Bytes that aren't text say what they are, and Open as file takes them along",
+        "Not text: These bytes look like PNG. [Open as file]" in field(kept("c8", "note"), "tool_codec_result")
+        and field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "c8")
+    s = app("c9", "tool:codec,x,toolfile:codec:%s,x,toolwait,x,dump:big,toolbanner:codec,x,toolwait,x,dump" % big)
+    add("T68 Text over 5 MB is refused; its banner opens it in File to Base64",
+        "[Use File to Base64]" in field(kept("c9", "big"), "tool_codec_note") and field(s, "tool").startswith("Encode")
+        and "bytes=5242881" in field(s, "tool_encoded"), s, "c9")
+    s = app("c10", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump:cleared,toastaction,x,dump" % plain)
+    add("T69 Clear empties both sides, and Undo works the result out again",
+        field(kept("c10", "cleared"), "tool_codec") == '""' and out(kept("c10", "cleared")) == '""'
+        and field(s, "tool_codec") == rust_text(words) and out(s) == rust_text(b64(words.encode())), s, "c10")
+
+    # The divider is in the middle of the work area, 284 px from the left.
+    s = app("c11", "tool:codec,x,toolpaste:codec:%s,x,x,drag:782:400:882:400,x,x,dump:moved,tool:left,x,dump:diff,"
+                   "tool:codec,x,dblclick:882:400,x,x,dump" % plain)
+    share = lambda st: float((re.search(r"split=Some\(([\d.]+)\)", field(st, "tool")) or [0, 0])[1])
+    add("T69a The divider can be dragged, is the same in every tool, and a double-click puts it back",
+        0.55 < share(kept("c11", "moved")) < 0.65 and share(kept("c11", "diff")) == share(kept("c11", "moved"))
+        and "split=None" in field(s, "tool"), s, "c11")
+    s = app("c12", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:860:150,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:860:150,x,clickon:Use as input,x,x,dump" % plain)
+    add("T69b Right-click on the result: Copy all, and Use as input swaps",
+        field(kept("c12", "copied"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_codec") == rust_text(b64(words.encode())) and out(s) == rust_text(words), s, "c12")
+    s = app("c12b", "tool:codec,x,toolpaste:codec:%s,x,x,rclick:900:600,x,clickon:Copy all,x,dump:result,"
+                    "rclick:400:600,x,clickon:Copy all,x,dump" % plain)
+    add("T69b2 Right-click works on the empty space too: under the result and in the input",
+        field(kept("c12b", "result"), "tool_copied") == 'Some("%s")' % b64(words.encode())
+        and field(s, "tool_copied") == "Some(%s)" % rust_text(words), s, "c12b")
+    s = app("c13", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:782:500:882:500,x,x,dump:moved,rclick:400:180,x,"
+                             "clickon:Copy left line,x,"))
+    add("T69c The result of Text Diff: the divider moves over it, and a right-click copies a line",
+        0.55 < share(kept("c13", "moved")) < 0.65 and field(s, "tool_copied") == 'Some("{")', s, "c13")
+    # Rows start at y 162 (22 px each); the right side's text at x 782 + 50.
+    s = app("c15", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:834:195:1000:195,x,copyevent,x,x,dump:right,"
+                             "rclick:860:195,x,clickon:Copy selection,x,dump:menu,drag:336:173:450:195,x,copyevent,x,x,"
+                             "dump:left,click:500:640,x,x,"))
+    marked = lambda name: field(kept("c15", name), "tool_marked")
+    add("T69e The result can be marked on the right and on the left, copied with Cmd+C or the menu, and let go",
+        marked("right") == 'Some("  \\"id\\": \\"ord_8F2K\\",")' and field(kept("c15", "right"), "tool_copied") == marked("right")
+        and marked("menu") == marked("right") and marked("left").startswith('Some("{\\n  ')
+        and field(kept("c15", "left"), "tool_copied") == marked("left") and field(s, "tool_marked") == "None", s, "c15")
+    s = app("c16", "tools,x,clickon:Auto format,x,toolfile:left:%s,x,toolwait,x,x,clickon:tool-format-0,x,x,dump:one,"
+                   "clickon:seg-Text,x,x,dump" % order_l)
+    add("T69f Format on one side tidies it without comparing",
+        field(kept("c16", "one"), "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}')
+        and field(s, "tool_result") == "None", s, "c16")
+    s = app("c17", "tools,x,toolfile:left:%s,x,toolwait,x,x,rclick:500:600,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:500:600,x,clickon:Clear,x,x,dump" % M1)
+    add("T69g Large text, which can't be edited, has the menu too",
+        field(kept("c17", "copied"), "tool_copied").startswith('Some("{ \\"id\\": 0 }') and field(s, "tool_left") == '""', s, "c17")
+    s = app("c18", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,rclick:1000:400,x,clickon:Save as…,x,x,dump"
+            % file("menu.b64", b64(tiny_png(3, 2))))
+    add("T69h Right-click on the file that was found saves it", saved("c18", "decoded.png") == tiny_png(3, 2), s, "c18")
+    s = app("c14", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump" % plain)
+    add("T69d An emptied side is no longer called Pasted", field(s, "tool_codec_name") == '""', s, "c14")
+
+    # ---- Base64 to file
+    png = tiny_png(3, 2)
+    book = io.BytesIO()
+    with zipfile.ZipFile(book, "w") as z:
+        z.writestr("[Content_Types].xml", "<x/>")
+        z.writestr("xl/workbook.xml", "<workbook/>")
+    letter = io.BytesIO()
+    with zipfile.ZipFile(letter, "w") as z:
+        z.writestr("word/document.xml", "<x/>")
+    xls = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 64 + "Workbook".encode("utf-16-le") + b"\0" * 64
+    pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    for kind, ext, data, known in [
+            ("Png", "png", png, True), ("Pdf", "pdf", pdf, True), ("Xlsx", "xlsx", book.getvalue(), True),
+            ("Xls", "xls", xls, True), ("Gif", "gif", b"GIF89a" + b"\0" * 20, True),
+            ("Webp", "webp", b"RIFF\0\0\0\0WEBPVP8 " + b"\0" * 8, True),
+            ("Jpg", "jpg", b"\xff\xd8\xff\xe0" + b"\0" * 20, True),
+            ("Other", "bin", letter.getvalue(), False)]:
+        home = "f-" + ext
+        f = file("as-%s.b64" % ext, b64(data))
+        s = app(home, "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,x,dump" % f)
+        add("T70 %s is found from its bytes and saved byte for byte" % ext.upper(),
+            field(s, "tool_decoded_as") == '%s name="decoded.%s"' % (kind, ext)
+            and ("None bytes" in field(s, "tool_decoded")) != known and saved(home, "decoded." + ext) == data, s, home)
+    s = app("f-png", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump" % file("as-png.b64", b64(png)))
+    add("T71 An image has its size and a preview", "size=Some((3, 2)) preview=true" in field(s, "tool_decoded"), s, "f-png")
+    s = app("f-jpg", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump" % os.path.join(src, "as-jpg.b64"))
+    add("T72 Edge: a broken image has no preview and still can be saved",
+        "preview=false" in field(s, "tool_decoded") and saved("f-jpg", "decoded.jpg") is not None, s, "f-jpg")
+    as_pdf = os.path.join(src, "as-pdf.b64")
+    s = app("f1", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,tooltype:xlsx,x,dump:xlsx,key:cmd+S,x,tooltype:auto,x,dump" % as_pdf)
+    add("T73 Choosing XLSX for a PDF renames it, doesn't convert it, and Auto goes back",
+        field(kept("f1", "xlsx"), "tool_decoded_as") == 'Xlsx name="decoded.xlsx"' and saved("f1", "decoded.xlsx") == pdf
+        and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
+    s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
+    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:no/such/folder.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    add("T75 Negative: a save that fails says so", "Couldn't save" in field(s, "toasts"), s, "f3")
+    s = app("f4", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump:ok,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,dump" % (as_pdf, wrong))
+    add("T76 Negative: bad Base64 takes the old file away, so nothing stale is saved",
+        "Pdf" in field(kept("f4", "ok"), "tool_decoded") and field(s, "tool_decoded") == "None"
+        and "Not Base64" in field(s, "tool_decode_note") and saved("f4", "decoded.pdf") is None, s, "f4")
+    heavy = os.urandom(6 * 1024 * 1024)
+    s = app("f5", "tool:decode,x,toolfile:decode:%s,x,toolwait,x,toolwait,key:cmd+S,x,x,dump" % file("heavy.b64", b64(heavy)), 2000)
+    add("T77 8 MB of Base64 is decoded in the background and saved whole", saved("f5", "decoded.bin") == heavy, s, "f5")
+    over = file("over.b64", b"QUJD" * (7 * 1024 * 1024))
+    s = app("f6", "tool:decode,x,toolfile:decode:%s,x,toolwait,x,dump" % over)
+    add("T78 Negative: Base64 of a file over 20 MB is refused", "Too large: over.b64 is 28.0 MB" in field(s, "tool_decode_note"), s, "f6")
+    s = app("f7", "tool:decode,x,click:700:500,x,key:Escape,x,pastetext:%s,x,toolwait,x,dump" % as_pdf)
+    add("T79 A paste with no cursor anywhere lands in the editor", "Pdf" in field(s, "tool_decoded"), s, "f7")
+
+    # ---- File to Base64
+    logo = file("logo-funnel.png", png)
+    want = "data:image/png;base64," + b64(png)
+    s = app("o1", "tool:encode,x,drop:%s,x,toolwait,x,key:cmd+shift+R,x,dump" % logo)
+    add("T80 A dropped image becomes a data URL; Shift+Cmd+R copies it",
+        field(s, "tool_output").startswith(rust_text(want)) and field(s, "tool_copied") == 'Some("%s")' % want, s, "o1")
+    s = app("o2", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,clickon:Data URL,x,dump:plain,clickon:seg-76,x,x,dump" % logo)
+    wrapped = "\n".join(re.findall(".{1,76}", b64(png)))
+    add("T81 Without Data URL it is plain Base64, and can be wrapped",
+        field(kept("o2", "plain"), "tool_output").startswith(rust_text(b64(png)))
+        and field(s, "tool_output").startswith(rust_text(wrapped)), s, "o2")
+    s = app("o3", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % big)
+    add("T82 Edge: the copied text is all of it, not the part on screen",
+        "len=%d" % (len("data:application/octet-stream;base64,") + 4 * ((5 * 1024 * 1024 + 1 + 2) // 3)) in field(s, "tool_output"), s, "o3")
+    huge = file("huge.bin", b"\0" * (20 * 1024 * 1024 + 1))
+    s = app("o4", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,toolfile:encode:%s,x,toolwait,x,dump" % (logo, huge))
+    add("T83 Negative: a file over 20 MB is refused, and the one before stays",
+        "Too large: huge.bin is 20.0 MB. The limit is 20.0 MB." in field(s, "tool_encoded") and "Png" in field(s, "tool_encoded"), s, "o4")
+    s = app("o5", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump:empty,toolclear:encode,x,dump" % empty)
+    add("T84 Edge: an empty file encodes without trouble, and Clear empties the page",
+        "bytes=0" in field(kept("o5", "empty"), "tool_encoded") and field(s, "tool_encoded").startswith("None"), s, "o5")
+    s = app("o6", "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % src)
+    add("T85 Negative: a folder isn't opened", "Couldn't open" in field(s, "toasts") and field(s, "tool_encoded").startswith("None"), s, "o6")
+
+    # ---- from a response (line 2 of the body is at y 295, as in the capture cases)
+    ask = "sample,tab:1,seturl:%s%s,send,x,x,rclick:%d:%d,x,"
+    s = app("r1", ask % (base, "/values", 940, 295) + "clickon:Decode Base64,x,x,dump")
+    add("T90 Right-click a Base64 text value: Decode Base64 opens it as text, in the Decode direction",
+        field(s, "section") == "Tools" and field(s, "tool").startswith("Codec")
+        and field(s, "tool_codec_decode") == "true"
+        and field(s, "tool_codec_output") == rust_text('{"user":"dina"}'), s, "r1")
+    s = app("r2", ask % (base, "/values", 940, 339) + "clickon:Decode Base64,x,toolwait,x,dump")
+    add("T91 Right-click a Base64 image: Decode Base64 opens it as a file",
+        field(s, "tool").startswith("Decode") and "Png" in field(s, "tool_decoded"), s, "r2")
+    s = app("r3", ask % (base, "/values", 940, 317) + "clickon:Decode Base64,x,x,dump")
+    add("T92 Negative: a plain word has no Decode Base64", field(s, "section") == "Collections", s, "r3")
+    again = "tab:1,seturl:%s%s,send,x,x,rclick:940:295,x,clickon:Open body in Text Diff,x,x,toolwait,x,"
+    to_diff = "clickon:Open body in Text Diff,x,x,"
+    s = app("r4", ask % (base, "/one", 940, 295) + to_diff + "dump:one," + again % (base, "/two") + "dump:two,"
+            + again % (base, "/three") + "dump:three,toastaction,x,x,dump")
+    one, second, third = kept("r4", "one"), kept("r4", "two"), kept("r4", "three")
+    add("T93 Open body in Text Diff fills the left, then the right and compares",
+        "pending" in field(one, "tool_left") and field(one, "tool_result") == "None"
+        and "paid" in field(second, "tool_right") and counts(second) == ("1", "0", "0"), s + one + second, "r4")
+    add("T94 With both sides filled the right is replaced, and Undo brings it back",
+        "pending" in field(third, "tool_left") and "sent" in field(third, "tool_right")
+        and "Right side replaced" in field(third, "toasts") and "paid" in field(s, "tool_right"), s + third, "r4")
+    s = app("r5", ask % (base, "/html", 940, 273) + to_diff + "dump")
+    add("T95 A body that isn't JSON can be compared too",
+        field(s, "section") == "Tools" and "<body>hi</body>" in field(s, "tool_left"), s, "r5")
+    s = app("r6", "sample,tab:1,seturl:%s/huge,send,x,x,x,rclick:940:420,x,%sx,dump" % (base, to_diff), 2000)
+    add("T96 Edge: a response cut at 5 MB says only its start is here",
+        "Large: Only the first 5.0 MB of this response is here." in field(s, "tool_left_note"), s, "r6")
+
+    # ---- nothing is saved, nothing breaks
+    secret = file("secret.json", '{"token":"tool-secret-9f2c"}')
+    home = os.path.join(d, "p1")
+    s = app("p1", "sample,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
+                  "tool:codec,x,toolpaste:codec:%s,x,x,key:cmd+S,x,x,x,dump" % (secret, B, secret))
+    found = []
+    for root, _, files in os.walk(home):
+        for name in files:
+            if name.startswith("state") or name in ("shot.png", "stderr.txt"):
+                continue
+            with open(os.path.join(root, name), "rb") as f:
+                data = f.read()
+            if b"tool-secret" in data or b64(b'{"token":"tool-secret')[:20].encode() in data:
+                found.append(name)
+    add("T100 Nothing put into Tools is written to disk",
+        "tool-secret" in field(s, "tool_codec") and not found, s + "\n".join(found), "p1")
+    s = app("p1", "tools,x,dump")
+    add("T101 After a restart Tools is empty", field(s, "tool_left") == '""' and field(s, "tool_codec") == '""', s, "p1")
+    s = app("p2", "sample,winsize:1024:640,x,tools,x,toolfile:left:%s,toolfile:right:%s,x,toolwait,key:cmd+Enter,x,toolwait,x,"
+                  "key:cmd+Enter,x,tool:codec,x,toolpaste:codec:%s,x,clickon:seg-Decode,x,clickon:seg-Encode,x,key:F6,x,tool:decode,x,toolpaste:decode:%s,x,toolwait,x,"
+                  "tool:encode,x,toolfile:encode:%s,x,toolwait,x,dump" % (bad, B, plain, image, logo))
+    add("T102 Every tool draws at the minimum window size",
+        field(s, "tool").startswith("Encode") and "Png" in field(s, "tool_decoded"), s, "p2")
     return results
 
 
@@ -3229,6 +4263,8 @@ def main():
     if not args.k or args.k in ("layout", "tree", "divider", "edge"):
         results += group("layout", lambda: layout_cases(tmp))
         results += group("minimize", lambda: minimize_cases(tmp))
+    if not args.k or args.k.lower() in ("grpc", "method", "picker", "edge", "negative"):
+        results += group("method_search", lambda: method_search_cases(tmp))
     if not args.k or args.k.lower() in ("instance", "windows", "race"):
         results += group("instance", lambda: instance_cases(tmp))
     if not args.k or args.k.lower() in ("reopen", "tabs", "race"):
@@ -3276,8 +4312,16 @@ def main():
     if not args.k or args.k.lower() in ("git", "race"):
         results += group("race", lambda: race_cases(tmp))
         results += group("race (windows)", lambda: race_cases(tmp, "windows"))
+    if not args.k or args.k.lower() in ("envpage", "env", "globals", "tabs", "edge", "negative"):
+        results += group("env_page", lambda: env_page_cases(tmp))
+    if not args.k or args.k.lower() in ("scripts", "script", "edge", "negative"):
+        results += group("scripts", lambda: script_cases(tmp))
     if not args.k or args.k.lower() in ("stability", "hang", "race", "edge", "negative", "ws", "load"):
         results += group("stability", lambda: stability_cases(tmp))
+    if not args.k or args.k.lower() in ("tools", "tool", "diff", "base64", "edge", "negative"):
+        results += group("tools", lambda: tool_cases(tmp))
+    if not args.k or args.k.lower() in ("tools", "toolswin"):
+        results += group("tools (windows)", lambda: tool_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += group("privacy", lambda: privacy_cases(tmp, not args.offline))
 

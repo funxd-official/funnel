@@ -351,10 +351,8 @@ fn inspector(ui: &mut Ui, tab: &mut Tab) {
                     tree(ui, "root", &v, prev.as_ref(), 0);
                 });
         }
-        (_, parsed) => {
-            let pretty = parsed
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .unwrap_or(text);
+        _ => {
+            let pretty = funnel_domain::json::pretty(&text).unwrap_or(text);
             code_view(ui, "inspector_raw", &pretty, Lang::guess(&pretty));
         }
     }

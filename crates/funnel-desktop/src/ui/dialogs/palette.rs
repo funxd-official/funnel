@@ -1,7 +1,7 @@
 //! ⌘K command palette: every menu action plus every request, fuzzy-matched.
 
 use crate::actions::Action;
-use crate::state::{AppState, Dialog, Section, SettingsPage};
+use crate::state::{AppState, Dialog, Section, SettingsPage, Tool, ToolAction};
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Margin, RichText, Sense};
 
@@ -36,6 +36,14 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Go to Environments", Action::Section(Section::Env)),
         cmd("Go to Tests", Action::Section(Section::Tests)),
         cmd("Go to Git", Action::Section(Section::Git)),
+        cmd("Go to Tools", Action::Section(Section::Tools)),
+        cmd("Tools: Text Diff", Action::Tool(ToolAction::Show(Tool::TextDiff))),
+        cmd(
+            "Tools: Base64 text (encode, decode)",
+            Action::Tool(ToolAction::Show(Tool::Codec)),
+        ),
+        cmd("Tools: Base64 to file", Action::Tool(ToolAction::Show(Tool::Decode))),
+        cmd("Tools: File to Base64", Action::Tool(ToolAction::Show(Tool::Encode))),
         cmd("Settings", Action::OpenSettings(SettingsPage::Requests)),
         cmd("Keyboard shortcuts", Action::OpenShortcuts),
         if state.settings.response_below {
@@ -85,6 +93,15 @@ fn entries(state: &AppState) -> Vec<Entry> {
             3,
             cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
         );
+        if matches!(run, crate::actions::ReportRun::Load(_)) {
+            list.insert(
+                4,
+                cmd(
+                    "Copy terminal output",
+                    Action::ExportReport(run, ReportFormat::Terminal),
+                ),
+            );
+        }
     }
     // The first command matches the page the user is looking at.
     let on_tests = state.section == Section::Tests;

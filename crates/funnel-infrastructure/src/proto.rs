@@ -188,6 +188,45 @@ fn is_descriptor_set(path: &Path) -> bool {
         .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc")
 }
 
+/// Google's standard error details, which few servers' own files import.
+pub(crate) fn error_details() -> &'static DescriptorPool {
+    const SOURCE: &str = r#"syntax = "proto3"; package google.rpc; import "google/protobuf/duration.proto";
+        message ErrorInfo { string reason = 1; string domain = 2; map<string, string> metadata = 3; }
+        message RetryInfo { google.protobuf.Duration retry_delay = 1; }
+        message DebugInfo { repeated string stack_entries = 1; string detail = 2; }
+        message QuotaFailure { message Violation { string subject = 1; string description = 2; }
+            repeated Violation violations = 1; }
+        message PreconditionFailure { message Violation { string type = 1; string subject = 2; string description = 3; }
+            repeated Violation violations = 1; }
+        message BadRequest { message FieldViolation { string field = 1; string description = 2; string reason = 3; }
+            repeated FieldViolation field_violations = 1; }
+        message RequestInfo { string request_id = 1; string serving_data = 2; }
+        message ResourceInfo { string resource_type = 1; string resource_name = 2; string owner = 3; string description = 4; }
+        message Help { message Link { string description = 1; string url = 2; } repeated Link links = 1; }
+        message LocalizedMessage { string locale = 1; string message = 2; }"#;
+    struct Own;
+    impl protox::file::FileResolver for Own {
+        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+            match name {
+                "google/rpc/error_details.proto" => protox::file::File::from_source(name, SOURCE),
+                _ => Err(protox::Error::file_not_found(name)),
+            }
+        }
+    }
+    static POOL: std::sync::OnceLock<DescriptorPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut resolver = protox::file::ChainFileResolver::new();
+        resolver.add(Own);
+        resolver.add(protox::file::GoogleFileResolver::new());
+        let mut compiler = protox::Compiler::with_file_resolver(resolver);
+        compiler.include_imports(true);
+        compiler
+            .open_file("google/rpc/error_details.proto")
+            .expect("Funnel's own proto compiles");
+        compiler.descriptor_pool()
+    })
+}
+
 /// JSON → protobuf message, reporting the line of the first problem.
 pub fn parse_message(desc: MessageDescriptor, json: &str) -> Result<DynamicMessage, SchemaIssue> {
     let text = if json.trim().is_empty() { "{}" } else { json };
@@ -373,8 +412,38 @@ fn describe(e: &protox::Error) -> String {
 }
 
 fn example(desc: &MessageDescriptor, depth: usize) -> Value {
+    // Types with a JSON form of their own.
+    match desc.full_name().strip_prefix("google.protobuf.") {
+        Some("Timestamp") => return json!("2026-01-01T00:00:00Z"),
+        Some("Duration") => return json!("1s"),
+        Some("Struct") => return json!({}),
+        Some("ListValue") => return json!([]),
+        Some("Value") => return Value::Null,
+        Some("FieldMask") => return json!(""),
+        // Holds any message; this one has nothing to fill in.
+        Some("Any") => {
+            let empty = "google.protobuf.Empty";
+            let known = desc.parent_pool().get_message_by_name(empty).is_some();
+            return known
+                .then(|| json!({"@type": format!("type.googleapis.com/{empty}"), "value": {}}))
+                .into();
+        }
+        Some(
+            "DoubleValue" | "FloatValue" | "Int64Value" | "UInt64Value" | "Int32Value" | "UInt32Value" | "BoolValue"
+            | "StringValue" | "BytesValue",
+        ) => {
+            let value = desc.get_field_by_name("value");
+            return value.map(|f| field_example(&f, depth)).into();
+        }
+        _ => {}
+    }
     let mut obj = Map::new();
     for field in desc.fields() {
+        // Only one of a oneof can be set.
+        let first = field.containing_oneof().and_then(|o| o.fields().next());
+        if first.is_some_and(|f| f != field) {
+            continue;
+        }
         obj.insert(field.name().to_string(), field_example(&field, depth));
     }
     Value::Object(obj)
@@ -392,12 +461,8 @@ fn field_example(field: &FieldDescriptor, depth: usize) -> Value {
         Kind::Int64 | Kind::Uint64 | Kind::Sint64 | Kind::Fixed64 | Kind::Sfixed64 => json!("0"),
         Kind::Int32 | Kind::Uint32 | Kind::Sint32 | Kind::Fixed32 | Kind::Sfixed32 => json!(0),
         Kind::Enum(e) => json!(e.values().next().map(|v| v.name().to_string()).unwrap_or_default()),
-        Kind::Message(m) => match m.full_name() {
-            "google.protobuf.Timestamp" => json!("2026-01-01T00:00:00Z"),
-            "google.protobuf.Duration" => json!("1s"),
-            _ if depth >= 3 => json!({}),
-            _ => example(&m, depth + 1),
-        },
+        Kind::Message(m) if depth >= 3 && !m.full_name().starts_with("google.protobuf.") => json!({}),
+        Kind::Message(m) => example(&m, depth + 1),
     };
     if field.is_list() {
         json!([single])
@@ -614,7 +679,7 @@ mod imports {
             }
             if chars[i] == '[' {
                 let end = bracket_end(&chars, i);
-                let inner: String = chars[i + 1..end.saturating_sub(1)].iter().collect();
+                let inner: String = chars[i + 1..end.saturating_sub(1).max(i + 1)].iter().collect();
                 let kept: Vec<String> = split_top(&inner)
                     .into_iter()
                     .filter(|e| !is_option(e))
@@ -719,5 +784,80 @@ mod imports {
             parts.push(cur);
         }
         parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the message holds, its example can be sent as it is.
+    #[test]
+    fn every_example_is_a_valid_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("k.proto");
+        let types = [
+            "Timestamp",
+            "Duration",
+            "Any",
+            "Struct",
+            "Value",
+            "ListValue",
+            "FieldMask",
+            "Empty",
+            "DoubleValue",
+            "FloatValue",
+            "Int64Value",
+            "UInt64Value",
+            "Int32Value",
+            "UInt32Value",
+            "BoolValue",
+            "StringValue",
+            "BytesValue",
+        ];
+        let mut text = String::from("syntax = \"proto3\"; package k;\n");
+        for import in [
+            "timestamp",
+            "duration",
+            "any",
+            "struct",
+            "wrappers",
+            "field_mask",
+            "empty",
+        ] {
+            text += &format!("import \"google/protobuf/{import}.proto\";\n");
+        }
+        text += "enum E { ZERO = 0; }\n\
+                 message Node { Node child = 1; repeated Node many = 2; map<string, Node> by = 3;\n\
+                 oneof o { string a = 4; Node b = 5; google.protobuf.Any c = 6; }\n\
+                 optional int64 n = 7; bytes d = 8; repeated E e = 9; google.protobuf.Int64Value w = 10;\n";
+        for (i, t) in types.iter().enumerate() {
+            text += &format!(
+                "google.protobuf.{t} f{i} = {}; repeated google.protobuf.{t} r{i} = {};\n",
+                i + 20,
+                i + 60
+            );
+        }
+        text += "}\nservice S { rpc Node(Node) returns (Node);\n";
+        for t in types {
+            text += &format!("rpc {t}(google.protobuf.{t}) returns (Node);\n");
+        }
+        std::fs::write(&file, text + "}").unwrap();
+        let (registry, files) = (ProtoxRegistry::new(), [file]);
+        for method in std::iter::once("Node").chain(types) {
+            let json = registry.example_message(&files, "k.S", method).unwrap();
+            let valid = registry.validate(&files, "k.S", method, &json);
+            assert!(valid.is_ok(), "{method}: {valid:?}\n{json}");
+        }
+    }
+
+    /// Half downloaded, or still being typed: an error, never a crash.
+    #[test]
+    fn a_cut_proto_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.proto");
+        let text = "syntax = \"proto3\";\nimport \"google/api/annotations.proto\";\nmessage A { string a = 1 [";
+        std::fs::write(&file, text).unwrap();
+        assert!(ProtoxRegistry::new().load(&[file]).is_err());
     }
 }

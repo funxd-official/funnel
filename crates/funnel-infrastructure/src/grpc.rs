@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use funnel_application::ports::{GrpcTransport, Phase, PreparedGrpc, ProgressSink};
 use funnel_domain::{RequestError, Response, ResponseStatus, Timing};
 use prost::Message;
-use prost_reflect::{DynamicMessage, MessageDescriptor, SerializeOptions};
+use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
+use tonic::metadata::{Ascii, Binary, MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Status};
 
@@ -76,12 +76,7 @@ impl GrpcTransport for TonicGrpcTransport {
             .max_encoding_message_size(call.max_message_bytes);
         client.ready().await.map_err(|e| RequestError::Other(error_chain(&e)))?;
 
-        let mut request = tonic::Request::new(message);
-        for (k, v) in &call.metadata {
-            if let (Ok(key), Ok(value)) = (MetadataKey::from_str(k), MetadataValue::from_str(v)) {
-                request.metadata_mut().insert(key, value);
-            }
-        }
+        let request = request(message, metadata(&call.metadata)?, call.timeout);
         let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", call.service, call.method))
             .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;
 
@@ -115,12 +110,13 @@ impl GrpcTransport for TonicGrpcTransport {
                     headers: Vec::new(),
                     trailers: metadata_pairs(&metadata),
                     body: to_json(&msg),
+                    raw: Default::default(),
                     size_bytes: size,
                     truncated: false,
                     timing,
                 })
             }
-            Err(status) => status_to_result(status, &host, timing, timeout_secs),
+            Err(status) => status_to_result(status, method.parent_pool(), &host, timing, timeout_secs),
         }
     }
 
@@ -129,34 +125,83 @@ impl GrpcTransport for TonicGrpcTransport {
     }
 }
 
+/// Metadata ready to send; a row that can't be sent is named, not dropped.
+/// A name that ends in `-bin` has its value in base64, as in grpcurl.
+pub(crate) fn metadata(pairs: &[(String, String)]) -> Result<MetadataMap, RequestError> {
+    let invalid = |text: String| RequestError::InvalidTarget(text);
+    let name = |k: &str| invalid(format!("\"{k}\" can't be a metadata name."));
+    let mut map = MetadataMap::new();
+    for (k, v) in pairs {
+        if k.ends_with("-bin") {
+            let key = MetadataKey::<Binary>::from_str(k).map_err(|_| name(k))?;
+            let bytes = funnel_domain::tools::decode(v)
+                .map_err(|_| invalid(format!("The value of metadata \"{k}\" has to be base64.")))?;
+            map.insert_bin(key, MetadataValue::from_bytes(&bytes));
+            continue;
+        }
+        let key = MetadataKey::<Ascii>::from_str(k).map_err(|_| name(k))?;
+        let value = MetadataValue::from_str(v).map_err(|_| {
+            invalid(format!(
+                "The value of metadata \"{k}\" has characters that can't be sent."
+            ))
+        })?;
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+/// A call with its metadata, and its deadline so the server knows it too.
+pub(crate) fn request(
+    message: DynamicMessage,
+    metadata: MetadataMap,
+    timeout: Duration,
+) -> tonic::Request<DynamicMessage> {
+    let own_deadline = metadata.contains_key("grpc-timeout");
+    let mut request = tonic::Request::new(message);
+    *request.metadata_mut() = metadata;
+    if !own_deadline {
+        request.set_timeout(timeout);
+    }
+    request
+}
+
+/// The deadline passed, as the server or this client noticed it.
+pub(crate) fn timed_out(status: &Status) -> bool {
+    status.code() == Code::DeadlineExceeded || status.code() == Code::Cancelled && status.message() == "Timeout expired"
+}
+
 /// Open a channel to `address` (host:port), mapping failures to plain errors.
 pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Result<Channel, RequestError> {
     let host = address.to_string();
     let scheme = if tls { "https" } else { "http" };
     let mut endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))
-        .map_err(|e| RequestError::InvalidTarget(format!("{address} is not a valid address ({e}).")))?
-        .connect_timeout(timeout);
+        .map_err(|e| RequestError::InvalidTarget(format!("{address} is not a valid address ({e}).")))?;
     if tls {
         endpoint = endpoint
-            .tls_config(ClientTlsConfig::new().with_webpki_roots())
+            .tls_config(ClientTlsConfig::new().trust_anchors(crate::tls::roots().roots.iter().cloned()))
             .map_err(|e| RequestError::Tls {
                 host: host.clone(),
                 detail: error_chain(&e),
             })?;
     }
-    endpoint.connect().await.map_err(|e| {
-        let detail = error_chain(&e);
-        if detail.to_ascii_lowercase().contains("tls") || detail.contains("certificate") {
-            RequestError::Tls { host, detail }
-        } else {
-            RequestError::Unreachable { host, detail }
-        }
-    })
+    // The endpoint's own connect timeout leaves the TLS handshake out.
+    let connected = tokio::time::timeout(timeout, endpoint.connect())
+        .await
+        .map_err(|_| RequestError::Timeout {
+            after_secs: timeout.as_secs() as u32,
+        })?;
+    connected.map_err(|e| crate::tls::connect_error(host, error_chain(&e)))
 }
 
-fn status_to_result(status: Status, host: &str, timing: Timing, timeout_secs: u32) -> Result<Response, RequestError> {
+fn status_to_result(
+    status: Status,
+    pool: &DescriptorPool,
+    host: &str,
+    timing: Timing,
+    timeout_secs: u32,
+) -> Result<Response, RequestError> {
     match status.code() {
-        Code::DeadlineExceeded => Err(RequestError::Timeout {
+        _ if timed_out(&status) => Err(RequestError::Timeout {
             after_secs: timeout_secs,
         }),
         Code::Unavailable if status.message().contains("connect") || status.message().contains("transport") => {
@@ -173,16 +218,55 @@ fn status_to_result(status: Status, host: &str, timing: Timing, timeout_secs: u3
             },
             headers: Vec::new(),
             trailers: metadata_pairs(status.metadata()),
-            body: serde_json::to_string_pretty(&serde_json::json!({
-                "code": code_name(code),
-                "message": status.message(),
-            }))
-            .unwrap_or_default(),
+            body: {
+                let mut body = serde_json::json!({
+                    "code": code_name(code),
+                    "message": status.message(),
+                });
+                let details = details(status.details(), pool);
+                if !details.is_empty() {
+                    body["details"] = details.into();
+                }
+                serde_json::to_string_pretty(&body).unwrap_or_default()
+            },
+            raw: Default::default(),
             size_bytes: status.message().len(),
             truncated: false,
             timing,
         }),
     }
+}
+
+/// `google.rpc.Status`, what `grpc-status-details-bin` holds.
+#[derive(Clone, PartialEq, Message)]
+struct RpcStatus {
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+/// The messages a server attached to its error: as JSON when the request's
+/// .proto files (or Google's own error types) know them, else in base64.
+fn details(bytes: &[u8], pool: &DescriptorPool) -> Vec<serde_json::Value> {
+    let Ok(status) = RpcStatus::decode(bytes) else {
+        return Vec::new();
+    };
+    let known = |any: &prost_types::Any| {
+        let name = any.type_url.rsplit('/').next()?;
+        let own = pool.get_message_by_name(name);
+        let desc = own.or_else(|| crate::proto::error_details().get_message_by_name(name))?;
+        let message = DynamicMessage::decode(desc, any.value.as_slice()).ok()?;
+        serde_json::from_str(&to_json(&message)).ok()
+    };
+    let shown = |any: prost_types::Any| {
+        let value = known(&any).unwrap_or_else(|| funnel_domain::tools::encode(&any.value).into());
+        let mut out = serde_json::json!({ "@type": any.type_url });
+        match value {
+            serde_json::Value::Object(fields) => out.as_object_mut().expect("an object").extend(fields),
+            value => out["value"] = value,
+        }
+        out
+    };
+    status.details.into_iter().map(shown).collect()
 }
 
 /// `Code::PermissionDenied` → `PERMISSION_DENIED`.
@@ -272,5 +356,65 @@ impl Decoder for DynamicDecoder {
         let mut msg = DynamicMessage::new(self.0.clone());
         msg.merge(src).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Some(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_tls_is_a_timeout() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap().to_string();
+        let wait = Duration::from_secs(1);
+        let result = tokio::time::timeout(wait * 10, connect(&address, true, wait)).await;
+        assert!(matches!(
+            result.unwrap().unwrap_err(),
+            RequestError::Timeout { after_secs: 1 }
+        ));
+    }
+
+    #[test]
+    fn metadata_can_be_binary_and_a_bad_row_is_named() {
+        let pairs = |k: &str, v: &str| metadata(&[(k.to_string(), v.to_string())]);
+        let map = pairs("x-bin", "AAE=").unwrap();
+        assert_eq!(map.get_bin("x-bin").unwrap().to_bytes().unwrap().as_ref(), [0, 1]);
+        assert_eq!(pairs("x", "1").unwrap().get("x").unwrap(), "1");
+        for (k, v, said) in [
+            ("x y", "1", "can't be"),
+            ("x-bin", "%", "base64"),
+            ("x", "a\nb", "can't be sent"),
+        ] {
+            assert!(pairs(k, v).unwrap_err().sentence().contains(said), "{k}");
+        }
+        let call = |map| {
+            let pool = crate::proto::error_details();
+            let empty = DynamicMessage::new(pool.get_message_by_name("google.rpc.Help").unwrap());
+            request(empty, map, Duration::from_secs(3))
+        };
+        assert_eq!(call(map).metadata().get("grpc-timeout").unwrap(), "3000000u");
+        let own = pairs("grpc-timeout", "1S").unwrap();
+        assert_eq!(call(own).metadata().get("grpc-timeout").unwrap(), "1S");
+    }
+
+    #[test]
+    fn what_a_server_attached_to_its_error_is_shown() {
+        let any = |name: &str, value: &[u8]| prost_types::Any {
+            type_url: format!("type.googleapis.com/{name}"),
+            value: value.to_vec(),
+        };
+        // BadRequest { field_violations: [{ field: "a", description: "b" }] }
+        let bad = any("google.rpc.BadRequest", b"\x0a\x06\x0a\x01a\x12\x01b");
+        let status = RpcStatus {
+            details: vec![bad, any("acme.Unknown", b"\x01")],
+        };
+        let shown = details(&status.encode_to_vec(), &DescriptorPool::new());
+        assert_eq!(shown[0]["@type"], "type.googleapis.com/google.rpc.BadRequest");
+        assert_eq!(shown[0]["field_violations"][0]["field"], "a");
+        assert_eq!(shown[0]["field_violations"][0]["description"], "b");
+        assert_eq!(shown[1]["value"], "AQ==");
+        assert!(details(b"", &DescriptorPool::new()).is_empty());
+        assert!(details(b"\xff", &DescriptorPool::new()).is_empty());
     }
 }

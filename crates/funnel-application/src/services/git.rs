@@ -1,9 +1,9 @@
 use crate::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, MergeInfo, PullOutcome, RepoState,
-    Version, WorkspaceFormat,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitError, GitPort, GitResult, MergeInfo, Merged, PullOutcome,
+    RepoState, Version, WorkspaceFormat,
 };
 use funnel_domain::changes::{self, ChangeKind, ItemChange, ItemKey, LineKind, Section};
-use funnel_domain::merge::MergeFile;
+use funnel_domain::merge::{Choice, MergeFile};
 use funnel_domain::{Collection, CollectionId, EnvironmentTemplate, RequestId, TestSuite};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ pub struct Change {
     pub item: ItemChange,
     /// Relative to the repository root.
     pub file: String,
+    /// Where the last commit has it: another file once it's renamed.
+    pub old_file: String,
     /// The file isn't in the last commit yet ("NEW FILE · Not in Git yet").
     pub new_file: bool,
 }
@@ -211,19 +213,7 @@ impl GitService {
 
     /// The conflicted files of a pull in progress, ready to resolve.
     pub fn merge_files(&self, root: &Path, merge: &MergeInfo) -> GitResult<Vec<MergeFile>> {
-        merge
-            .files
-            .iter()
-            .map(|path| {
-                let (working, ours, theirs) = self.git.conflict_versions(root, path)?;
-                Ok(MergeFile::read(
-                    path,
-                    working.as_deref(),
-                    ours.as_deref(),
-                    theirs.as_deref(),
-                ))
-            })
-            .collect()
+        merge.files.iter().map(|path| self.git.conflict(root, path)).collect()
     }
 
     /// Your version of a conflicted collection, to show while the merge is
@@ -289,10 +279,24 @@ impl GitService {
             let Some(result) = f.result() else {
                 return Err(GitError(format!("{} still has conflicts to resolve.", f.path)));
             };
-            if let Some(text) = &result {
-                self.check_merged(&f.path, text).map_err(GitError)?;
-            }
-            out.push((f.path.clone(), result));
+            let merged = match result {
+                None => Merged::Deleted,
+                Some(_) if f.binary => match f.conflicts().next().and_then(|c| c.choice.as_ref()) {
+                    Some(Choice::Ours) => Merged::Ours,
+                    Some(Choice::Theirs) => Merged::Theirs,
+                    _ => {
+                        return Err(GitError(format!(
+                            "{} isn't text: choose your version or theirs.",
+                            f.path
+                        )))
+                    }
+                },
+                Some(text) => {
+                    self.check_merged(&f.path, &text).map_err(GitError)?;
+                    Merged::Text(text)
+                }
+            };
+            out.push((f.path.clone(), merged));
         }
         self.git.finish_merge(root, &out)
     }
@@ -316,14 +320,19 @@ impl GitService {
         self.git.abort_merge(root)
     }
 
-    /// Uncommitted files that also changed on `target`: Git can't carry
-    /// them over when switching.
-    pub fn switch_conflicts(&self, root: &Path, workspace: &Path, target: &str) -> Vec<String> {
+    /// Uncommitted files that also changed on `branch`, or in what was left
+    /// there earlier: Git can't carry them over when switching.
+    pub fn switch_conflicts(&self, root: &Path, workspace: &Path, branch: &str, remote: Option<&str>) -> Vec<String> {
+        let target = match remote {
+            Some(r) => format!("{r}/{branch}"),
+            None => format!("refs/heads/{branch}"),
+        };
         let dirty = self.git.working_changes(root, workspace).unwrap_or_default();
-        let changed = self
+        let mut changed = self
             .git
-            .changed_between(root, "HEAD", target, workspace)
+            .changed_between(root, "HEAD", &target, workspace)
             .unwrap_or_default();
+        changed.extend(self.git.stashed(root, &left_on(branch)));
         dirty
             .into_iter()
             .filter(|f| changed.contains(&f.path))
@@ -408,7 +417,7 @@ impl GitService {
         workspace: &Path,
         rev: &str,
     ) -> GitResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
-        let paths: Vec<String> = self
+        let mut paths: Vec<String> = self
             .git
             .commit_changes(root, rev, workspace)?
             .into_iter()
@@ -417,6 +426,15 @@ impl GitService {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        // An item renamed since has another file now, which that commit
+        // doesn't have: it goes back as one.
+        let versions = self.git.read_files(root, Version::Commit(rev), &paths)?;
+        let back = paths.iter().zip(versions).filter(|(_, v)| v.is_some());
+        let now: Vec<String> = back
+            .flat_map(|(p, _)| self.git.same_item(root, p))
+            .filter(|p| !paths.contains(p))
+            .collect();
+        paths.extend(now);
         let before = self.git.read_files(root, Version::WorkingTree, &paths)?;
         self.git.restore(root, rev, &paths)?;
         Ok(paths.iter().map(|p| root.join(p)).zip(before).collect())
@@ -501,6 +519,7 @@ impl GitService {
         let mut env: Option<(String, Option<EnvironmentTemplate>, Option<EnvironmentTemplate>)> = None;
         let mut col_file: HashMap<CollectionId, String> = HashMap::new();
         let mut suite_file = HashMap::new();
+        let (mut col_old, mut suite_old) = (HashMap::new(), HashMap::new());
         let mut others = Vec::new();
         let mut parsed_files = Vec::new();
 
@@ -508,6 +527,8 @@ impl GitService {
             let text = |b: &Option<Vec<u8>>| b.as_ref().and_then(|b| String::from_utf8(b.clone()).ok());
             let (ot, nt) = (text(&old), text(&new));
             let yaml = f.local.ends_with(".yaml") || f.local.ends_with(".yml");
+            // Whether what's in it is the same, however it's written.
+            let mut same = true;
             let parsed = if yaml && f.local.starts_with("collections/") && !f.local[12..].contains('/') {
                 let o = ot.as_deref().map(|t| self.format.parse_collection(t));
                 let n = nt.as_deref().map(|t| self.format.parse_collection(t));
@@ -519,6 +540,8 @@ impl GitService {
                                 col_file.insert(c.id, f.path.clone());
                             }
                         }
+                        same = o == n;
+                        col_old.extend(o.iter().map(|c| (c.id, f.path.clone())));
                         old_cols.extend(o);
                         new_cols.extend(n);
                         true
@@ -535,6 +558,8 @@ impl GitService {
                                 suite_file.insert(s.id, f.path.clone());
                             }
                         }
+                        same = o == n;
+                        suite_old.extend(o.iter().map(|s| (s.id, f.path.clone())));
                         old_suites.extend(o);
                         new_suites.extend(n);
                         true
@@ -546,6 +571,7 @@ impl GitService {
                 let n = nt.as_deref().map(|t| self.format.parse_env_template(t));
                 match (o.transpose(), n.transpose()) {
                     (Ok(o), Ok(n)) => {
+                        same = o == n;
                         env = Some((f.path.clone(), o, n));
                         true
                     }
@@ -555,7 +581,7 @@ impl GitService {
                 false
             };
             if parsed {
-                parsed_files.push((f.clone(), old, new));
+                parsed_files.push((f.clone(), old, new, same));
             } else {
                 others.push(file_item(f, old.as_deref(), new.as_deref()));
             }
@@ -570,6 +596,7 @@ impl GitService {
             let file = col_file.get(&id).cloned().unwrap_or_default();
             out.push(Change {
                 item,
+                old_file: col_old.get(&id).unwrap_or(&file).clone(),
                 file,
                 new_file: false,
             });
@@ -587,6 +614,7 @@ impl GitService {
             let file = suite_file.get(&id).cloned().unwrap_or_default();
             out.push(Change {
                 item,
+                old_file: suite_old.get(&id).unwrap_or(&file).clone(),
                 file,
                 new_file: false,
             });
@@ -596,16 +624,21 @@ impl GitService {
                 out.push(Change {
                     item,
                     file: file.clone(),
+                    old_file: file.clone(),
                     new_file: false,
                 });
             }
         }
         // A file that changed only in how it's written (e.g. a newer Funnel
         // saved it more tidily) still needs committing: list it as a file.
-        for (f, old, new) in parsed_files {
-            if !out.iter().any(|c| c.file == f.path) {
+        for (f, old, new, same) in parsed_files {
+            if !out.iter().any(|c| c.file == f.path || c.old_file == f.path) {
                 let mut item = file_item(&f, old.as_deref(), new.as_deref());
-                item.item.summary = "Reformatted · nothing in it changed".into();
+                item.item.summary = if same {
+                    "Reformatted · nothing in it changed".into()
+                } else {
+                    "Order or hidden details changed".into()
+                };
                 out.push(item);
             }
         }
@@ -691,6 +724,7 @@ fn file_item(f: &ChangedFile, old: Option<&[u8]>, new: Option<&[u8]>) -> Change 
             unchanged: Vec::new(),
         },
         file: f.path.clone(),
+        old_file: f.path.clone(),
         new_file: false,
     }
 }

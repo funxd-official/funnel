@@ -373,8 +373,38 @@ fn describe(e: &protox::Error) -> String {
 }
 
 fn example(desc: &MessageDescriptor, depth: usize) -> Value {
+    // Types with a JSON form of their own.
+    match desc.full_name().strip_prefix("google.protobuf.") {
+        Some("Timestamp") => return json!("2026-01-01T00:00:00Z"),
+        Some("Duration") => return json!("1s"),
+        Some("Struct") => return json!({}),
+        Some("ListValue") => return json!([]),
+        Some("Value") => return Value::Null,
+        Some("FieldMask") => return json!(""),
+        // Holds any message; this one has nothing to fill in.
+        Some("Any") => {
+            let empty = "google.protobuf.Empty";
+            let known = desc.parent_pool().get_message_by_name(empty).is_some();
+            return known
+                .then(|| json!({"@type": format!("type.googleapis.com/{empty}"), "value": {}}))
+                .into();
+        }
+        Some(
+            "DoubleValue" | "FloatValue" | "Int64Value" | "UInt64Value" | "Int32Value" | "UInt32Value" | "BoolValue"
+            | "StringValue" | "BytesValue",
+        ) => {
+            let value = desc.get_field_by_name("value");
+            return value.map(|f| field_example(&f, depth)).into();
+        }
+        _ => {}
+    }
     let mut obj = Map::new();
     for field in desc.fields() {
+        // Only one of a oneof can be set.
+        let first = field.containing_oneof().and_then(|o| o.fields().next());
+        if first.is_some_and(|f| f != field) {
+            continue;
+        }
         obj.insert(field.name().to_string(), field_example(&field, depth));
     }
     Value::Object(obj)
@@ -392,12 +422,8 @@ fn field_example(field: &FieldDescriptor, depth: usize) -> Value {
         Kind::Int64 | Kind::Uint64 | Kind::Sint64 | Kind::Fixed64 | Kind::Sfixed64 => json!("0"),
         Kind::Int32 | Kind::Uint32 | Kind::Sint32 | Kind::Fixed32 | Kind::Sfixed32 => json!(0),
         Kind::Enum(e) => json!(e.values().next().map(|v| v.name().to_string()).unwrap_or_default()),
-        Kind::Message(m) => match m.full_name() {
-            "google.protobuf.Timestamp" => json!("2026-01-01T00:00:00Z"),
-            "google.protobuf.Duration" => json!("1s"),
-            _ if depth >= 3 => json!({}),
-            _ => example(&m, depth + 1),
-        },
+        Kind::Message(m) if depth >= 3 && !m.full_name().starts_with("google.protobuf.") => json!({}),
+        Kind::Message(m) => example(&m, depth + 1),
     };
     if field.is_list() {
         json!([single])
@@ -725,6 +751,66 @@ mod imports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the message holds, its example can be sent as it is.
+    #[test]
+    fn every_example_is_a_valid_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("k.proto");
+        let types = [
+            "Timestamp",
+            "Duration",
+            "Any",
+            "Struct",
+            "Value",
+            "ListValue",
+            "FieldMask",
+            "Empty",
+            "DoubleValue",
+            "FloatValue",
+            "Int64Value",
+            "UInt64Value",
+            "Int32Value",
+            "UInt32Value",
+            "BoolValue",
+            "StringValue",
+            "BytesValue",
+        ];
+        let mut text = String::from("syntax = \"proto3\"; package k;\n");
+        for import in [
+            "timestamp",
+            "duration",
+            "any",
+            "struct",
+            "wrappers",
+            "field_mask",
+            "empty",
+        ] {
+            text += &format!("import \"google/protobuf/{import}.proto\";\n");
+        }
+        text += "enum E { ZERO = 0; }\n\
+                 message Node { Node child = 1; repeated Node many = 2; map<string, Node> by = 3;\n\
+                 oneof o { string a = 4; Node b = 5; google.protobuf.Any c = 6; }\n\
+                 optional int64 n = 7; bytes d = 8; repeated E e = 9; google.protobuf.Int64Value w = 10;\n";
+        for (i, t) in types.iter().enumerate() {
+            text += &format!(
+                "google.protobuf.{t} f{i} = {}; repeated google.protobuf.{t} r{i} = {};\n",
+                i + 20,
+                i + 60
+            );
+        }
+        text += "}\nservice S { rpc Node(Node) returns (Node);\n";
+        for t in types {
+            text += &format!("rpc {t}(google.protobuf.{t}) returns (Node);\n");
+        }
+        std::fs::write(&file, text + "}").unwrap();
+        let (registry, files) = (ProtoxRegistry::new(), [file]);
+        for method in std::iter::once("Node").chain(types) {
+            let json = registry.example_message(&files, "k.S", method).unwrap();
+            let valid = registry.validate(&files, "k.S", method, &json);
+            assert!(valid.is_ok(), "{method}: {valid:?}\n{json}");
+        }
+    }
 
     /// Half downloaded, or still being typed: an error, never a crash.
     #[test]

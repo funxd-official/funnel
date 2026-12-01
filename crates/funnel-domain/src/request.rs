@@ -493,16 +493,29 @@ impl HttpRequest {
         self.params = next;
     }
 
-    /// Rewrite the query string of `url` from the enabled `params`.
+    /// Rewrite the query string of `url` from the enabled `params`. A
+    /// parameter that didn't change stays as written (`debug`, `{{rest}}`,
+    /// `%E9`), and so does the `#fragment`.
     pub fn sync_url_from_params(&mut self) {
-        let (base, _) = url::split_query(&self.url);
-        let pairs: Vec<(String, String)> = self
-            .params
-            .iter()
-            .filter(|p| p.enabled && !p.key.is_empty())
-            .map(|p| (p.key.clone(), p.value.clone()))
+        let (before, fragment) = self.url.split_at(self.url.find('#').unwrap_or(self.url.len()));
+        let (base, query) = before.split_once('?').unwrap_or((before, ""));
+        let mut written: Vec<(&str, (String, String))> = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| (p, url::decode_pair(p)))
             .collect();
-        self.url = url::join_query(base, &pairs);
+        let mut query = String::new();
+        for p in self.params.iter().filter(|p| p.enabled) {
+            let pair = (p.key.clone(), p.value.clone());
+            let text = match written.iter().position(|(_, w)| *w == pair) {
+                Some(i) => written.remove(i).0.to_string(),
+                None if p.key.is_empty() => continue,
+                None => url::encode_pair(&p.key, &p.value),
+            };
+            query.push(if query.is_empty() { '?' } else { '&' });
+            query += &text;
+        }
+        self.url = format!("{base}{query}{fragment}");
     }
 
     /// Headers Funnel sets for the user. A user header with the same name
@@ -679,6 +692,25 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_one_param_leaves_the_rest_of_the_url_as_written() {
+        let mut r = HttpRequest {
+            url: "https://x.dev/p?debug&a=%E9&{{rest}}&q=1+2&=v&f[x]=1&a=1#frag".into(),
+            ..Default::default()
+        };
+        r.sync_params_from_url();
+        r.params[3].value = "3 4".into();
+        r.params.push(KeyValue::new("new", "é"));
+        r.sync_url_from_params();
+        assert_eq!(
+            r.url,
+            "https://x.dev/p?debug&a=%E9&{{rest}}&q=3%204&=v&f[x]=1&a=1&new=%C3%A9#frag"
+        );
+        r.params.clear();
+        r.sync_url_from_params();
+        assert_eq!(r.url, "https://x.dev/p#frag");
+    }
 
     #[test]
     fn params_follow_url_and_keep_disabled() {

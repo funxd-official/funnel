@@ -7,17 +7,20 @@ pub fn split_query(url: &str) -> (&str, Vec<(String, String)>) {
     match without_fragment.split_once('?') {
         None => (without_fragment, Vec::new()),
         Some((base, query)) => {
-            let pairs = query
-                .split('&')
-                .filter(|p| !p.is_empty())
-                .map(|pair| match pair.split_once('=') {
-                    Some((k, v)) => (decode(k), decode(v)),
-                    None => (decode(pair), String::new()),
-                })
-                .collect();
+            let pairs = query.split('&').filter(|p| !p.is_empty()).map(decode_pair).collect();
             (base, pairs)
         }
     }
+}
+
+/// `a=b%20c` → `("a", "b c")`; without `=` the value is empty.
+pub fn decode_pair(pair: &str) -> (String, String) {
+    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    (decode(k), decode(v))
+}
+
+pub fn encode_pair(key: &str, value: &str) -> String {
+    format!("{}={}", encode(key), encode(value))
 }
 
 pub fn join_query(base: &str, pairs: &[(String, String)]) -> String {
@@ -26,7 +29,7 @@ pub fn join_query(base: &str, pairs: &[(String, String)]) -> String {
     }
     let query = pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+        .map(|(k, v)| encode_pair(k, v))
         .collect::<Vec<_>>()
         .join("&");
     format!("{base}?{query}")

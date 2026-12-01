@@ -1499,11 +1499,18 @@ impl Controller {
         ));
         let env = state.envs.active.or(state.envs.environments.first().map(|e| e.id));
         if state.dialog.is_none() && env.is_some_and(|e| state.envs.empty_in(e) > 0) {
+            let users = state
+                .envs
+                .variables
+                .iter()
+                .map(|v| (v.name.clone(), super::variable_users(state, &v.name).len()))
+                .collect();
             state.dialog = Some(Dialog::FillEnv(crate::state::FillEnvDialog {
                 repo,
                 env: state.envs.active.or(state.envs.environments.first().map(|e| e.id)),
                 values: Default::default(),
                 shown: Default::default(),
+                users,
             }));
         }
     }

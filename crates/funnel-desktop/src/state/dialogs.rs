@@ -236,6 +236,8 @@ pub struct FillEnvDialog {
     pub values: std::collections::HashMap<(EnvironmentId, String), String>,
     /// Secret rows shown in plain text.
     pub shown: std::collections::HashSet<String>,
+    /// Requests using each variable, counted when the dialog opens.
+    pub users: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

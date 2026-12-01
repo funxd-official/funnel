@@ -38,6 +38,8 @@ impl LoadTransport for NativeLoadTransport {
             } else {
                 reqwest::redirect::Policy::none()
             })
+            // It would tell the next host this URL, API key included.
+            .referer(false)
             .danger_accept_invalid_certs(!first.verify_tls)
             .pool_max_idle_per_host(usize::MAX)
             .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION"), " (load test)"))

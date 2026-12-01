@@ -130,18 +130,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 .unwrap_or_else(|| "this folder".into());
             close = git_flow::disconnect(ctx, &state.git, &name, out);
         }
-        Some(Dialog::FillEnv(_)) => {
-            let users: std::collections::HashMap<String, usize> = state
-                .envs
-                .variables
-                .iter()
-                .map(|v| (v.name.clone(), crate::controller::variable_users(state, &v.name).len()))
-                .collect();
-            if let Some(Dialog::FillEnv(d)) = &mut state.dialog {
-                let count = |name: &str| users.get(name).copied().unwrap_or(0);
-                close = git_flow::fill_env(ctx, d, &state.envs, &count, out);
-            }
-        }
+        Some(Dialog::FillEnv(d)) => close = git_flow::fill_env(ctx, d, &state.envs, out),
         Some(Dialog::Import(_)) => {
             close = import::show(ctx, state, controller, out);
         }

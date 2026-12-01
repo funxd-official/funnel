@@ -27,6 +27,8 @@ impl ReqwestHttpTransport {
             } else {
                 reqwest::redirect::Policy::none()
             })
+            // It would tell the next host this URL, API key included.
+            .referer(false)
             .danger_accept_invalid_certs(!verify_tls)
             // Every send connects anew, so its timing says what it took.
             .pool_max_idle_per_host(0)
@@ -250,6 +252,51 @@ mod tests {
                 .await
                 .unwrap();
             assert!(resp.raw[..] == sent[..], "{} bytes", sent.len());
+        }
+    }
+
+    /// The URL before a redirect can hold an API key; the next host must not
+    /// see it, sent once or in a load test.
+    #[tokio::test]
+    async fn a_redirect_does_not_tell_where_it_came_from() {
+        use funnel_application::ports::LoadTransport;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let mut redirected = Vec::new();
+            while redirected.len() < 2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let reply = if head.starts_with("get /next") {
+                    redirected.push(head);
+                    "HTTP/1.1 200 OK\r\n".to_string()
+                } else {
+                    format!("HTTP/1.1 302 Found\r\nlocation: http://localhost:{port}/next\r\n")
+                };
+                let end = "content-length: 0\r\nconnection: close\r\n\r\n";
+                s.write_all((reply + end).as_bytes()).unwrap();
+            }
+            redirected
+        });
+        let request = || PreparedHttp {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/?api_key=k"),
+            headers: Vec::new(),
+            body: PreparedBody::None,
+            timeout: std::time::Duration::from_secs(10),
+            follow_redirects: true,
+            verify_tls: true,
+        };
+        ReqwestHttpTransport::default()
+            .send(request(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let load = crate::NativeLoadTransport::new(Default::default());
+        load.http(vec![request()]).await.unwrap().hit(0).await;
+        for head in seen.join().unwrap() {
+            assert!(!head.contains("api_key"), "{head}");
         }
     }
 }

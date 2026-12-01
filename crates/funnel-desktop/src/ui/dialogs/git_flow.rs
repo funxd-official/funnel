@@ -1248,13 +1248,7 @@ pub fn switch(ctx: &egui::Context, d: &mut SwitchDialog, git: &GitState, out: &m
 
 // ------------------------------------------------------------------ 21.11
 
-pub fn fill_env(
-    ctx: &egui::Context,
-    d: &mut FillEnvDialog,
-    envs: &EnvironmentSet,
-    users: &dyn Fn(&str) -> usize,
-    out: &mut Vec<Action>,
-) -> bool {
+pub fn fill_env(ctx: &egui::Context, d: &mut FillEnvDialog, envs: &EnvironmentSet, out: &mut Vec<Action>) -> bool {
     let missing = |id| envs.empty_in(id);
     modal(ctx, "fill_env", 600.0, "Fill in environment values", None, |ui| {
         Frame::new()
@@ -1326,7 +1320,7 @@ pub fn fill_env(
                                                 .font(font::mono(12.0))
                                                 .color(c::ACCENT),
                                         );
-                                        let n = users(&v.name);
+                                        let n = d.users.get(&v.name).copied().unwrap_or(0);
                                         let hint = match (v.secret, v.description.is_empty(), n) {
                                             (true, false, _) => format!("secret · {}", v.description),
                                             (true, true, _) => "secret".to_string(),

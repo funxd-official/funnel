@@ -476,6 +476,69 @@ fn personal_git_settings_do_not_get_in_the_way() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Odd names, and a rebase stopped in the terminal.
+#[test]
+fn only_the_named_file_and_branch_are_touched_and_conflicts_stay_out() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    run(&remote, &["init", "--quiet", "--bare"]);
+    let a = git
+        .connect(&base.join("a"), &remote.to_string_lossy(), "main", true)
+        .unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    let write = |file: &str, text: &str| std::fs::write(a.join(file), text).unwrap();
+    let read = |file: &str| std::fs::read_to_string(a.join(file)).unwrap();
+    let commit = |text: &str| {
+        write("ab.proto", text);
+        git.commit(&a, &a, text)
+    };
+    write("a[b].proto", "start");
+    commit("start").unwrap();
+    git.push(&a).unwrap();
+
+    write("a[b].proto", "edit");
+    write("ab.proto", "edit");
+    git.discard_file(&a, "a[b].proto").unwrap();
+    assert_eq!(
+        (read("a[b].proto").as_str(), read("ab.proto").as_str()),
+        ("start", "edit")
+    );
+    git.discard_file(&a, "ab.proto").unwrap();
+
+    // A tag with the branch's name.
+    run(&a, &["checkout", "--quiet", "-b", "v1"]);
+    run(&a, &["tag", "v1"]);
+    commit("on v1").unwrap();
+    git.push(&a).unwrap();
+    let current = || git.snapshot(&a, &[]).unwrap().unwrap().state.branch;
+    assert_eq!(current().as_deref(), Some("v1"));
+    git.switch(&a, "main", None).unwrap();
+    let names: Vec<String> = git.branches(&a).unwrap().into_iter().map(|b| b.name).collect();
+    assert_eq!(names, ["main", "v1"]);
+    git.switch(&a, "v1", None).unwrap();
+    assert_eq!(current().as_deref(), Some("v1"));
+    assert_eq!(read("ab.proto"), "on v1");
+
+    git.switch(&a, "main", None).unwrap();
+    commit("on main").unwrap();
+    assert!(!run(&a, &["rebase", "refs/heads/v1"]).0, "a conflict");
+    let e = git.commit(&a, &a, "oops").unwrap_err();
+    assert!(e.0.contains("ab.proto still has conflicts"), "{e:?}");
+    git.discard_file(&a, "ab.proto").unwrap();
+    assert_eq!(read("ab.proto"), "on v1");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Two people reload a server's schema: the same `.binpb` on both sides.
 #[test]
 fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {

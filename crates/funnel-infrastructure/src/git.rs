@@ -507,9 +507,10 @@ fn main_remote(root: &Path) -> Option<String> {
 }
 
 fn current_branch(root: &Path) -> Option<String> {
-    run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+    // Not `--short`: that says `heads/v1` when a tag is named `v1` too.
+    run(root, &["symbolic-ref", "--quiet", "HEAD"])
         .ok()
-        .filter(|s| !s.is_empty())
+        .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_string))
 }
 
 fn upstream(root: &Path) -> Option<String> {
@@ -553,6 +554,11 @@ fn pathspec(prefix: &str) -> &str {
     } else {
         prefix
     }
+}
+
+/// That file only: `a[b].proto` isn't a pattern for `ab.proto` too.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
 }
 
 fn changed(path: String, prefix: &str, state: FileState) -> Option<ChangedFile> {
@@ -876,11 +882,12 @@ impl GitPort for GitCli {
 
     fn raw_diff(&self, root: &Path, version: Version<'_>, path: &str) -> GitResult<String> {
         let common = ["--no-color", "--no-ext-diff"];
+        let spec = literal(path);
         match version {
             Version::Commit(rev) => {
                 let mut args = vec!["show", "--format="];
                 args.extend(common);
-                args.extend([rev, "--", path]);
+                args.extend([rev, "--", &spec]);
                 run(root, &args)
             }
             Version::WorkingTree => {
@@ -888,7 +895,7 @@ impl GitPort for GitCli {
                 if tracked {
                     let mut args = vec!["diff"];
                     args.extend(common);
-                    args.extend(["HEAD", "--", path]);
+                    args.extend(["HEAD", "--", &spec]);
                     run(root, &args)
                 } else {
                     // A new file: the whole file as added. Exit code 1 means "differs".
@@ -911,6 +918,14 @@ impl GitPort for GitCli {
     }
 
     fn commit(&self, root: &Path, within: &Path, message: &str) -> GitResult<()> {
+        // `add` would call them settled, conflict markers and all.
+        let conflicted = conflicted(root);
+        if !conflicted.is_empty() {
+            return Err(GitError(format!(
+                "Not committed: {} still has conflicts. Settle or discard them first.",
+                conflicted.join(", ")
+            )));
+        }
         let prefix = prefix(within)?;
         let spec = pathspec(&prefix);
         run(root, &["add", "--all", "--", spec])?;
@@ -934,7 +949,13 @@ impl GitPort for GitCli {
             self.run_remote(
                 root,
                 url.as_deref(),
-                &["push", "--quiet", "--set-upstream", &remote, &branch],
+                &[
+                    "push",
+                    "--quiet",
+                    "--set-upstream",
+                    &remote,
+                    &format!("refs/heads/{branch}"),
+                ],
             )?;
         }
         Ok(())
@@ -1029,7 +1050,7 @@ impl GitPort for GitCli {
     }
 
     fn branches(&self, root: &Path) -> GitResult<Vec<BranchInfo>> {
-        let format = "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(authorname)%1f%(HEAD)";
+        let format = "--format=%(refname:lstrip=2)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(authorname)%1f%(HEAD)";
         let has_remote = main_remote(root).is_some();
         let mut out = Vec::new();
         let mut local_names = HashSet::new();
@@ -1047,7 +1068,7 @@ impl GitPort for GitCli {
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(0)
             } else if has_remote {
-                unpushed(root, name).len()
+                unpushed(root, &format!("refs/heads/{name}")).len()
             } else {
                 0
             };
@@ -1129,9 +1150,12 @@ impl GitPort for GitCli {
     fn discard(&self, root: &Path, path: &str) -> GitResult<()> {
         let in_head = has_head(root) && run(root, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
         if in_head {
-            run(root, &["checkout", "HEAD", "--", path])?;
+            run(root, &["checkout", "HEAD", "--", &literal(path)])?;
         } else {
-            run(root, &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", path])?;
+            run(
+                root,
+                &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", &literal(path)],
+            )?;
             match std::fs::remove_file(root.join(path)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(GitError(format!("Can't remove {path}: {e}")));
@@ -1259,10 +1283,10 @@ impl GitPort for GitCli {
                 Merged::Deleted => {
                     let _ = std::fs::remove_file(&full);
                 }
-                Merged::Ours => drop(run(root, &["checkout", "--quiet", "--ours", "--", path])?),
-                Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", path])?),
+                Merged::Ours => drop(run(root, &["checkout", "--quiet", "--ours", "--", &literal(path)])?),
+                Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", &literal(path)])?),
             }
-            run(root, &["add", "--all", "--", path])?;
+            run(root, &["add", "--all", "--", &literal(path)])?;
         }
         run(root, &["commit", "--no-edit", "--quiet"])?;
         Ok(())

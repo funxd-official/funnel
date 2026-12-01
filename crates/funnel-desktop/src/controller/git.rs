@@ -692,7 +692,7 @@ impl Controller {
         self.flush(state);
         let target = match &remote {
             Some(r) => format!("{r}/{branch}"),
-            None => branch.clone(),
+            None => format!("refs/heads/{branch}"),
         };
         let conflicts = match self.git_root(state) {
             Some(root) => self
@@ -748,7 +748,7 @@ impl Controller {
                 continue;
             }
             match &b.remote {
-                None => starts.push((b.name.clone(), b.name.clone())),
+                None => starts.push((b.name.clone(), format!("refs/heads/{}", b.name))),
                 Some(r) => starts.push((format!("{r}/{}", b.name), format!("{r}/{}", b.name))),
             }
         }

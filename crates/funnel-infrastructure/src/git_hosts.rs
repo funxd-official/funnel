@@ -12,6 +12,9 @@ use std::time::Duration;
 /// How many repositories get the "has Funnel files" check.
 const CHECKED: usize = 15;
 
+/// Pages of 100 repositories read at most.
+const PAGES: usize = 10;
+
 pub struct HttpGitHosts {
     client: Client,
 }
@@ -114,14 +117,10 @@ impl HttpGitHosts {
     /// Bitbucket Data Center: repositories the token can read.
     async fn dc_repos(&self, server: &str, token: &str, query: &str) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(Provider::Bitbucket, server);
-        let v = self
-            .get_json(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
+        let items = self
+            .pages(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
             .await?;
-        let mut repos: Vec<HostRepo> = v
-            .get("values")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        let mut repos: Vec<HostRepo> = items
             .iter()
             .map(|r| {
                 let project = r.pointer("/project/key").and_then(Value::as_str).unwrap_or("");
@@ -167,6 +166,33 @@ impl HttpGitHosts {
                 s.canonical_reason().unwrap_or("")
             ))),
         }
+    }
+
+    /// Every item of a list that comes in pages of 100.
+    async fn pages(&self, provider: Provider, server: &str, url: &str, token: &str) -> Result<Vec<Value>, HostError> {
+        let mut items = Vec::new();
+        let mut at = String::new();
+        for page in 2..=PAGES + 1 {
+            let mut v = self.get_json(provider, server, &format!("{url}{at}"), token).await?;
+            let list = match provider {
+                Provider::Bitbucket => v["values"].take(),
+                _ => v.take(),
+            };
+            let Value::Array(list) = list else { break };
+            let full = list.len() == 100;
+            items.extend(list);
+            // Data Center counts items, the others pages. It, like Bitbucket's
+            // cloud, can send short pages before the last.
+            at = match v.get("nextPageStart").and_then(Value::as_u64) {
+                Some(start) => format!("&start={start}"),
+                None if full || v.get("next").is_some() => format!("&page={page}"),
+                None => break,
+            };
+            if v.get("isLastPage") == Some(&Value::Bool(true)) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     async fn exists(&self, provider: Provider, url: &str, token: &str) -> bool {
@@ -263,15 +289,8 @@ impl GitHostApi for HttpGitHosts {
             ),
             Provider::Bitbucket => format!("{base}/repositories?role=member&sort=-updated_on&pagelen=100"),
         };
-        let v = self.get_json(provider, server, &url, token).await?;
-        let items = match provider {
-            Provider::Bitbucket => v.get("values").cloned().unwrap_or(Value::Null),
-            _ => v,
-        };
+        let items = self.pages(provider, server, &url, token).await?;
         let mut repos: Vec<HostRepo> = items
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
             .iter()
             .map(|r| match provider {
                 Provider::GitHub => HostRepo {
@@ -488,5 +507,51 @@ mod tests {
         assert!(data_center(Provider::Bitbucket, "https://bitbucket.company.id"));
         assert!(!data_center(Provider::Bitbucket, "https://bitbucket.org"));
         assert_eq!(urlencode("imam.h/sandbox"), "imam.h%2Fsandbox");
+    }
+
+    /// 250 repositories: GitHub and GitLab say nothing, a full page means more.
+    #[tokio::test]
+    async fn repositories_past_the_first_page_are_listed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = head.split(' ').nth(1).unwrap();
+                let number = |key: &str| path.split(key).nth(1).and_then(|p| p.parse::<usize>().ok());
+                let repos = |from: usize| -> Vec<Value> {
+                    (from..250.min(from + 100))
+                        .map(|i| serde_json::json!({"full_name": format!("a/r{i}"), "slug": format!("r{i}")}))
+                        .collect()
+                };
+                let body = if path.contains("/rest/") {
+                    let from = number("&start=").unwrap_or(0);
+                    let last = from + 100 >= 250;
+                    let next = (!last).then_some(from + 100);
+                    serde_json::json!({"values": repos(from), "isLastPage": last, "nextPageStart": next})
+                } else {
+                    Value::Array(repos((number("&page=").unwrap_or(1) - 1) * 100))
+                }
+                .to_string();
+                let (status, body) = match path.contains("/repos?") {
+                    true => ("200 OK", body),
+                    false => ("404 Not Found", String::new()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        for provider in [Provider::GitHub, Provider::Bitbucket] {
+            let repos = HttpGitHosts::default().repos(provider, &server, "t", "").await.unwrap();
+            assert_eq!(repos.len(), 250, "{provider:?}");
+            assert!(repos[249].path.ends_with("/r249"));
+        }
     }
 }

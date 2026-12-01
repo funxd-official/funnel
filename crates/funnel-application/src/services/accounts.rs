@@ -187,7 +187,8 @@ impl AccountService {
     pub fn note_workspace(&self, host: &str, workspace: &str, remote: &str) {
         let host = host_of(host);
         self.update(|list| {
-            if let Some(a) = list.iter_mut().find(|a| a.host() == host && a.active()) {
+            // The same one as `for_server`.
+            if let Some(a) = list.iter_mut().rev().find(|a| a.host() == host && a.active()) {
                 a.note_workspace(workspace, remote);
             }
         });
@@ -352,6 +353,21 @@ mod tests {
         assert_eq!(s.list()[0].status, AccountStatus::Connected);
         s.mark_expired_if(&a.key(), "good");
         assert_eq!(s.list()[0].status, AccountStatus::Expired);
+    }
+
+    #[test]
+    fn a_workspace_is_noted_on_the_account_that_pushes() {
+        let s = service();
+        let a = block(s.sign_in_with_token(Provider::GitHub, "github.com", "good", SignInMethod::Token)).unwrap();
+        let newer = Account {
+            user: "work".into(),
+            ..a
+        };
+        s.update(|list| list.push(newer));
+        s.note_workspace("github.com", "api", "github.com/acme/api");
+        assert_eq!(s.for_server("github.com").unwrap().user, "work");
+        let noted: Vec<bool> = s.list().iter().map(|a| !a.workspaces.is_empty()).collect();
+        assert_eq!(noted, [false, true]);
     }
 
     #[test]

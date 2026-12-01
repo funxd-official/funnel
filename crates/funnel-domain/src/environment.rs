@@ -465,7 +465,10 @@ impl EnvironmentSet {
     pub fn merge_template(&mut self, template: &EnvironmentTemplate) -> TemplateMerge {
         let mut added = TemplateMerge::default();
         for t in &template.environments {
-            match self.environments.iter_mut().find(|e| e.name == t.name) {
+            // As `add_environment` tells names apart: a match it doesn't see
+            // would add "staging 2" on every load.
+            let same = |e: &&mut Environment| e.name.eq_ignore_ascii_case(&t.name);
+            match self.environments.iter_mut().find(same) {
                 Some(e) => {
                     e.protected |= t.protected;
                     if e.color.is_empty() {
@@ -1280,6 +1283,27 @@ mod tests {
 #[cfg(test)]
 mod template_file {
     use super::*;
+
+    #[test]
+    fn a_name_in_other_case_is_the_same_environment() {
+        let mut set = EnvironmentSet::default();
+        let id = set.add_environment("Staging");
+        let names = ["staging", "Staging", "Ö", "ö"].map(|name| TemplateEnvironment {
+            name: name.into(),
+            protected: name == "staging",
+            color: String::new(),
+        });
+        let template = EnvironmentTemplate {
+            environments: names.to_vec(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            set.merge_template(&template);
+            let names: Vec<_> = set.environments.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["Staging", "Ö", "ö"], "nothing is added again");
+        }
+        assert!(set.get(id).unwrap().protected, "what the team set still applies");
+    }
 
     #[test]
     fn variables_are_written_under_each_environment_and_old_files_still_read() {

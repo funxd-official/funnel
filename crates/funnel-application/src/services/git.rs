@@ -318,14 +318,19 @@ impl GitService {
         self.git.abort_merge(root)
     }
 
-    /// Uncommitted files that also changed on `target`: Git can't carry
-    /// them over when switching.
-    pub fn switch_conflicts(&self, root: &Path, workspace: &Path, target: &str) -> Vec<String> {
+    /// Uncommitted files that also changed on `branch`, or in what was left
+    /// there earlier: Git can't carry them over when switching.
+    pub fn switch_conflicts(&self, root: &Path, workspace: &Path, branch: &str, remote: Option<&str>) -> Vec<String> {
+        let target = match remote {
+            Some(r) => format!("{r}/{branch}"),
+            None => format!("refs/heads/{branch}"),
+        };
         let dirty = self.git.working_changes(root, workspace).unwrap_or_default();
-        let changed = self
+        let mut changed = self
             .git
-            .changed_between(root, "HEAD", target, workspace)
+            .changed_between(root, "HEAD", &target, workspace)
             .unwrap_or_default();
+        changed.extend(self.git.stashed(root, &left_on(branch)));
         dirty
             .into_iter()
             .filter(|f| changed.contains(&f.path))

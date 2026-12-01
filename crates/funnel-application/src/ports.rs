@@ -482,6 +482,8 @@ pub trait GitPort: Send + Sync {
     fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Bring back the newest stash named `message`; false when there's none.
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// The files [`unstash`](Self::unstash) would bring back.
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String>;
     /// Files under `within` that differ between two revisions.
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>>;
     /// Files under `within` that differ between `rev` and the files on disk.

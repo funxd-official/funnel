@@ -610,6 +610,51 @@ fn a_collection_two_people_renamed_can_be_settled() {
     }
 }
 
+/// What was left on a branch comes back there, so it counts too.
+#[test]
+fn changes_left_on_a_branch_are_checked_before_bringing_others() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    std::fs::create_dir_all(&base).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&base).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "--quiet"]);
+    run(&["checkout", "--quiet", "-b", "main"]);
+    git.set_identity(&base, "Imam", "imam@example.com").unwrap();
+    let write = |file: &str, text: &str| std::fs::write(base.join(file), text).unwrap();
+    let read = |file: &str| std::fs::read_to_string(base.join(file)).unwrap();
+    write("a.yaml", "base");
+    git.commit(&base, &base, "base").unwrap();
+    run(&["branch", "dev"]);
+    write("a.yaml", "left");
+    write("new é.yaml", "left");
+    git.switch_with(&base, &base, "dev", None, SwitchMode::Stash).unwrap();
+
+    let conflicts = || git.switch_conflicts(&base, &base, "main", None);
+    write("other.yaml", "mine");
+    assert!(conflicts().is_empty());
+    write("new é.yaml", "mine");
+    assert_eq!(conflicts(), ["new é.yaml"]);
+    write("a.yaml", "mine");
+    assert_eq!(conflicts(), ["a.yaml", "new é.yaml"]);
+    // Set aside instead: each side's come back whole.
+    assert!(git.switch_with(&base, &base, "main", None, SwitchMode::Stash).unwrap());
+    assert_eq!((read("a.yaml").as_str(), read("new é.yaml").as_str()), ("left", "left"));
+    git.switch_with(&base, &base, "dev", None, SwitchMode::Stash).unwrap();
+    assert_eq!((read("a.yaml").as_str(), read("new é.yaml").as_str()), ("mine", "mine"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Two people reload a server's schema: the same `.binpb` on both sides.
 #[test]
 fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {

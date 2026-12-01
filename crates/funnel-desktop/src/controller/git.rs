@@ -690,15 +690,12 @@ impl Controller {
             return;
         }
         self.flush(state);
-        let target = match &remote {
-            Some(r) => format!("{r}/{branch}"),
-            None => format!("refs/heads/{branch}"),
-        };
+        let workspace = &self.services.paths.workspace_dir;
         let conflicts = match self.git_root(state) {
             Some(root) => self
                 .services
                 .git
-                .switch_conflicts(&root, &self.services.paths.workspace_dir, &target),
+                .switch_conflicts(&root, workspace, &branch, remote.as_deref()),
             None => Vec::new(),
         };
         let mode = if conflicts.is_empty() {

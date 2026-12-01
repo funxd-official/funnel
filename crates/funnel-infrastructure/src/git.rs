@@ -599,6 +599,16 @@ fn literal(path: &str) -> String {
     format!(":(literal){path}")
 }
 
+/// The stash kept under `message`, e.g. `stash@{1}`.
+fn stash_named(root: &Path, message: &str) -> Option<String> {
+    let list = run(root, &["stash", "list", "--format=%gd%x1f%s"]).unwrap_or_default();
+    // "On main: funnel: left on main"
+    list.lines().find_map(|l| {
+        let (name, subject) = l.split_once(FS)?;
+        subject.ends_with(message).then(|| name.to_string())
+    })
+}
+
 fn changed(path: String, prefix: &str, state: FileState) -> Option<ChangedFile> {
     let local = path.strip_prefix(prefix)?.to_string();
     Some(ChangedFile { path, local, state })
@@ -1238,13 +1248,7 @@ impl GitPort for GitCli {
     }
 
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool> {
-        let list = run(root, &["stash", "list", "--format=%gd%x1f%s"]).unwrap_or_default();
-        // "On main: funnel: left on main"
-        let found = list.lines().find_map(|l| {
-            let (name, subject) = l.split_once(FS)?;
-            subject.ends_with(message).then(|| name.to_string())
-        });
-        let Some(name) = found else {
+        let Some(name) = stash_named(root, message) else {
             return Ok(false);
         };
         run(root, &["stash", "pop", "--quiet", &name]).map_err(|e| {
@@ -1253,6 +1257,22 @@ impl GitPort for GitCli {
             ))
         })?;
         Ok(true)
+    }
+
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String> {
+        let Some(name) = stash_named(root, message) else {
+            return Vec::new();
+        };
+        // Files Git didn't know are in a third parent, if there were any.
+        let (base, new) = (format!("{name}^1"), format!("{name}^3"));
+        let changed = run(root, &["diff", "--name-only", "-z", "--no-renames", &base, &name]);
+        let added = run(root, &["ls-tree", "-r", "--name-only", "-z", &new]);
+        let both = [changed.unwrap_or_default(), added.unwrap_or_default()];
+        both.iter()
+            .flat_map(|text| text.split('\0'))
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>> {

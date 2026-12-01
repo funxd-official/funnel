@@ -13,6 +13,8 @@ pub struct PostmanCollection {
     pub folder_count: usize,
     /// Pre-request / test scripts Funnel cannot run; reported as notes.
     pub script_count: usize,
+    /// Saved responses, which don't come along; reported as notes.
+    pub example_count: usize,
     /// The collection's own variables: name, value, secret.
     pub variables: Vec<(String, String, bool)>,
     /// What Funnel doesn't have, as "what (where)"; reported as notes.
@@ -44,7 +46,8 @@ pub fn parse_collection(v: &Value) -> PostmanCollection {
         nodes: Vec::new(),
         request_count: 0,
         folder_count: 0,
-        script_count: count_scripts(v),
+        script_count: count_all(v, "event"),
+        example_count: count_all(v, "response"),
         variables: parse_variables(v.get("variable")),
         skipped: Vec::new(),
     };
@@ -116,10 +119,11 @@ fn parse_request(r: &Value, inherited: Option<&Auth>, name: &str, skipped: &mut 
     }
     let url = match r.get("url") {
         Some(Value::String(s)) => s.clone(),
-        Some(u) => fill_path(
-            u.get("raw").and_then(Value::as_str).unwrap_or_default(),
-            &kv_list(u.get("variable")),
-        ),
+        Some(u) => {
+            let raw = u.get("raw").and_then(Value::as_str).filter(|raw| !raw.is_empty());
+            let raw = raw.map_or_else(|| url_of_parts(u), str::to_string);
+            fill_path(&raw, &kv_list(u.get("variable")))
+        }
         None => String::new(),
     };
     let mut req = HttpRequest {
@@ -143,9 +147,18 @@ fn parse_request(r: &Value, inherited: Option<&Auth>, name: &str, skipped: &mut 
         ..Default::default()
     };
     req.sync_params_from_url();
+    // What the URL's text doesn't say: turned-off parameters, descriptions.
+    for p in kv_list(r.get("url").and_then(|u| u.get("query"))) {
+        let same = |q: &&mut KeyValue| q.description.is_empty() && q.key == p.key && q.value == p.value;
+        match req.params.iter_mut().find(same) {
+            _ if !p.enabled => req.params.push(p),
+            Some(q) => q.description = p.description,
+            None => {}
+        }
+    }
     if let Some(body) = r.get("body") {
         req.body = parse_body(body);
-        if let Some(mode @ ("graphql" | "file")) = body.get("mode").and_then(Value::as_str) {
+        if let Some(mode @ "file") = body.get("mode").and_then(Value::as_str) {
             skipped.push(format!("{mode} body ({name})"));
         }
         // Funnel sets its own Content-Type; another one stays.
@@ -184,6 +197,26 @@ fn parse_body(b: &Value) -> Body {
                 }
             }
         }
+        // Over HTTP it's JSON with the query in it.
+        Some("graphql") => {
+            let part = |key: &str| value_to_string(b["graphql"].get(key));
+            let text = |s: &str| Value::from(s).to_string();
+            let mut json = format!("{{\"query\": {}", text(&part("query")));
+            // As written: it can hold `{{variables}}` outside quotes.
+            let variables = part("variables");
+            if !variables.trim().is_empty() {
+                json += &format!(", \"variables\": {variables}");
+            }
+            if !part("operationName").is_empty() {
+                json += &format!(", \"operationName\": {}", text(&part("operationName")));
+            }
+            json.push('}');
+            Body {
+                kind: BodyKind::Json,
+                json: funnel_domain::json::pretty(&json).unwrap_or(json),
+                ..Default::default()
+            }
+        }
         Some("urlencoded") => Body {
             kind: BodyKind::Form,
             form: kv_list(b.get("urlencoded")),
@@ -217,6 +250,34 @@ fn parse_body(b: &Value) -> Body {
     }
 }
 
+/// The address of a URL saved without its text.
+fn url_of_parts(u: &Value) -> String {
+    let join = |v: Option<&Value>, by: &str| match v {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|p| value_to_string(p.get("value").or(Some(p))))
+            .collect::<Vec<_>>()
+            .join(by),
+        v => value_to_string(v),
+    };
+    let part = |key: &str, before: &str, after: &str| match value_to_string(u.get(key)) {
+        s if s.is_empty() => s,
+        s => format!("{before}{s}{after}"),
+    };
+    let path = match join(u.get("path"), "/") {
+        p if p.is_empty() || p.starts_with('/') => p,
+        p => format!("/{p}"),
+    };
+    let host = join(u.get("host"), ".");
+    let base = format!("{}{host}{}{path}", part("protocol", "", "://"), part("port", ":", ""));
+    let query: Vec<(String, String)> = kv_list(u.get("query"))
+        .into_iter()
+        .filter(|q| q.enabled)
+        .map(|q| (q.key, q.value))
+        .collect();
+    funnel_domain::url::join_query(&base, &query) + &part("hash", "#", "")
+}
+
 /// `/users/:id` with the values Postman keeps next to the URL; one without
 /// a value stays for the user to fill.
 fn fill_path(raw: &str, variables: &[KeyValue]) -> String {
@@ -236,11 +297,14 @@ fn fill_path(raw: &str, variables: &[KeyValue]) -> String {
 fn parse_auth(a: &Value, name: &str, skipped: &mut Vec<String>) -> Auth {
     let param = |name: &str| -> String {
         let kind = a.get("type").and_then(Value::as_str).unwrap_or_default();
-        a.get(kind)
-            .and_then(Value::as_array)
-            .and_then(|list| list.iter().find(|p| p.get("key").and_then(Value::as_str) == Some(name)))
-            .map(|p| value_to_string(p.get("value")))
-            .unwrap_or_default()
+        match a.get(kind) {
+            Some(Value::Array(list)) => {
+                let found = list.iter().find(|p| p.get("key").and_then(Value::as_str) == Some(name));
+                value_to_string(found.and_then(|p| p.get("value")))
+            }
+            // Collection v2.0: `{"token": "…"}`.
+            other => value_to_string(other.and_then(|o| o.get(name))),
+        }
     };
     match a.get("type").and_then(Value::as_str) {
         Some("bearer") => Auth::Bearer {
@@ -277,7 +341,10 @@ fn kv_list(v: Option<&Value>) -> Vec<KeyValue> {
                         enabled: !h.get("disabled").and_then(Value::as_bool).unwrap_or(false),
                         key: h.get("key")?.as_str()?.to_string(),
                         value: value_to_string(h.get("value")),
-                        description: h.get("description").and_then(Value::as_str).unwrap_or_default().into(),
+                        description: match h.get("description") {
+                            Some(Value::Object(d)) => value_to_string(d.get("content")),
+                            d => value_to_string(d),
+                        },
                     })
                 })
                 .collect()
@@ -285,12 +352,13 @@ fn kv_list(v: Option<&Value>) -> Vec<KeyValue> {
         .unwrap_or_default()
 }
 
-fn count_scripts(v: &Value) -> usize {
-    let own = v.get("event").and_then(Value::as_array).map_or(0, Vec::len);
+/// How many `key` (`event`, `response`) the collection's items hold.
+fn count_all(v: &Value, key: &str) -> usize {
+    let own = v.get(key).and_then(Value::as_array).map_or(0, Vec::len);
     let nested: usize = v
         .get("item")
         .and_then(Value::as_array)
-        .map_or(0, |items| items.iter().map(count_scripts).sum());
+        .map_or(0, |items| items.iter().map(|i| count_all(i, key)).sum());
     own + nested
 }
 
@@ -380,7 +448,7 @@ mod tests {
                   {"key": "f", "type": "file", "src": "/etc/hosts"}, {"key": "g", "type": "file", "value": "/etc/hosts"},
                   {"key": "t", "type": "text", "value": "kept"}]}}},
                 {"name": "odd", "request": {"method": "PURGE", "url": "x", "auth": {"type": "oauth2"},
-                  "body": {"mode": "graphql"}}},
+                  "body": {"mode": "file"}}},
                 {"name": "open", "request": {"method": "GET", "url": "x", "auth": {"type": "noauth"}}}
               ]
             }"#,
@@ -407,9 +475,59 @@ mod tests {
         assert_eq!(values, ["", "", "kept"], "no file of this computer is picked");
         let mut skipped = c.skipped.clone();
         skipped.sort();
+        assert_eq!(skipped, ["file body (odd)", "method PURGE (odd)", "oauth2 auth (odd)"]);
+    }
+
+    #[test]
+    fn what_postman_keeps_outside_the_usual_places_comes_along() {
+        let v = serde_json::json!({
+            "info": {"name": "A"},
+            "auth": {"type": "bearer", "bearer": {"token": "T"}},
+            "item": [
+                {"name": "q", "response": [{"name": "ok"}], "request": {"url": {
+                    "raw": "https://x.dev/a?on=1",
+                    "query": [
+                        {"key": "on", "value": "1", "description": "d1"},
+                        {"key": "off", "value": "2", "disabled": true, "description": {"content": "d2"}}
+                    ]
+                }}},
+                {"name": "parts", "request": {
+                    "auth": {"type": "basic", "basic": {"username": "u", "password": "p"}},
+                    "url": {
+                        "protocol": "https", "host": ["x", "dev"], "port": "8443", "path": ["a", ":id"],
+                        "query": [{"key": "z", "value": "{{z}} 1"}, {"key": "off", "value": "", "disabled": true}],
+                        "variable": [{"key": "id", "value": "7"}]
+                    }
+                }},
+                {"name": "gql", "request": {"method": "POST", "url": "{{api}}", "body": {"mode": "graphql",
+                    "graphql": {"query": "query ($id: ID) { a }", "variables": "{\"id\": {{id}}}"}}}}
+            ]
+        });
+        let c = parse_collection(&v);
+        assert_eq!((c.example_count, c.skipped.len()), (1, 0));
+        let http = |i: usize| match &c.nodes[i] {
+            Node::Request(r) => match &r.kind {
+                RequestKind::Http(h) => h.clone(),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        assert!(matches!(http(0).auth, Auth::Bearer { ref token, .. } if token == "T"));
+        let params = http(0).params;
+        let rows: Vec<_> = params
+            .iter()
+            .map(|p| (p.key.as_str(), p.enabled, p.description.as_str()))
+            .collect();
+        assert_eq!(rows, [("on", true, "d1"), ("off", false, "d2")]);
+        assert!(
+            matches!(http(1).auth, Auth::Basic { ref username, ref password } if username == "u" && password == "p")
+        );
+        assert_eq!(http(1).url, "https://x.dev:8443/a/7?z={{z}}%201");
+        assert_eq!(http(1).params.len(), 2);
+        assert_eq!(http(2).body.kind, BodyKind::Json);
         assert_eq!(
-            skipped,
-            ["graphql body (odd)", "method PURGE (odd)", "oauth2 auth (odd)"]
+            http(2).body.json,
+            r#"{"query": "query ($id: ID) { a }", "variables": {"id": {{id}}}}"#
         );
     }
 }

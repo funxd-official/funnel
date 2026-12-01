@@ -467,6 +467,12 @@ fn postman_warning(c: &postman::PostmanCollection) -> Option<String> {
     if c.script_count > 0 {
         parts.push(format!("{} scripts can't be imported and are skipped", c.script_count));
     }
+    if c.example_count > 0 {
+        parts.push(format!(
+            "{} examples can't be imported and are skipped",
+            c.example_count
+        ));
+    }
     if !c.skipped.is_empty() {
         let more = match c.skipped.len().saturating_sub(3) {
             0 => String::new(),

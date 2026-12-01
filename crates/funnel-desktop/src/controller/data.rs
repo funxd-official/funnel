@@ -925,12 +925,6 @@ impl Controller {
                 }
                 state.mark_collection_dirty(id);
             }
-            Some(Undo::CollectionName(id, name)) => {
-                if let Some(c) = state.collection_mut(id) {
-                    c.name = name;
-                    state.mark_collection_dirty(id);
-                }
-            }
             Some(Undo::Node {
                 collection,
                 key,
@@ -991,6 +985,7 @@ impl Controller {
                     state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
                     return;
                 }
+                self.reload_from_disk(state);
                 self.git_refresh(state);
             }
             Some(Undo::Files(files)) if self.git_wait_first(state) => {

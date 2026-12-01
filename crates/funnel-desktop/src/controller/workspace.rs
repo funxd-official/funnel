@@ -336,6 +336,106 @@ mod tests {
         Request::new(name, RequestKind::Http(HttpRequest::default()))
     }
 
+    /// Every row of Changes can be put back, stays so, and Undo brings it back.
+    #[test]
+    fn discarded_changes_stay_discarded_until_undone() {
+        fn wait(app: &mut super::Controller, state: &mut super::AppState) {
+            for _ in 0..1000 {
+                app.tick(state);
+                if state.git.refreshing.is_none() && state.git.busy.is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("Git never finished");
+        }
+        type Change = fn(&mut super::AppState);
+        let cases: [(&str, Change); 5] = [
+            ("renamed", |s| {
+                s.collections[0].name = "Toko".into();
+                if let Node::Request(r) = &mut s.collections[0].nodes[0] {
+                    r.name = "A2".into();
+                }
+            }),
+            ("order", |s| s.collections[0].nodes.reverse()),
+            ("hidden body", |s| {
+                if let Node::Request(r) = &mut s.collections[0].nodes[0] {
+                    if let RequestKind::Http(h) = &mut r.kind {
+                        h.body.raw = "hidden".into();
+                    }
+                }
+            }),
+            ("folder", |s| {
+                if let Node::Folder(f) = &mut s.collections[0].nodes[2] {
+                    f.name = "G".into();
+                }
+            }),
+            ("suite", |s| s.tests.suites[0].name = "Smoke 2".into()),
+        ];
+        for (case, change) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let (mut app, mut state) = super::super::test_app(home.path());
+            let ws = state.workspace.path.clone();
+            std::fs::create_dir_all(&ws).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git").args(args).current_dir(&ws).output();
+                String::from_utf8(out.unwrap().stdout).unwrap()
+            };
+            git(&["init", "--quiet"]);
+            git(&["config", "user.name", "a"]);
+            git(&["config", "user.email", "a@b"]);
+            let request = |n: &str| Node::Request(Request::new(n, RequestKind::Http(HttpRequest::default())));
+            let mut shop = Collection::new("Shop");
+            let mut folder = funnel_domain::Folder::new("F");
+            folder.children.push(request("C"));
+            shop.nodes = vec![request("A"), request("B"), Node::Folder(folder)];
+            let (id, mut suite) = (shop.id, funnel_domain::testing::TestSuite::new("Smoke"));
+            suite.iterations = 2;
+            let sid = suite.id;
+            state.collections.push(shop.clone());
+            state.tests.suites.push(suite.clone());
+            state.mark_collection_dirty(id);
+            state.mark_suite_dirty(sid);
+            app.flush(&mut state);
+            app.sync_env_template(&mut state);
+            git(&["add", "--all"]);
+            git(&["commit", "--quiet", "--message", "one"]);
+            app.git_start(&mut state);
+            wait(&mut app, &mut state);
+
+            change(&mut state);
+            state.mark_collection_dirty(id);
+            state.mark_suite_dirty(sid);
+            app.flush(&mut state);
+            let changed = (state.collections.clone(), state.tests.suites.clone());
+            app.git_refresh(&mut state);
+            wait(&mut app, &mut state);
+            let keys: Vec<_> = state.git.changes().iter().map(|c| c.item.key.clone()).collect();
+            assert_eq!(keys.len(), if case == "renamed" { 2 } else { 1 }, "{case}: {keys:?}");
+            for key in &keys {
+                app.git_discard(&mut state, key.clone());
+                wait(&mut app, &mut state);
+            }
+            assert_eq!(state.collections, [shop.clone()], "{case}");
+            assert_eq!(state.tests.suites, [suite.clone()], "{case}");
+            assert_eq!(git(&["status", "--porcelain"]), "", "{case}");
+            // Saving again changes nothing.
+            state.mark_collection_dirty(id);
+            app.flush(&mut state);
+            assert_eq!(git(&["status", "--porcelain"]), "", "{case}");
+
+            for _ in &keys {
+                app.undo(&mut state);
+                wait(&mut app, &mut state);
+            }
+            assert_eq!(
+                (&state.collections, &state.tests.suites),
+                (&changed.0, &changed.1),
+                "{case}: Undo"
+            );
+        }
+    }
+
     /// Nothing of the user's is lost, and nothing lands in the wrong place.
     #[test]
     fn edits_and_environments_stay_with_their_workspace() {

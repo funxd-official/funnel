@@ -1034,7 +1034,7 @@ impl Controller {
                 let Some(before) = state.collection(*collection).cloned() else {
                     return;
                 };
-                let committed = self.committed_collection(&root, &change.file);
+                let committed = self.committed_collection(&root, &change.old_file);
                 let mut after = before.clone();
                 let key = NodeKey::Request(*request);
                 let old = committed.as_ref().and_then(|c| {
@@ -1075,7 +1075,7 @@ impl Controller {
                     Some(Undo::Collection(before))
                 }
                 ChangeKind::Deleted => {
-                    let Some(c) = self.committed_collection(&root, &change.file) else {
+                    let Some(c) = self.committed_collection(&root, &change.old_file) else {
                         return;
                     };
                     let id = c.id;
@@ -1085,16 +1085,16 @@ impl Controller {
                 }
                 ChangeKind::Modified => {
                     let (Some(before), Some(committed)) = (
-                        state.collection(*id).map(|c| c.name.clone()),
-                        self.committed_collection(&root, &change.file),
+                        state.collection(*id).cloned(),
+                        self.committed_collection(&root, &change.old_file),
                     ) else {
                         return;
                     };
                     if let Some(c) = state.collection_mut(*id) {
-                        c.name = committed.name;
+                        c.lay_out_as(&committed);
                     }
                     state.mark_collection_dirty(*id);
-                    Some(Undo::CollectionName(*id, before))
+                    Some(Undo::Collection(before))
                 }
             },
             ItemKey::Suite(id) => {
@@ -1111,7 +1111,7 @@ impl Controller {
                         }
                     }
                     _ => {
-                        let Some(committed) = self.services.git.committed_suite(&root, &change.file) else {
+                        let Some(committed) = self.services.git.committed_suite(&root, &change.old_file) else {
                             return;
                         };
                         match state.tests.suite_mut(*id) {
@@ -1130,6 +1130,8 @@ impl Controller {
                     state.toast_error(e.0);
                     return;
                 }
+                // It can be a collection: what's shown would be saved over it.
+                self.reload_from_disk(state);
                 Some(Undo::File(full, bytes))
             }
             ItemKey::Environments | ItemKey::Environment(_) => return,

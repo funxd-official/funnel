@@ -23,6 +23,8 @@ pub struct Change {
     pub item: ItemChange,
     /// Relative to the repository root.
     pub file: String,
+    /// Where the last commit has it: another file once it's renamed.
+    pub old_file: String,
     /// The file isn't in the last commit yet ("NEW FILE · Not in Git yet").
     pub new_file: bool,
 }
@@ -517,6 +519,7 @@ impl GitService {
         let mut env: Option<(String, Option<EnvironmentTemplate>, Option<EnvironmentTemplate>)> = None;
         let mut col_file: HashMap<CollectionId, String> = HashMap::new();
         let mut suite_file = HashMap::new();
+        let (mut col_old, mut suite_old) = (HashMap::new(), HashMap::new());
         let mut others = Vec::new();
         let mut parsed_files = Vec::new();
 
@@ -538,6 +541,7 @@ impl GitService {
                             }
                         }
                         same = o == n;
+                        col_old.extend(o.iter().map(|c| (c.id, f.path.clone())));
                         old_cols.extend(o);
                         new_cols.extend(n);
                         true
@@ -555,6 +559,7 @@ impl GitService {
                             }
                         }
                         same = o == n;
+                        suite_old.extend(o.iter().map(|s| (s.id, f.path.clone())));
                         old_suites.extend(o);
                         new_suites.extend(n);
                         true
@@ -591,6 +596,7 @@ impl GitService {
             let file = col_file.get(&id).cloned().unwrap_or_default();
             out.push(Change {
                 item,
+                old_file: col_old.get(&id).unwrap_or(&file).clone(),
                 file,
                 new_file: false,
             });
@@ -608,6 +614,7 @@ impl GitService {
             let file = suite_file.get(&id).cloned().unwrap_or_default();
             out.push(Change {
                 item,
+                old_file: suite_old.get(&id).unwrap_or(&file).clone(),
                 file,
                 new_file: false,
             });
@@ -617,6 +624,7 @@ impl GitService {
                 out.push(Change {
                     item,
                     file: file.clone(),
+                    old_file: file.clone(),
                     new_file: false,
                 });
             }
@@ -624,7 +632,7 @@ impl GitService {
         // A file that changed only in how it's written (e.g. a newer Funnel
         // saved it more tidily) still needs committing: list it as a file.
         for (f, old, new, same) in parsed_files {
-            if !out.iter().any(|c| c.file == f.path) {
+            if !out.iter().any(|c| c.file == f.path || c.old_file == f.path) {
                 let mut item = file_item(&f, old.as_deref(), new.as_deref());
                 item.item.summary = if same {
                     "Reformatted · nothing in it changed".into()
@@ -716,6 +724,7 @@ fn file_item(f: &ChangedFile, old: Option<&[u8]>, new: Option<&[u8]>) -> Change 
             unchanged: Vec::new(),
         },
         file: f.path.clone(),
+        old_file: f.path.clone(),
         new_file: false,
     }
 }

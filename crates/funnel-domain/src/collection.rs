@@ -196,6 +196,46 @@ impl Collection {
     }
 
     /// Copy a request right below the original ("Get user copy").
+    /// Name, folders and order as in `old`; what's in the requests stays.
+    /// A request `old` doesn't have goes last in its folder, or at the top
+    /// level when that's gone.
+    pub fn lay_out_as(&mut self, old: &Collection) {
+        fn go(old: &[Node], mine: &mut Vec<(Option<FolderId>, Request)>) -> Vec<Node> {
+            let mut out = Vec::new();
+            for node in old {
+                match node {
+                    Node::Request(r) => {
+                        let at = mine.iter().position(|(_, m)| m.id == r.id);
+                        out.extend(at.map(|i| Node::Request(mine.remove(i).1)));
+                    }
+                    Node::Folder(f) => out.push(Node::Folder(Folder {
+                        children: go(&f.children, mine),
+                        ..f.clone()
+                    })),
+                }
+            }
+            out
+        }
+        fn list(nodes: &[Node], folder: Option<FolderId>, out: &mut Vec<(Option<FolderId>, Request)>) {
+            for node in nodes {
+                match node {
+                    Node::Request(r) => out.push((folder, r.clone())),
+                    Node::Folder(f) => list(&f.children, Some(f.id), out),
+                }
+            }
+        }
+        let mut mine = Vec::new();
+        list(&self.nodes, None, &mut mine);
+        self.name = old.name.clone();
+        self.nodes = go(&old.nodes, &mut mine);
+        for (folder, request) in mine {
+            let folder = folder.filter(|f| self.keys().contains(&NodeKey::Folder(*f)));
+            if let Some(children) = self.children_mut(folder) {
+                children.push(Node::Request(request));
+            }
+        }
+    }
+
     /// Every request and folder in it.
     pub fn keys(&self) -> HashSet<NodeKey> {
         fn go(nodes: &[Node], out: &mut HashSet<NodeKey>) {
@@ -445,6 +485,43 @@ fn remove_at(nodes: &mut Vec<Node>, path: &[usize]) -> Option<Request> {
 mod tests {
     use super::*;
     use crate::request::{HttpRequest, RequestKind};
+
+    #[test]
+    fn the_old_layout_keeps_what_is_in_the_requests() {
+        let request = |name: &str| Request::new(name, RequestKind::Http(Default::default()));
+        let mut f = Folder::new("F");
+        f.children = vec![Node::Request(request("C"))];
+        let mut old = Collection::new("Shop");
+        old.nodes = vec![
+            Node::Request(request("A")),
+            Node::Request(request("B")),
+            Node::Folder(f),
+        ];
+        let mut now = old.clone();
+        now.name = "Toko".into();
+        now.nodes.reverse();
+        if let Node::Folder(f) = &mut now.nodes[0] {
+            f.name = "G".into();
+            f.children.push(Node::Request(request("new in F")));
+        }
+        if let Node::Request(b) = &mut now.nodes[1] {
+            b.name = "B edited".into();
+        }
+        now.nodes.pop(); // A was deleted
+        let mut added = Folder::new("Added");
+        added.children = vec![Node::Request(request("new elsewhere"))];
+        now.nodes.push(Node::Folder(added));
+        now.lay_out_as(&old);
+        assert_eq!(now.name, "Shop");
+        let names: Vec<_> = now.requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["B edited", "C", "new in F", "new elsewhere"]);
+        assert!(
+            matches!(&now.nodes[1], Node::Folder(f) if f.name == "F"),
+            "{:?}",
+            now.nodes
+        );
+        assert_eq!(now.nodes.len(), 3, "the added folder is gone, its request isn't");
+    }
 
     #[test]
     fn ids_a_merge_left_twice_become_one_each() {

@@ -202,9 +202,8 @@ pub type NodePlace = (Option<funnel_domain::FolderId>, usize, funnel_domain::Nod
 /// Snapshot to restore when the user clicks Undo.
 /// Only what was taken away or moved: edits made since stay.
 pub enum Undo {
-    /// A deleted collection.
+    /// A collection that was deleted or put back as committed.
     Collection(Collection),
-    CollectionName(CollectionId, String),
     /// A request or folder as it was, and where (`None`: it wasn't there).
     Node {
         collection: CollectionId,

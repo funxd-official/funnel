@@ -488,7 +488,11 @@ fn split_words(text: &str) -> Vec<String> {
             // `'it'\''s'`, `my\ file.csv`: an escaped quote or space is itself.
             // Any other `\` stays, so a Windows path (`C:\Users\me\rows.csv`)
             // keeps its backslashes.
-            (None, '\\') if chars.peek().is_some_and(|c| matches!(c, '\'' | '"' | '\\' | ' ' | '\t')) => {
+            (None, '\\')
+                if chars
+                    .peek()
+                    .is_some_and(|c| matches!(c, '\'' | '"' | '\\' | ' ' | '\t')) =>
+            {
                 cur.extend(chars.next())
             }
             (None, c) if c.is_whitespace() => {

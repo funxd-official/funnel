@@ -6,10 +6,14 @@
 use funnel_application::ports::ScriptRunner;
 use funnel_domain::script::{Phase, ScriptError, ScriptInput, ScriptOutput, ScriptRequest, ScriptTest};
 use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// A script that runs longer is stopped (an endless loop must not hang Send).
 const TIME_LIMIT: Duration = Duration::from_secs(2);
+/// The engine checks the limit only between steps: a runaway regular
+/// expression never gets there, so its thread is left behind.
+const GIVE_UP: Duration = Duration::from_secs(4);
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The `funnel` API. Its functions are named `funnel_…`, so an error's stack
@@ -98,7 +102,13 @@ const PRELUDE: &str = r#"
     headers: reqHeaders.api,
   };
   if (!before) Object.freeze(request);
+  // Promises that failed with nobody listening.
+  const rejected = new Map();
+  globalThis.__rejected = function funnel_rejected(promise, reason, handled) {
+    if (handled) rejected.delete(promise); else rejected.set(promise, reason);
+  };
   globalThis.__finish = function funnel_finish() {
+    for (const reason of rejected.values()) throw reason;
     if (before) {
       out.request = [String(request.method), String(request.url), text(request.body),
         reqHeaders.list.map(function funnel_back(h) { return [h.key, h.value]; })];
@@ -232,11 +242,18 @@ const PRELUDE: &str = r#"
   }
 
   const test = function funnel_test(name, fn) {
+    const result = [String(name), "fail", "the test never finished", ""];
+    out.tests.push(result);
+    const pass = function funnel_pass() { result[1] = "pass"; result[2] = ""; };
+    const fail = function funnel_fail(e) {
+      result[2] = e && e.message ? e.message : String(e);
+      result[3] = (e && e.stack) || "";
+    };
     try {
-      fn();
-      out.tests.push([String(name), "pass", "", ""]);
+      const r = fn();
+      if (r && typeof r.then === "function") r.then(pass, fail); else pass();
     } catch (e) {
-      out.tests.push([String(name), "fail", e && e.message ? e.message : String(e), (e && e.stack) || ""]);
+      fail(e);
     }
   };
   test.skip = function funnel_test_skip(name) { out.tests.push([String(name), "skip", "", ""]); };
@@ -303,13 +320,23 @@ pub struct QuickJsRunner;
 
 impl ScriptRunner for QuickJsRunner {
     fn run(&self, phase: Phase, input: &ScriptInput) -> ScriptOutput {
-        match run(phase, input) {
-            Ok(out) => out,
-            Err(message) => ScriptOutput {
-                error: Some(ScriptError { message, line: None }),
-                ..Default::default()
-            },
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = input.clone();
+        // shortcut: a script given up on keeps a core busy until Funnel quits,
+        // use an engine that interrupts regular expressions if that bites.
+        std::thread::spawn(move || {
+            let _ = tx.send(run(phase, &input));
+        });
+        let result = rx.recv_timeout(GIVE_UP).unwrap_or_else(|e| {
+            Err(match e {
+                RecvTimeoutError::Timeout => too_long(),
+                RecvTimeoutError::Disconnected => "The script engine stopped.".into(),
+            })
+        });
+        result.unwrap_or_else(|message| ScriptOutput {
+            error: Some(ScriptError { message, line: None }),
+            ..Default::default()
+        })
     }
 }
 
@@ -320,7 +347,14 @@ fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
     // recursion is a script error, not a crash.
     rt.set_max_stack_size(256 * 1024);
     let deadline = Instant::now() + TIME_LIMIT;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    let running = std::rc::Rc::new(std::cell::Cell::new(true));
+    let limited = running.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || limited.get() && Instant::now() > deadline)));
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|ctx, promise, reason, handled| {
+        if let Ok(f) = ctx.globals().get::<_, Function>("__rejected") {
+            let _ = f.call::<_, ()>((promise, reason, handled));
+        }
+    })));
     let ctx = Context::full(&rt).map_err(|e| format!("Can't start the script engine: {e}"))?;
     let json = input_json(phase, input);
     ctx.with(|ctx| {
@@ -354,13 +388,25 @@ fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
         ctx.eval::<(), _>(PRELUDE).map_err(js)?;
         let error = ctx
             .eval::<(), _>(input.code.as_str())
+            .and_then(|()| {
+                // What comes after an `await` or in a `.then`.
+                while Instant::now() <= deadline && ctx.execute_pending_job() {}
+                ctx.eval::<(), _>("__finish()")
+            })
             .catch(&ctx)
             .err()
-            .map(|e| caught(e, deadline));
-        if error.is_none() {
-            ctx.eval::<(), _>("__finish()").map_err(js)?;
-        }
-        let raw: String = ctx.eval("JSON.stringify(__out)").map_err(js)?;
+            .map(|e| caught(e, deadline))
+            .or_else(|| {
+                (Instant::now() > deadline).then(|| ScriptError {
+                    message: too_long(),
+                    line: None,
+                })
+            });
+        running.set(false);
+        // Half an emoji (`text.slice(0, 4)`) is not valid JSON text.
+        let raw: String = ctx
+            .eval("JSON.stringify(__out, (k, v) => typeof v === 'string' ? v.toWellFormed() : v)")
+            .map_err(js)?;
         let mut out = parse_out(&raw, &input.request)?;
         out.error = error;
         Ok(out)
@@ -443,10 +489,14 @@ fn parse_out(raw: &str, sent: &ScriptRequest) -> Result<ScriptOutput, String> {
     })
 }
 
+fn too_long() -> String {
+    format!("Stopped: the script ran longer than {} s.", TIME_LIMIT.as_secs())
+}
+
 fn caught(e: CaughtError<'_>, deadline: Instant) -> ScriptError {
     if Instant::now() > deadline {
         return ScriptError {
-            message: format!("Stopped: the script ran longer than {} s.", TIME_LIMIT.as_secs()),
+            message: too_long(),
             line: None,
         };
     }
@@ -679,6 +729,49 @@ mod tests {
         let out = QuickJsRunner.run(Phase::Before, &input("while (true) {}"));
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.error.unwrap().message.starts_with("Stopped"));
+    }
+
+    #[test]
+    fn a_runaway_regular_expression_is_stopped() {
+        let code = r"/^([a-zA-Z0-9]+\s?)+$/.test('a'.repeat(60) + '!')";
+        let out = QuickJsRunner.run(Phase::Before, &input(code));
+        assert!(out.error.unwrap().message.starts_with("Stopped"));
+    }
+
+    #[test]
+    fn what_follows_an_await_runs_and_its_failure_is_told() {
+        let after = |code: &str| QuickJsRunner.run(Phase::After, &input(code));
+        let out = after(
+            "funnel.test('ok', async () => { await null; funnel.env.set('a', 'b'); });
+             funnel.test('throws', async () => { throw new Error('no'); });
+             funnel.test('later', async () => { await null; funnel.expect(1).to.equal(2); });
+             funnel.test('stuck', () => new Promise(() => {}));",
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.tests.iter().map(|t| t.passed).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(out.tests[2].message, "expected 1 to equal 2 (line 3)");
+        assert_eq!(out.sets, [("a".to_string(), "b".to_string())]);
+
+        let out = after("(async () => { await null;\n throw new Error('lost'); })()");
+        let error = out.error.unwrap();
+        assert_eq!((error.message.as_str(), error.line), ("Error: lost", Some(2)));
+        assert_eq!(after("Promise.reject(1).catch(() => {})").error, None);
+
+        let out = after("const again = () => { Promise.resolve().then(again); }; again()");
+        assert!(out.error.unwrap().message.starts_with("Stopped"));
+
+        let request = |code: &str| QuickJsRunner.run(Phase::Before, &input(code)).request;
+        let sent = request("(async () => { await null; funnel.request.url = 'x'; })()");
+        assert_eq!(sent.unwrap().url, "x");
+    }
+
+    #[test]
+    fn half_an_emoji_is_shown_not_an_error() {
+        let out = QuickJsRunner.run(Phase::Before, &input("console.log('hi 😀'.slice(0, 4))"));
+        assert_eq!((out.error, out.logs), (None, vec!["hi \u{fffd}".to_string()]));
     }
 
     #[test]

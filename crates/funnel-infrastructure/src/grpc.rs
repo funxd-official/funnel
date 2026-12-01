@@ -152,8 +152,7 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
     let host = address.to_string();
     let scheme = if tls { "https" } else { "http" };
     let mut endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))
-        .map_err(|e| RequestError::InvalidTarget(format!("{address} is not a valid address ({e}).")))?
-        .connect_timeout(timeout);
+        .map_err(|e| RequestError::InvalidTarget(format!("{address} is not a valid address ({e}).")))?;
     if tls {
         endpoint = endpoint
             .tls_config(ClientTlsConfig::new().trust_anchors(crate::tls::roots().roots.iter().cloned()))
@@ -162,7 +161,13 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
                 detail: error_chain(&e),
             })?;
     }
-    endpoint.connect().await.map_err(|e| {
+    // The endpoint's own connect timeout leaves the TLS handshake out.
+    let connected = tokio::time::timeout(timeout, endpoint.connect())
+        .await
+        .map_err(|_| RequestError::Timeout {
+            after_secs: timeout.as_secs() as u32,
+        })?;
+    connected.map_err(|e| {
         let detail = error_chain(&e);
         if detail.to_ascii_lowercase().contains("tls") || detail.contains("certificate") {
             RequestError::Tls { host, detail }
@@ -291,5 +296,22 @@ impl Decoder for DynamicDecoder {
         let mut msg = DynamicMessage::new(self.0.clone());
         msg.merge(src).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Some(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_tls_is_a_timeout() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap().to_string();
+        let wait = Duration::from_secs(1);
+        let result = tokio::time::timeout(wait * 10, connect(&address, true, wait)).await;
+        assert!(matches!(
+            result.unwrap().unwrap_err(),
+            RequestError::Timeout { after_secs: 1 }
+        ));
     }
 }

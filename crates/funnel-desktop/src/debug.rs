@@ -2314,6 +2314,10 @@ fn tool_lines(state: &AppState, ctx: &egui::Context) -> String {
         input("right", &t.diff.right),
         format!("tool_result={result:?}"),
         format!("tool_found={found:?}"),
+        format!(
+            "tool_marked={:?}",
+            t.diff.result.as_ref().and_then(|r| r.marked_text()).map(|m| start(&m))
+        ),
         input("codec", &t.codec.input),
         format!(
             "tool_codec_output={:?}\ntool_codec_decode={}\ntool_codec_result={:?}",

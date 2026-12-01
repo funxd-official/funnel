@@ -67,6 +67,9 @@ pub enum ToolAction {
     Swap,
     /// Encode or Decode was picked.
     Recode,
+    /// Tidy one side.
+    FormatSide(Slot),
+    /// Tidy both.
     Format,
     /// The next (1) or previous (-1) difference.
     Step(isize),
@@ -190,6 +193,26 @@ pub enum DiffItem {
     Fold(usize, usize),
 }
 
+/// Text marked in one side of a result, as (row, character).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Marked {
+    pub right: bool,
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+}
+
+impl Marked {
+    /// The characters of `row` that are marked.
+    pub fn in_row(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        let (a, b) = (self.from.min(self.to), self.from.max(self.to));
+        (a != b && (a.0..=b.0).contains(&row)).then(|| {
+            let start = if row == a.0 { a.1 } else { 0 };
+            let end = if row == b.0 { b.1 } else { usize::MAX };
+            start..end
+        })
+    }
+}
+
 pub struct DiffResult {
     pub comparison: Comparison,
     /// What to say when nothing differs, and whether comparing the plain
@@ -202,6 +225,9 @@ pub struct DiffResult {
     pub scroll: bool,
     /// Sideways scroll, shared by both sides.
     pub x: f32,
+    pub marked: Option<Marked>,
+    /// The mouse is marking text now.
+    pub marking: bool,
     pub opened: HashSet<usize>,
     pub items: Vec<DiffItem>,
 }
@@ -218,6 +244,8 @@ impl DiffResult {
             at: 0,
             scroll: true,
             x: 0.0,
+            marked: None,
+            marking: false,
             opened: HashSet::new(),
             items: Vec::new(),
         };
@@ -256,6 +284,21 @@ impl DiffResult {
             i = end;
         }
         self.items = items;
+    }
+
+    /// The marked text: no line numbers or signs, folded lines included.
+    pub fn marked_text(&self) -> Option<String> {
+        let marked = self.marked?;
+        let lines: Vec<String> = (0..self.comparison.rows.len())
+            .filter_map(|i| {
+                let range = marked.in_row(i)?;
+                let row = &self.comparison.rows[i];
+                let cell = if marked.right { &row.right } else { &row.left };
+                let len = range.end.saturating_sub(range.start);
+                Some(cell.as_ref()?.text.chars().skip(range.start).take(len).collect())
+            })
+            .collect();
+        Some(lines.join("\n")).filter(|t| !t.is_empty())
     }
 
     pub fn step(&mut self, by: isize) {
@@ -424,6 +467,35 @@ mod tests {
         r.opened.insert(0);
         r.fold();
         assert_eq!(r.items.len(), 8 + 17);
+    }
+
+    #[test]
+    fn marked_text_stays_on_its_side_and_takes_folded_lines_along() {
+        let left: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut right = left.clone();
+        right[0] = "only right".into();
+        right[29] = "l29 ☕ end".into();
+        let mut r = DiffResult::new(compare(&left.join("\n"), &right.join("\n")), None);
+        let last = r.comparison.rows.len() - 1;
+        // Backwards is the same as forwards.
+        r.marked = Some(Marked {
+            right: true,
+            from: (last, 5),
+            to: (0, 5),
+        });
+        let text = r.marked_text().unwrap();
+        assert!(
+            text.starts_with("right\nl1\n") && text.ends_with("l28\nl29 ☕"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 30);
+        // A click marks nothing, and neither does a side without the line.
+        r.marked = Some(Marked {
+            right: true,
+            from: (1, 2),
+            to: (1, 2),
+        });
+        assert_eq!(r.marked_text(), None);
     }
 
     #[test]

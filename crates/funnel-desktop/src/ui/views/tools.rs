@@ -4,14 +4,14 @@
 use super::common::{pane_header, split_resizable, Side, PAD};
 use crate::actions::Action;
 use crate::state::{
-    AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Note, Slot, Tool,
+    AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Marked, Note, Slot, Tool,
     ToolAction, ToolsState, EDIT_LIMIT,
 };
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{
-    banner, caret, checkbox, code_view, code_view_menu, dashed_rect, field_label, highlight, hline, input, muted,
-    numbered_editor, plural, primary_button, primary_button_enabled, secondary_button, segmented, small_link,
-    wrapped_editor, BannerKind, Lang, Place, LINE_HEIGHT,
+    banner, caret, checkbox, code_view_menu, dashed_rect, field_label, highlight, hline, input, muted, numbered_editor,
+    plural, primary_button, primary_button_enabled, secondary_button, segmented, small_link, wrapped_editor,
+    BannerKind, Lang, Place, LINE_HEIGHT,
 };
 use crate::ui::shell::menu;
 use crate::ui::theme::{c, font, shortcut, stroke, tint, FILL_8};
@@ -251,14 +251,26 @@ fn editor(
         ui.add_space(if wrap { 0.0 } else { 8.0 });
     }
     if input.text.len() > EDIT_LIMIT {
+        let pane = ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.id().with(("tool_large", slot as u8)),
+            Sense::click(),
+        );
+        let mut paste = false;
+        let mut items = |ui: &mut Ui, _line: usize| paste |= input_items(ui, &input.text, slot, out);
         Frame::new().inner_margin(Margin::symmetric(PAD, 0)).show(ui, |ui| {
             if base64 {
-                long_text(ui, &input.text);
+                long_text(ui, &input.text).context_menu(|ui| items(ui, 0));
             } else {
                 muted(ui, "Large text can't be edited here.");
-                code_view(ui, ("tool_view", slot as u8), &input.text, lang);
+                code_view_menu(ui, ("tool_view", slot as u8), &input.text, lang, Some(&mut items));
             }
         });
+        pane.context_menu(|ui| items(ui, 0));
+        // There is no cursor to paste at: it replaces the text.
+        if paste {
+            out.push(ToolAction::Paste(slot));
+        }
         return;
     }
     let place = Place {
@@ -346,22 +358,29 @@ fn editor_menu(ui: &Ui, shown: &egui::text_edit::TextEditOutput, text: &str, slo
                 out.push(ToolAction::CopyText(selected));
             }
         }
-        if menu::item(ui, "Copy all", "", !text.is_empty()) {
-            out.push(ToolAction::CopyText(text.to_string()));
-        }
-        if menu::item(ui, "Paste", &shortcut("V"), true) {
+        if input_items(ui, text, slot, out) {
             // Into the editor, at the cursor, as ⌘V does.
             ui.memory_mut(|m| m.request_focus(resp.id));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
-        menu::sep(ui);
-        if menu::item(ui, "Open file…", "", true) {
-            out.push(ToolAction::Browse(slot));
-        }
-        if menu::item(ui, "Clear", "", !text.is_empty()) {
-            out.push(ToolAction::Clear(slot));
-        }
     });
+}
+
+/// The rows every input's menu has. Returns true for Paste.
+fn input_items(ui: &mut Ui, text: &str, slot: Slot, out: &mut Vec<ToolAction>) -> bool {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if menu::item(ui, "Copy all", "", !text.is_empty()) {
+        out.push(ToolAction::CopyText(text.to_string()));
+    }
+    let paste = menu::item(ui, "Paste", &shortcut("V"), true);
+    menu::sep(ui);
+    if menu::item(ui, "Open file…", "", true) {
+        out.push(ToolAction::Browse(slot));
+    }
+    if menu::item(ui, "Clear", "", !text.is_empty()) {
+        out.push(ToolAction::Clear(slot));
+    }
+    paste
 }
 
 fn copy_all(ui: &mut Ui, label: &str, out: &mut Vec<ToolAction>) {
@@ -457,7 +476,30 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             Side::Right => &tools.diff.right,
         };
         let (from, has_text) = (input.name.clone(), !input.text.is_empty());
-        side_header(ui, name, &from, |ui| header_links(ui, slot, has_text, out));
+        let mode = tools.diff.mode;
+        side_header(ui, name, &from, |ui| {
+            header_links(ui, slot, has_text, out);
+            if !has_text {
+                return;
+            }
+            if small_link(ui, "Copy", c::SOFT).clicked() {
+                out.extend(tools.input_mut(slot).map(|i| ToolAction::CopyText(i.text.clone())));
+            }
+            let length = tools.input_mut(slot).map_or(0, |i| i.text.len());
+            let can_format = match mode {
+                DiffMode::Json => true,
+                // Large SQL is tidied by Compare, in the background.
+                DiffMode::Sql => length <= EDIT_LIMIT,
+                DiffMode::Text => false,
+            };
+            if can_format {
+                let format = small_link(ui, "Format", c::SOFT);
+                mark(ui, &format!("tool-format-{}", slot as u8), format.rect);
+                if format.clicked() {
+                    out.push(ToolAction::FormatSide(slot));
+                }
+            }
+        });
         editor(ui, tools, slot, lang, false, empty, out);
     });
     if let Some(share) = moved {
@@ -671,10 +713,34 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     let mut opened = None;
     // Under the last row.
     let blank = ui.interact(view, ui.id().with("tool_rows_blank"), Sense::click());
+    let (mut marked, mut marking) = (result.marked, result.marking);
+    let (pointer, origin, held) = ui.input(|i| {
+        (
+            i.pointer.interact_pos(),
+            i.pointer.press_origin(),
+            i.pointer.primary_down(),
+        )
+    });
+    marking &= held;
+    let selected = result.marked_text();
     area.show_rows(ui, LINE_HEIGHT, result.items.len(), |ui, range| {
+        // Marking past the top or bottom scrolls; the pointer stays on a row.
+        let seen = ui.clip_rect();
+        let at = pointer.filter(|_| marking).map(|p| {
+            let over = p.y - p.y.clamp(seen.top(), seen.bottom());
+            if over != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, -over.clamp(-LINE_HEIGHT, LINE_HEIGHT)));
+                ui.ctx().request_repaint();
+            }
+            pos2(p.x, p.y.clamp(seen.top(), seen.bottom() - 1.0))
+        });
         for item in &result.items[range] {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click_and_drag());
             let (left, right) = rect.split_left_right_at_x(view.left() + half);
+            // A press lets go of what was marked; a drag marks anew.
+            if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                marked = None;
+            }
             match *item {
                 DiffItem::Fold(first, count) => {
                     mark(ui, "tool-fold", left);
@@ -689,6 +755,11 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                             color,
                         );
                     }
+                    if let (Some(p), Some(m)) = (at, &mut marked) {
+                        if rect.y_range().contains(p.y) {
+                            m.to = (first, 0);
+                        }
+                    }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         opened = Some(first);
                     }
@@ -696,27 +767,57 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                 DiffItem::Row(i) => {
                     let row = &result.comparison.rows[i];
                     let changed = row.kind != RowKind::Same;
-                    let w1 = cell(
+                    let on = |side: bool| marked.filter(|m| m.right == side).and_then(|m| m.in_row(i));
+                    let sign = |text, color| changed.then_some((text, color));
+                    let (w1, left_at) = cell(
                         ui,
                         left,
                         row.left.as_ref(),
-                        changed.then_some(("−", c::ERR)),
+                        sign("−", c::ERR),
                         result.x,
                         lang,
+                        on(false),
                     );
-                    let w2 = cell(
+                    let (w2, right_at) = cell(
                         ui,
                         right,
                         row.right.as_ref(),
-                        changed.then_some(("+", c::OK)),
+                        sign("+", c::OK),
                         result.x,
                         lang,
+                        on(true),
                     );
+                    let character = |x: f32, side: bool| if side { right_at(x) } else { left_at(x) };
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some(p) = origin {
+                            let side = p.x >= right.left();
+                            let from = (i, character(p.x, side));
+                            marked = Some(Marked {
+                                right: side,
+                                from,
+                                to: from,
+                            });
+                            marking = true;
+                        }
+                    }
+                    if let (Some(p), Some(m)) = (pointer.filter(|_| marking).and(at.or(pointer)), &mut marked) {
+                        if rect.y_range().contains(p.y) {
+                            m.to = (i, character(p.x, m.right));
+                        }
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                    }
                     // How far each side still has to go to show its end.
                     let room = GUTTER + 20.0;
                     widest = widest.max(w1 + room - left.width()).max(w2 + room - right.width());
                     resp.context_menu(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        if let Some(text) = &selected {
+                            if menu::item(ui, "Copy selection", &shortcut("C"), true) {
+                                out.push(ToolAction::CopyText(text.clone()));
+                            }
+                        }
                         for (label, cell) in [("Copy left line", &row.left), ("Copy right line", &row.right)] {
                             let Some(cell) = cell else { continue };
                             if menu::item(ui, label, "", true) {
@@ -736,6 +837,21 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     });
     ui.painter()
         .vline(view.left() + half, view.y_range(), stroke(1.0, c::LINE));
+    if blank.clicked() {
+        marked = None;
+    }
+    (result.marked, result.marking) = (marked, marking);
+    // ⌘C, unless a text field has the keyboard.
+    if let Some(text) = selected.filter(|_| ui.memory(|m| m.focused().is_none())) {
+        let copy = ui.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() < before
+        });
+        if copy {
+            out.push(ToolAction::CopyText(text));
+        }
+    }
     blank.context_menu(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         copy_all(ui, "Copy result", out);
@@ -747,12 +863,21 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     }
 }
 
-/// One side of a row; returns how wide its text is.
-fn cell(ui: &Ui, rect: Rect, cell: Option<&Cell>, sign: Option<(&str, Color32)>, x: f32, lang: Lang) -> f32 {
+/// One side of a row; returns how wide its text is, and which character is
+/// at an x position.
+fn cell(
+    ui: &Ui,
+    rect: Rect,
+    cell: Option<&Cell>,
+    sign: Option<(&str, Color32)>,
+    x: f32,
+    lang: Lang,
+    marked: Option<std::ops::Range<usize>>,
+) -> (f32, impl Fn(f32) -> usize) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let Some(cell) = cell else {
         painter.rect_filled(rect, 0, c::PANEL);
-        return 0.0;
+        return (0.0, char_at(None));
     };
     if let Some((_, color)) = sign {
         painter.rect_filled(rect, 0, tint(color, FILL_8));
@@ -766,18 +891,24 @@ fn cell(ui: &Ui, rect: Rect, cell: Option<&Cell>, sign: Option<(&str, Color32)>,
     let text = painter.with_clip_rect(text_rect.intersect(painter.clip_rect()));
     // A row's line height leaves its extra room under the letters.
     let origin = pos2(text_rect.min.x - x, rect.center().y - galley.size().y / 2.0 + 2.5);
+    let at = |i: usize| {
+        let cursor = egui::text::CCursor::new(i.min(LINE_SHOWN));
+        origin.x + galley.pos_from_ccursor(cursor).min.x
+    };
     if let Some((_, color)) = sign {
         for mark in &cell.marks {
-            let at = |i: usize| {
-                let cursor = egui::text::CCursor::new(i.min(LINE_SHOWN));
-                origin.x + galley.pos_from_ccursor(cursor).min.x
-            };
             let r = Rect::from_x_y_ranges(at(mark.start)..=at(mark.end), rect.y_range().shrink(2.0));
             text.rect_filled(r, 2, tint(color, 75));
         }
     }
+    if let Some(range) = marked {
+        // To the end of the line and a little more when it goes on below.
+        let more = if range.end == usize::MAX { 6.0 } else { 0.0 };
+        let r = Rect::from_x_y_ranges(at(range.start)..=at(range.end) + more, rect.y_range());
+        text.rect_filled(r, 0, ui.visuals().selection.bg_fill);
+    }
     let width = galley.size().x;
-    text.galley(origin, galley, c::TEXT);
+    text.galley(origin, galley.clone(), c::TEXT);
     painter.text(
         pos2(rect.min.x + 28.0, rect.center().y),
         Align2::RIGHT_CENTER,
@@ -794,7 +925,21 @@ fn cell(ui: &Ui, rect: Rect, cell: Option<&Cell>, sign: Option<(&str, Color32)>,
             color,
         );
     }
-    width
+    (width, char_at(Some((galley, origin.x))))
+}
+
+/// The end of a line that isn't drawn whole stands for all the rest of it.
+fn char_at(shown: Option<(std::sync::Arc<egui::Galley>, f32)>) -> impl Fn(f32) -> usize {
+    move |x| {
+        let index = shown.as_ref().map_or(0, |(galley, left)| {
+            galley.cursor_from_pos(vec2(x - left, 1.0)).ccursor.index
+        });
+        if index > LINE_SHOWN {
+            usize::MAX
+        } else {
+            index
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Base64 text
@@ -1418,5 +1563,66 @@ mod tests {
             matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "hi more"),
             "{out:?}"
         );
+    }
+
+    fn drag(ctx: &egui::Context, state: &mut AppState, from: egui::Pos2, to: egui::Pos2) {
+        use egui::PointerButton::Primary;
+        frame(ctx, state, vec![Event::PointerMoved(from)]);
+        frame(ctx, state, vec![press(from, Primary, true)]);
+        frame(ctx, state, vec![Event::PointerMoved(from + (to - from) / 2.0)]);
+        frame(ctx, state, vec![Event::PointerMoved(to)]);
+        frame(ctx, state, vec![press(to, Primary, false)]);
+    }
+
+    #[test]
+    fn a_result_can_be_marked_on_either_side_and_copied() {
+        // The text of the right side starts 50 px into it.
+        let start = |x: f32| pos2(x + GUTTER, 132.0);
+        let letters = |n: f32| vec2(n * 7.5, 0.0);
+        for (x, words, two) in [(0.0, "left one", "left one\nsa"), (512.0, "left two", "left two\nsa")] {
+            let (ctx, mut state) = with_results().into_iter().next().unwrap();
+            drag(&ctx, &mut state, start(x), start(x) + letters(4.0));
+            let out = frame(&ctx, &mut state, vec![Event::Copy]);
+            assert!(
+                matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "left"),
+                "{out:?}"
+            );
+            // Right-click keeps it; its first row copies it.
+            let out = pick(&ctx, &mut state, start(x) + letters(2.0), 0);
+            assert!(
+                matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == "left"),
+                "{out:?}"
+            );
+            // Over two lines, also when the pointer ends on the other side's half.
+            drag(
+                &ctx,
+                &mut state,
+                start(x),
+                start(x) + letters(2.0) + vec2(0.0, LINE_HEIGHT),
+            );
+            let out = frame(&ctx, &mut state, vec![Event::Copy]);
+            assert!(
+                matches!(&out[..], [Action::Tool(ToolAction::CopyText(t))] if t == two),
+                "{words}: {out:?}"
+            );
+            // A click lets go.
+            let at = start(x);
+            frame(&ctx, &mut state, vec![press(at, egui::PointerButton::Primary, true)]);
+            frame(&ctx, &mut state, vec![press(at, egui::PointerButton::Primary, false)]);
+            assert!(frame(&ctx, &mut state, vec![Event::Copy]).is_empty());
+        }
+    }
+
+    #[test]
+    fn large_text_has_the_menu_too() {
+        let (ctx, mut state) = start(Tool::TextDiff);
+        state.tools.diff.left.text = "line\n".repeat(EDIT_LIMIT / 4);
+        for at in [pos2(100.0, 300.0), pos2(400.0, 500.0)] {
+            let out = pick(&ctx, &mut state, at, 1);
+            assert!(
+                matches!(&out[..], [Action::Tool(ToolAction::Paste(Slot::Left))]),
+                "{out:?}"
+            );
+        }
     }
 }

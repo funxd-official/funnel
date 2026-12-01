@@ -256,8 +256,12 @@ impl Controller {
             ToolAction::Format => {
                 state.tools.diff.busy = None;
                 for slot in [Slot::Left, Slot::Right] {
-                    format_side(state, slot);
+                    format_side(state, slot, true);
                 }
+            }
+            ToolAction::FormatSide(slot) => {
+                state.tools.diff.busy = None;
+                format_side(state, slot, true);
             }
             ToolAction::Step(by) => {
                 if let Some(r) = &mut state.tools.diff.result {
@@ -305,7 +309,7 @@ impl Controller {
             ToolAction::Pasted(slot) => {
                 let diff = &state.tools.diff;
                 if matches!(slot, Slot::Left | Slot::Right) && diff.auto_format {
-                    format_side(state, slot);
+                    format_side(state, slot, false);
                 }
                 self.changed(state, slot);
             }
@@ -432,7 +436,7 @@ impl Controller {
         if matches!(slot, Slot::Left | Slot::Right) {
             state.tools.diff.result = None;
             if state.tools.diff.auto_format && !cleared {
-                format_side(state, slot);
+                format_side(state, slot, false);
             }
         }
         self.changed(state, slot);
@@ -669,14 +673,18 @@ fn finished_reading(state: &mut AppState, job: u64, slot: Slot) -> bool {
     state.tools.reading.len() < before
 }
 
-/// Tidy one side in place, or say why it can't be. Very large text waits for
-/// Compare, which does it in the background.
-fn format_side(state: &mut AppState, slot: Slot) {
+/// Tidy one side in place, or say why it can't be. Large text waits for
+/// Compare, which does it in the background, unless it is `asked` for; large
+/// SQL always waits (its formatter is slow).
+fn format_side(state: &mut AppState, slot: Slot, asked: bool) {
     let mode = state.tools.diff.mode;
     let Some(input) = state.tools.input_mut(slot) else {
         return;
     };
-    if mode == DiffMode::Text || input.text.trim().is_empty() || input.text.len() > EDIT_LIMIT {
+    if mode == DiffMode::Text || input.text.trim().is_empty() {
+        return;
+    }
+    if input.text.len() > EDIT_LIMIT && !(asked && mode == DiffMode::Json) {
         return;
     }
     match tidy(mode, &input.text) {

@@ -4032,6 +4032,24 @@ def tool_cases(tmp, platform=None):
                              "clickon:Copy left line,x,"))
     add("T69c The result of Text Diff: the divider moves over it, and a right-click copies a line",
         0.55 < share(kept("c13", "moved")) < 0.65 and field(s, "tool_copied") == 'Some("{")', s, "c13")
+    # Rows start at y 162 (22 px each); the right side's text at x 782 + 50.
+    s = app("c15", two(A, B, "key:cmd+Enter,toolwait,x,x,drag:834:195:1000:195,x,copyevent,x,x,dump:right,"
+                             "rclick:860:195,x,clickon:Copy selection,x,dump:menu,drag:336:173:450:195,x,copyevent,x,x,"
+                             "dump:left,click:500:640,x,x,"))
+    marked = lambda name: field(kept("c15", name), "tool_marked")
+    add("T69e The result can be marked on the right and on the left, copied with Cmd+C or the menu, and let go",
+        marked("right") == 'Some("  \\"id\\": \\"ord_8F2K\\",")' and field(kept("c15", "right"), "tool_copied") == marked("right")
+        and marked("menu") == marked("right") and marked("left").startswith('Some("{\\n  ')
+        and field(kept("c15", "left"), "tool_copied") == marked("left") and field(s, "tool_marked") == "None", s, "c15")
+    s = app("c16", "tools,x,clickon:Auto format,x,toolfile:left:%s,x,toolwait,x,x,clickon:tool-format-0,x,x,dump:one,"
+                   "clickon:seg-Text,x,x,dump" % order_l)
+    add("T69f Format on one side tidies it without comparing",
+        field(kept("c16", "one"), "tool_left") == rust_text('{\n  "a": 1,\n  "b": 2\n}')
+        and field(s, "tool_result") == "None", s, "c16")
+    s = app("c17", "tools,x,toolfile:left:%s,x,toolwait,x,x,rclick:500:600,x,clickon:Copy all,x,dump:copied,"
+                   "rclick:500:600,x,clickon:Clear,x,x,dump" % M1)
+    add("T69g Large text, which can't be edited, has the menu too",
+        field(kept("c17", "copied"), "tool_copied").startswith('Some("{ \\"id\\": 0 }') and field(s, "tool_left") == '""', s, "c17")
     s = app("c14", "tool:codec,x,toolpaste:codec:%s,x,x,toolclear:codec,x,dump" % plain)
     add("T69d An emptied side is no longer called Pasted", field(s, "tool_codec_name") == '""', s, "c14")
 

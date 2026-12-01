@@ -6,7 +6,7 @@ use crate::runtime::AppEvent;
 use crate::state::{AppState, RenameTarget, RunningTest, Section, StatusKind};
 use funnel_application::SendContext;
 use funnel_domain::testing::{RunId, SuiteId};
-use funnel_domain::{CollectionId, RequestId, TestRun, TestStep, TestSuite};
+use funnel_domain::{CollectionId, Request, RequestId, TestRun, TestStep, TestSuite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -82,7 +82,7 @@ impl Controller {
         state.tests.expanded = expanded;
     }
 
-    pub(super) fn run_suite(&mut self, state: &mut AppState, id: SuiteId) {
+    pub(super) fn run_suite(&mut self, state: &mut AppState, id: SuiteId, confirmed: bool) {
         if state.tests.running.is_some() {
             state.toast_error("A test is already running. Stop it first.");
             return;
@@ -96,7 +96,7 @@ impl Controller {
             state.toast_error("Add at least one step first.");
             return;
         }
-        let requests = suite
+        let requests: Vec<Option<Request>> = suite
             .steps
             .iter()
             .map(|s| {
@@ -106,6 +106,9 @@ impl Controller {
                     .cloned()
             })
             .collect();
+        if !confirmed && asks_first(state, &suite, &requests) {
+            return;
+        }
         let ctx = SendContext {
             scope: state.envs.scope(),
             settings: state.settings.clone(),
@@ -135,7 +138,14 @@ impl Controller {
         let emitter = self.runtime.emitter();
         self.runtime.spawn(async move {
             let progress_emitter = emitter.clone();
+            // Each update is a copy of the run so far: ten a second are enough.
+            let shown = std::sync::Mutex::new(None::<std::time::Instant>);
             let progress = move |run: &TestRun| {
+                let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+                if shown.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100)) {
+                    return;
+                }
+                *shown = Some(std::time::Instant::now());
                 progress_emitter.emit(AppEvent::TestProgress {
                     job,
                     run: run.clone(),
@@ -210,7 +220,54 @@ impl Controller {
     }
 }
 
+/// A run that changes data on a protected environment asks first, as one
+/// request does. A Before request script can turn a GET into a POST.
+fn asks_first(state: &mut AppState, suite: &TestSuite, requests: &[Option<Request>]) -> bool {
+    let changes = requests
+        .iter()
+        .flatten()
+        .any(|r| r.is_mutating() || !r.scripts.before.trim().is_empty());
+    let Some(env) = super::requests::protected_env(state).filter(|_| changes) else {
+        return false;
+    };
+    state.dialog = Some(crate::state::Dialog::ConfirmRun {
+        name: suite.name.clone(),
+        env,
+        what: "This test changes data on the real server.".into(),
+        run: crate::actions::Action::ConfirmedRunSuite(suite.id),
+    });
+    true
+}
+
 /// "New test", "New test 2", …
 fn unique_name(state: &AppState, base: &str) -> String {
     super::free_name(base, |n| state.tests.suites.iter().any(|s| s.name == n))
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::*;
+    use funnel_domain::{HttpMethod, HttpRequest, RequestKind};
+
+    #[test]
+    fn a_test_that_changes_data_on_a_protected_environment_asks() {
+        let request = |method| {
+            let http = HttpRequest {
+                method,
+                ..Default::default()
+            };
+            Some(Request::new("r", RequestKind::Http(http)))
+        };
+        let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), "me@host".into());
+        state.envs.add_environment("Production");
+        let suite = TestSuite::new("s");
+        let delete = [request(HttpMethod::Delete), None];
+        assert!(!asks_first(&mut state, &suite, &delete), "not protected");
+        state.envs.environments[0].protected = true;
+        assert!(asks_first(&mut state, &suite, &delete));
+        assert!(state.dialog.is_some());
+        assert!(!asks_first(&mut state, &suite, &[request(HttpMethod::Get)]));
+        state.settings.confirm_production = false;
+        assert!(!asks_first(&mut state, &suite, &delete), "turned off in Settings");
+    }
 }

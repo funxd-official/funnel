@@ -515,6 +515,72 @@ impl Report {
         lines.push(format!("{}{env} · {}", self.target, self.when()));
         lines.join("\n")
     }
+
+    /// The load test as `ghz` / `oha` print it in a terminal: the command,
+    /// then the numbers. `None` for a scenario or a run without calls.
+    pub fn terminal_text(&self) -> Option<String> {
+        let ReportBody::Load {
+            summary: s, command, ..
+        } = &self.body
+        else {
+            return None;
+        };
+        if s.count == 0 {
+            return None;
+        }
+        let ms = |v: f64| format!("{v:.2} ms");
+        let mut out = Vec::new();
+        if let Some(command) = command {
+            out.push(format!("❯ {command}\n"));
+        }
+        out.push("Summary:".into());
+        for (label, value) in [
+            ("Count:", s.count.to_string()),
+            ("Total:", ms(s.duration_ms)),
+            ("Slowest:", ms(s.slowest_ms)),
+            ("Fastest:", ms(s.fastest_ms)),
+            ("Average:", ms(s.avg_ms)),
+            ("Requests/sec:", format!("{:.2}", s.rps)),
+        ] {
+            out.push(format!("  {label:<13} {value}"));
+        }
+        if !s.histogram.is_empty() {
+            out.push("\nResponse time histogram:".into());
+            let rows: Vec<(String, String, u64)> = s
+                .histogram
+                .iter()
+                .map(|(le, n)| (format!("{le:.3}"), format!("[{n}]"), *n))
+                .collect();
+            let width = |f: &dyn Fn(&(String, String, u64)) -> usize| rows.iter().map(f).max().unwrap_or(0);
+            let (le_w, n_w) = (width(&|r| r.0.len()), width(&|r| r.1.len()));
+            let most = s.histogram.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+            for (le, label, n) in &rows {
+                let bar = "∎".repeat((*n as f64 / most as f64 * 40.0).round() as usize);
+                out.push(format!("  {le:<le_w$} {label:<n_w$} |{bar}"));
+            }
+        }
+        if !s.percentiles.is_empty() {
+            out.push("\nLatency distribution:".into());
+            for (p, v) in &s.percentiles {
+                out.push(format!("  {p} % in {}", ms(*v)));
+            }
+        }
+        if !s.statuses.is_empty() {
+            out.push("\nStatus code distribution:".into());
+            let labels: Vec<String> = s.statuses.iter().map(|st| format!("[{}]", st.label)).collect();
+            let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            for (label, st) in labels.iter().zip(&s.statuses) {
+                out.push(format!("  {label:<w$}   {} responses", st.count));
+            }
+        }
+        if !s.errors.is_empty() {
+            out.push("\nError distribution:".into());
+            for (message, n) in &s.errors {
+                out.push(format!("  [{n}]   {message}"));
+            }
+        }
+        Some(out.join("\n"))
+    }
 }
 
 /// One CSV row: `time_ms,step,status,latency_ms,bytes,error`.
@@ -565,7 +631,7 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 _ => String::new(),
             };
             let step = if run.iterations > 1 {
-                format!("{} #{}", c.request_name, c.iteration + 1)
+                format!("{} #{}", c.request_name, c.iteration)
             } else {
                 c.request_name.clone()
             };
@@ -574,7 +640,8 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 step,
                 status: c.status.clone(),
                 latency_ms: c.duration_ms,
-                bytes: c.body.as_ref().map(|b| b.len() as u64),
+                // The report keeps a piece of a failed body, not its size.
+                bytes: None,
                 error,
             }
         })
@@ -582,6 +649,11 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
 }
 
 fn csv_field(s: &str) -> String {
+    // Excel runs a cell that starts like a formula; `'` makes it text.
+    let s = &match s.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{s}"),
+        _ => s.to_string(),
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -810,6 +882,7 @@ mod tests {
                     failed: 5,
                     p95_ms: 200.0,
                     p99_ms: Some(260.0),
+                    error: None,
                 }],
             },
             cancelled: false,
@@ -912,7 +985,30 @@ mod tests {
             csv,
             "time_ms,step,status,latency_ms,bytes,error\n12,\"Create, session\",503,41.3,,\"said \"\"no\"\"\"\n"
         );
+        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("Get user"), "Get user");
         assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn csv_counts_iterations_as_the_screen_does() {
+        let answer = Err(crate::RequestError::Cancelled);
+        let case =
+            |n| crate::testing::CaseResult::from_response(0, n, "Get user", "GET", &[], &Default::default(), &answer);
+        let run = TestRun {
+            id: crate::testing::RunId::new(),
+            suite: crate::testing::SuiteId::new(),
+            suite_name: "s".into(),
+            number: 1,
+            started_at: Utc::now(),
+            duration_ms: 1.0,
+            environment: None,
+            iterations: 2,
+            cases: vec![case(1), case(2)],
+            cancelled: false,
+        };
+        let steps: Vec<String> = test_csv_rows(&run).into_iter().map(|r| r.step).collect();
+        assert_eq!(steps, ["Get user #1", "Get user #2"]);
     }
 
     #[test]
@@ -944,6 +1040,28 @@ mod tests {
             r.reason
         );
         assert_eq!(r.limits.last().unwrap().label, "errors ≤ 1.15%");
+    }
+
+    #[test]
+    fn the_terminal_text_reads_like_ghz() {
+        let mut run = load_run();
+        run.command = "oha \\\n-n 10000".into();
+        run.summary.histogram = vec![(9.5, 1), (12.0, 20), (1210.0, 0)];
+        let text = Report::from_load(&run).terminal_text().unwrap();
+        assert!(
+            text.starts_with("❯ oha \\\n-n 10000\n\nSummary:\n  Count:        10000\n"),
+            "{text}"
+        );
+        let bars = [
+            "  9.500    [1]  |∎∎".to_string(),
+            format!("  12.000   [20] |{}", "∎".repeat(40)),
+            "  1210.000 [0]  |".to_string(),
+        ];
+        assert!(text.contains(&bars.join("\n")), "{text}");
+        assert!(text.contains("\nLatency distribution:\n"), "{text}");
+        assert!(text.contains("\nStatus code distribution:\n  ["), "{text}");
+        run.summary = Default::default();
+        assert_eq!(Report::from_load(&run).terminal_text(), None, "nothing was sent");
     }
 
     #[test]

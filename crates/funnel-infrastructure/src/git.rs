@@ -2,12 +2,15 @@
 //! pull use the same sign-in as the terminal (SSH keys, credential manager).
 //! Nothing ever waits for a password prompt: Git is told not to ask.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
 use funnel_application::ports::{
-    BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo,
+    BranchInfo, ChangedFile, CommitInfo, FileState, GitCredentials, GitError, GitPort, GitResult, MergeInfo, Merged,
     PullOutcome, Remote, RepoState, Version, GIT_REJECTED, GIT_SIGN_IN_FAILED, GIT_UNREACHABLE,
 };
 use funnel_domain::accounts::RemoteRepo;
+use funnel_domain::merge::MergeFile;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -110,13 +113,18 @@ impl GitCli {
                         if user.is_empty() {
                             format!("Authorization: Bearer {token}")
                         } else {
-                            format!("Authorization: Basic {}", base64(format!("{user}:{token}").as_bytes()))
+                            format!("Authorization: Basic {}", BASE64.encode(format!("{user}:{token}")))
                         },
                     );
             }
         }
         // A server that stops answering (or never does) makes Git give up
         // instead of waiting forever; a slow but moving transfer goes on.
+        // Push sends the current branch: `matching` would send the others too,
+        // and `nothing` none.
+        if run(dir, &["config", "--get", "push.default"]).is_ok_and(|s| s == "matching" || s == "nothing") {
+            c.args(["-c", "push.default=simple"]);
+        }
         c.args(["-c", "http.lowSpeedLimit=1", "-c"])
             .arg(format!("http.lowSpeedTime={}", http_stall_secs()));
         let out = match self.stall_limit() {
@@ -304,23 +312,6 @@ fn without_progress(stderr: &[u8]) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join("\n")
         .into_bytes()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// Written by "Connect" when it starts a new repository.
@@ -516,9 +507,10 @@ fn main_remote(root: &Path) -> Option<String> {
 }
 
 fn current_branch(root: &Path) -> Option<String> {
-    run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+    // Not `--short`: that says `heads/v1` when a tag is named `v1` too.
+    run(root, &["symbolic-ref", "--quiet", "HEAD"])
         .ok()
-        .filter(|s| !s.is_empty())
+        .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_string))
 }
 
 fn upstream(root: &Path) -> Option<String> {
@@ -541,6 +533,54 @@ fn unpushed(root: &Path, rev: &str) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Files a merge stopped on. `-z`: names as they are, not `"\303\234ber.md"`.
+fn conflicted(root: &Path) -> Vec<String> {
+    let hidden = renamed_twice(root);
+    run(root, &["diff", "--name-only", "--diff-filter=U", "-z"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|p| !p.is_empty() && !hidden.iter().any(|h| h == p))
+        .map(str::to_string)
+        .collect()
+}
+
+/// When both sides renamed a file, Git stops on three names: the old one,
+/// yours and theirs, the last two holding the same merged text. It is settled
+/// as yours; these are the others.
+fn renamed_twice(root: &Path) -> Vec<String> {
+    let text = run(root, &["ls-files", "--unmerged", "-z"]).unwrap_or_default();
+    // `<mode> <blob> <stage>\t<path>`
+    let mut stages: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = Default::default();
+    for entry in text.split('\0') {
+        if let Some((info, path)) = entry.split_once('\t') {
+            let mut info = info.split(' ').skip(1);
+            let (blob, stage) = (info.next().unwrap_or_default(), info.next().unwrap_or_default());
+            stages.entry(path).or_default().push((stage, blob));
+        }
+    }
+    let only = |stage: &str| {
+        let alone = move |s: &&Vec<(&str, &str)>| matches!(s[..], [(at, _)] if at == stage);
+        stages
+            .iter()
+            .filter(move |(_, s)| alone(s))
+            .map(|(path, s)| (*path, s[0].1))
+            .collect::<Vec<_>>()
+    };
+    let ours = only("2");
+    let theirs: Vec<_> = only("3")
+        .into_iter()
+        .filter(|(_, blob)| ours.iter().any(|(_, b)| b == blob))
+        .collect();
+    if theirs.is_empty() {
+        return Vec::new();
+    }
+    theirs
+        .into_iter()
+        .chain(only("1"))
+        .map(|(path, _)| path.to_string())
+        .collect()
+}
+
 /// Where `within` sits in the repository: `""` or `"sub/dir/"`.
 fn prefix(within: &Path) -> GitResult<String> {
     run(within, &["rev-parse", "--show-prefix"])
@@ -552,6 +592,21 @@ fn pathspec(prefix: &str) -> &str {
     } else {
         prefix
     }
+}
+
+/// That file only: `a[b].proto` isn't a pattern for `ab.proto` too.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+/// The stash kept under `message`, e.g. `stash@{1}`.
+fn stash_named(root: &Path, message: &str) -> Option<String> {
+    let list = run(root, &["stash", "list", "--format=%gd%x1f%s"]).unwrap_or_default();
+    // "On main: funnel: left on main"
+    list.lines().find_map(|l| {
+        let (name, subject) = l.split_once(FS)?;
+        subject.ends_with(message).then(|| name.to_string())
+    })
 }
 
 fn changed(path: String, prefix: &str, state: FileState) -> Option<ChangedFile> {
@@ -718,11 +773,7 @@ impl GitPort for GitCli {
         let merging = run(root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
             .is_ok()
             .then(|| MergeInfo {
-                files: run(root, &["diff", "--name-only", "--diff-filter=U"])
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::to_string)
-                    .collect(),
+                files: conflicted(root),
                 theirs: upstream.clone().unwrap_or_else(|| "the remote".into()),
                 theirs_author: run(root, &["log", "-1", "--format=%an", "MERGE_HEAD"]).unwrap_or_default(),
             });
@@ -879,11 +930,12 @@ impl GitPort for GitCli {
 
     fn raw_diff(&self, root: &Path, version: Version<'_>, path: &str) -> GitResult<String> {
         let common = ["--no-color", "--no-ext-diff"];
+        let spec = literal(path);
         match version {
             Version::Commit(rev) => {
                 let mut args = vec!["show", "--format="];
                 args.extend(common);
-                args.extend([rev, "--", path]);
+                args.extend([rev, "--", &spec]);
                 run(root, &args)
             }
             Version::WorkingTree => {
@@ -891,11 +943,22 @@ impl GitPort for GitCli {
                 if tracked {
                     let mut args = vec!["diff"];
                     args.extend(common);
-                    args.extend(["HEAD", "--", path]);
+                    args.extend(["HEAD", "--", &spec]);
                     run(root, &args)
                 } else {
                     // A new file: the whole file as added. Exit code 1 means "differs".
-                    let out = output(root, &["diff", "--no-color", "--no-index", "--", "/dev/null", path])?;
+                    let out = output(
+                        root,
+                        &[
+                            "diff",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-index",
+                            "--",
+                            "/dev/null",
+                            path,
+                        ],
+                    )?;
                     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
                 }
             }
@@ -903,6 +966,14 @@ impl GitPort for GitCli {
     }
 
     fn commit(&self, root: &Path, within: &Path, message: &str) -> GitResult<()> {
+        // `add` would call them settled, conflict markers and all.
+        let conflicted = conflicted(root);
+        if !conflicted.is_empty() {
+            return Err(GitError(format!(
+                "Not committed: {} still has conflicts. Settle or discard them first.",
+                conflicted.join(", ")
+            )));
+        }
         let prefix = prefix(within)?;
         let spec = pathspec(&prefix);
         run(root, &["add", "--all", "--", spec])?;
@@ -916,14 +987,23 @@ impl GitPort for GitCli {
             .ok_or_else(|| GitError("You're not on a branch. Switch to one before pushing.".into()))?;
         let remote =
             main_remote(root).ok_or_else(|| GitError("There's no remote to push to. Add one with Connect…".into()))?;
-        let url = Self::remote_url(root, &remote);
         if upstream(root).is_some() {
-            self.run_remote(root, url.as_deref(), &["push", "--quiet"])?;
+            // The branch's own remote, not `remote.pushDefault`.
+            let remote = run(root, &["config", "--get", &format!("branch.{branch}.remote")]).unwrap_or(remote);
+            let url = Self::remote_url(root, &remote);
+            self.run_remote(root, url.as_deref(), &["push", "--quiet", &remote])?;
         } else {
+            let url = Self::remote_url(root, &remote);
             self.run_remote(
                 root,
                 url.as_deref(),
-                &["push", "--quiet", "--set-upstream", &remote, &branch],
+                &[
+                    "push",
+                    "--quiet",
+                    "--set-upstream",
+                    &remote,
+                    &format!("refs/heads/{branch}"),
+                ],
             )?;
         }
         Ok(())
@@ -955,6 +1035,8 @@ impl GitPort for GitCli {
                     "-c",
                     "merge.conflictStyle=merge",
                     "merge",
+                    // Whatever `merge.ff` says: `only` could never join two sides.
+                    "--ff",
                     "--no-edit",
                     "--quiet",
                     "@{upstream}",
@@ -975,10 +1057,10 @@ impl GitPort for GitCli {
             )
         };
         if let Err(e) = result {
-            let conflicted = run(root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let conflicted = conflicted(root);
             if !conflicted.is_empty() {
                 // The merge stays open: the conflicts are resolved in Funnel (26–28).
-                return Ok(PullOutcome::Conflicts(conflicted.lines().map(str::to_string).collect()));
+                return Ok(PullOutcome::Conflicts(conflicted));
             }
             return Err(e);
         }
@@ -1016,7 +1098,7 @@ impl GitPort for GitCli {
     }
 
     fn branches(&self, root: &Path) -> GitResult<Vec<BranchInfo>> {
-        let format = "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(authorname)%1f%(HEAD)";
+        let format = "--format=%(refname:lstrip=2)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(authorname)%1f%(HEAD)";
         let has_remote = main_remote(root).is_some();
         let mut out = Vec::new();
         let mut local_names = HashSet::new();
@@ -1034,7 +1116,7 @@ impl GitPort for GitCli {
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(0)
             } else if has_remote {
-                unpushed(root, name).len()
+                unpushed(root, &format!("refs/heads/{name}")).len()
             } else {
                 0
             };
@@ -1116,9 +1198,12 @@ impl GitPort for GitCli {
     fn discard(&self, root: &Path, path: &str) -> GitResult<()> {
         let in_head = has_head(root) && run(root, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
         if in_head {
-            run(root, &["checkout", "HEAD", "--", path])?;
+            run(root, &["checkout", "HEAD", "--", &literal(path)])?;
         } else {
-            run(root, &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", path])?;
+            run(
+                root,
+                &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", &literal(path)],
+            )?;
             match std::fs::remove_file(root.join(path)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(GitError(format!("Can't remove {path}: {e}")));
@@ -1132,6 +1217,8 @@ impl GitPort for GitCli {
         let prefix = prefix(within)?;
         let spec = pathspec(&prefix);
         if has_head(root) {
+            // What's staged too: a new file would stay, known to Git.
+            run(root, &["reset", "--quiet", "HEAD", "--", spec])?;
             run(root, &["checkout", "HEAD", "--", spec])?;
         } else {
             run(
@@ -1163,13 +1250,7 @@ impl GitPort for GitCli {
     }
 
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool> {
-        let list = run(root, &["stash", "list", "--format=%gd%x1f%s"]).unwrap_or_default();
-        // "On main: funnel: left on main"
-        let found = list.lines().find_map(|l| {
-            let (name, subject) = l.split_once(FS)?;
-            subject.ends_with(message).then(|| name.to_string())
-        });
-        let Some(name) = found else {
+        let Some(name) = stash_named(root, message) else {
             return Ok(false);
         };
         run(root, &["stash", "pop", "--quiet", &name]).map_err(|e| {
@@ -1178,6 +1259,39 @@ impl GitPort for GitCli {
             ))
         })?;
         Ok(true)
+    }
+
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String> {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let id = match name.rsplitn(3, '.').collect::<Vec<_>>()[..] {
+            ["yaml", id, _] if id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
+            _ => return Vec::new(),
+        };
+        let end = format!(".{id}.yaml");
+        std::fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n != name && n.ends_with(&end) && !n.starts_with('.'))
+            .map(|n| if folder.is_empty() { n } else { format!("{folder}/{n}") })
+            .collect()
+    }
+
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String> {
+        let Some(name) = stash_named(root, message) else {
+            return Vec::new();
+        };
+        // Files Git didn't know are in a third parent, if there were any.
+        let (base, new) = (format!("{name}^1"), format!("{name}^3"));
+        let changed = run(root, &["diff", "--name-only", "-z", "--no-renames", &base, &name]);
+        let added = run(root, &["ls-tree", "-r", "--name-only", "-z", &new]);
+        let both = [changed.unwrap_or_default(), added.unwrap_or_default()];
+        both.iter()
+            .flat_map(|text| text.split('\0'))
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>> {
@@ -1218,29 +1332,52 @@ impl GitPort for GitCli {
         Ok(())
     }
 
-    fn conflict_versions(
-        &self,
-        root: &Path,
-        path: &str,
-    ) -> GitResult<(Option<String>, Option<String>, Option<String>)> {
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<MergeFile> {
+        let paths = [path.to_string()];
+        let ours = self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten();
+        let mut theirs = self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten();
+        if theirs.is_none()
+            && !renamed_twice(root).is_empty()
+            && self.read_files(root, Version::Commit(":1"), &paths)? == [None]
+        {
+            // Renamed by both: theirs is under their name, with the same text.
+            theirs = ours.clone();
+        }
+        let is_text = |b: &Option<Vec<u8>>| b.as_ref().is_none_or(|b| std::str::from_utf8(b).is_ok());
+        if !is_text(&ours) || !is_text(&theirs) {
+            return Ok(MergeFile::of_binary(path, ours.is_none(), theirs.is_none()));
+        }
         let text = |b: Option<Vec<u8>>| b.and_then(|b| String::from_utf8(b).ok());
         let working = text(std::fs::read(root.join(path)).ok());
-        let paths = [path.to_string()];
-        let ours = text(self.read_files(root, Version::Commit(":2"), &paths)?.pop().flatten());
-        let theirs = text(self.read_files(root, Version::Commit(":3"), &paths)?.pop().flatten());
-        Ok((working, ours, theirs))
+        Ok(MergeFile::read(
+            path,
+            working.as_deref(),
+            text(ours).as_deref(),
+            text(theirs).as_deref(),
+        ))
     }
 
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()> {
-        for (path, text) in files {
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()> {
+        let renamed = renamed_twice(root);
+        for (path, merged) in files {
             let full = root.join(path);
-            match text {
-                Some(t) => std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?,
-                None => {
+            match merged {
+                Merged::Text(t) => {
+                    std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?
+                }
+                Merged::Deleted => {
                     let _ = std::fs::remove_file(&full);
                 }
+                Merged::Ours => drop(run(root, &["checkout", "--quiet", "--ours", "--", &literal(path)])?),
+                Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", &literal(path)])?),
             }
-            run(root, &["add", "--all", "--", path])?;
+            run(root, &["add", "--all", "--", &literal(path)])?;
+        }
+        for path in renamed {
+            run(
+                root,
+                &["rm", "--quiet", "--force", "--ignore-unmatch", "--", &literal(&path)],
+            )?;
         }
         run(root, &["commit", "--no-edit", "--quiet"])?;
         Ok(())
@@ -1303,13 +1440,6 @@ mod tests {
                       Total 3 (delta 0), reused 0 (delta 0)\nfatal: the remote end hung up unexpectedly\n";
         let left = String::from_utf8(without_progress(stderr.as_bytes())).unwrap();
         assert_eq!(left, "fatal: the remote end hung up unexpectedly");
-    }
-
-    #[test]
-    fn base64_matches_the_standard() {
-        assert_eq!(base64(b"x-access-token:abc"), "eC1hY2Nlc3MtdG9rZW46YWJj");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"a"), "YQ==");
     }
 
     #[test]

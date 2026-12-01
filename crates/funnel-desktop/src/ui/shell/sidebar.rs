@@ -21,7 +21,7 @@ const SIDEBAR_RANGE: std::ops::RangeInclusive<f32> = 200.0..=480.0;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
     let id = egui::Id::new("sidebar");
-    let resizable = state.section != Section::Settings;
+    let resizable = !matches!(state.section, Section::Settings | Section::Tools);
     let panel = if resizable {
         let handle = ctx.read_response(id.with("__resize"));
         // Double-click on the edge: back to the default width.
@@ -49,6 +49,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
             Section::History => history(ui, state, out),
             Section::Env => environments(ui, state, out),
             Section::Settings => settings(ui, state, out),
+            Section::Tools => tools(ui, state, out),
             Section::Tests => super::tests_sidebar::show(ui, state, out),
             Section::Git => super::git_sidebar::show(ui, state, out),
         }
@@ -368,7 +369,7 @@ fn guide(ui: &Ui, x: f32, top: f32, bottom: f32) {
 }
 
 /// The tree's fold arrow: › closed, ⌄ open, drawn as lines so it stays crisp and readable.
-fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
+pub(crate) fn chevron(ui: &Ui, center: egui::Pos2, collapsed: bool) {
     let (a, b) = (4.0, 2.2);
     let points = if collapsed {
         vec![center + vec2(-b, -a), center + vec2(b, 0.0), center + vec2(-b, a)]
@@ -1034,6 +1035,64 @@ pub(super) fn hint_box(ui: &mut Ui, add: impl Fn(&mut Ui)) -> f32 {
     child.spacing_mut().item_spacing.y = 4.0;
     add(&mut child);
     hint.min.y
+}
+
+// ------------------------------------------------------------ tools
+
+fn tools(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    use crate::state::{Tool, ToolAction};
+    ui.add_space(10.0);
+    for (group, rows) in [
+        ("Text", &[(Tool::TextDiff, Icon::Tools)][..]),
+        (
+            "Base64",
+            &[
+                (Tool::Codec, Icon::Swap),
+                (Tool::Decode, Icon::File),
+                (Tool::Encode, Icon::Upload),
+            ],
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            caption(ui, group);
+        });
+        ui.add_space(4.0);
+        for &(tool, icon) in rows {
+            let active = state.tools.tool == tool;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, tool.title()));
+            #[cfg(feature = "screenshot")]
+            crate::debug::mark(ui.ctx(), tool.title(), rect);
+            if active {
+                ui.painter().rect_filled(rect, 0, c::INPUT);
+                ui.painter()
+                    .rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, c::ACCENT);
+            } else if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
+            }
+            let color = if active { c::ACCENT } else { c::SOFT };
+            icons::paint(ui.painter(), icon, rect.left_center() + vec2(23.0, 0.0), color);
+            ui.painter().text(
+                rect.left_center() + vec2(42.0, 0.0),
+                Align2::LEFT_CENTER,
+                tool.title(),
+                font::sans(font::BODY),
+                if active { c::TEXT } else { c::SOFT },
+            );
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                out.push(Action::Tool(ToolAction::Show(tool)));
+            }
+        }
+        ui.add_space(8.0);
+    }
+    hint_box(ui, |ui| {
+        ui.label(
+            RichText::new("Nothing here is saved. Text and files stay in memory until you close Funnel.")
+                .font(font::sans(11.5))
+                .color(c::MUTED),
+        );
+    });
 }
 
 // ------------------------------------------------------------ settings

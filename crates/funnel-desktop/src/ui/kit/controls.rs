@@ -20,9 +20,11 @@ pub fn segmented_sized<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options:
         .rect(rect, 4, c::CHROME, stroke(1.0, c::LINE), StrokeKind::Inside);
     let mut x = rect.min.x + 3.0;
     let mut changed = false;
-    for ((opt, _), galley) in options.iter().zip(galleys) {
+    for ((opt, _label), galley) in options.iter().zip(galleys) {
         let w = galley.size().x + pad * 2.0;
         let seg = Rect::from_min_size(pos2(x, rect.min.y + 3.0), vec2(w, height - 6.0));
+        #[cfg(feature = "screenshot")]
+        crate::debug::mark(ui.ctx(), &format!("seg-{_label}"), seg);
         let resp = ui
             .interact(seg, ui.id().with(("seg", x as i32, rect.min.y as i32)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);

@@ -73,6 +73,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         return;
     };
     let mut from_curl = false;
+    let mut refused = None;
     let mut on_send = |cancel: bool| {
         out.push(if cancel {
             Action::Cancel(tab_id)
@@ -80,8 +81,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             Action::Send(tab_id)
         })
     };
-    let example = tab.example.as_deref().map(|e| &e.editor);
-    let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
+    let example = tab.example.is_some();
+    common::request_bar(ui, sending, &mut on_send, example, |ui| {
         labeled(ui, "Method", None, |ui| method_picker(ui, &mut req.method));
         let url_w = ui.available_width() - 20.0;
         labeled(ui, "URL", None, |ui| {
@@ -99,14 +100,13 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                         *req = parsed;
                         from_curl = true;
                     }
-                    _ => req.sync_params_from_url(),
+                    Some(Err(why)) => refused = Some(why),
+                    None => req.sync_params_from_url(),
                 }
             }
         });
     });
-    if save {
-        out.push(Action::SaveExampleTab(tab_id));
-    }
+    out.extend(refused.map(Action::CurlRefused));
     if from_curl {
         // The headers' JSON text was of the old request.
         tab.view.kv_json = None;
@@ -202,8 +202,8 @@ fn left_pane(
         },
     );
     if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
-            req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Some(pretty) = funnel_domain::json::pretty(&req.body.json) {
+            req.body.json = pretty;
         }
     }
     egui::ScrollArea::vertical()
@@ -362,11 +362,9 @@ fn body_pane(ui: &mut Ui, req: &mut HttpRequest, format_on_paste: bool) {
                 code_editor(ui, "body_json", &mut req.body.json, Lang::Json, 220.0);
             });
             // A big jump in length means a paste: pretty-print it.
-            if format_on_paste && req.body.json.len() > before + 20 {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
-                    if !req.body.json.contains('\n') {
-                        req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
-                    }
+            if format_on_paste && req.body.json.len() > before + 20 && !req.body.json.contains('\n') {
+                if let Some(pretty) = funnel_domain::json::pretty(&req.body.json) {
+                    req.body.json = pretty;
                 }
             }
             json_status(ui, &req.body.json);

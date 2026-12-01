@@ -142,6 +142,7 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
             (crate::state::GitTab::Commits, None) => vec!["Git".into(), "Commits".into()],
             _ => vec!["Git".into(), "Changes".into()],
         },
+        Section::Tools => vec!["Tools".into(), state.tools.tool.title().into()],
         Section::Settings => vec!["Settings".into(), state.settings_page.title().into()],
     };
     let last = parts.len().saturating_sub(1);

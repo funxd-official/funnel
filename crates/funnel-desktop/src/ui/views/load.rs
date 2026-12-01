@@ -4,6 +4,7 @@
 //! top errors).
 
 use super::common::{elided_line, elided_title, header_row};
+use super::load_terminal::{self, Source};
 use crate::actions::Action;
 use crate::state::{AppState, LoadPreview, RenameTarget};
 use crate::ui::kit::{
@@ -19,7 +20,7 @@ use funnel_domain::loadtest::{
 use funnel_domain::response::format_ms;
 use funnel_domain::RequestKind;
 
-const PAD: i8 = 24;
+pub(super) const PAD: i8 = 24;
 const RIGHT_W: f32 = 300.0;
 /// The form needs this much; a narrower window (or a large text size)
 /// hides the side panel rather than letting the two overlap.
@@ -148,7 +149,7 @@ fn metric_row(ui: &mut Ui, items: Vec<Metric>) {
     });
 }
 
-fn count(n: u64) -> String {
+pub(super) fn count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -160,7 +161,7 @@ fn count(n: u64) -> String {
     out
 }
 
-fn clock(secs: u64) -> String {
+pub(super) fn clock(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
@@ -669,7 +670,12 @@ fn start_row(
         primary_button_enabled(&mut ui, &format!("Start load test {}", shortcut("↵")), ready)
     };
     if resp.clicked() && ready {
-        out.push(Action::RunLoadTest(test.id));
+        // Its own red button says what it does.
+        out.push(if protected {
+            Action::ConfirmedRunLoadTest(test.id)
+        } else {
+            Action::RunLoadTest(test.id)
+        });
     }
     let (text, color) = match (&preview.problem, protected, busy) {
         (Some(p), _, _) => (p.clone(), c::ERR),
@@ -866,65 +872,68 @@ fn live_view(ui: &mut Ui, state: &AppState, test: &LoadTest, live: Option<&LoadR
             }
         },
     );
-    ScrollArea::vertical()
-        .id_salt("load_live")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
-                config_strip(ui, test);
-                let err = summary.error_pct();
-                let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
-                // The rate and its limit with the decimals that tell them apart.
-                let (err_label, limit_label) = match test.limits.error_pct {
-                    Some(l) => {
-                        let (e, l) = error_labels(err, l);
-                        (e, Some(l))
-                    }
-                    None => (pct_label(err), None),
-                };
-                metric_row(
-                    ui,
-                    vec![
-                        (
-                            "Requests / s".into(),
-                            format!("{:.0}", summary.rps),
-                            Some((
-                                test.rate.map_or("no rate limit".into(), |r| format!("target {r}")),
-                                c::DIM,
-                            )),
-                            c::TEXT,
-                        ),
-                        limit_metric("Average", summary.avg_ms, test.limits.avg_ms, "mean"),
-                        (
-                            "p50".into(),
-                            format_ms(summary.percentile(50)),
-                            Some(("median".into(), c::DIM)),
-                            c::TEXT,
-                        ),
-                        limit_metric("p95", summary.percentile(95), test.limits.p95_ms, "slowest 5%"),
-                        limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
-                        (
-                            "Errors".into(),
-                            err_label,
-                            Some((
-                                format!(
-                                    "{}{} failed",
-                                    limit_label
-                                        .map(|l| format!("limit {l} {} · ", if err_ok { "✓" } else { "✗" }))
-                                        .unwrap_or_default(),
-                                    count(summary.failed)
-                                ),
-                                c::DIM,
-                            )),
-                            if err_ok { c::OK } else { c::ERR },
-                        ),
-                    ],
-                );
-                charts_and_statuses(ui, &summary, test);
+    let source = Source::Live(live.filter(|run| run.error.is_none()));
+    load_terminal::show(ui, state, source, out, |ui| {
+        ScrollArea::vertical()
+            .id_salt("load_live")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    config_strip(ui, test);
+                    let err = summary.error_pct();
+                    let err_ok = test.limits.error_pct.is_none_or(|l| errors_within(err, l));
+                    // The rate and its limit with the decimals that tell them apart.
+                    let (err_label, limit_label) = match test.limits.error_pct {
+                        Some(l) => {
+                            let (e, l) = error_labels(err, l);
+                            (e, Some(l))
+                        }
+                        None => (pct_label(err), None),
+                    };
+                    metric_row(
+                        ui,
+                        vec![
+                            (
+                                "Requests / s".into(),
+                                format!("{:.0}", summary.rps),
+                                Some((
+                                    test.rate.map_or("no rate limit".into(), |r| format!("target {r}")),
+                                    c::DIM,
+                                )),
+                                c::TEXT,
+                            ),
+                            limit_metric("Average", summary.avg_ms, test.limits.avg_ms, "mean"),
+                            (
+                                "p50".into(),
+                                format_ms(summary.percentile(50)),
+                                Some(("median".into(), c::DIM)),
+                                c::TEXT,
+                            ),
+                            limit_metric("p95", summary.percentile(95), test.limits.p95_ms, "slowest 5%"),
+                            limit_metric("p99", summary.percentile(99), test.limits.p99_ms, "slowest 1%"),
+                            (
+                                "Errors".into(),
+                                err_label,
+                                Some((
+                                    format!(
+                                        "{}{} failed",
+                                        limit_label
+                                            .map(|l| format!("limit {l} {} · ", if err_ok { "✓" } else { "✗" }))
+                                            .unwrap_or_default(),
+                                        count(summary.failed)
+                                    ),
+                                    c::DIM,
+                                )),
+                                if err_ok { c::OK } else { c::ERR },
+                            ),
+                        ],
+                    );
+                    charts_and_statuses(ui, &summary, test);
+                });
             });
-        });
+    });
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
@@ -1241,59 +1250,61 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
             }
         },
     );
-    ScrollArea::vertical()
-        .id_salt("load_report")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
-                if let Some(e) = &run.error {
-                    crate::ui::kit::banner(
+    load_terminal::show(ui, state, Source::Report(run), out, |ui| {
+        ScrollArea::vertical()
+            .id_salt("load_report")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    if let Some(e) = &run.error {
+                        crate::ui::kit::banner(
+                            ui,
+                            crate::ui::kit::BannerKind::Error,
+                            "NOT STARTED",
+                            e,
+                            None,
+                            None,
+                            false,
+                        );
+                        return;
+                    }
+                    if run.cancelled {
+                        muted(
+                            ui,
+                            "Stopped before the end: the numbers cover the calls that were sent.",
+                        );
+                    }
+                    metric_row(
                         ui,
-                        crate::ui::kit::BannerKind::Error,
-                        "NOT STARTED",
-                        e,
-                        None,
-                        None,
-                        false,
+                        vec![
+                            ("Count".into(), count(s.count), None, c::TEXT),
+                            ("Total time".into(), format_ms(s.duration_ms), None, c::TEXT),
+                            ("Requests / s".into(), format!("{:.0}", s.rps), None, c::TEXT),
+                            limit_metric("Average", s.avg_ms, run.config.limits.avg_ms, ""),
+                            ("Fastest".into(), format_ms(s.fastest_ms), None, c::TEXT),
+                            ("Slowest".into(), format_ms(s.slowest_ms), None, c::TEXT),
+                        ],
                     );
-                    return;
-                }
-                if run.cancelled {
-                    muted(
-                        ui,
-                        "Stopped before the end: the numbers cover the calls that were sent.",
-                    );
-                }
-                metric_row(
-                    ui,
-                    vec![
-                        ("Count".into(), count(s.count), None, c::TEXT),
-                        ("Total time".into(), format_ms(s.duration_ms), None, c::TEXT),
-                        ("Requests / s".into(), format!("{:.0}", s.rps), None, c::TEXT),
-                        limit_metric("Average", s.avg_ms, run.config.limits.avg_ms, ""),
-                        ("Fastest".into(), format_ms(s.fastest_ms), None, c::TEXT),
-                        ("Slowest".into(), format_ms(s.slowest_ms), None, c::TEXT),
-                    ],
-                );
-                let gap = 12.0;
-                let right_w = (ui.available_width() * 0.44).max(320.0);
-                let left_w = ui.available_width() - right_w - gap;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    card(ui, left_w, |ui| histogram(ui, s));
-                    ui.vertical(|ui| {
-                        ui.set_width(right_w);
-                        ui.spacing_mut().item_spacing.y = gap;
-                        percentiles(ui, s, &run.config.limits, right_w);
-                        status_codes(ui, s, &run.config, right_w);
-                        top_errors(ui, s, right_w);
+                    let gap = 12.0;
+                    let right_w = (ui.available_width() * 0.44).max(320.0);
+                    let left_w = ui.available_width() - right_w - gap;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        card(ui, left_w, |ui| histogram(ui, s));
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            ui.spacing_mut().item_spacing.y = gap;
+                            percentiles(ui, s, &run.config.limits, right_w);
+                            status_codes(ui, s, &run.config, right_w);
+                            top_errors(ui, s, right_w);
+                        });
                     });
+                    card(ui, ui.available_width(), |ui| timeline(ui, s, &run.config.limits));
                 });
-                card(ui, ui.available_width(), |ui| timeline(ui, s, &run.config.limits));
             });
-        });
+    });
 }
 
 fn histogram(ui: &mut Ui, s: &LoadSummary) {

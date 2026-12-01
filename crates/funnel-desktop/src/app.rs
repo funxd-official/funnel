@@ -1,6 +1,6 @@
 use crate::actions::Action;
 use crate::controller::Controller;
-use crate::state::{AppState, DeleteTarget, RenameTarget, Section, SettingsPage};
+use crate::state::{AppState, DeleteTarget, RenameTarget, Section, SettingsPage, Tool, ToolAction, ToolsState};
 use crate::ui::{dialogs, shell, views};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -10,6 +10,8 @@ pub struct FunnelApp {
     zoom: f32,
     /// The window had focus last frame (coming back re-reads Git).
     focused: bool,
+    /// A Control-click is being held (macOS).
+    control_click: bool,
     #[cfg(feature = "screenshot")]
     shot: crate::debug::Screenshot,
 }
@@ -21,6 +23,7 @@ impl FunnelApp {
             controller,
             zoom: 0.0,
             focused: true,
+            control_click: false,
             #[cfg(feature = "screenshot")]
             shot: crate::debug::Screenshot::from_env(),
         }
@@ -28,9 +31,12 @@ impl FunnelApp {
 }
 
 impl eframe::App for FunnelApp {
-    #[cfg(feature = "screenshot")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(feature = "screenshot")]
         self.shot.inject(raw_input);
+        if crate::platform::is_mac() {
+            crate::platform::control_click(raw_input, &mut self.control_click);
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -57,7 +63,7 @@ impl eframe::App for FunnelApp {
         #[cfg(feature = "screenshot")]
         self.shot.script(ctx, &mut self.state, &mut out);
         shortcuts(ctx, &self.state, &mut out);
-        dropped_files(ctx, &mut out);
+        dropped_files(ctx, &self.state, &mut out);
 
         // Minimized on Windows the window is 0 × 0: the views can't be laid
         // out in that (egui panics on a negative width). The work above and
@@ -101,6 +107,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     ctx.input_mut(|i| {
         if state.dialog.is_some() {
             return; // dialogs handle their own keys
+        }
+        if state.section == Section::Tools {
+            tool_shortcuts(i, &state.tools, out);
         }
         if state.section == Section::Git && i.consume_shortcut(&cmd(Key::Enter)) {
             out.push(Action::GitCommit { push: false });
@@ -148,12 +157,7 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenImport(Vec::new()));
         }
         if i.consume_shortcut(&cmd(Key::S)) {
-            // An example's tab saves the example, never the request.
-            match state.active_tab().filter(|t| t.example.is_some()) {
-                Some(t) if t.is_dirty() => out.push(Action::SaveExampleTab(t.id)),
-                Some(_) => {}
-                None => out.push(Action::SaveNow),
-            }
+            out.push(Action::SaveNow);
         }
         if i.consume_shortcut(&cmd(Key::Comma)) {
             out.push(Action::OpenSettings(SettingsPage::Requests));
@@ -178,7 +182,8 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if state.toasts.iter().any(|t| t.undo.is_some()) && i.consume_shortcut(&cmd(Key::Z)) {
             out.push(Action::Undo);
         }
-        if i.key_pressed(Key::Escape) {
+        // Esc in Tools is about the tool, never about a request being sent.
+        if i.key_pressed(Key::Escape) && state.section != Section::Tools {
             if let Some(t) = state.active_tab().filter(|t| t.is_sending()) {
                 out.push(Action::Cancel(t.id));
             }
@@ -225,9 +230,53 @@ fn selected_request(state: &AppState) -> Option<(funnel_domain::CollectionId, fu
     Some((c.id, rid))
 }
 
-fn dropped_files(ctx: &egui::Context, out: &mut Vec<Action>) {
+fn tool_shortcuts(i: &mut egui::InputState, tools: &ToolsState, out: &mut Vec<Action>) {
+    let mut push = |action| out.push(Action::Tool(action));
+    let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+    let shift = |key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key);
+    let plain = |key| KeyboardShortcut::new(Modifiers::NONE, key);
+    let diff = tools.tool == Tool::TextDiff;
+    // Taken in every tool: ⌘↵ must not send the request behind this page.
+    if i.consume_shortcut(&cmd(Key::Enter)) && diff {
+        push(match tools.diff.result {
+            Some(_) => ToolAction::Edit,
+            None => ToolAction::Compare,
+        });
+    }
+    if i.consume_shortcut(&shift(Key::R)) {
+        push(ToolAction::CopyResult);
+    }
+    if diff {
+        // ⇧F7 before F7, which would also take it.
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::F7)) {
+            push(ToolAction::Step(-1));
+        }
+        if i.consume_shortcut(&plain(Key::F7)) {
+            push(ToolAction::Step(1));
+        }
+        if i.consume_shortcut(&shift(Key::F)) && tools.diff.result.is_none() {
+            push(ToolAction::Format);
+        }
+    }
+    if (diff || tools.tool == Tool::Codec) && i.consume_shortcut(&plain(Key::F6)) {
+        push(ToolAction::Swap);
+    }
+    if tools.tool == Tool::Decode && tools.decode.loaded.is_some() && i.consume_shortcut(&cmd(Key::S)) {
+        push(ToolAction::Save);
+    }
+    if tools.is_busy() && i.key_pressed(Key::Escape) {
+        push(ToolAction::Cancel);
+    }
+}
+
+fn dropped_files(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     let files: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-    if !files.is_empty() {
+    if files.is_empty() {
+        return;
+    }
+    if state.section == Section::Tools && state.dialog.is_none() {
+        out.push(Action::Tool(ToolAction::Drop(files)));
+    } else {
         out.push(Action::OpenImport(files));
     }
 }

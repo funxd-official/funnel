@@ -258,6 +258,7 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 ("History", Section::History),
                 ("Environments", Section::Env),
                 ("Git", Section::Git),
+                ("Tools", Section::Tools),
             ] {
                 if item(ui, label, "", true) {
                     out.push(Action::Section(section));

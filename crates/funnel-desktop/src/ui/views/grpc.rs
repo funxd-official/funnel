@@ -50,8 +50,8 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     };
     let mut picked = None;
     let mut reload = false;
-    let example = tab.example.as_deref().map(|e| &e.editor);
-    let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
+    let example = tab.example.is_some();
+    common::request_bar(ui, sending, &mut on_send, example, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
@@ -129,9 +129,6 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             }
         });
     });
-    if save {
-        out.push(Action::SaveExampleTab(tab_id));
-    }
     if reload {
         out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)));
     }
@@ -361,8 +358,8 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         out.push(Action::FillExample(tab_id));
     }
     if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.message) {
-            req.message = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Some(pretty) = funnel_domain::json::pretty(&req.message) {
+            req.message = pretty;
         }
     }
 

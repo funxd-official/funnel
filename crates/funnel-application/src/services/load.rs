@@ -54,8 +54,11 @@ impl LoadService {
         }
     }
 
-    pub fn load_tests(&self) -> Vec<LoadTest> {
-        self.repo.load_tests().unwrap_or_default()
+    /// Every load test that can be read, and what's wrong with the others.
+    pub fn load_tests(&self) -> (Vec<LoadTest>, Vec<String>) {
+        self.repo
+            .load_tests()
+            .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]))
     }
 
     pub fn save_test(&self, test: &LoadTest) -> StorageResult<()> {
@@ -223,11 +226,17 @@ impl LoadService {
                     }
                     let t = Instant::now();
                     let result = tokio::select! {
-                        r = target.hit(i as usize) => r,
-                        _ = stopped(&cancel, end) => return,
+                        r = target.hit(i as usize) => Some(r),
+                        _ = stopped(&cancel, end) => None,
                     };
                     let latency = t.elapsed().as_secs_f64() * 1000.0;
                     let at = t.duration_since(started).as_secs_f64();
+                    let Some(result) = result else {
+                        if !cancel.load(Ordering::Relaxed) {
+                            stats.lock().expect("load stats").record_cut(at, latency);
+                        }
+                        return;
+                    };
                     stats.lock().expect("load stats").record(at, latency, result);
                 }
             }));
@@ -256,13 +265,12 @@ impl LoadService {
         for w in workers {
             let _ = w.await;
         }
+        // Before the live view's last tick, which takes up to half a second.
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         live.1.store(true, Ordering::Relaxed);
         let _ = live.0.await;
 
-        run.summary = stats
-            .lock()
-            .expect("load stats")
-            .summary(started.elapsed().as_secs_f64() * 1000.0);
+        run.summary = stats.lock().expect("load stats").summary(elapsed_ms);
         run.cancelled = cancel.load(Ordering::Relaxed);
         let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
         let saved = self
@@ -373,7 +381,7 @@ pub fn target_label(request: &Request) -> String {
                 .unwrap_or(base)
                 .split_once('/')
                 .map(|(_, p)| format!("/{p}"))
-                .unwrap_or_else(|| base.to_string());
+                .unwrap_or_else(|| funnel_domain::masking::mask_url(base, None));
             format!("{} {path}", h.method.as_str())
         }
         RequestKind::Grpc(g) => format!("RPC {}/{}", g.service, g.method),
@@ -429,8 +437,8 @@ mod load_tests {
 
     struct Repo;
     impl LoadRepository for Repo {
-        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
-            Ok(vec![])
+        fn load_tests(&self) -> StorageResult<(Vec<LoadTest>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
             Ok(())
@@ -452,8 +460,8 @@ mod load_tests {
     /// Every write fails, as on a full disk.
     struct FullDisk;
     impl LoadRepository for FullDisk {
-        fn load_tests(&self) -> StorageResult<Vec<LoadTest>> {
-            Ok(vec![])
+        fn load_tests(&self) -> StorageResult<(Vec<LoadTest>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_test(&self, _: &LoadTest) -> StorageResult<()> {
             Ok(())
@@ -548,6 +556,9 @@ mod load_tests {
             .await;
         assert_eq!(run.error, None);
         assert_eq!(run.summary.count, 200);
+        // 8 busy workers, without the wait for the live view's last tick.
+        let busy_ms = run.summary.avg_ms * 200.0 / 8.0;
+        assert!(run.summary.duration_ms < busy_ms + 200.0, "{:?}", run.summary);
         assert_eq!(run.summary.failed, 20);
         assert_eq!(run.host, "api.test");
         assert_eq!(run.target, "GET /users/{{user}}");
@@ -619,5 +630,51 @@ mod load_tests {
             .await;
         assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
         assert!(!run.cancelled);
+    }
+
+    /// Answers in 5 ms; after a while it takes as long as it is told.
+    struct Stalls(Instant, Option<Duration>);
+
+    #[async_trait]
+    impl LoadTarget for Stalls {
+        async fn hit(&self, _: usize) -> CallResult {
+            let late = self.0.elapsed() > Duration::from_millis(400);
+            let wait = self.1.filter(|_| late).unwrap_or(Duration::from_millis(5));
+            tokio::time::sleep(wait).await;
+            CallResult::Answered {
+                status: "200 OK".into(),
+                ok: true,
+            }
+        }
+    }
+
+    struct StallsTransport(Option<Duration>);
+
+    #[async_trait]
+    impl LoadTransport for StallsTransport {
+        async fn http(&self, _: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            Ok(Arc::new(Stalls(Instant::now(), self.0)))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_hangs_until_the_end_fails_the_test() {
+        // Hangs, always quick: only the first has stuck calls to report.
+        for (stall, stuck) in [(Some(Duration::from_secs(60)), 4), (None, 0)] {
+            let (_, mut test, request, ctx) = hanging_run(StopWhen::Seconds(2));
+            test.rate = None;
+            test.limits.error_pct = Some(0.0);
+            let service = LoadService::new(Arc::new(StallsTransport(stall)), Arc::new(NoProtos), Arc::new(Repo));
+            let run = service.run(test, request, ctx, 1, Default::default(), |_| {}).await;
+            assert_eq!(
+                (run.summary.failed, run.passed()),
+                (stuck, stuck == 0),
+                "{}",
+                run.headline()
+            );
+        }
     }
 }

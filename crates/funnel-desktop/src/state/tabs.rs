@@ -96,6 +96,9 @@ pub struct RequestView {
     pub grpc_pane: GrpcPane,
     pub response_pane: ResponsePane,
     pub run: RunState,
+    /// The request as written when it was last sent (the draft may have
+    /// changed since), for Save as example.
+    pub sent: Option<Request>,
     pub banner_closed: bool,
     /// When the status banner appeared; it folds away by itself after a while.
     pub banner_since: Option<Instant>,
@@ -131,6 +134,7 @@ impl Default for RequestView {
             grpc_pane: GrpcPane::default(),
             response_pane: ResponsePane::default(),
             run: RunState::Idle,
+            sent: None,
             banner_closed: false,
             banner_since: None,
             schema: None,
@@ -168,7 +172,7 @@ pub struct ExampleTab {
     /// The request the example belongs to.
     pub request: RequestId,
     pub request_name: String,
-    pub editor: funnel_save_response::ui::ExampleEditor,
+    pub view: funnel_save_response::ui::ExampleView,
 }
 
 impl Tab {
@@ -186,10 +190,8 @@ impl Tab {
     }
 
     pub fn is_dirty(&self) -> bool {
-        match &self.example {
-            Some(e) => e.editor.is_dirty() || self.draft != self.saved,
-            None => self.draft != self.saved,
-        }
+        // An example is only read.
+        self.example.is_none() && self.draft != self.saved
     }
 
     /// Badge in the tab bar: `e.g.` for an example.

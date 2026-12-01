@@ -40,7 +40,7 @@ async fn websocket_echo_round_trip() {
 async fn http_post_json() {
     use funnel_application::ports::{HttpTransport, PreparedBody, PreparedHttp};
     use funnel_infrastructure::ReqwestHttpTransport;
-    let resp = ReqwestHttpTransport
+    let resp = ReqwestHttpTransport::default()
         .send(
             PreparedHttp {
                 method: "POST".into(),

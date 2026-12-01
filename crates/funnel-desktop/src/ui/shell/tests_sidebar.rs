@@ -435,6 +435,9 @@ fn export_menu(ui: &mut egui::Ui, run: crate::actions::ReportRun, out: &mut Vec<
     if menu::item(ui, "Copy summary", "", true) {
         out.push(Action::ExportReport(run, ReportFormat::Summary));
     }
+    if matches!(run, crate::actions::ReportRun::Load(_)) && menu::item(ui, "Copy terminal output", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Terminal));
+    }
     menu::sep(ui);
     if menu::danger_item(ui, "Delete report…", "") {
         out.push(Action::AskDelete(crate::state::DeleteTarget::Report(run)));

@@ -22,6 +22,8 @@ pub enum ReportFormat {
     Csv,
     /// Plain text for chat, to the clipboard.
     Summary,
+    /// A load test as `ghz` / `oha` print it, to the clipboard.
+    Terminal,
 }
 
 impl ReportFormat {
@@ -30,7 +32,7 @@ impl ReportFormat {
             ReportFormat::Pdf => "pdf",
             ReportFormat::Json => "json",
             ReportFormat::Csv => "csv",
-            ReportFormat::Summary => "txt",
+            ReportFormat::Summary | ReportFormat::Terminal => "txt",
         }
     }
 }
@@ -40,6 +42,8 @@ pub enum Action {
     // Navigation
     Section(Section),
     OpenSettings(SettingsPage),
+    /// Anything in Tools.
+    Tool(crate::state::ToolAction),
     /// The request/response divider was dragged (`None` = back to default).
     SetPaneSplit(Option<f32>),
     /// The response under the request (true) or next to it.
@@ -54,23 +58,20 @@ pub enum Action {
         request: RequestId,
         id: String,
     },
-    /// ⌘S or Save Example in an example tab.
-    SaveExampleTab(TabId),
     DeleteExample {
         request: RequestId,
         id: String,
     },
     /// Undo of a delete (8 s toast).
     RestoreExample(RequestId, Box<funnel_save_response::model::Example>),
-    /// Closing an example tab with edits: save them, or drop them.
-    CloseExampleTab {
-        tab: TabId,
-        save: bool,
-    },
     /// ⇧⌘T: open the tabs closed last.
     ReopenClosedTab,
     /// The sidebar was dragged to this width (`None` = back to the default).
     SetSidebarWidth(Option<f32>),
+    /// Open or close the Terminal under a load test.
+    ShowTerminal(bool),
+    /// The Terminal was dragged to this height (`None` = back to the default).
+    SetTerminalHeight(Option<f32>),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,
@@ -215,6 +216,9 @@ pub enum Action {
     SelectLoadTest(LoadTestId),
     OpenLoadRun(LoadRunId),
     RunLoadTest(LoadTestId),
+    /// Asked about the protected environment, and confirmed.
+    ConfirmedRunSuite(SuiteId),
+    ConfirmedRunLoadTest(LoadTestId),
     StopLoadTest,
     /// Fill the form from the pasted ghz / oha / hey command.
     ApplyLoadCommand(LoadTestId),
@@ -308,10 +312,7 @@ pub enum Action {
     GitChooseConnectFolder,
     ConfirmGitConnect,
     /// Load an account's repositories (connect / clone).
-    LoadRepos {
-        key: String,
-        query: String,
-    },
+    LoadRepos,
     ChooseCloneFolder,
     ConfirmClone,
     /// 21.11: save the values typed in; Skip closes the dialog.
@@ -341,6 +342,8 @@ pub enum Action {
     ShowAuth(TabId),
     /// A cURL command was pasted into the URL field and filled the request.
     FilledFromCurl,
+    /// A pasted cURL command that can't be read, and why.
+    CurlRefused(String),
     /// Open a workspace cloned while a test ran: `(folder, owner/repo)`.
     OpenCloned(std::path::PathBuf, String),
 

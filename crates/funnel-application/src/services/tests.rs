@@ -83,8 +83,11 @@ impl TestService {
         Some(self.scripts.run(phase, &input))
     }
 
-    pub fn load_suites(&self) -> Vec<TestSuite> {
-        self.repo.load_suites().unwrap_or_default()
+    /// Every suite that can be read, and what's wrong with the others.
+    pub fn load_suites(&self) -> (Vec<TestSuite>, Vec<String>) {
+        self.repo
+            .load_suites()
+            .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]))
     }
 
     pub fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
@@ -228,8 +231,15 @@ impl TestService {
                                         }
                                     }
                                 }
-                                let mut case =
-                                    CaseResult::from_response(i, iteration, &name, &badge, &step.assertions, &result);
+                                let mut case = CaseResult::from_response(
+                                    i,
+                                    iteration,
+                                    &name,
+                                    &badge,
+                                    &step.assertions,
+                                    &step_scope,
+                                    &result,
+                                );
                                 if let Ok(response) = &result {
                                     if let Some(out) =
                                         self.script(Phase::After, &r, Some(response), &scope, &globals, &env_name)
@@ -267,7 +277,7 @@ fn add_script_checks(case: &mut CaseResult, out: &ScriptOutput, response: &Respo
         case.assertions.push(AssertionResult {
             description: "After response script".into(),
             passed: false,
-            actual: format!("{}{at}", e.message),
+            actual: funnel_domain::testing::found_text(format!("{}{at}", e.message)),
         });
     }
     if case.outcome == CaseOutcome::Passed && case.assertions.iter().any(|a| !a.passed) {
@@ -315,6 +325,7 @@ mod runner_tests {
                 headers: Vec::new(),
                 trailers: Vec::new(),
                 body: body.into(),
+                raw: Default::default(),
                 size_bytes: body.len(),
                 truncated: false,
                 timing: Timing {
@@ -383,8 +394,8 @@ mod runner_tests {
     struct NoRepo;
 
     impl TestRepository for NoRepo {
-        fn load_suites(&self) -> StorageResult<Vec<TestSuite>> {
-            Ok(Vec::new())
+        fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)> {
+            Ok(Default::default())
         }
         fn save_suite(&self, _: &TestSuite) -> StorageResult<()> {
             Ok(())

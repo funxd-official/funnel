@@ -11,6 +11,11 @@ pub enum Icon {
     History,
     Env,
     Git,
+    /// Two columns compared.
+    Tools,
+    /// Arrows both ways.
+    Swap,
+    File,
     Settings,
     Upload,
     /// Globals: a globe.
@@ -60,6 +65,35 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
             painter.line_segment([p(5.5, 6.3), p(5.5, 11.7)], s);
             let curve = [p(12.5, 8.3), p(12.5, 10.0), p(9.0, 10.5), p(6.6, 12.0)];
             painter.add(egui::Shape::line(curve.to_vec(), s));
+        }
+        Icon::Tools => {
+            for x in [4.0, 14.0] {
+                painter.line_segment([p(x, 3.0), p(x, 15.0)], s);
+            }
+            for (y, from, to, back) in [(6.0, 6.8, 11.2, -2.0), (12.0, 11.2, 6.8, 2.0)] {
+                painter.line_segment([p(from, y), p(to, y)], s);
+                painter.line_segment([p(to + back, y - 2.0), p(to, y)], s);
+                painter.line_segment([p(to + back, y + 2.0), p(to, y)], s);
+            }
+        }
+        Icon::Swap => {
+            for (y, from, to, back) in [(6.5, 3.0, 14.0, -3.0), (11.5, 15.0, 4.0, 3.0)] {
+                painter.line_segment([p(from, y), p(to, y)], s);
+                painter.line_segment([p(to + back, y - 3.0), p(to, y)], s);
+                painter.line_segment([p(to + back, y + 3.0), p(to, y)], s);
+            }
+        }
+        Icon::File => {
+            let edge = [
+                (4.5, 2.5),
+                (10.5, 2.5),
+                (13.5, 5.5),
+                (13.5, 15.5),
+                (4.5, 15.5),
+                (4.5, 2.5),
+            ];
+            painter.add(egui::Shape::line(edge.map(|(x, y)| p(x, y)).to_vec(), s));
+            painter.add(egui::Shape::line(vec![p(10.5, 2.5), p(10.5, 5.5), p(13.5, 5.5)], s));
         }
         Icon::Settings => {
             for (y, knob) in [(6.0, 11.0), (12.0, 7.0)] {

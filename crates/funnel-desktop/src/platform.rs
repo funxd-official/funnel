@@ -159,6 +159,27 @@ pub fn show_file_label() -> &'static str {
     }
 }
 
+/// Control-click is a right-click on macOS; the window reports it as a plain
+/// click. `held` is kept from the press to its release.
+pub fn control_click(raw: &mut egui::RawInput, held: &mut bool) {
+    for event in &mut raw.events {
+        if let egui::Event::PointerButton {
+            button: button @ egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        {
+            if *pressed {
+                *held = modifiers.ctrl;
+            }
+            if *held {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- files
 
 /// Open a file with the app the system uses for it (Preview for a PDF…).
@@ -227,6 +248,33 @@ pub fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_click_is_a_right_click_until_released() {
+        use egui::{Event, Modifiers, PointerButton};
+        let click = |pressed, modifiers| egui::RawInput {
+            events: vec![Event::PointerButton {
+                pos: egui::Pos2::ZERO,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut held = false;
+        let mut button = |mut raw: egui::RawInput| {
+            control_click(&mut raw, &mut held);
+            match raw.events[0] {
+                Event::PointerButton { button, .. } => button,
+                _ => unreachable!(),
+            }
+        };
+        // Control may be let go before the button is.
+        assert_eq!(button(click(true, Modifiers::CTRL)), PointerButton::Secondary);
+        assert_eq!(button(click(false, Modifiers::NONE)), PointerButton::Secondary);
+        assert_eq!(button(click(true, Modifiers::NONE)), PointerButton::Primary);
+        assert_eq!(button(click(false, Modifiers::CTRL)), PointerButton::Primary);
+    }
 
     #[test]
     fn labels_match_the_platform() {

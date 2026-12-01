@@ -121,43 +121,6 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
             let path = path.clone();
             close = git_flow::switch_repo(ctx, &path, &state.git, out);
         }
-        Some(Dialog::CloseExample(tab)) => {
-            let tab = *tab;
-            let name = state
-                .tabs
-                .iter()
-                .find(|t| t.id == tab)
-                .map(|t| t.draft.name.clone())
-                .unwrap_or_default();
-            close = modal(
-                ctx,
-                "close_example",
-                420.0,
-                &format!("Save changes to \"{name}\"?"),
-                Some("The example has edits that aren't saved yet."),
-                |ui| {
-                    let (mut cancel, mut save) = (false, None);
-                    footer(
-                        ui,
-                        |ui| cancel = secondary_button(ui, "Cancel").clicked(),
-                        |ui| {
-                            if crate::ui::kit::primary_button(ui, "Save").clicked() {
-                                save = Some(true);
-                            }
-                            if secondary_button(ui, "Discard").clicked() {
-                                save = Some(false);
-                            }
-                        },
-                    );
-                    if cancel {
-                        out.push(Action::CloseDialog);
-                    }
-                    if let Some(save) = save {
-                        out.push(Action::CloseExampleTab { tab, save });
-                    }
-                },
-            );
-        }
         Some(Dialog::Disconnect) => {
             let name = state
                 .workspace
@@ -167,18 +130,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 .unwrap_or_else(|| "this folder".into());
             close = git_flow::disconnect(ctx, &state.git, &name, out);
         }
-        Some(Dialog::FillEnv(_)) => {
-            let users: std::collections::HashMap<String, usize> = state
-                .envs
-                .variables
-                .iter()
-                .map(|v| (v.name.clone(), crate::controller::variable_users(state, &v.name).len()))
-                .collect();
-            if let Some(Dialog::FillEnv(d)) = &mut state.dialog {
-                let count = |name: &str| users.get(name).copied().unwrap_or(0);
-                close = git_flow::fill_env(ctx, d, &state.envs, &count, out);
-            }
-        }
+        Some(Dialog::FillEnv(d)) => close = git_flow::fill_env(ctx, d, &state.envs, out),
         Some(Dialog::Import(_)) => {
             close = import::show(ctx, state, controller, out);
         }
@@ -242,6 +194,31 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 );
             });
             d.also_reports = also;
+        }
+        Some(Dialog::ConfirmRun { name, env, what, run }) => {
+            let run = run.clone();
+            close = modal(
+                ctx,
+                "prod_run",
+                440.0,
+                &format!("Run {name} on {env}?"),
+                Some(&format!("{env} is protected. {what}")),
+                |ui| {
+                    ui.add_space(6.0);
+                    footer(
+                        ui,
+                        |_| {},
+                        |ui| {
+                            if danger_button(ui, "Run anyway").clicked() {
+                                out.push(run);
+                            }
+                            if secondary_button(ui, "Cancel").clicked() {
+                                out.push(Action::CloseDialog);
+                            }
+                        },
+                    );
+                },
+            );
         }
         Some(Dialog::ConfirmProduction {
             tab,

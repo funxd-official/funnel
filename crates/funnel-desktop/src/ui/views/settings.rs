@@ -137,14 +137,8 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
             toggle_row(
                 ui,
                 "Verify TLS certificates",
-                "Turn off only for self-signed local servers",
+                "REST only. Turn off only for self-signed local servers",
                 &mut s.verify_tls,
-            );
-            toggle_row(
-                ui,
-                "Send cookies",
-                "Reuse cookies from earlier responses",
-                &mut s.send_cookies,
             );
             ui.add_space(18.0);
             caption(ui, "WebSocket");
@@ -384,6 +378,11 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         ("F2".into(), "Rename selected request"),
         (crate::ui::theme::delete_key().into(), "Delete selected request"),
         (shortcut("Z"), "Undo delete"),
+        (shortcut("↵"), "Tools: compare, or back to editing"),
+        ("F7".into(), "Tools: next difference (Shift: previous)"),
+        ("F6".into(), "Tools: swap"),
+        (crate::platform::shift_shortcut("F"), "Tools: format both sides"),
+        (crate::platform::shift_shortcut("R"), "Tools: copy the result"),
         (shortcut(","), "Settings"),
         ("?".into(), "Show shortcuts"),
     ]
@@ -409,7 +408,6 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.timeout_secs = d.timeout_secs;
             s.follow_redirects = d.follow_redirects;
             s.verify_tls = d.verify_tls;
-            s.send_cookies = d.send_cookies;
             s.grpc_max_message_mb = d.grpc_max_message_mb;
             s.ws_keep_messages = d.ws_keep_messages;
             s.schema_check = d.schema_check;

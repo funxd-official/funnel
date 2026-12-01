@@ -100,6 +100,17 @@ pub fn export_button(ui: &mut Ui, run: ReportRun, out: &mut Vec<Action>) {
             ) {
                 out.push(Action::ExportReport(run, ReportFormat::Summary));
             }
+            if matches!(run, ReportRun::Load(_))
+                && item(
+                    ui,
+                    None,
+                    "Copy terminal output",
+                    "Command and numbers, as ghz / oha print them",
+                    "",
+                )
+            {
+                out.push(Action::ExportReport(run, ReportFormat::Terminal));
+            }
             crate::ui::shell::menu::sep(ui);
             let (r, _) = ui.allocate_exact_size(vec2(MENU_W, 24.0), Sense::hover());
             ui.painter().text(

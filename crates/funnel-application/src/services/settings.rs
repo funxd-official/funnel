@@ -1,4 +1,4 @@
-use crate::ports::{SettingsRepository, StorageResult};
+use crate::ports::{SettingsRepository, StorageError, StorageResult};
 use funnel_domain::Settings;
 use std::sync::Arc;
 
@@ -12,8 +12,12 @@ impl SettingsService {
         Self { repo }
     }
 
-    pub fn load(&self) -> Settings {
-        self.repo.load().unwrap_or_default()
+    /// The saved settings, or the defaults and why they couldn't be read.
+    pub fn load(&self) -> (Settings, Option<StorageError>) {
+        match self.repo.load() {
+            Ok(s) => (s, None),
+            Err(e) => (Settings::default(), Some(e)),
+        }
     }
 
     pub fn save(&self, settings: &Settings) -> StorageResult<()> {

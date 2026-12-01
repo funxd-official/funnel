@@ -226,11 +226,17 @@ impl LoadService {
                     }
                     let t = Instant::now();
                     let result = tokio::select! {
-                        r = target.hit(i as usize) => r,
-                        _ = stopped(&cancel, end) => return,
+                        r = target.hit(i as usize) => Some(r),
+                        _ = stopped(&cancel, end) => None,
                     };
                     let latency = t.elapsed().as_secs_f64() * 1000.0;
                     let at = t.duration_since(started).as_secs_f64();
+                    let Some(result) = result else {
+                        if !cancel.load(Ordering::Relaxed) {
+                            stats.lock().expect("load stats").record_cut(at, latency);
+                        }
+                        return;
+                    };
                     stats.lock().expect("load stats").record(at, latency, result);
                 }
             }));
@@ -624,5 +630,51 @@ mod load_tests {
             .await;
         assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
         assert!(!run.cancelled);
+    }
+
+    /// Answers in 5 ms; after a while it takes as long as it is told.
+    struct Stalls(Instant, Option<Duration>);
+
+    #[async_trait]
+    impl LoadTarget for Stalls {
+        async fn hit(&self, _: usize) -> CallResult {
+            let late = self.0.elapsed() > Duration::from_millis(400);
+            let wait = self.1.filter(|_| late).unwrap_or(Duration::from_millis(5));
+            tokio::time::sleep(wait).await;
+            CallResult::Answered {
+                status: "200 OK".into(),
+                ok: true,
+            }
+        }
+    }
+
+    struct StallsTransport(Option<Duration>);
+
+    #[async_trait]
+    impl LoadTransport for StallsTransport {
+        async fn http(&self, _: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            Ok(Arc::new(Stalls(Instant::now(), self.0)))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_hangs_until_the_end_fails_the_test() {
+        // Hangs, always quick: only the first has stuck calls to report.
+        for (stall, stuck) in [(Some(Duration::from_secs(60)), 4), (None, 0)] {
+            let (_, mut test, request, ctx) = hanging_run(StopWhen::Seconds(2));
+            test.rate = None;
+            test.limits.error_pct = Some(0.0);
+            let service = LoadService::new(Arc::new(StallsTransport(stall)), Arc::new(NoProtos), Arc::new(Repo));
+            let run = service.run(test, request, ctx, 1, Default::default(), |_| {}).await;
+            assert_eq!(
+                (run.summary.failed, run.passed()),
+                (stuck, stuck == 0),
+                "{}",
+                run.headline()
+            );
+        }
     }
 }

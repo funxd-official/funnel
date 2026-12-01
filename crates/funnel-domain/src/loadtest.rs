@@ -590,6 +590,8 @@ pub struct LoadStats {
     calls: Vec<(f32, f32, u32, bool)>,
     /// Statuses and error messages the calls point at.
     outcomes: Vec<String>,
+    /// The longest call that finished, in ms.
+    slowest: f64,
 }
 
 /// Calls kept for the CSV export; a longer run keeps its first ones.
@@ -601,7 +603,23 @@ const MAX_OUTCOMES: usize = 500;
 const OTHER_OUTCOME: &str = "(other)";
 
 impl LoadStats {
+    /// A call still waiting when a timed run ends. Usually it only started
+    /// late and doesn't count; one that has waited a second, and twice as long
+    /// as any that finished, is stuck: left out, a hung server would look fast.
+    pub fn record_cut(&mut self, at_secs: f64, waited_ms: f64) {
+        let slowest = self.slowest;
+        if slowest > 0.0 && waited_ms > (slowest * 2.0).max(1000.0) {
+            self.record(
+                at_secs,
+                waited_ms,
+                CallResult::Failed("No answer by the end of the test.".into()),
+            );
+            self.slowest = slowest;
+        }
+    }
+
     pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
+        self.slowest = self.slowest.max(latency_ms);
         self.latencies.push(latency_ms as f32);
         let sec = at_secs.max(0.0) as usize;
         if self.seconds.len() <= sec {

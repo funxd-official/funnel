@@ -115,92 +115,232 @@ const PRELUDE: &str = r#"
     }
   };
 
+  // A word that isn't there is an error: `to.be.ture` must not pass.
+  const strict = function funnel_strict(target, what, from) {
+    return new Proxy(target, {
+      get: function funnel_word(t, k) {
+        const o = from || t;
+        if (typeof k === "symbol" || k in o || k === "then" || k === "toJSON") return o[k];
+        throw new Error(what + " has no \"" + k + "\"");
+      },
+    });
+  };
+
   // expect(): the usual Chai chains.
   const deepEqual = function funnel_deep_equal(a, b) {
-    if (a === b) return true;
+    if (a === b || (a !== a && b !== b)) return true;
     if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (typeName(a) !== typeName(b)) return false;
+    if (a instanceof Date) return deepEqual(a.getTime(), b.getTime());
+    if (a instanceof RegExp) return String(a) === String(b);
     const ka = Object.keys(a), kb = Object.keys(b);
     if (ka.length !== kb.length) return false;
     return ka.every(function funnel_key(k) { return own.call(b, k) && deepEqual(a[k], b[k]); });
   };
   const typeName = function funnel_type(v) {
-    return v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
+    if (v === null) return "null";
+    return typeof v === "object" ? Object.prototype.toString.call(v).slice(8, -1).toLowerCase() : typeof v;
+  };
+  // `a.b[0].c`
+  const dig = function funnel_dig(v, path) {
+    return String(path).split(/[.[\]]+/).filter(Boolean)
+      .reduce(function funnel_step(o, k) { return o === null || o === undefined ? undefined : o[k]; }, v);
   };
   const expect = function funnel_expect(actual, note) {
-    let negate = false, deep = false;
+    let negate = false, deep = false, nested = false, any = false, contains = false, onLength = false;
     const chain = {};
+    const self = strict(chain, "expect()");
+    const fail = function funnel_fail(msg) { throw new Error(note ? note + ": " + msg : msg); };
     const check = function funnel_check(ok, what) {
-      if (Boolean(ok) === negate) {
-        const msg = "expected " + show(actual) + (negate ? " not " : " ") + what;
-        throw new Error(note ? note + ": " + msg : msg);
-      }
-      return chain;
+      if (Boolean(ok) === negate) fail("expected " + show(actual) + (negate ? " not " : " ") + what);
+      return self;
     };
-    const word = function funnel_word(name, get) { Object.defineProperty(chain, name, { get }); };
-    ["to", "be", "been", "is", "that", "which", "and", "has", "have", "with", "at", "of", "same", "does"]
-      .forEach(function funnel_link(w) { word(w, function funnel_self() { return chain; }); });
-    word("not", function funnel_not() { negate = !negate; return chain; });
-    word("deep", function funnel_deep() { deep = true; return chain; });
+    const word = function funnel_word(name, get) { Object.defineProperty(chain, name, { get, enumerable: true }); };
+    const flag = function funnel_flag(name, set) { word(name, function funnel_set() { set(); return self; }); };
+    // Both a word and a function: `an("array")`, `an.instanceof(Array)`.
+    const both = function funnel_both(names, f, set) {
+      names.forEach(function funnel_name(name) {
+        word(name, function funnel_get() { if (set) set(); return strict(f, "expect()", self); });
+      });
+    };
+    ["to", "be", "been", "is", "that", "which", "and", "has", "have", "with", "at", "of", "same", "does", "but", "still", "also"]
+      .forEach(function funnel_link(w) { flag(w, function funnel_nothing() {}); });
+    flag("not", function funnel_not() { negate = true; });
+    flag("deep", function funnel_deep() { deep = true; });
+    flag("nested", function funnel_nested() { nested = true; });
+    flag("own", function funnel_own() {});
+    flag("all", function funnel_all() { any = false; });
+    flag("any", function funnel_any() { any = true; });
     word("ok", function funnel_ok() { return check(actual, "to be truthy"); });
     word("true", function funnel_true() { return check(actual === true, "to be true"); });
     word("false", function funnel_false() { return check(actual === false, "to be false"); });
     word("null", function funnel_null() { return check(actual === null, "to be null"); });
     word("undefined", function funnel_undefined() { return check(actual === undefined, "to be undefined"); });
-    word("exist", function funnel_exist() { return check(actual !== null && actual !== undefined, "to exist"); });
+    word("NaN", function funnel_nan() { return check(Number.isNaN(actual), "to be NaN"); });
+    word("finite", function funnel_finite() { return check(Number.isFinite(actual), "to be a finite number"); });
+    ["exist", "exists"].forEach(function funnel_name(w) {
+      word(w, function funnel_exist() { return check(actual !== null && actual !== undefined, "to exist"); });
+    });
     word("empty", function funnel_empty() {
-      const n = typeof actual === "string" || Array.isArray(actual) ? actual.length
-        : actual && typeof actual === "object" ? Object.keys(actual).length : 0;
+      let n;
+      if (typeof actual === "string" || Array.isArray(actual)) n = actual.length;
+      else if (actual instanceof Map || actual instanceof Set) n = actual.size;
+      else if (typeName(actual) === "object") n = Object.keys(actual).length;
+      else fail("expected a text, an array or an object, got " + show(actual));
       return check(n === 0, "to be empty");
     });
+    const same = function funnel_same(a, b) { return deep ? deepEqual(a, b) : a === b; };
     const equal = function funnel_equal(v) {
-      return check(deep ? deepEqual(actual, v) : actual === v, "to " + (deep ? "deeply " : "") + "equal " + show(v));
+      return check(same(actual, v), "to " + (deep ? "deeply " : "") + "equal " + show(v));
     };
-    const a = function funnel_a(t) { return check(typeName(actual) === String(t).toLowerCase(), "to be a " + t); };
-    const include = function funnel_include(v) {
+    const eql = function funnel_eql(v) { return check(deepEqual(actual, v), "to deeply equal " + show(v)); };
+    both(["a", "an"], function funnel_a(t) { return check(typeName(actual) === String(t).toLowerCase(), "to be a " + t); });
+    both(["include", "includes", "contain", "contains"], function funnel_include(v) {
+      contains = false;
       let ok;
       if (typeof actual === "string") ok = actual.includes(v);
       else if (Array.isArray(actual)) ok = actual.some(function funnel_has(x) { return deepEqual(x, v); });
       else if (actual && typeof actual === "object" && v && typeof v === "object")
         ok = Object.keys(v).every(function funnel_sub_has(k) { return deepEqual(actual[k], v[k]); });
-      else ok = false;
+      else fail("expected a text, an array or an object, got " + show(actual));
       return check(ok, "to include " + show(v));
+    }, function funnel_contains() { contains = true; });
+    const size = function funnel_size() {
+      if (actual instanceof Map || actual instanceof Set) return actual.size;
+      if (actual === null || actual === undefined || typeof actual.length !== "number")
+        fail("expected " + show(actual) + " to have a length");
+      return actual.length;
     };
-    const above = function funnel_above(n) { return check(actual > n, "to be above " + n); };
-    const below = function funnel_below(n) { return check(actual < n, "to be below " + n); };
-    const least = function funnel_least(n) { return check(actual >= n, "to be at least " + n); };
-    const most = function funnel_most(n) { return check(actual <= n, "to be at most " + n); };
+    both(["lengthOf", "length"], function funnel_length(n) {
+      onLength = false;
+      return check(size() === n, "to have length " + n);
+    }, function funnel_on_length() { onLength = true; });
+    const number = function funnel_number(v) {
+      if (typeof v !== "number" && !(v instanceof Date)) fail("expected a number or a date, got " + show(v));
+      return Number(v);
+    };
+    const compare = function funnel_compare(names, what, ok) {
+      names.forEach(function funnel_name(name) {
+        chain[name] = function funnel_compared(...ns) {
+          const v = number(onLength ? size() : actual);
+          return check(ok(v, ...ns.map(number)), (onLength ? "to have a length " : "to be ") + what + " " + ns.map(show).join(".."));
+        };
+      });
+    };
+    compare(["above", "gt", "greaterThan"], "above", function funnel_above(v, n) { return v > n; });
+    compare(["below", "lt", "lessThan"], "below", function funnel_below(v, n) { return v < n; });
+    compare(["least", "gte", "greaterThanOrEqual"], "at least", function funnel_least(v, n) { return v >= n; });
+    compare(["most", "lte", "lessThanOrEqual"], "at most", function funnel_most(v, n) { return v <= n; });
+    compare(["within"], "within", function funnel_within(v, lo, hi) { return v >= lo && v <= hi; });
+    const closeTo = function funnel_close(n, by) {
+      return check(Math.abs(number(actual) - number(n)) <= number(by), "to be within " + by + " of " + n);
+    };
+    const instance = function funnel_instance(c) { return check(actual instanceof c, "to be an instance of " + c.name); };
+    const satisfy = function funnel_satisfy(f) { return check(f(actual), "to satisfy the check"); };
+    const property = function funnel_property(name, ...value) {
+      if (actual === null || actual === undefined) fail("expected " + show(actual) + " to be something with properties");
+      const v = nested ? dig(actual, name) : actual[name];
+      const has = nested ? v !== undefined : name in Object(actual);
+      if (value.length === 0) check(has, "to have property " + show(name));
+      else check(has && deepEqual(v, value[0]), "to have property " + show(name) + " of " + show(value[0]));
+      // What follows is about the property: `property("a").that.equals(1)`.
+      if (!negate) actual = v;
+      return self;
+    };
+    const thrown = function funnel_throw(...want) {
+      let e, threw = false;
+      try { actual(); } catch (x) { e = x; threw = true; }
+      const message = e && e.message !== undefined ? String(e.message) : String(e);
+      const ok = threw && want.every(function funnel_want(w) {
+        if (w instanceof RegExp) return w.test(message);
+        return typeof w === "function" ? e instanceof w : message.includes(String(w && w.message || w));
+      });
+      return check(ok, "to throw" + (threw ? " that (it threw " + message + ")" : ""));
+    };
+    const keys = function funnel_keys(...k) {
+      const ks = (Array.isArray(k[0]) ? k[0] : k[0] && typeof k[0] === "object" ? Object.keys(k[0]) : k).map(String);
+      if (!actual || typeof actual !== "object") fail("expected an object, got " + show(actual));
+      if (ks.length === 0) fail("keys() needs at least one key");
+      const has = function funnel_has_key(x) { return own.call(actual, x); };
+      const ok = any ? ks.some(has) : ks.every(has) && (contains || Object.keys(actual).length === ks.length);
+      return check(ok, "to " + (contains ? "include" : "have") + (any ? " any of the" : "") + " keys " + show(ks));
+    };
+    const members = function funnel_members(list) {
+      if (!Array.isArray(actual)) fail("expected an array, got " + show(actual));
+      const left = actual.slice();
+      const ok = list.every(function funnel_member(x) {
+        const i = left.findIndex(function funnel_is(y) { return same(x, y); });
+        if (i >= 0) left.splice(i, 1);
+        return i >= 0;
+      });
+      return check(ok && (contains || left.length === 0), "to " + (contains ? "include" : "have") + " the members " + show(list));
+    };
     Object.assign(chain, {
-      equal, equals: equal, eq: equal,
-      eql: function funnel_eql(v) { return check(deepEqual(actual, v), "to deeply equal " + show(v)); },
-      a, an: a,
-      include, includes: include, contain: include, contains: include,
-      above, gt: above, greaterThan: above,
-      below, lt: below, lessThan: below,
-      least, gte: least, most, lte: most,
-      within: function funnel_within(lo, hi) { return check(actual >= lo && actual <= hi, "to be within " + lo + ".." + hi); },
-      property: function funnel_property(name, ...value) {
-        const has = actual !== null && actual !== undefined && name in Object(actual);
-        if (value.length === 0) return check(has, "to have property " + show(name));
-        return check(has && deepEqual(actual[name], value[0]), "to have property " + show(name) + " of " + show(value[0]));
-      },
-      lengthOf: function funnel_length(n) { return check(actual != null && actual.length === n, "to have length " + n); },
+      equal, equals: equal, eq: equal, eql, eqls: eql, closeTo, approximately: closeTo,
+      instanceof: instance, instanceOf: instance, satisfy, satisfies: satisfy,
+      property, ownProperty: property, haveOwnProperty: property,
+      throw: thrown, throws: thrown, Throw: thrown, keys, key: keys, members,
+      string: function funnel_string(s) { return check(typeof actual === "string" && actual.includes(s), "to contain " + show(s)); },
       match: function funnel_match(re) { return check(new RegExp(re).test(String(actual)), "to match " + String(re)); },
       oneOf: function funnel_one_of(list) { return check(list.some(function funnel_is(x) { return deepEqual(x, actual); }), "to be one of " + show(list)); },
-      keys: function funnel_keys(...k) {
-        const ks = Array.isArray(k[0]) ? k[0] : k;
-        return check(actual && ks.every(function funnel_k(x) { return own.call(actual, x); }), "to have keys " + show(ks));
-      },
     });
-    return chain;
+    return self;
   };
+  expect.fail = function funnel_expect_fail(msg) { throw new Error(msg === undefined ? "expect.fail()" : String(msg)); };
 
   const res = input.response;
   let response;
   if (res) {
     const resHeaders = headerList(res.headers, false).api;
-    const status = function funnel_status(code) {
-      if (res.status !== code) throw new Error("expected response to have status " + code + " but got " + res.status);
+    const json = function funnel_body_json() {
+      try { return JSON.parse(res.body); } catch (e) { return undefined; }
+    };
+    const assertions = function funnel_assertions(negate) {
+      const check = function funnel_response_check(ok, what, got) {
+        if (Boolean(ok) !== negate) return true;
+        throw new Error("expected response " + (negate ? "not " : "") + what + (got === undefined || negate ? "" : " but got " + got));
+      };
+      const have = {
+        status: function funnel_rstatus(want) {
+          const got = typeof want === "string" ? res.statusText : res.status;
+          return check(got === want, "to have status " + want, got);
+        },
+        header: function funnel_rheader(k, v) {
+          if (v === undefined || !resHeaders.has(k)) return check(v === undefined && resHeaders.has(k), "to have header " + k);
+          return check(resHeaders.get(k) === String(v), "to have header " + k + " of " + show(v), show(resHeaders.get(k)));
+        },
+        body: function funnel_rbody(s) {
+          if (s === undefined) return check(res.body !== "", "to have a body");
+          const ok = s instanceof RegExp ? s.test(res.body) : res.body === String(s);
+          return check(ok, "to have the body " + String(s));
+        },
+        jsonBody: function funnel_rjson(...want) {
+          const v = json();
+          if (v === undefined) return check(false, "to have a JSON body");
+          if (want.length === 0) return check(true, "to have a JSON body");
+          if (typeof want[0] === "object") return check(deepEqual(v, want[0]), "to have the JSON body " + show(want[0]));
+          const at = dig(v, want[0]);
+          if (want.length === 1) return check(at !== undefined, "to have " + want[0] + " in its JSON body");
+          return check(deepEqual(at, want[1]), "to have " + want[0] + " of " + show(want[1]) + " in its JSON body", show(at));
+        },
+      };
+      const be = {};
+      // gRPC: 0 is OK, the codes above it are errors.
+      const grpc = res.status < 100;
+      const between = function funnel_between(lo, hi) { return !grpc && res.status >= lo && res.status < hi; };
+      const good = grpc ? res.status === 0 : between(200, 300);
+      const states = {
+        ok: good, success: good, info: between(100, 200), redirection: between(300, 400), clientError: between(400, 500),
+        serverError: between(500, 600), error: grpc ? !good : between(400, 600), accepted: res.status === 202,
+        badRequest: res.status === 400, unauthorized: res.status === 401, forbidden: res.status === 403,
+        notFound: res.status === 404, rateLimited: res.status === 429,
+      };
+      Object.keys(states).forEach(function funnel_state(name) {
+        Object.defineProperty(be, name, { get: function funnel_rbe() { return check(states[name], "to be " + name, res.status); } });
+      });
+      Object.defineProperty(be, "json", { get: function funnel_rbe() { return check(json() !== undefined, "to be JSON"); } });
+      Object.defineProperty(be, "withBody", { get: function funnel_rbe() { return check(res.body !== "", "to have a body"); } });
+      return { have: strict(have, "response.to.have"), be: strict(be, "response.to.be") };
     };
     response = {
       code: res.status,
@@ -211,34 +351,8 @@ const PRELUDE: &str = r#"
       headers: resHeaders,
       text: function funnel_rtext() { return res.body; },
       json: function funnel_json() { return JSON.parse(res.body); },
-      to: {
-        have: {
-          status,
-          header: function funnel_rheader(k, v) {
-            if (!resHeaders.has(k)) throw new Error("expected response to have header " + k);
-            if (v !== undefined && resHeaders.get(k) !== String(v))
-              throw new Error("expected header " + k + " to be " + show(v) + " but got " + show(resHeaders.get(k)));
-          },
-          body: function funnel_rbody(s) {
-            if (res.body !== String(s)) throw new Error("expected the response body to be " + show(s));
-          },
-          jsonBody: function funnel_rjson(path) {
-            let v;
-            try { v = JSON.parse(res.body); } catch (e) { throw new Error("expected a JSON body"); }
-            if (path !== undefined && String(path).split(".").reduce(function funnel_dig(o, k) { return o == null ? o : o[k]; }, v) === undefined)
-              throw new Error("expected the JSON body to have " + path);
-          },
-        },
-        be: {},
-      },
+      to: strict({ ...assertions(false), not: strict(assertions(true), "response.to.not") }, "response.to"),
     };
-    Object.defineProperty(response.to.be, "ok", {
-      get: function funnel_rok() {
-        if (!(res.status >= 200 && res.status < 300) && res.status !== 0)
-          throw new Error("expected response to be ok but got " + res.status);
-        return true;
-      },
-    });
   }
 
   const test = function funnel_test(name, fn) {
@@ -729,6 +843,94 @@ mod tests {
         let out = QuickJsRunner.run(Phase::Before, &input("while (true) {}"));
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.error.unwrap().message.starts_with("Stopped"));
+    }
+
+    /// What Chai and Postman say about each line, for a 200 with
+    /// `{"data":{"access_token":"t-1","items":[1,2]}}`.
+    #[test]
+    fn assertions_pass_and_fail_as_in_postman() {
+        let lines = [
+            (false, "expect(1).to.be.ture"),
+            (false, "expect(5).to.be.NaN"),
+            (true, "expect(NaN).to.be.NaN"),
+            (false, "expect({a:1,b:2}).to.have.keys('a')"),
+            (true, "expect({a:1,b:2}).to.have.keys('a','b')"),
+            (true, "expect({a:1,b:2}).to.have.all.keys(['b','a'])"),
+            (true, "expect({a:1,b:2}).to.include.keys('a')"),
+            (true, "expect({a:1,b:2}).to.have.any.keys('a','z')"),
+            (false, "expect({a:1,b:2}).to.not.have.any.keys('a','z')"),
+            (false, "expect(null).to.be.below(5)"),
+            (false, "expect('10').to.be.above(5)"),
+            (false, "expect(undefined).to.not.be.above(5)"),
+            (true, "expect(5).to.be.within(5, 6)"),
+            (false, "expect(null).to.be.empty"),
+            (false, "expect(5).to.not.be.empty"),
+            (true, "expect({}).to.be.empty"),
+            (true, "expect([1]).to.be.an('array').that.is.not.empty"),
+            (false, "expect(undefined).to.not.include('x')"),
+            (true, "expect([{a:1}]).to.deep.include({a:1})"),
+            (true, "expect({a:1}).to.have.property('a').that.equals(1)"),
+            (false, "expect({a:1}).to.have.property('a').that.equals(2)"),
+            (true, "expect({a:[1,2]}).to.have.property('a').with.lengthOf(2)"),
+            (true, "expect({a:1}).to.not.have.property('b')"),
+            (true, "expect({a:{b:[7]}}).to.have.nested.property('a.b[0]', 7)"),
+            (false, "expect({a:{b:1}}).to.have.nested.property('a.c')"),
+            (true, "expect([1,2,3]).to.have.members([3,1,2])"),
+            (false, "expect([1,2,2]).to.have.members([1,2])"),
+            (true, "expect([1,2,3]).to.include.members([3])"),
+            (true, "expect([1,2]).to.have.lengthOf.above(1)"),
+            (false, "expect([1,2]).to.have.lengthOf.at.least(3)"),
+            (true, "expect('abc').to.have.length(3)"),
+            (true, "expect(1.05).to.be.closeTo(1, 0.1)"),
+            (true, "expect('abc').to.have.string('b')"),
+            (
+                true,
+                "expect(() => { throw new TypeError('bad x') }).to.throw(TypeError, 'bad')",
+            ),
+            (false, "expect(() => 1).to.throw()"),
+            (true, "expect(5).to.satisfy(n => n > 1)"),
+            (true, "expect([]).to.be.an.instanceof(Array)"),
+            (true, "expect(new Date()).to.be.a('date')"),
+            (true, "expect(new Date(5)).to.eql(new Date(5))"),
+            (false, "expect(new Date(5)).to.eql(new Date(6))"),
+            (true, "expect({a:NaN}).to.eql({a:NaN})"),
+            (false, "expect([]).to.eql({})"),
+            (false, "expect.fail('no')"),
+            (true, "response.to.have.status(200)"),
+            (true, "response.to.have.status('OK')"),
+            (false, "response.to.have.status(201)"),
+            (true, "response.to.not.have.status(500)"),
+            (false, "response.to.not.be.ok"),
+            (true, "response.to.be.success"),
+            (true, "response.to.be.json"),
+            (false, "response.to.be.error"),
+            (true, "response.to.not.be.error"),
+            (false, "response.to.be.notFound"),
+            (false, "response.to.be.fine"),
+            (true, "response.to.have.jsonBody('data.items[1]', 2)"),
+            (false, "response.to.have.jsonBody('data.items[1]', 3)"),
+            (true, "response.to.have.jsonBody('data.items')"),
+            (true, "response.to.not.have.jsonBody('data.none')"),
+            (true, "response.to.have.header('content-type', 'application/json')"),
+            (false, "response.to.have.header('X-None')"),
+            (true, "response.to.not.have.header('X-None')"),
+            (true, "response.to.have.body(/access_token/)"),
+        ];
+        for (passes, line) in lines {
+            let code = format!("const {{ expect, response }} = funnel; funnel.test('t', () => {{ {line} }})");
+            let out = QuickJsRunner.run(Phase::After, &input(&code));
+            assert_eq!(out.error, None, "{line}");
+            assert_eq!(out.tests[0].passed, passes, "{line}: {}", out.tests[0].message);
+        }
+        let one = |line: &str| {
+            let code = format!("funnel.test('t', () => {{\n{line} }})");
+            QuickJsRunner.run(Phase::After, &input(&code)).tests[0].message.clone()
+        };
+        assert_eq!(one("funnel.expect(1).to.be.ture"), "expect() has no \"ture\" (line 2)");
+        assert_eq!(
+            one("funnel.expect([1]).to.have.lengthOf.above(1)"),
+            "expected [1] to have a length above 1 (line 2)"
+        );
     }
 
     #[test]

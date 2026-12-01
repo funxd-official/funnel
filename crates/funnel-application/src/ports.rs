@@ -482,6 +482,9 @@ pub trait GitPort: Send + Sync {
     fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Bring back the newest stash named `message`; false when there's none.
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// Other files of the item in `path`, left by a rename: the same folder
+    /// and id in the name (`shop.3f9a1c2e.yaml`).
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String>;
     /// The files [`unstash`](Self::unstash) would bring back.
     fn stashed(&self, root: &Path, message: &str) -> Vec<String>;
     /// Files under `within` that differ between two revisions.

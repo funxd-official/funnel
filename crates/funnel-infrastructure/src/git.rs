@@ -1217,6 +1217,8 @@ impl GitPort for GitCli {
         let prefix = prefix(within)?;
         let spec = pathspec(&prefix);
         if has_head(root) {
+            // What's staged too: a new file would stay, known to Git.
+            run(root, &["reset", "--quiet", "HEAD", "--", spec])?;
             run(root, &["checkout", "HEAD", "--", spec])?;
         } else {
             run(
@@ -1257,6 +1259,23 @@ impl GitPort for GitCli {
             ))
         })?;
         Ok(true)
+    }
+
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String> {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let id = match name.rsplitn(3, '.').collect::<Vec<_>>()[..] {
+            ["yaml", id, _] if id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()) => id,
+            _ => return Vec::new(),
+        };
+        let end = format!(".{id}.yaml");
+        std::fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n != name && n.ends_with(&end) && !n.starts_with('.'))
+            .map(|n| if folder.is_empty() { n } else { format!("{folder}/{n}") })
+            .collect()
     }
 
     fn stashed(&self, root: &Path, message: &str) -> Vec<String> {

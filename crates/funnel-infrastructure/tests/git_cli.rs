@@ -655,6 +655,82 @@ fn changes_left_on_a_branch_are_checked_before_bringing_others() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Restore after a rename, what Changes says, and Discard.
+#[test]
+fn history_leaves_one_collection_and_says_what_changed() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&ws).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&["init", "--quiet"]);
+    git.set_identity(&ws, "Imam", "imam@example.com").unwrap();
+    let repo = repo(&ws, &base, "a");
+    let mut c = Collection::new("Shop");
+    for name in ["A", "B"] {
+        c.nodes
+            .push(Node::Request(Request::new(name, RequestKind::Http(Default::default()))));
+    }
+    repo.save(&c).unwrap();
+    git.commit(&ws, &ws, "one").unwrap();
+    let one = run(&["rev-parse", "HEAD"]);
+    let shop = c.clone();
+    c.name = "Toko".into();
+    repo.save(&c).unwrap();
+    git.commit(&ws, &ws, "renamed").unwrap();
+
+    let undo = git.restore_version(&ws, &ws, &one).unwrap();
+    assert_eq!(repo.load_readable().unwrap().0, [shop], "one, with its ids");
+    for (path, bytes) in undo {
+        match bytes {
+            Some(b) => std::fs::write(path, b).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    assert_eq!(repo.load_readable().unwrap().0, [c.clone()], "Undo");
+    assert_eq!(run(&["status", "--porcelain"]), "");
+
+    let summary = |c: &Collection| {
+        let changes = git.snapshot(&ws, std::slice::from_ref(c)).unwrap().unwrap().changes;
+        assert_eq!(changes.len(), 1);
+        changes[0].item.summary.clone()
+    };
+    c.nodes.reverse();
+    repo.save(&c).unwrap();
+    assert_eq!(summary(&c), "Order or hidden details changed");
+    c.nodes.reverse();
+    repo.save(&c).unwrap();
+    let file = std::fs::read_dir(ws.join("collections"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    std::fs::write(file.path(), format!("{text}\n# a note\n")).unwrap();
+    assert_eq!(summary(&c), "Reformatted · nothing in it changed");
+
+    // Staged, as after a commit that failed.
+    std::fs::write(ws.join("new.yaml"), "new").unwrap();
+    run(&["add", "--all"]);
+    run(&["branch", "other"]);
+    git.switch_with(&ws, &ws, "other", None, SwitchMode::Discard).unwrap();
+    assert!(!ws.join("new.yaml").exists());
+    assert_eq!(run(&["status", "--porcelain"]), "");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Two people reload a server's schema: the same `.binpb` on both sides.
 #[test]
 fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {

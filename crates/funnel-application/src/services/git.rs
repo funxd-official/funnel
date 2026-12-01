@@ -415,7 +415,7 @@ impl GitService {
         workspace: &Path,
         rev: &str,
     ) -> GitResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
-        let paths: Vec<String> = self
+        let mut paths: Vec<String> = self
             .git
             .commit_changes(root, rev, workspace)?
             .into_iter()
@@ -424,6 +424,15 @@ impl GitService {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        // An item renamed since has another file now, which that commit
+        // doesn't have: it goes back as one.
+        let versions = self.git.read_files(root, Version::Commit(rev), &paths)?;
+        let back = paths.iter().zip(versions).filter(|(_, v)| v.is_some());
+        let now: Vec<String> = back
+            .flat_map(|(p, _)| self.git.same_item(root, p))
+            .filter(|p| !paths.contains(p))
+            .collect();
+        paths.extend(now);
         let before = self.git.read_files(root, Version::WorkingTree, &paths)?;
         self.git.restore(root, rev, &paths)?;
         Ok(paths.iter().map(|p| root.join(p)).zip(before).collect())
@@ -515,6 +524,8 @@ impl GitService {
             let text = |b: &Option<Vec<u8>>| b.as_ref().and_then(|b| String::from_utf8(b.clone()).ok());
             let (ot, nt) = (text(&old), text(&new));
             let yaml = f.local.ends_with(".yaml") || f.local.ends_with(".yml");
+            // Whether what's in it is the same, however it's written.
+            let mut same = true;
             let parsed = if yaml && f.local.starts_with("collections/") && !f.local[12..].contains('/') {
                 let o = ot.as_deref().map(|t| self.format.parse_collection(t));
                 let n = nt.as_deref().map(|t| self.format.parse_collection(t));
@@ -526,6 +537,7 @@ impl GitService {
                                 col_file.insert(c.id, f.path.clone());
                             }
                         }
+                        same = o == n;
                         old_cols.extend(o);
                         new_cols.extend(n);
                         true
@@ -542,6 +554,7 @@ impl GitService {
                                 suite_file.insert(s.id, f.path.clone());
                             }
                         }
+                        same = o == n;
                         old_suites.extend(o);
                         new_suites.extend(n);
                         true
@@ -553,6 +566,7 @@ impl GitService {
                 let n = nt.as_deref().map(|t| self.format.parse_env_template(t));
                 match (o.transpose(), n.transpose()) {
                     (Ok(o), Ok(n)) => {
+                        same = o == n;
                         env = Some((f.path.clone(), o, n));
                         true
                     }
@@ -562,7 +576,7 @@ impl GitService {
                 false
             };
             if parsed {
-                parsed_files.push((f.clone(), old, new));
+                parsed_files.push((f.clone(), old, new, same));
             } else {
                 others.push(file_item(f, old.as_deref(), new.as_deref()));
             }
@@ -609,10 +623,14 @@ impl GitService {
         }
         // A file that changed only in how it's written (e.g. a newer Funnel
         // saved it more tidily) still needs committing: list it as a file.
-        for (f, old, new) in parsed_files {
+        for (f, old, new, same) in parsed_files {
             if !out.iter().any(|c| c.file == f.path) {
                 let mut item = file_item(&f, old.as_deref(), new.as_deref());
-                item.item.summary = "Reformatted · nothing in it changed".into();
+                item.item.summary = if same {
+                    "Reformatted · nothing in it changed".into()
+                } else {
+                    "Order or hidden details changed".into()
+                };
                 out.push(item);
             }
         }

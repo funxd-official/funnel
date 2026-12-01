@@ -46,7 +46,9 @@ pub fn path_variables(url: &str) -> Vec<String> {
 /// Host part (`host[:port]`) of a URL or bare address, for error messages.
 pub fn host_of(target: &str) -> String {
     let rest = target.split_once("://").map(|(_, r)| r).unwrap_or(target);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_string()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Without a name and password.
+    authority.rsplit('@').next().unwrap_or(authority).to_string()
 }
 
 pub fn encode(s: &str) -> String {
@@ -130,5 +132,6 @@ mod tests {
         assert_eq!(path_variables("https://x.dev/users/:id/posts/:post"), ["id", "post"]);
         assert!(path_variables("localhost:8080/a").is_empty());
         assert_eq!(host_of("https://api.shop.com/v2?x=1"), "api.shop.com");
+        assert_eq!(host_of("https://bob:p@ss@api.shop.com:8080/a@b"), "api.shop.com:8080");
     }
 }

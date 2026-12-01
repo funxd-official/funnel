@@ -376,7 +376,7 @@ pub fn target_label(request: &Request) -> String {
                 .unwrap_or(base)
                 .split_once('/')
                 .map(|(_, p)| format!("/{p}"))
-                .unwrap_or_else(|| base.to_string());
+                .unwrap_or_else(|| funnel_domain::masking::mask_url(base, None));
             format!("{} {path}", h.method.as_str())
         }
         RequestKind::Grpc(g) => format!("RPC {}/{}", g.service, g.method),

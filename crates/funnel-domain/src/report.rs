@@ -926,7 +926,8 @@ mod tests {
     #[test]
     fn csv_counts_iterations_as_the_screen_does() {
         let answer = Err(crate::RequestError::Cancelled);
-        let case = |n| crate::testing::CaseResult::from_response(0, n, "Get user", "GET", &[], &answer);
+        let case =
+            |n| crate::testing::CaseResult::from_response(0, n, "Get user", "GET", &[], &Default::default(), &answer);
         let run = TestRun {
             id: crate::testing::RunId::new(),
             suite: crate::testing::SuiteId::new(),

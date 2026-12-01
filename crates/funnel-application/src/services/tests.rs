@@ -231,8 +231,15 @@ impl TestService {
                                         }
                                     }
                                 }
-                                let mut case =
-                                    CaseResult::from_response(i, iteration, &name, &badge, &step.assertions, &result);
+                                let mut case = CaseResult::from_response(
+                                    i,
+                                    iteration,
+                                    &name,
+                                    &badge,
+                                    &step.assertions,
+                                    &step_scope,
+                                    &result,
+                                );
                                 if let Ok(response) = &result {
                                     if let Some(out) =
                                         self.script(Phase::After, &r, Some(response), &scope, &globals, &env_name)

@@ -159,10 +159,12 @@ impl RequestService {
     ) -> Result<Box<dyn WsConnection>, RequestError> {
         let (url, mut missing) = scope.interpolate(request.url.trim());
         let mut headers = Vec::new();
-        for h in request.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
+        for h in request.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
+            let (k, m) = scope.interpolate(h.key.trim());
+            missing.extend(m);
             let (v, m) = scope.interpolate(&h.value);
             missing.extend(m);
-            headers.push((h.key.clone(), v));
+            headers.push((k, v));
         }
         if !missing.is_empty() {
             missing.dedup();

@@ -97,7 +97,8 @@ impl VariableScope {
     /// Hide secret values in text that is shown on screen or stored in history.
     pub fn mask(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for secret in &self.secrets {
+        // A shorter one would be found in ordinary text.
+        for secret in self.secrets.iter().filter(|s| s.chars().count() >= 3) {
             out = out.replace(secret.as_str(), &mask_value(secret));
         }
         out

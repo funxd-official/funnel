@@ -5,6 +5,7 @@
 
 use crate::ids::{CollectionId, RequestId};
 use crate::response::{format_ms, RequestError, Response, ResponseStatus};
+use crate::variables::VariableScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -240,6 +241,25 @@ impl Assertion {
     }
 }
 
+impl Assertion {
+    /// [`evaluate`](Self::evaluate) with the `{{variables}}` of the expected
+    /// value filled in. The report keeps it as written: a value can be secret.
+    fn evaluate_in(&self, response: &Response, scope: &VariableScope) -> AssertionResult {
+        let (expected, missing) = scope.interpolate(&self.expected);
+        let filled = Self {
+            expected,
+            ..self.clone()
+        };
+        let mut result = filled.evaluate(response);
+        result.description = self.describe();
+        if let (true, Some(name)) = (self.op.takes_value(), missing.first()) {
+            result.passed = false;
+            result.actual = format!("{{{{{name}}}}} has no value");
+        }
+        result
+    }
+}
+
 /// What was found, as a report keeps it: a piece of a long value.
 pub fn found_text(text: String) -> String {
     const MOST: usize = 1000;
@@ -388,6 +408,7 @@ impl CaseResult {
         request_name: &str,
         badge: &str,
         assertions: &[Assertion],
+        scope: &VariableScope,
         result: &Result<Response, RequestError>,
     ) -> Self {
         let mut case = Self {
@@ -409,7 +430,7 @@ impl CaseResult {
                 case.assertions = assertions
                     .iter()
                     .filter(|a| a.enabled)
-                    .map(|a| a.evaluate(response))
+                    .map(|a| a.evaluate_in(response, scope))
                     .collect();
                 if case.assertions.iter().any(|a| !a.passed) {
                     case.outcome = CaseOutcome::Failed;
@@ -582,6 +603,27 @@ mod tests {
     }
 
     #[test]
+    fn an_expected_value_can_be_a_variable() {
+        let mut scope = VariableScope::new();
+        scope.insert("id", "7", true);
+        let check = |op, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate_in(&http(200, r#"{"id":7}"#), &scope)
+        };
+        let ok = check(Op::Equals, "{{id}}");
+        assert!(ok.passed);
+        assert_eq!(ok.description, "body.id equals {{id}}", "not the secret's value");
+        let missing = check(Op::NotEquals, "{{gone}}");
+        assert!(!missing.passed);
+        assert_eq!(missing.actual, "{{gone}} has no value");
+    }
+
+    #[test]
     fn a_cut_body_is_checked_whole_and_an_unreadable_one_never_passes() {
         let not_bad = Assertion {
             target: Target::Body("id".into()),
@@ -665,8 +707,24 @@ mod tests {
         };
         assert_eq!(cap.value(&r).as_deref(), Some("abc"));
 
-        let ok = CaseResult::from_response(0, 1, "Login", "POST", &[Assertion::succeeds()], &Ok(r.clone()));
-        let bad = CaseResult::from_response(1, 1, "Me", "GET", &[Assertion::succeeds()], &Ok(http(500, "{}")));
+        let ok = CaseResult::from_response(
+            0,
+            1,
+            "Login",
+            "POST",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(r.clone()),
+        );
+        let bad = CaseResult::from_response(
+            1,
+            1,
+            "Me",
+            "GET",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(http(500, "{}")),
+        );
         let run = TestRun {
             id: RunId::new(),
             suite: SuiteId::new(),

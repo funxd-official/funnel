@@ -5,7 +5,7 @@ use super::common::{pane_header, split_resizable, Side, PAD};
 use crate::actions::Action;
 use crate::state::{
     AppState, Busy, DecodeTool, DiffItem, DiffMode, DiffResult, DiffTool, EncodeTool, Loaded, Marked, Note, Slot, Tool,
-    ToolAction, ToolsState, EDIT_LIMIT, SQL_LIMIT,
+    ToolAction, ToolsState, EDIT_LIMIT,
 };
 use crate::ui::kit::icons::{self, Icon};
 use crate::ui::kit::{
@@ -38,14 +38,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     out.extend(tool_out.into_iter().map(Action::Tool));
 }
 
-/// The Paste links, and ⌘V while nothing has the cursor.
+/// The Paste links, ⌘V while nothing has the cursor, and text too large for
+/// an editor to take in (it would lay all of it out, past any limit).
 fn stray_paste(ui: &Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
     let idle = ui.ctx().memory(|m| m.focused().is_none());
-    let arrived = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-    if !arrived {
+    let typing = tools.typing.take();
+    let arrived = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Paste(text) => Some(text.len()),
+            _ => None,
+        })
+    });
+    let Some(size) = arrived else {
         return;
-    }
-    let asked = tools.take_pasting();
+    };
+    let asked = tools.take_pasting().or(typing.filter(|_| size > EDIT_LIMIT));
     if asked.is_none() && !idle {
         return;
     }
@@ -290,6 +297,7 @@ fn editor(
     } else {
         numbered_editor(ui, salt, &mut input.text, lang, height, place)
     };
+    let typing = shown.response.has_focus();
     if shown.response.changed() {
         input.note = None;
         if pasted {
@@ -302,7 +310,11 @@ fn editor(
         });
     }
     editor_menu(ui, &shown, &input.text, slot, out);
-    if input.text.is_empty() && input.note.is_none() {
+    let empty = input.text.is_empty() && input.note.is_none();
+    if typing {
+        tools.typing = Some(slot);
+    }
+    if empty {
         centered(ui, |ui| {
             hint(ui, Some(icon), heading, body);
             ui.add_space(6.0);
@@ -495,7 +507,7 @@ fn text_diff(ui: &mut Ui, tools: &mut ToolsState, out: &mut Vec<ToolAction>) {
             let can_format = match mode {
                 DiffMode::Json => true,
                 // Large SQL is tidied by Compare, in the background.
-                DiffMode::Sql => length <= SQL_LIMIT,
+                DiffMode::Sql => length <= EDIT_LIMIT,
                 DiffMode::Text => false,
             };
             if can_format {
@@ -728,7 +740,6 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
         )
     });
     marking &= held;
-    let has_marked = marked.is_some_and(|m| m.from != m.to);
     area.show_rows(ui, LINE_HEIGHT, result.items.len(), |ui, range| {
         // Marking past the top or bottom scrolls; the pointer stays on a row.
         let seen = ui.clip_rect();
@@ -819,8 +830,10 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                     widest = widest.max(w1 + room - left.width()).max(w2 + room - right.width());
                     resp.context_menu(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        if has_marked && menu::item(ui, "Copy selection", &shortcut("C"), true) {
-                            out.extend(result.marked_text().map(ToolAction::CopyText));
+                        if let Some(text) = result.marked_text() {
+                            if menu::item(ui, "Copy selection", &shortcut("C"), true) {
+                                out.push(ToolAction::CopyText(text));
+                            }
                         }
                         for (label, cell) in [("Copy left line", &row.left), ("Copy right line", &row.right)] {
                             let Some(cell) = cell else { continue };
@@ -847,7 +860,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
     (result.marked, result.marking) = (marked, marking);
     // ⌘C, unless a text field has the keyboard.
     let copy = ui.input(|i| i.events.contains(&egui::Event::Copy));
-    if copy && has_marked && ui.memory(|m| m.focused().is_none()) {
+    if copy && ui.memory(|m| m.focused().is_none()) {
         out.extend(result.marked_text().map(ToolAction::CopyText));
     }
     blank.context_menu(|ui| {
@@ -1449,6 +1462,21 @@ mod tests {
         }
         assert_eq!(state.tools.codec.input.text, "aG%k=");
         assert!(state.tools.codec.input.note.is_none());
+    }
+
+    #[test]
+    fn a_large_paste_goes_through_the_limit_not_into_the_editor() {
+        let (ctx, mut state) = start(Tool::TextDiff);
+        state.tools.focus = Some((Slot::Right, 0));
+        frame(&ctx, &mut state, vec![]);
+        frame(&ctx, &mut state, vec![Event::Text("a".into())]);
+        let out = frame(&ctx, &mut state, vec![Event::Paste("x".repeat(EDIT_LIMIT + 1))]);
+        assert!(
+            matches!(out[..], [Action::Tool(ToolAction::Put(Slot::Right, ..))]),
+            "{}",
+            out.len()
+        );
+        assert_eq!(state.tools.diff.right.text, "a");
     }
 
     #[test]

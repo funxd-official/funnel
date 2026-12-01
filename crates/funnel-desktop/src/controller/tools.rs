@@ -6,7 +6,7 @@ use crate::actions::Action;
 use crate::runtime::AppEvent;
 use crate::state::{
     AppState, Busy, CodecTool, DiffMode, DiffResult, Input, Loaded, Note, Replaced, Section, Slot, Toast, Tool,
-    ToolAction, EDIT_LIMIT, SQL_LIMIT,
+    ToolAction, EDIT_LIMIT,
 };
 use crate::ui::kit::Lang;
 use funnel_domain::response::format_bytes;
@@ -313,6 +313,9 @@ impl Controller {
                 if matches!(slot, Slot::Left | Slot::Right) && diff.auto_format {
                     format_side(state, slot, false);
                 }
+                if slot == Slot::Decode {
+                    state.tools.decode.forget_file();
+                }
                 self.changed(state, slot);
             }
             ToolAction::Changed(slot) => self.changed(state, slot),
@@ -329,7 +332,11 @@ impl Controller {
                 match old.slot {
                     Slot::Left | Slot::Right => state.tools.diff.result = None,
                     Slot::Codec => state.tools.codec.decode = old.decode,
-                    Slot::Decode | Slot::Encode => {}
+                    Slot::Decode => {
+                        state.tools.decode.kind = old.kind;
+                        state.tools.decode.name.clone_from(&old.file_name);
+                    }
+                    Slot::Encode => {}
                 }
                 if let Some(input) = state.tools.input_mut(old.slot) {
                     *input = old.input.clone();
@@ -363,8 +370,8 @@ impl Controller {
                 state.tools.tool = Tool::TextDiff;
                 let diff = &mut state.tools.diff;
                 diff.result = None;
-                // HTML or plain text isn't broken JSON.
-                if diff.mode == DiffMode::Json && Lang::guess(&text) != Lang::Json {
+                // HTML, plain text and JSON that was cut aren't broken JSON.
+                if diff.mode == DiffMode::Json && (cut || Lang::guess(&text) != Lang::Json) {
                     diff.mode = DiffMode::Text;
                     for input in [&mut diff.left, &mut diff.right] {
                         input.note = input.note.take().filter(|n| n.at.is_none());
@@ -421,6 +428,7 @@ impl Controller {
     /// [`Self::put`], with the way Base64 text went before.
     fn replace(&mut self, state: &mut AppState, slot: Slot, text: String, name: String, decode: bool) {
         let limit = limit_of(state, slot);
+        let (kind, file_name) = (state.tools.decode.kind, state.tools.decode.name.clone());
         let Some(input) = state.tools.input_mut(slot) else {
             return;
         };
@@ -448,6 +456,8 @@ impl Controller {
                         slot,
                         input: Input { note: None, ..old },
                         decode,
+                        kind,
+                        file_name,
                     }))),
                 )),
                 created: Instant::now(),
@@ -457,9 +467,7 @@ impl Controller {
             });
         }
         if slot == Slot::Decode {
-            // Another file: not the type and name picked for the one before.
-            state.tools.decode.kind = None;
-            state.tools.decode.name.clear();
+            state.tools.decode.forget_file();
         }
         if matches!(slot, Slot::Left | Slot::Right) {
             state.tools.diff.result = None;
@@ -711,8 +719,7 @@ fn format_side(state: &mut AppState, slot: Slot, asked: bool) {
         return;
     }
     let limit = match mode {
-        DiffMode::Sql => SQL_LIMIT,
-        _ if asked => TEXT_LIMIT,
+        DiffMode::Json if asked => TEXT_LIMIT,
         _ => EDIT_LIMIT,
     };
     if input.text.len() > limit {
@@ -845,14 +852,9 @@ mod tests {
 
     /// A controller over throw-away folders.
     fn app() -> (Controller, AppState) {
-        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        HOME.get_or_init(|| {
-            let home = tempfile::tempdir().unwrap();
-            std::env::set_var("FUNNEL_HOME", home.path());
-            std::env::set_var("FUNNEL_SECRETS", "memory");
-            home
-        });
-        let (services, settings) = crate::build_services();
+        let home = tempfile::tempdir().unwrap();
+        let paths = funnel_infrastructure::AppPaths::in_folder(home.path());
+        let (services, settings) = crate::build_services(paths, true);
         let runtime = crate::runtime::Runtime::new(egui::Context::default());
         let state = AppState::new(Vec::new(), Default::default(), settings, String::new());
         (Controller::new(services, runtime), state)
@@ -909,16 +911,27 @@ mod tests {
         finish(&mut c, &mut state);
         assert_eq!(state.tools.decode.kind(), FileType::Gif);
         assert_eq!(state.tools.decode.name, "decoded.gif");
+        // Undo brings back what the other one was called.
+        undo(&mut c, &mut state);
+        finish(&mut c, &mut state);
+        assert_eq!(state.tools.decode.kind(), FileType::Xlsx);
+        assert_eq!(state.tools.decode.name, "Laporan.xlsx");
+        // ⌘V in the editor is another file too.
+        state.tools.decode.input.text = tools::encode(b"GIF89a......");
+        c.tool(&mut state, ToolAction::Pasted(Slot::Decode));
+        finish(&mut c, &mut state);
+        assert_eq!(state.tools.decode.name, "decoded.gif");
     }
 
     #[test]
     fn two_responses_are_compared_whatever_they_are() {
-        for (one, two, mode) in [
-            ("<p>a</p>", "<p>b</p>", DiffMode::Text),
-            ("{\"a\":1}", "{\"a\":2}", DiffMode::Json),
+        for (one, two, cut, mode) in [
+            ("<p>a</p>", "<p>b</p>", false, DiffMode::Text),
+            ("{\"a\":1}", "{\"a\":2}", false, DiffMode::Json),
+            ("{\"a\":[1,", "{\"a\":[2,", true, DiffMode::Text),
         ] {
             let (mut c, mut state) = app();
-            let body = |text: &str| ToolAction::DiffBody(text.into(), "Get page".into(), false);
+            let body = |text: &str| ToolAction::DiffBody(text.into(), "Get page".into(), cut);
             c.tool(&mut state, body(one));
             assert!(state.tools.diff.result.is_none() && !state.tools.is_busy());
             c.tool(&mut state, body(two));

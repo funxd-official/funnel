@@ -3945,6 +3945,10 @@ def tool_cases(tmp, platform=None):
     add("T52 Negative: a text file over 5 MB is refused, with its size",
         "Too large: big.txt is 5.0 MB. Text Diff opens files up to 5.0 MB. [Choose another" in field(s, "tool_left_note")
         and field(s, "tool_left") == '""', s, "l3")
+    s = app("l3b", "tools,x,x,pastetext:%s,x,x,dump" % big)
+    add("T52a Negative: pasting over 5 MB with the cursor in the editor is refused too",
+        "Too large: The text is 5.0 MB. The limit is 5.0 MB." in field(s, "tool_left_note")
+        and field(s, "tool_left") == '""', s, "l3b")
     picture = file("logo.png", tiny_png(3, 2))
     s = app("l4", two(picture, B, "x,"))
     add("T53 Negative: a file that isn't text says so", "Not text: logo.png isn't UTF-8 text." in field(s, "tool_left_note"), s, "l4")

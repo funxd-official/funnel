@@ -11,10 +11,6 @@ use std::time::{Duration, Instant};
 /// (the editor lays out all of it on every frame).
 pub const EDIT_LIMIT: usize = 256 * 1024;
 
-/// SQL up to this size is tidied at once; longer SQL by Compare, in the
-/// background (a long line without spaces takes the formatter seconds).
-pub const SQL_LIMIT: usize = 32 * 1024;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
     #[default]
@@ -114,6 +110,9 @@ pub struct Replaced {
     pub input: Input,
     /// Which way Base64 text went.
     pub decode: bool,
+    /// What Base64 to file called it.
+    pub kind: Option<FileType>,
+    pub file_name: String,
 }
 
 /// A banner over an input.
@@ -382,6 +381,12 @@ pub struct DecodeTool {
 }
 
 impl DecodeTool {
+    /// Another file: not the type and name picked for the one before.
+    pub fn forget_file(&mut self) {
+        self.kind = None;
+        self.name.clear();
+    }
+
     pub fn kind(&self) -> FileType {
         let detected = self.loaded.as_ref().and_then(|l| l.kind);
         self.kind.or(detected).unwrap_or(FileType::Other)
@@ -418,6 +423,8 @@ pub struct ToolsState {
     pub encode: EncodeTool,
     /// Files being read.
     pub reading: Vec<(Slot, Busy)>,
+    /// The editor that has the keyboard.
+    pub typing: Option<Slot>,
     /// Where the divider was dragged to (`None`: the middle).
     pub split: Option<f32>,
     /// Put the cursor here on the next frame.

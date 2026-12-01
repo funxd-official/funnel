@@ -38,6 +38,17 @@ impl AppPaths {
         }
     }
 
+    /// Everything in one folder.
+    pub fn in_folder(home: &Path) -> Self {
+        Self {
+            data_dir: home.to_path_buf(),
+            config_dir: home.to_path_buf(),
+            workspace_dir: home.join("workspace"),
+            workspace_from_env: false,
+            default_workspace: home.join("workspace"),
+        }
+    }
+
     /// The built-in workspace folder (used when nothing else is chosen).
     pub fn default_workspace(&self) -> PathBuf {
         self.default_workspace.clone()

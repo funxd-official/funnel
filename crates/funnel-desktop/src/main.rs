@@ -30,8 +30,8 @@ use funnel_infrastructure::{
 };
 use std::sync::Arc;
 
-fn build_services() -> (services::Services, funnel_domain::Settings) {
-    let mut paths = AppPaths::resolve();
+/// `in_memory`: secrets and tokens aren't put in the keychain.
+fn build_services(mut paths: AppPaths, in_memory: bool) -> (services::Services, funnel_domain::Settings) {
     let protos = Arc::new(ProtoxRegistry::new());
     // (search folders are set below, once the settings are read)
 
@@ -52,7 +52,6 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         protos.clone(),
         history.clone(),
     ));
-    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
     let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {
         Arc::new(MemorySecretStore::default())
     } else {
@@ -144,7 +143,8 @@ fn main() -> eframe::Result {
     let Some(_one_funnel) = single_instance::claim(&AppPaths::resolve().data_dir) else {
         return Ok(());
     };
-    let (services, settings) = build_services();
+    let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
+    let (services, settings) = build_services(AppPaths::resolve(), in_memory);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Funnel")
         .with_inner_size([1280.0, 800.0])

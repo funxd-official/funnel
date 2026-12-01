@@ -227,8 +227,12 @@ pub fn format_sql(text: &str) -> Result<String, Problem> {
     hidden.extend(&chars[at..]);
     // The formatter reads each name up to the next space: a long line without
     // any takes it seconds, so it gets some (a list is spaced out anyway).
-    if hidden.split_whitespace().any(|run| run.len() > 2_000) {
+    let longest = |text: &str| text.split_whitespace().map(str::len).max().unwrap_or(0);
+    if longest(&hidden) > 2_000 {
         hidden = hidden.replace(',', ", ");
+        if longest(&hidden) > 5_000 {
+            return Ok(text.to_string());
+        }
     }
     let options = sqlformat::FormatOptions {
         uppercase: Some(true),
@@ -868,6 +872,8 @@ mod tests {
         assert!(format_sql(&format!("insert into t values {rows}")).is_ok());
         let names = vec!["(a,b_c,d)"; 3200].join(",");
         assert!(format_sql(&format!("insert into t values {names}")).is_ok());
+        let sum = format!("select {}", vec!["a"; 100_000].join("+"));
+        assert_eq!(format_sql(&sum).unwrap(), sum);
         assert!(format_sql(&"{{ ".repeat(20_000)).is_ok());
         assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
     }

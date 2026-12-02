@@ -1198,7 +1198,12 @@ impl GitPort for GitCli {
     fn discard(&self, root: &Path, path: &str) -> GitResult<()> {
         let in_head = has_head(root) && run(root, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
         if in_head {
-            run(root, &["checkout", "HEAD", "--", &literal(path)])?;
+            // As committed, like Funnel writes it: with core.autocrlf=true
+            // (Git for Windows) a CRLF copy would read as changed on the next save.
+            run(
+                root,
+                &["-c", "core.autocrlf=false", "checkout", "HEAD", "--", &literal(path)],
+            )?;
         } else {
             run(
                 root,
@@ -1219,7 +1224,8 @@ impl GitPort for GitCli {
         if has_head(root) {
             // What's staged too: a new file would stay, known to Git.
             run(root, &["reset", "--quiet", "HEAD", "--", spec])?;
-            run(root, &["checkout", "HEAD", "--", spec])?;
+            // As committed, like Funnel writes it (see `discard`).
+            run(root, &["-c", "core.autocrlf=false", "checkout", "HEAD", "--", spec])?;
         } else {
             run(
                 root,

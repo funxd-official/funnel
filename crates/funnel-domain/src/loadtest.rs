@@ -485,8 +485,16 @@ fn split_words(text: &str) -> Vec<String> {
             (Some(_), c) => cur.push(c),
             (None, '\'' | '"') => quote = Some(ch),
             (None, '\\') if chars.peek().is_some_and(|c| *c == '\n' || *c == '\r') => {}
-            // `'it'\''s'`: an escaped character is itself.
-            (None, '\\') => cur.extend(chars.next()),
+            // `'it'\''s'`, `my\ file.csv`: an escaped quote or space is itself.
+            // Any other `\` stays, so a Windows path (`C:\Users\me\rows.csv`)
+            // keeps its backslashes.
+            (None, '\\')
+                if chars
+                    .peek()
+                    .is_some_and(|c| matches!(c, '\'' | '"' | '\\' | ' ' | '\t')) =>
+            {
+                cur.extend(chars.next())
+            }
             (None, c) if c.is_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -1232,6 +1240,19 @@ mod tests {
             assert!(!words.iter().any(|w| w == "rm" || w == "-rf"), "{cmd}");
             assert!(words.iter().any(|w| w == evil), "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_pasted_windows_path_keeps_its_backslashes() {
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        apply_command(&mut t, r"oha -n 4 --data-file C:\Users\me\rows.csv http://x");
+        assert_eq!(t.data_file.as_deref(), Some(r"C:\Users\me\rows.csv"));
+        apply_command(&mut t, r#"oha --data-file "C:\My Data\rows.csv""#);
+        assert_eq!(t.data_file.as_deref(), Some(r"C:\My Data\rows.csv"));
+        // What a shell escapes still reads as one word.
+        apply_command(&mut t, r"oha --data-file my\ rows.csv");
+        assert_eq!(t.data_file.as_deref(), Some("my rows.csv"));
+        assert_eq!(split_words(r"-d 'it'\''s'"), ["-d", "it's"]);
     }
 
     #[test]

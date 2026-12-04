@@ -29,6 +29,27 @@ pub fn field_label(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).font(font::sans(font::SMALL)).color(c::MUTED)).selectable(false));
 }
 
+/// egui's single-line field keeps the line breaks of pasted text, which then
+/// draw over the rows below; join the lines with a space instead.
+pub fn one_line(text: &mut String) -> bool {
+    if !text.contains(['\n', '\r']) {
+        return false;
+    }
+    *text = text
+        .split(['\n', '\r'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    true
+}
+
+fn keep_one_line(mut resp: Response, text: &mut String) -> Response {
+    if one_line(text) {
+        resp.mark_changed();
+    }
+    resp
+}
+
 /// Single-line input with the app's padding.
 pub fn input(ui: &mut Ui, text: &mut String, width: f32, mono: bool, hint: &str) -> Response {
     let font = if mono {
@@ -36,13 +57,14 @@ pub fn input(ui: &mut Ui, text: &mut String, width: f32, mono: bool, hint: &str)
     } else {
         font::sans(font::BODY)
     };
-    ui.add(
+    let resp = ui.add(
         TextEdit::singleline(text)
             .font(font)
             .desired_width(width)
             .margin(Margin::symmetric(10, 6))
             .hint_text(egui::RichText::new(hint).color(c::DIM)),
-    )
+    );
+    keep_one_line(resp, text)
 }
 
 /// The sidebar's search box (one per section, one shown at a time).
@@ -67,6 +89,7 @@ pub fn search_input(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> R
             .margin(Margin::symmetric(10, 6))
             .hint_text(egui::RichText::new(hint).color(c::DIM)),
     );
+    let resp = keep_one_line(resp, text);
     if ui.ctx().data_mut(|d| d.remove_temp::<bool>(id.with("focus"))).is_some() {
         resp.request_focus();
     }
@@ -89,14 +112,15 @@ pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, s
         let job = highlight_inline(s, font::mono(size), c::TEXT);
         ui.fonts(|f| f.layout_job(job))
     };
-    ui.add(
+    let resp = ui.add(
         TextEdit::singleline(text)
             .font(font::mono(size))
             .desired_width(width)
             .margin(Margin::symmetric(10, 6))
             .hint_text(egui::RichText::new(hint).color(c::DIM))
             .layouter(&mut layouter),
-    )
+    );
+    keep_one_line(resp, text)
 }
 
 /// Width of [`unit_input`], so a column of them lines up.
@@ -202,4 +226,21 @@ pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&m
     ui.painter()
         .hline(r.x_range(), ui.cursor().min.y + 2.0, stroke(1.0, c::LINE));
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn pasted_line_breaks_become_spaces() {
+        let mut s = "Bearer abc\r\n".to_string();
+        assert!(one_line(&mut s));
+        assert_eq!(s, "Bearer abc");
+        let mut s = "{\n  \"a\": \"1\"\n}".to_string();
+        assert!(one_line(&mut s));
+        assert_eq!(s, "{   \"a\": \"1\" }");
+        let mut s = "plain".to_string();
+        assert!(!one_line(&mut s));
+    }
 }

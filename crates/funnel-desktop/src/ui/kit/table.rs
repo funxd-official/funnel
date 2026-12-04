@@ -1,6 +1,7 @@
 use super::buttons::small_link;
 use super::code::highlight_inline;
 use super::controls::checkbox;
+use super::layout::one_line;
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Margin, Rect, Sense, StrokeKind, TextEdit, Ui};
 use funnel_domain::{kv_from_json, KeyValue};
@@ -207,6 +208,7 @@ pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Col
                 .layouter(&mut layouter),
         )
         .changed()
+        | one_line(text)
 }
 
 fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> bool {
@@ -223,4 +225,5 @@ fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> 
                 .hint_text(egui::RichText::new(hint).color(c::DIM)),
         )
         .changed()
+        | one_line(text)
 }

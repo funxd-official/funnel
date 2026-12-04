@@ -35,7 +35,9 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     let area = ui.available_rect_before_wrap();
     let id = egui::Id::new("load_terminal");
     let open = state.tests.load.terminal_open;
-    let most = area.height().max(BAR_H);
+    // Dragged all the way up it covers the page's header too: the whole page.
+    let reach = Rect::from_min_max(pos2(area.left(), ui.max_rect().top().min(area.top())), area.max);
+    let most = reach.height().max(BAR_H);
     // While dragging, the edge follows the pointer before it's saved.
     let dragged = ui.data(|d| d.get_temp::<f32>(id));
     let wanted = dragged.or(state.settings.terminal_height).unwrap_or(DEFAULT_H);
@@ -54,6 +56,11 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     }
 
     ui.painter().rect_filled(panel, 0, c::CHROME);
+    if top < area.top() {
+        // The header's buttons are out of sight under it, so out of reach too.
+        let over = Rect::from_min_max(panel.min, pos2(panel.right(), area.top()));
+        ui.interact(over, id.with("over_header"), Sense::click());
+    }
     ui.painter().hline(
         panel.x_range(),
         top + 0.5,
@@ -77,7 +84,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
         text(&mut child, &source);
     }
     if open {
-        edge(ui, id, area, panel, state.settings.terminal_height, out);
+        edge(ui, id, reach, panel, state.settings.terminal_height, out);
     }
     ui.allocate_rect(area, Sense::hover());
 }
@@ -176,8 +183,8 @@ fn text(ui: &mut Ui, source: &Source) {
         });
 }
 
-/// The handle on the top edge: drag to resize, double-click for the default
-/// height, all the way down to close.
+/// The handle on the top edge: drag to resize (up to the top of `area`),
+/// double-click for the default height, all the way down to close.
 fn edge(ui: &mut Ui, id: egui::Id, area: Rect, panel: Rect, saved: Option<f32>, out: &mut Vec<Action>) {
     let top = panel.top();
     let handle = Rect::from_x_y_ranges(panel.x_range(), top - 3.0..=top + 7.0);
@@ -369,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn the_edge_drags_up_to_the_header_and_closes_at_the_bottom() {
+    fn the_edge_drags_up_over_the_header_and_closes_at_the_bottom() {
         let ctx = egui::Context::default();
         crate::ui::theme::install(&ctx);
         let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), String::new());
@@ -431,7 +438,7 @@ mod tests {
         assert_eq!(state.settings.terminal_height, Some(400.0));
         drag(&mut state, 302.0, -50.0);
         let full = state.settings.terminal_height.unwrap();
-        assert!((500.0..660.0).contains(&full), "the header stays in view: {full}");
+        assert!(full > 690.0, "it covers the whole 700 pt page, header too: {full}");
         drag(&mut state, 702.0 - full, 690.0);
         assert!(!state.tests.load.terminal_open, "all the way down closes it");
         assert_eq!(state.settings.terminal_height, Some(full), "and keeps its height");

@@ -153,6 +153,7 @@ impl Screenshot {
             "settings" => out.push(Action::OpenSettings(SettingsPage::Requests)),
             "general" => out.push(Action::OpenSettings(SettingsPage::General)),
             "about" => out.push(Action::OpenSettings(SettingsPage::About)),
+            "donate" => out.push(Action::OpenDonate),
             // icons:DIR — the app icon as PNGs, for `make icons`.
             s if s.starts_with("icons:") => write_icons(std::path::Path::new(&s[6..])),
             "tests" => out.push(Action::Section(Section::Tests)),
@@ -1455,6 +1456,7 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
+        Some(Dialog::Donate) => "donate".into(),
         Some(Dialog::ExportEnv(d)) => format!(
             "export-env format={:?} secrets={} protect={} problem={:?}",
             d.format,

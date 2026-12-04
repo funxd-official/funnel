@@ -65,6 +65,7 @@ pub(super) fn use_env(state: &mut AppState, id: Option<EnvironmentId>) {
         ttl: Duration::from_secs(6),
         error: false,
         links,
+        note: None,
     });
 }
 

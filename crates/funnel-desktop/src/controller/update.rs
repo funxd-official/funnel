@@ -58,9 +58,11 @@ impl Controller {
                         crate::actions::Action::OpenSettings(SettingsPage::About),
                     )),
                     created: Instant::now(),
-                    ttl: Duration::from_secs(8),
+                    // Two things to read: what happened, and the ask.
+                    ttl: Duration::from_secs(12),
                     error: false,
-                    links: Vec::new(),
+                    links: vec![("Donate".into(), crate::actions::Action::OpenDonate)],
+                    note: Some("Funnel is free. Like this update?".into()),
                 });
             } else {
                 state.toasts.push(Toast {
@@ -75,6 +77,7 @@ impl Controller {
                     ttl: Duration::from_secs(10),
                     error: true,
                     links: Vec::new(),
+                    note: None,
                 });
             }
         } else if state.settings.reopen_tabs {

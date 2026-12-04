@@ -208,7 +208,8 @@ fn edit_cell(
 ) -> bool {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
     let mut layouter = |ui: &Ui, s: &str, _w: f32| {
-        let job = highlight_inline(s, font::mono(font::BODY), color);
+        // A kept line break shows as one ↵, so the row stays one line and the cursor still lines up.
+        let job = highlight_inline(&s.replace(['\n', '\r'], "↵"), font::mono(font::BODY), color);
         ui.fonts(|f| f.layout_job(job))
     };
     child

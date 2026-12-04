@@ -76,7 +76,8 @@ impl HttpUpdates {
         self.dir.join("staged.json")
     }
 
-    fn verify(&self, raw: &str) -> Result<Manifest, UpdateCheckError> {
+    /// The manifest, when it is signed and written for `channel`.
+    fn verify(&self, raw: &str, channel: Channel) -> Result<Manifest, UpdateCheckError> {
         let key = self.key.as_ref().ok_or(UpdateCheckError::BadSignature)?;
         let (payload, signature) = signed_payload(raw).map_err(UpdateCheckError::Other)?;
         let sig = base64::engine::general_purpose::STANDARD
@@ -86,7 +87,16 @@ impl HttpUpdates {
             .ok_or(UpdateCheckError::BadSignature)?;
         key.verify(payload.as_bytes(), &sig)
             .map_err(|_| UpdateCheckError::BadSignature)?;
-        serde_json::from_str(raw).map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))
+        let manifest: Manifest = serde_json::from_str(raw)
+            .map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))?;
+        // Signed, but for the other channel: a beta put under the stable name.
+        if manifest.channel != channel {
+            return Err(UpdateCheckError::Other(format!(
+                "The update file is for the {} channel.",
+                manifest.channel.label()
+            )));
+        }
+        Ok(manifest)
     }
 
     /// One channel's manifest, its signature checked.
@@ -112,7 +122,7 @@ impl HttpUpdates {
             )));
         }
         let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
-        self.verify(&raw)
+        self.verify(&raw, channel)
     }
 
     /// Unpack the archive and find the app inside it.
@@ -662,21 +672,29 @@ mod tests {
         let signed = sign_manifest(raw, &secret).unwrap();
         let tmp = std::env::temp_dir().join("funnel-updater-test-1");
         let u = updates_with(&tmp, "https://x/", &public);
-        assert_eq!(u.verify(&signed).unwrap().version, "1.3.0");
+        assert_eq!(u.verify(&signed, Channel::Stable).unwrap().version, "1.3.0");
         // Changing anything signed breaks it.
         let tampered = signed.replace("1.3.0", "6.6.6");
-        assert_eq!(u.verify(&tampered), Err(UpdateCheckError::BadSignature));
+        assert_eq!(
+            u.verify(&tampered, Channel::Stable),
+            Err(UpdateCheckError::BadSignature)
+        );
         // Another key, no key, or no signature: refused.
         let (_, other) = generate_keypair().unwrap();
         assert_eq!(
-            updates_with(&tmp, "https://x/", &other).verify(&signed),
+            updates_with(&tmp, "https://x/", &other).verify(&signed, Channel::Stable),
             Err(UpdateCheckError::BadSignature)
         );
         assert_eq!(
-            updates_with(&tmp, "https://x/", "").verify(&signed),
+            updates_with(&tmp, "https://x/", "").verify(&signed, Channel::Stable),
             Err(UpdateCheckError::BadSignature)
         );
-        assert_eq!(u.verify(raw), Err(UpdateCheckError::BadSignature));
+        assert_eq!(u.verify(raw, Channel::Stable), Err(UpdateCheckError::BadSignature));
+        // A real release, but not this channel's.
+        assert!(matches!(
+            u.verify(&signed, Channel::Beta),
+            Err(UpdateCheckError::Other(_))
+        ));
     }
 
     #[test]

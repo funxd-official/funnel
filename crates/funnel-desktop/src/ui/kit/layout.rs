@@ -31,16 +31,14 @@ pub fn field_label(ui: &mut Ui, text: &str) {
 
 /// egui's single-line field keeps the line breaks of pasted text, which then
 /// draw over the rows below; join the lines with a space instead.
-pub fn one_line(text: &mut String) -> bool {
-    if !text.contains(['\n', '\r']) {
-        return false;
+pub fn one_line(text: &mut String) {
+    if text.contains(['\n', '\r']) {
+        *text = text
+            .split(['\n', '\r'])
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
     }
-    *text = text
-        .split(['\n', '\r'])
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    true
 }
 
 /// Only an edit is cleaned up: a saved value with line breaks (a Postman
@@ -110,6 +108,12 @@ pub fn search_input(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> R
 
 /// Single-line mono input that renders `{{variables}}` in accent.
 pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, size: f32) -> Response {
+    let resp = input_with_vars_keeping_breaks(ui, text, width, hint, size);
+    keep_one_line(resp, text)
+}
+
+/// [`input_with_vars`] for values that may hold several lines (form fields).
+pub fn input_with_vars_keeping_breaks(ui: &mut Ui, text: &mut String, width: f32, hint: &str, size: f32) -> Response {
     let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
         let job = highlight_inline(s, font::mono(size), c::TEXT);
         ui.fonts(|f| f.layout_job(job))
@@ -122,7 +126,7 @@ pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, s
             .hint_text(egui::RichText::new(hint).color(c::DIM))
             .layouter(&mut layouter),
     );
-    keep_one_line(resp, text)
+    resp
 }
 
 /// Width of [`unit_input`], so a column of them lines up.
@@ -237,12 +241,10 @@ mod tests {
     #[test]
     fn pasted_line_breaks_become_spaces() {
         let mut s = "Bearer abc\r\n".to_string();
-        assert!(one_line(&mut s));
+        one_line(&mut s);
         assert_eq!(s, "Bearer abc");
         let mut s = "{\n  \"a\": \"1\"\n}".to_string();
-        assert!(one_line(&mut s));
+        one_line(&mut s);
         assert_eq!(s, "{   \"a\": \"1\" }");
-        let mut s = "plain".to_string();
-        assert!(!one_line(&mut s));
     }
 }

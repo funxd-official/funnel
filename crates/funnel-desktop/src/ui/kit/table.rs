@@ -10,6 +10,8 @@ use funnel_domain::{kv_from_json, KeyValue};
 #[derive(Clone, Copy, Default)]
 pub struct KvColumns {
     pub description: bool,
+    /// Values may hold several lines (form fields), so pasted line breaks stay.
+    pub multiline: bool,
 }
 
 const ROW_H: f32 = 33.0;
@@ -126,13 +128,14 @@ pub fn kv_table(
             "key",
         );
         let value_color = if row.enabled { c::TEXT } else { c::DIM };
-        changed |= cell(
+        changed |= edit_cell(
             ui,
             id.with(("v", i)),
             &mut row.value,
             Rect::from_min_size(pos2(col_x[2], y), vec2(value_w, ROW_H)),
             value_color,
             "value",
+            columns.multiline,
         );
         if columns.description {
             let hint = if row.enabled { "" } else { "off — not sent" };
@@ -191,6 +194,18 @@ pub fn kv_table(
 
 /// One editable cell of a table, monospace with `{{variables}}` highlighted.
 pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Color32, hint: &str) -> bool {
+    edit_cell(ui, id, text, rect, color, hint, false)
+}
+
+fn edit_cell(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    rect: Rect,
+    color: egui::Color32,
+    hint: &str,
+    keep_breaks: bool,
+) -> bool {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
     let mut layouter = |ui: &Ui, s: &str, _w: f32| {
         let job = highlight_inline(s, font::mono(font::BODY), color);
@@ -209,7 +224,9 @@ pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Col
         )
         .changed()
         && {
-            one_line(text);
+            if !keep_breaks {
+                one_line(text);
+            }
             true
         }
 }
@@ -232,4 +249,65 @@ fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> 
             one_line(text);
             true
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame of a table, with `events` sent to the value cell of row 0.
+    fn frame(rows: &mut Vec<KeyValue>, columns: KvColumns, events: Vec<egui::Event>) -> bool {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let id = Id::new("t");
+        if !events.is_empty() {
+            ctx.memory_mut(|m| m.request_focus(id.with(("v", 0))));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut changed = false;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = kv_table(ui, id, rows, columns, &[], "+ Add");
+            });
+        });
+        changed
+    }
+
+    fn row(value: &str, description: &str) -> Vec<KeyValue> {
+        vec![KeyValue {
+            description: description.into(),
+            ..KeyValue::new("k", value)
+        }]
+    }
+
+    #[test]
+    fn saved_line_breaks_stay_until_edited() {
+        let mut rows = row("v\nw", "line 1\nline 2");
+        let columns = KvColumns {
+            description: true,
+            ..Default::default()
+        };
+        assert!(!frame(&mut rows, columns, vec![]));
+        assert_eq!((rows[0].value.as_str(), rows[0].description.as_str()), ("v\nw", "line 1\nline 2"));
+    }
+
+    #[test]
+    fn pasted_line_breaks_join_except_in_form_values() {
+        let paste = || vec![egui::Event::Paste("a\r\nb\n".into())];
+        let mut rows = row("", "");
+        assert!(frame(&mut rows, KvColumns::default(), paste()));
+        assert_eq!(rows[0].value, "a b");
+
+        let mut rows = row("", "");
+        let form = KvColumns {
+            multiline: true,
+            ..Default::default()
+        };
+        assert!(frame(&mut rows, form, paste()));
+        assert_eq!(rows[0].value, "a\r\nb\n");
+    }
 }

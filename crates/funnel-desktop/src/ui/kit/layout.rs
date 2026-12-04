@@ -43,9 +43,11 @@ pub fn one_line(text: &mut String) -> bool {
     true
 }
 
-fn keep_one_line(mut resp: Response, text: &mut String) -> Response {
-    if one_line(text) {
-        resp.mark_changed();
+/// Only an edit is cleaned up: a saved value with line breaks (a Postman
+/// description) stays as it is until someone changes it.
+fn keep_one_line(resp: Response, text: &mut String) -> Response {
+    if resp.changed() {
+        one_line(text);
     }
     resp
 }

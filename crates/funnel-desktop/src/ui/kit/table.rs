@@ -208,7 +208,10 @@ pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Col
                 .layouter(&mut layouter),
         )
         .changed()
-        | one_line(text)
+        && {
+            one_line(text);
+            true
+        }
 }
 
 fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> bool {
@@ -225,5 +228,8 @@ fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> 
                 .hint_text(egui::RichText::new(hint).color(c::DIM)),
         )
         .changed()
-        | one_line(text)
+        && {
+            one_line(text);
+            true
+        }
 }

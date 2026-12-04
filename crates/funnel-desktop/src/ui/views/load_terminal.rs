@@ -362,7 +362,8 @@ mod tests {
     use egui::{Event, PointerButton};
     use funnel_domain::loadtest::{CallResult, LoadRunId, LoadStats, LoadTest, Tick};
 
-    fn frame(ctx: &egui::Context, state: &mut AppState, time: f64, events: Vec<Event>) {
+    /// Whether Stop was pressed in it.
+    fn frame(ctx: &egui::Context, state: &mut AppState, time: f64, events: Vec<Event>) -> bool {
         let mut out = Vec::new();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
@@ -371,13 +372,16 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| crate::ui::views::central(ctx, state, &mut out));
+        let mut stopped = false;
         for a in out {
             match a {
                 Action::ShowTerminal(open) => state.tests.load.terminal_open = open,
                 Action::SetTerminalHeight(h) => state.settings.terminal_height = h,
+                Action::StopLoadTest => stopped = true,
                 _ => {}
             }
         }
+        stopped
     }
 
     #[test]
@@ -414,25 +418,39 @@ mod tests {
         });
         state.tests.load.tests.push(test);
         state.tests.load.terminal_open = true;
-        let mut time = 0.0;
-        let mut drag = |state: &mut AppState, from: f32, to: f32| {
-            let button = |y: f32, pressed| Event::PointerButton {
-                pos: pos2(300.0, y),
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            };
+        let time = std::cell::Cell::new(0.0);
+        let button = |x: f32, y: f32, pressed| Event::PointerButton {
+            pos: pos2(x, y),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let drag = |state: &mut AppState, from: f32, to: f32| {
             for events in [
                 vec![Event::PointerMoved(pos2(300.0, from))],
-                vec![button(from, true)],
+                vec![button(300.0, from, true)],
                 vec![Event::PointerMoved(pos2(300.0, (from + to) / 2.0))],
                 vec![Event::PointerMoved(pos2(300.0, to))],
-                vec![button(to, false)],
+                vec![button(300.0, to, false)],
                 vec![],
             ] {
-                time += 0.3;
-                frame(&ctx, state, time, events);
+                time.set(time.get() + 0.3);
+                frame(&ctx, state, time.get(), events);
             }
+        };
+        // A click in the bar, where Stop is once the header is covered.
+        let stops = |state: &mut AppState, y: f32| {
+            let at = pos2(780.0, y);
+            [
+                vec![Event::PointerMoved(at)],
+                vec![button(780.0, y, true)],
+                vec![button(780.0, y, false)],
+            ]
+            .into_iter()
+            .any(|events| {
+                time.set(time.get() + 0.3);
+                frame(&ctx, state, time.get(), events)
+            })
         };
         drag(&mut state, 702.0 - DEFAULT_H, 702.0 - DEFAULT_H);
         assert_eq!(waiting(None), "Waiting for the first calls…");
@@ -441,9 +459,14 @@ mod tests {
         assert_eq!(state.settings.terminal_height, None, "a press isn't a drag");
         drag(&mut state, 702.0 - DEFAULT_H, 300.0);
         assert_eq!(state.settings.terminal_height, Some(400.0));
+        assert!(!stops(&mut state, 320.0), "the header's Stop is in sight");
         drag(&mut state, 302.0, -50.0);
         let full = state.settings.terminal_height.unwrap();
         assert!(full > 690.0, "it covers the whole 700 pt page, header too: {full}");
+        assert!(
+            stops(&mut state, 720.0 - full),
+            "a running test keeps a Stop in its bar"
+        );
         drag(&mut state, 702.0 - full, 690.0);
         assert!(!state.tests.load.terminal_open, "all the way down closes it");
         assert_eq!(state.settings.terminal_height, Some(full), "and keeps its height");

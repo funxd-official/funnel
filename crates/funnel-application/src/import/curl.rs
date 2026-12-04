@@ -709,6 +709,7 @@ mod tests {
             metadata: vec![("authorization".into(), "Bearer t'1".into())],
             timeout: std::time::Duration::from_secs(1),
             max_message_bytes: 1,
+            transport: Default::default(),
         };
         assert_eq!(
             shell_words(&to_grpcurl(&p)).unwrap(),

@@ -81,6 +81,21 @@ impl LoadTransport for NativeLoadTransport {
             let metadata = metadata(&p.metadata)?;
             calls.push((message, metadata));
         }
+        // A server set or remembered to take gRPC-Web: every call is one POST.
+        // (Auto doesn't find that out here; a normal send does, once.)
+        if first.transport == funnel_domain::request::GrpcTransportKind::GrpcWeb {
+            return Ok(Arc::new(WebTarget {
+                client: crate::grpc_web::client()?,
+                url: crate::grpc_web::url(&first.address, first.tls, &first.service, &first.method),
+                calls: calls
+                    .into_iter()
+                    .map(|(m, md)| (prost::Message::encode_to_vec(&m), md))
+                    .collect(),
+                timeout: first.timeout,
+                max_bytes: first.max_message_bytes,
+                host: first.address.clone(),
+            }));
+        }
         let mut channels = Vec::new();
         for _ in 0..connections.max(1) {
             channels.push(connect(&first.address, first.tls, first.timeout).await?);
@@ -142,6 +157,50 @@ impl LoadTarget for HttpTarget {
                 .trim()
                 .to_string(),
             ok: status.is_success() || status.is_redirection(),
+        }
+    }
+}
+
+struct WebTarget {
+    client: reqwest::Client,
+    url: String,
+    /// One message (and metadata) per data row.
+    calls: Vec<(Vec<u8>, MetadataMap)>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+    host: String,
+}
+
+#[async_trait]
+impl LoadTarget for WebTarget {
+    async fn hit(&self, variant: usize) -> CallResult {
+        let (message, metadata) = &self.calls[variant % self.calls.len()];
+        let sent = crate::grpc_web::call(
+            &self.client,
+            &self.url,
+            &self.host,
+            metadata.clone(),
+            message,
+            self.timeout,
+            self.max_bytes,
+        );
+        let reply = match sent.await {
+            Ok(reply) => reply,
+            Err(e) => return CallResult::Failed(e.into_request_error().sentence()),
+        };
+        match reply.result {
+            Err(status) if timed_out(&status) => {
+                let after_secs = self.timeout.as_secs() as u32;
+                CallResult::Failed(RequestError::Timeout { after_secs }.sentence())
+            }
+            Ok(_) => CallResult::Answered {
+                status: "OK".into(),
+                ok: true,
+            },
+            Err(status) => CallResult::Answered {
+                status: code_name(status.code()),
+                ok: false,
+            },
         }
     }
 }

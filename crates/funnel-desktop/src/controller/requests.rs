@@ -394,6 +394,11 @@ pub(super) fn on_finished(
         Err(_) => Vec::new(),
     };
     let from = t.draft.name.clone();
+    // Normal gRPC was refused and gRPC-Web answered: Auto goes straight there next time.
+    let switched = match (&result, &t.draft.kind) {
+        (Ok(r), RequestKind::Grpc(g)) if r.switched_to_grpc_web() => Some(g.address.trim().to_string()),
+        _ => None,
+    };
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
@@ -406,6 +411,13 @@ pub(super) fn on_finished(
         state.set_status("Ready", StatusKind::Normal);
     }
     apply_captures(state, saves, env, &from);
+    if let Some(address) = switched {
+        let host = state.envs.scope().interpolate(&address).0;
+        if !state.settings.grpc_web_hosts.contains(&host) {
+            state.settings.grpc_web_hosts.push(host);
+            state.mark_settings_dirty();
+        }
+    }
     if scripts {
         if let Some(RunState::Done(r)) = state.tab_mut(tab).map(|t| &t.view.run) {
             let r = r.clone();

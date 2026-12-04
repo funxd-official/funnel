@@ -569,10 +569,20 @@ fn done(
     out: &mut Vec<Action>,
 ) {
     let meta = format!(
-        "{} · {}",
+        "{} · {}{}",
         format_ms(resp.timing.total_ms),
-        format_bytes(resp.size_bytes)
+        format_bytes(resp.size_bytes),
+        if resp.grpc_web() { " · gRPC-Web" } else { "" }
     );
+    if let (true, funnel_domain::RequestKind::Grpc(g)) = (resp.switched_to_grpc_web(), &request.kind) {
+        let host = cx.envs.scope().interpolate(g.address.trim()).0;
+        let said = format!(
+            "Sent again over gRPC-Web, automatically. {host} only accepts gRPC-Web, so Funnel will use it for this server from now on."
+        );
+        if banner(ui, BannerKind::Info, "gRPC-Web", &said, None, Some("Change"), false).action {
+            out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
+        }
+    }
     if !*closed {
         let (kind, sentence, action) = status_message(resp, request, cx, tab_id);
         let error = !resp.status.is_success();

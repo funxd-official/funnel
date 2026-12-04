@@ -405,6 +405,13 @@ impl Screenshot {
             // systemlight — what the OS switching to Light Mode does to egui.
             "systemlight" => ctx.set_theme(egui::Theme::Light),
             // Edge-case helpers: edit the active request like the user would.
+            "notls" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    if let funnel_domain::RequestKind::Grpc(g) = &mut tab.draft.kind {
+                        g.tls = false;
+                    }
+                }
+            }
             s if s.starts_with("setaddr:") => {
                 if let Some(tab) = state.active_tab_mut() {
                     if let funnel_domain::RequestKind::Grpc(g) = &mut tab.draft.kind {

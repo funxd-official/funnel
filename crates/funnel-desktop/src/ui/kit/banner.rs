@@ -7,6 +7,8 @@ pub enum BannerKind {
     Ok,
     Error,
     Warning,
+    /// Something Funnel did by itself; nothing to decide.
+    Info,
 }
 
 impl BannerKind {
@@ -15,6 +17,7 @@ impl BannerKind {
             BannerKind::Ok => c::OK,
             BannerKind::Error => c::ERR,
             BannerKind::Warning => c::ACCENT,
+            BannerKind::Info => c::RPC,
         }
     }
 }

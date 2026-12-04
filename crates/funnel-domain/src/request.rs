@@ -567,6 +567,28 @@ impl HttpRequest {
     }
 }
 
+/// How a gRPC call travels. Some servers sit behind a proxy that only
+/// passes gRPC-Web (one plain HTTP POST per call) through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrpcTransportKind {
+    /// Normal gRPC first; gRPC-Web when the server doesn't take it.
+    #[default]
+    Auto,
+    Grpc,
+    GrpcWeb,
+}
+
+impl GrpcTransportKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Grpc => "gRPC",
+            Self::GrpcWeb => "gRPC-Web",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GrpcRequest {
     /// `host:port`, may contain variables like `{{host}}`.
@@ -588,6 +610,9 @@ pub struct GrpcRequest {
     pub auth: Auth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
+    /// `None`: the default from Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<GrpcTransportKind>,
 }
 
 impl GrpcRequest {

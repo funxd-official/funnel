@@ -2,7 +2,7 @@
 //! Pure functions: easy to test, shared by Send, Copy as cURL and history.
 
 use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
-use funnel_domain::request::DerivedHeader;
+use funnel_domain::request::{DerivedHeader, GrpcTransportKind};
 use funnel_domain::url::encode;
 use funnel_domain::{ApiKeyLocation, Auth, BodyKind, GrpcRequest, HttpRequest, RequestError, Settings, VariableScope};
 use std::path::PathBuf;
@@ -166,7 +166,13 @@ pub fn prepare_grpc(
     if let Auth::ApiKey { key, value, .. } = &req.auth {
         metadata.push((r.resolve(key).to_ascii_lowercase(), r.resolve(value)));
     }
+    let transport = match req.transport {
+        Some(own) => own,
+        None if settings.grpc_web_hosts.contains(&address) => GrpcTransportKind::GrpcWeb,
+        None => settings.grpc_transport,
+    };
     let prepared = PreparedGrpc {
+        transport,
         address,
         tls: req.tls,
         proto_files: req.proto_files.clone(),
@@ -194,6 +200,30 @@ fn auth_header_value(auth: &Auth, r: &mut Resolver<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grpc_calls_transport_is_its_own_then_the_remembered_server_then_the_default() {
+        use funnel_domain::request::GrpcTransportKind::{Auto, Grpc, GrpcWeb};
+        let mut request = GrpcRequest {
+            address: "{{host}}".into(),
+            proto_files: vec!["a.proto".into()],
+            service: "s.S".into(),
+            method: "M".into(),
+            ..Default::default()
+        };
+        let mut scope = VariableScope::new();
+        scope.insert("host", "api.test:443", false);
+        let mut settings = Settings::default();
+        let transport = |r: &GrpcRequest, s: &Settings| prepare_grpc(r, &scope, s).unwrap().transport;
+        assert_eq!(transport(&request, &settings), Auto);
+        settings.grpc_transport = Grpc;
+        assert_eq!(transport(&request, &settings), Grpc, "the default from Settings");
+        // Remembered by the address the variables give, not as it is written.
+        settings.grpc_web_hosts = vec!["api.test:443".into()];
+        assert_eq!(transport(&request, &settings), GrpcWeb);
+        request.transport = Some(Grpc);
+        assert_eq!(transport(&request, &settings), Grpc, "the request's own choice wins");
+    }
     use funnel_domain::{Body, HttpMethod, KeyValue};
 
     fn scope() -> VariableScope {

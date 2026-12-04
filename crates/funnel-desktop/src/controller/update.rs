@@ -62,7 +62,7 @@ impl Controller {
                     ttl: Duration::from_secs(12),
                     error: false,
                     links: vec![("Donate".into(), crate::actions::Action::OpenDonate)],
-                    note: Some("Funnel is free. Like this update?".into()),
+                    note: Some("Funnel is free. Support its development?".into()),
                 });
             } else {
                 state.toasts.push(Toast {

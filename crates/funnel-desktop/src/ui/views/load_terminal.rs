@@ -75,7 +75,9 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
             .unwrap_or_else(|| waiting(*run).into()),
     };
     ui.data_mut(|d| d.insert_temp(egui::Id::new("terminal_last"), last.clone()));
-    title_row(ui, bar, open, &source, &last, out);
+    // The header's Stop is under the Terminal: a running test keeps one in sight.
+    let stop = top < area.top() && matches!(source, Source::Live(_));
+    title_row(ui, bar, (open, stop), &source, &last, out);
     if open && body.height() >= 1.0 {
         ui.painter()
             .hline(panel.x_range(), bar.bottom() + 0.5, stroke(1.0, c::LINE));
@@ -89,7 +91,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     ui.allocate_rect(area, Sense::hover());
 }
 
-fn title_row(ui: &mut Ui, bar: Rect, open: bool, source: &Source, last: &str, out: &mut Vec<Action>) {
+fn title_row(ui: &mut Ui, bar: Rect, (open, stop): (bool, bool), source: &Source, last: &str, out: &mut Vec<Action>) {
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar.shrink2(vec2(PAD as f32, 0.0)))
@@ -125,6 +127,9 @@ fn title_row(ui: &mut Ui, bar: Rect, open: bool, source: &Source, last: &str, ou
                     Source::Live(run) => Action::Copy(run.map(|r| live_text(&r.summary)).unwrap_or_default()),
                 });
             }
+        }
+        if stop && crate::ui::kit::danger_outline_button(ui, "Stop").clicked() {
+            out.push(Action::StopLoadTest);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let w = ui.available_width();

@@ -118,15 +118,14 @@ pub fn input_with_vars_keeping_breaks(ui: &mut Ui, text: &mut String, width: f32
         let job = highlight_inline(s, font::mono(size), c::TEXT);
         ui.fonts(|f| f.layout_job(job))
     };
-    let resp = ui.add(
+    ui.add(
         TextEdit::singleline(text)
             .font(font::mono(size))
             .desired_width(width)
             .margin(Margin::symmetric(10, 6))
             .hint_text(egui::RichText::new(hint).color(c::DIM))
             .layouter(&mut layouter),
-    );
-    resp
+    )
 }
 
 /// Width of [`unit_input`], so a column of them lines up.

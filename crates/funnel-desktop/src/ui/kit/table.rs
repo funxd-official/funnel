@@ -292,7 +292,10 @@ mod tests {
             ..Default::default()
         };
         assert!(!frame(&mut rows, columns, vec![]));
-        assert_eq!((rows[0].value.as_str(), rows[0].description.as_str()), ("v\nw", "line 1\nline 2"));
+        assert_eq!(
+            (rows[0].value.as_str(), rows[0].description.as_str()),
+            ("v\nw", "line 1\nline 2")
+        );
     }
 
     #[test]

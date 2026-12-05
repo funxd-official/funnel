@@ -33,7 +33,7 @@ impl TonicGrpcTransport {
 impl TonicGrpcTransport {
     fn web_client(&self) -> Result<reqwest::Client, RequestError> {
         self.web
-            .get_or_init(|| crate::grpc_web::client().map_err(|e| e.sentence()))
+            .get_or_init(|| crate::grpc_web::client(false).map_err(|e| e.sentence()))
             .clone()
             .map_err(RequestError::Other)
     }
@@ -175,10 +175,8 @@ impl TonicGrpcTransport {
             phases.push((funnel_domain::response::GRPC_FIRST_TRY.to_string(), first));
         }
         phases.push(("gRPC-Web".to_string(), took));
-        let timing = Timing {
-            total_ms: first_try_ms.unwrap_or(0.0) + took,
-            phases,
-        };
+        // The server's own time: a test's time check must not count the refused try.
+        let timing = Timing { total_ms: took, phases };
         let secs = call.timeout.as_secs() as u32;
         let result = match reply.result {
             Ok((bytes, trailers)) => match DynamicMessage::decode(method.output(), bytes.as_slice()) {

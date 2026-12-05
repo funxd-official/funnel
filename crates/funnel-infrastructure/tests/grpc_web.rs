@@ -51,6 +51,7 @@ async fn server(reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
                     }
                     assert!(text.contains("application/grpc-web+proto"), "{text}");
                     assert!(text.contains("x-user: imam"), "metadata goes out as headers: {text}");
+                    assert!(text.contains("grpc-timeout: 5s"), "the deadline, in seconds: {text}");
                     posts.fetch_add(1, Ordering::SeqCst);
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -99,6 +100,8 @@ async fn auto_switches_to_grpc_web_and_says_so() {
     assert!(switched.status.is_success(), "{:?}", switched.status);
     assert!(switched.body.contains("\"hi\""), "{}", switched.body);
     assert!(switched.switched_to_grpc_web(), "{:?}", switched.timing);
+    let web_ms = switched.timing.phases.last().unwrap().1;
+    assert_eq!(switched.timing.total_ms, web_ms, "the refused try isn't in the total");
     assert_eq!(posts.load(Ordering::SeqCst), 1, "sent once over gRPC-Web");
 
     // Chosen (or remembered): no first try.

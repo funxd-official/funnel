@@ -85,7 +85,7 @@ impl LoadTransport for NativeLoadTransport {
         // (Auto doesn't find that out here; a normal send does, once.)
         if first.transport == funnel_domain::request::GrpcTransportKind::GrpcWeb {
             return Ok(Arc::new(WebTarget {
-                client: crate::grpc_web::client()?,
+                client: crate::grpc_web::client(true)?,
                 url: crate::grpc_web::url(&first.address, first.tls, &first.service, &first.method),
                 calls: calls
                     .into_iter()

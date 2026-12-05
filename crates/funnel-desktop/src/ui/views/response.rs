@@ -763,7 +763,7 @@ fn timing(ui: &mut Ui, t: &funnel_domain::Timing) {
             let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
             ui.painter().rect_filled(r, 4, c::INPUT);
             ui.painter().rect_filled(
-                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total) as f32).max(2.0), 8.0)),
+                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total).min(1.0) as f32).max(2.0), 8.0)),
                 4,
                 c::INFO,
             );

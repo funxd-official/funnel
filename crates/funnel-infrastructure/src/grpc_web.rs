@@ -31,8 +31,15 @@ impl WebError {
     }
 }
 
-pub(crate) fn client() -> Result<reqwest::Client, RequestError> {
-    reqwest::Client::builder()
+/// `per_worker`: a load test's, one connection per worker as for REST (HTTP/2
+/// would put every worker on one connection, and they'd wait for each other).
+pub(crate) fn client(per_worker: bool) -> Result<reqwest::Client, RequestError> {
+    let builder = if per_worker {
+        reqwest::Client::builder().http1_only()
+    } else {
+        reqwest::Client::builder()
+    };
+    builder
         // The certificates gRPC trusts, a company's own included.
         .tls_built_in_native_certs(true)
         // gRPC follows none: another host would get the metadata, keys included.
@@ -68,7 +75,8 @@ pub(crate) async fn call(
         .header("x-grpc-web", "1")
         .body(frame(message));
     if !own_deadline {
-        request = request.header("grpc-timeout", format!("{}m", timeout.as_millis()));
+        // Whole seconds anyway; gRPC allows 8 digits at most.
+        request = request.header("grpc-timeout", format!("{}S", timeout.as_secs().clamp(1, 99_999_999)));
     }
     let failed = |e| WebError::Request(map_error(e, host, secs));
     let mut response = request.send().await.map_err(failed)?;

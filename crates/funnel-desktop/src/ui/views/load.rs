@@ -555,9 +555,12 @@ fn form_body(
         },
     );
     if preview.grpc {
-        row(ui, "Connections", "Shared HTTP/2 connections.", |ui| {
-            num(ui, &mut test.connections, "", 1)
-        });
+        row(
+            ui,
+            "Connections",
+            "Shared HTTP/2 connections. gRPC-Web: one per worker.",
+            |ui| num(ui, &mut test.connections, "", 1),
+        );
     }
     row(ui, "Timeout per call", "Calls slower than this fail.", |ui| {
         num(ui, &mut test.timeout_secs, "s", 1)

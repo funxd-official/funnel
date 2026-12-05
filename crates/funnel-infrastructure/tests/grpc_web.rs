@@ -145,3 +145,74 @@ async fn a_server_that_speaks_neither_keeps_the_first_error() {
         .await;
     assert_eq!(auto.unwrap_err(), plain.unwrap_err());
 }
+
+/// A normal gRPC server that takes gRPC-Web too, on one port. Its real
+/// method fails (with a status, or by dropping the connection); a method it
+/// doesn't have gets UNIMPLEMENTED. Counts the real calls and the posts.
+async fn both(drop_the_call: bool) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (calls, posts) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counted = (calls.clone(), posts.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (calls, posts) = counted.clone();
+            tokio::spawn(async move {
+                let mut start = [0u8; 4];
+                if socket.peek(&mut start).await.unwrap_or(0) < 4 {
+                    return;
+                }
+                if &start == b"POST" {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        OK.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(OK).await;
+                    return;
+                }
+                let Ok(mut connection) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let real = request.uri().path() == "/hello.HelloService/SayHello";
+                    if real {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if drop_the_call {
+                            return;
+                        }
+                    }
+                    let status = if real { "13" } else { "12" };
+                    let answer = http::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", status)
+                        .body(())
+                        .unwrap();
+                    let _ = respond.send_response(answer, true);
+                }
+            });
+        }
+    });
+    (address, calls, posts)
+}
+
+#[tokio::test]
+async fn a_call_a_grpc_server_got_is_never_sent_again() {
+    for drop_the_call in [false, true] {
+        let (address, calls, posts) = both(drop_the_call).await;
+        let grpc = TonicGrpcTransport::new(Arc::new(ProtoxRegistry::new()));
+        let answer = grpc
+            .unary(call(&address, GrpcTransportKind::Auto), Arc::new(|_| {}))
+            .await;
+        assert!(
+            !answer.is_ok_and(|r| r.status.is_success()),
+            "the failure is shown (dropped: {drop_the_call})"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "dropped: {drop_the_call}");
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "not over gRPC-Web either");
+    }
+}

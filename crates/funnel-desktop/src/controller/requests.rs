@@ -75,6 +75,10 @@ impl Controller {
             let secret = funnel_domain::environment::looks_secret(&k);
             scope.insert(k, v, secret);
         }
+        let grpc_host = match &request.kind {
+            RequestKind::Grpc(g) => Some(scope.interpolate(g.address.trim()).0),
+            _ => None,
+        };
         let ctx = SendContext {
             scope,
             settings: state.settings.clone(),
@@ -111,6 +115,7 @@ impl Controller {
                 job,
                 started: Instant::now(),
                 env,
+                grpc_host,
                 phases: Vec::new(),
                 handle,
                 scripts,
@@ -379,10 +384,14 @@ pub(super) fn on_finished(
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    let (env, scripts) = match &t.view.run {
+    let (env, scripts, grpc_host) = match &t.view.run {
         RunState::Sending {
-            job: j, env, scripts, ..
-        } if *j == job => (*env, *scripts),
+            job: j,
+            env,
+            scripts,
+            grpc_host,
+            ..
+        } if *j == job => (*env, *scripts, grpc_host.clone()),
         _ => return,
     };
     let failed = match &result {
@@ -395,10 +404,8 @@ pub(super) fn on_finished(
     };
     let from = t.draft.name.clone();
     // Normal gRPC was refused and gRPC-Web answered: Auto goes straight there next time.
-    let switched = match (&result, &t.draft.kind) {
-        (Ok(r), RequestKind::Grpc(g)) if r.switched_to_grpc_web() => Some(g.address.trim().to_string()),
-        _ => None,
-    };
+    // (The server it was sent to: the tab and the environment may have changed since.)
+    let switched = grpc_host.filter(|_| result.as_ref().is_ok_and(|r| r.switched_to_grpc_web()));
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
@@ -411,8 +418,7 @@ pub(super) fn on_finished(
         state.set_status("Ready", StatusKind::Normal);
     }
     apply_captures(state, saves, env, &from);
-    if let Some(address) = switched {
-        let host = state.envs.scope().interpolate(&address).0;
+    if let Some(host) = switched {
         if !state.settings.grpc_web_hosts.contains(&host) {
             state.settings.grpc_web_hosts.push(host);
             state.mark_settings_dirty();

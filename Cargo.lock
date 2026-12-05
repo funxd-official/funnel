@@ -1660,6 +1660,7 @@ dependencies = [
  "funnel-domain",
  "futures-util",
  "getrandom 0.2.17",
+ "h2",
  "http",
  "keyring",
  "krilla",

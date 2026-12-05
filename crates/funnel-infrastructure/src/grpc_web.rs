@@ -35,6 +35,8 @@ pub(crate) fn client() -> Result<reqwest::Client, RequestError> {
     reqwest::Client::builder()
         // The certificates gRPC trusts, a company's own included.
         .tls_built_in_native_certs(true)
+        // gRPC follows none: another host would get the metadata, keys included.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| RequestError::Other(crate::body::error_chain(&e)))
@@ -69,7 +71,7 @@ pub(crate) async fn call(
         request = request.header("grpc-timeout", format!("{}m", timeout.as_millis()));
     }
     let failed = |e| WebError::Request(map_error(e, host, secs));
-    let response = request.send().await.map_err(failed)?;
+    let mut response = request.send().await.map_err(failed)?;
     let status = response.status();
     let head = response.headers().clone();
     let content_type = head
@@ -92,8 +94,7 @@ pub(crate) async fn call(
             "{host} answered in gRPC-Web's text form, which Funnel doesn't read yet."
         )));
     }
-    let body = response.bytes().await.map_err(failed)?;
-    let headers = head
+    let headers: Vec<_> = head
         .iter()
         .map(|(k, v)| {
             (
@@ -102,11 +103,26 @@ pub(crate) async fn call(
             )
         })
         .collect();
+    // Read up to the limit only (and the status frame): more would fill the memory.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if body.len() + chunk.len() > max_bytes + STATUS_ROOM {
+            let over = Status::resource_exhausted("The answer is more than the limit in Settings.");
+            return Ok(WebReply {
+                headers,
+                result: Err(over),
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
     Ok(WebReply {
         headers,
         result: read(&head, &body, max_bytes),
     })
 }
+
+/// Room for the frame headers and the status frame after the message.
+const STATUS_ROOM: usize = 64 * 1024;
 
 /// `0`, the length in four bytes, the message.
 fn frame(message: &[u8]) -> Vec<u8> {

@@ -101,11 +101,12 @@ fn how_to(ui: &mut Ui) {
 /// The code at the size it is shown, decoded once: a phone reads a code that
 /// was scaled down well, not one the GPU squeezed.
 fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("donate_qris");
+    // Per width: moved to a sharper screen, it is scaled again.
+    let width = (QR_WIDTH * ctx.pixels_per_point()).round() as u32;
+    let id = egui::Id::new(("donate_qris", width));
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(t);
     }
-    let width = (QR_WIDTH * ctx.pixels_per_point()).round() as u32;
     let texture = ctx.load_texture("donate_qris", scaled(width)?, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
     Some(texture)

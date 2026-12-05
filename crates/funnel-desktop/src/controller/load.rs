@@ -238,6 +238,7 @@ impl Controller {
                             &test, &request, &r.target, &r.headers, &ctx.scope,
                         ),
                         headers: r.headers.len(),
+                        grpc_web: r.grpc_web,
                         host: r.host,
                         problem: None,
                         grpc,

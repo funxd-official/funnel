@@ -106,15 +106,46 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
 /// "Open · Show in Finder" under the text (the first one stands out), and a
 /// × in the corner to close the toast.
 fn links(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
-    let (row, _) = ui.allocate_exact_size(vec2(WIDTH, 40.0), Sense::hover());
+    // With a note the row is its own part of the toast, under a line.
+    let pad = if toast.note.is_some() { 10.0 } else { 0.0 };
+    let (row, _) = ui.allocate_exact_size(vec2(WIDTH, 40.0 + pad), Sense::hover());
+    let top = row.top() + pad;
+    let galleys: Vec<_> = (toast.links.iter().enumerate())
+        .map(|(i, (label, _))| {
+            let (font, color) = if i == 0 {
+                (font::strong(12.0), c::MAIN)
+            } else {
+                (font::sans(12.0), c::TEXT)
+            };
+            ui.painter().layout_no_wrap(label.clone(), font, color)
+        })
+        .collect();
     let mut x = row.left() + PAD + 8.0 + 8.0;
-    for (i, (label, action)) in toast.links.iter().enumerate() {
+    if let Some(note) = &toast.note {
+        ui.painter()
+            .hline(row.x_range(), row.top(), stroke(1.0, c::LINE_STRONG));
+        let y = top + 15.0;
+        let heart = ui.painter().text(
+            pos2(row.left() + PAD, y),
+            Align2::LEFT_CENTER,
+            "♥",
+            font::sans(12.0),
+            c::ACCENT,
+        );
+        ui.painter().text(
+            pos2(heart.right() + 8.0, y),
+            Align2::LEFT_CENTER,
+            note,
+            font::sans(12.0),
+            c::SOFT,
+        );
+        // The buttons end where the × begins.
+        let buttons: f32 = galleys.iter().map(|g| g.size().x + 24.0 + 8.0).sum();
+        x = row.right() - PAD - 16.0 - 8.0 - buttons;
+    }
+    for (i, ((_, action), g)) in toast.links.iter().zip(galleys).enumerate() {
         let primary = i == 0;
-        let font = if primary { font::strong(12.0) } else { font::sans(12.0) };
-        let g = ui
-            .painter()
-            .layout_no_wrap(label.clone(), font, if primary { c::MAIN } else { c::TEXT });
-        let r = Rect::from_min_size(pos2(x, row.top() + 2.0), g.size() + vec2(24.0, 12.0));
+        let r = Rect::from_min_size(pos2(x, top + 2.0), g.size() + vec2(24.0, 12.0));
         let resp = ui.interact(r, ui.id().with(("toast_link", toast.title.as_str(), i)), Sense::click());
         let fill = match (primary, resp.hovered()) {
             (true, true) => c::ACCENT_HOVER,
@@ -131,7 +162,7 @@ fn links(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
         x = r.right() + 8.0;
     }
     // × at the end of the row closes it.
-    let close = Rect::from_center_size(pos2(row.right() - PAD - 6.0, row.top() + 15.0), vec2(20.0, 20.0));
+    let close = Rect::from_center_size(pos2(row.right() - PAD - 6.0, top + 15.0), vec2(20.0, 20.0));
     let resp = ui.interact(
         close,
         ui.id().with(("toast_close", toast.title.as_str())),

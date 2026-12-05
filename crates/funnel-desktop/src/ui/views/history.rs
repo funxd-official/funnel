@@ -168,20 +168,20 @@ fn detail(ui: &mut Ui, e: &HistoryEntry, pane: &mut HistoryPane) {
                         "Headers"
                     },
                 );
+                // An empty grid still takes a row of spacing, so it is only drawn with headers.
                 if e.sent.headers.is_empty() {
                     muted(ui, "None sent.");
-                }
-                egui::Grid::new("sent_headers")
-                    .num_columns(2)
-                    .spacing(vec2(24.0, 6.0))
-                    .show(ui, |ui| {
-                        for (k, v) in &e.sent.headers {
-                            ui.label(RichText::new(k).font(font::mono(12.0)).color(c::SOFT));
-                            ui.label(RichText::new(v).font(font::mono(12.0)).color(c::TEXT));
-                            ui.end_row();
-                        }
-                    });
-                if !e.sent.headers.is_empty() {
+                } else {
+                    egui::Grid::new("sent_headers")
+                        .num_columns(2)
+                        .spacing(vec2(24.0, 6.0))
+                        .show(ui, |ui| {
+                            for (k, v) in &e.sent.headers {
+                                ui.label(RichText::new(k).font(font::mono(12.0)).color(c::SOFT));
+                                ui.label(RichText::new(v).font(font::mono(12.0)).color(c::TEXT));
+                                ui.end_row();
+                            }
+                        });
                     muted(ui, "Secret values are masked in history.");
                 }
                 if !e.sent.body.is_empty() {

@@ -273,6 +273,7 @@ impl Controller {
                     ttl: std::time::Duration::from_secs(8),
                     error: false,
                     links: Vec::new(),
+                    note: None,
                 });
             }
             Ok(_) => {}
@@ -323,6 +324,7 @@ impl Controller {
             ttl: std::time::Duration::from_secs(8),
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 }

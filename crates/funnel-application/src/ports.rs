@@ -243,6 +243,11 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> StorageResult<()>;
     fn delete(&self, key: &str);
+    /// Why values couldn't be read since the last call (a locked keychain,
+    /// access refused), once: `get` only says "not there".
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HistoryRepository: Send + Sync {

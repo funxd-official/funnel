@@ -181,7 +181,7 @@ pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
 /// [`elided_line`] for a title, leaving `reserve` px for what follows it.
 pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
     let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
-    elided_line(ui, job, ui.available_width() - reserve);
+    elided_line(ui, job, (ui.available_width() - reserve).max(0.0));
 }
 
 /// Pane header (36 px): tabs on the left, small actions on the right. When

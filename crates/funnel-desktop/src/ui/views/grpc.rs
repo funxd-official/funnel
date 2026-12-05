@@ -52,7 +52,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     let mut reload = false;
     let example = tab.example.is_some();
     common::request_bar(ui, sending, &mut on_send, example, |ui| {
-        let total = ui.available_width() - 76.0 - 20.0;
+        let total = (ui.available_width() - 76.0 - 20.0).max(0.0);
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
             let (field, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
@@ -71,7 +71,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 )
                 .size()
                 .x;
-            let addr_w = (text_w + 26.0).clamp(90.0, total * 0.4);
+            let addr_w = (text_w + 26.0).max(90.0).min(total * 0.4); // not clamp: a narrow window puts the max under 90
             let addr = egui::Rect::from_min_size(field.min, vec2(addr_w, field.height()));
             let mut layouter = |ui: &Ui, s: &str, _w: f32| {
                 let job = highlight_inline(s, font::mono(13.0), c::TEXT);

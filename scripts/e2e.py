@@ -57,8 +57,13 @@ def grpc_server(tmp):
     """Start the gRPC server of these cases: HelloService over TLS, with
     reflection. Returns its address and its certificate."""
     cert, key = os.path.join(tmp, "cert.pem"), os.path.join(tmp, "key.pem")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE",
+    # Our own config: OpenSSL 1.1.1 (Git for Windows) would add CA:TRUE from its
+    # openssl.cnf next to -addext's CA:FALSE, and rustls refuses the doubled extension.
+    cnf = os.path.join(tmp, "cert.cnf")
+    with open(cnf, "w") as f:
+        f.write("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n"
+                "[ext]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", cnf,
                     "-keyout", key, "-out", cert],
                    check=True, stderr=subprocess.DEVNULL)
     server = subprocess.Popen([GRPC_BIN, cert, key], stdout=subprocess.PIPE, text=True)
@@ -2875,7 +2880,7 @@ def edge_cases(tmp, platform=None):
         ("10 REST empty URL", "sample,tab:1,seturl:,send,x,dump",
          lambda h, s: field(s, "error") != ""),
         # --- gRPC
-        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,dump" % closed,
+        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,x,x,x,x,dump" % closed,
          lambda h, s: "refused" in field(s, "error") or "connect" in field(s, "error").lower()),
         ("12 gRPC message of the wrong type names the field, before sending",
          "sample,tab:0,setaddr:%s,setmsgfile:%s,send,x,dump" % (closed, fx("grpc-bad-message.json")),
@@ -4426,6 +4431,17 @@ def main():
         results += group("tools (windows)", lambda: tool_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += group("privacy", lambda: privacy_cases(tmp))
+
+    # Negative and edge cases of every feature (scripts/e2e_ne_*.py).
+    import e2e_ne_common
+    e2e_ne_common.H = sys.modules[__name__]
+    import e2e_ne_data
+    import e2e_ne_more
+    import e2e_ne_requests
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more):
+        for name, keys, run in module.GROUPS:
+            if not args.k or args.k.lower() in keys or args.k.lower() == name:
+                results += group(name, lambda run=run: run(tmp))
 
     for what, script, details, home in CRASHES:
         results.append(("!! %s: %s" % (what, script[:90]), False, details, home))

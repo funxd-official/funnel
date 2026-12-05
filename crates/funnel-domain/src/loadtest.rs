@@ -1399,4 +1399,12 @@ mod tests {
         apply_command(&mut oha, "ghz --rps 0.4");
         assert_eq!(oha.rate, Some(1), "0 would be no limit");
     }
+
+    #[test]
+    fn a_comment_line_in_a_pasted_command_is_skipped() {
+        let mut t = LoadTest::new("t", CollectionId::new(), RequestId::new());
+        // Its apostrophe would otherwise open a quote and swallow the rest.
+        assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1"), 2);
+        assert_eq!((t.concurrency, t.stop), (7, StopWhen::Requests(100)));
+    }
 }

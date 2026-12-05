@@ -438,6 +438,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Options => {
             padded(ui, |ui| {
                 timeout_row(ui, &mut req.timeout_secs, cx.settings.timeout_secs);
+                transport_row(ui, req, cx);
                 ui.add_space(6.0);
                 crate::ui::kit::muted(ui, "Proto files:");
                 for f in &req.proto_files {
@@ -453,4 +454,30 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             });
         }
     });
+}
+
+/// Options › Transport: the default from Settings, or this request's own.
+fn transport_row(ui: &mut Ui, req: &mut funnel_domain::GrpcRequest, cx: &Cx) {
+    use funnel_domain::request::GrpcTransportKind::{Grpc, GrpcWeb};
+    let default = format!("Use default · {}", cx.settings.grpc_transport.label());
+    crate::ui::kit::setting_row(
+        ui,
+        "Transport",
+        "gRPC-Web is for servers behind a proxy that doesn't pass normal gRPC through",
+        |ui| {
+            let options = [
+                (None, default.as_str()),
+                (Some(Grpc), "gRPC"),
+                (Some(GrpcWeb), "gRPC-Web"),
+            ];
+            crate::ui::kit::segmented(ui, &mut req.transport, &options);
+        },
+    );
+    let host = cx.envs.scope().interpolate(req.address.trim()).0;
+    if req.transport.is_none() && cx.settings.grpc_web_hosts.contains(&host) {
+        crate::ui::kit::muted(
+            ui,
+            format!("Currently using gRPC-Web for {host}: it didn't accept normal gRPC, so Funnel switched and remembers it. Forget it in Settings › Requests."),
+        );
+    }
 }

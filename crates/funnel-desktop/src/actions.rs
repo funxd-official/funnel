@@ -396,6 +396,9 @@ pub enum Action {
     /// Open the running load test (or the Tests section when several jobs run).
     OpenRunningJob,
     OpenShortcuts,
+    /// Support Funnel: show the QRIS code.
+    OpenDonate,
+    SaveDonateQr,
     CloseDialog,
     Copy(String),
     OpenDataFolder,

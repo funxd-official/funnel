@@ -12,6 +12,10 @@ pub struct Settings {
     pub verify_tls: bool,
     // gRPC
     pub grpc_max_message_mb: u32,
+    pub grpc_transport: crate::request::GrpcTransportKind,
+    /// Servers (`host:port`) found to take only gRPC-Web: Auto goes straight
+    /// to it for them (this computer only).
+    pub grpc_web_hosts: Vec<String>,
     // WebSocket
     pub ws_keep_messages: usize,
     // Editor
@@ -127,6 +131,8 @@ impl Default for Settings {
             follow_redirects: true,
             verify_tls: true,
             grpc_max_message_mb: 4,
+            grpc_transport: Default::default(),
+            grpc_web_hosts: Vec::new(),
             ws_keep_messages: 10_000,
             schema_check: true,
             format_json_on_paste: true,

@@ -776,3 +776,59 @@ fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {
     assert_eq!(std::fs::read(a.join(file)).unwrap(), b"\x00\xff2");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Chosen deleted, but the file can't be removed: the merge stops and says
+/// so, instead of committing the file it was told to delete.
+#[cfg(unix)]
+#[test]
+fn a_file_chosen_deleted_that_cant_be_removed_stops_the_merge() {
+    use std::os::unix::fs::PermissionsExt;
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .current_dir(&remote)
+        .status()
+        .unwrap()
+        .success());
+    let url = remote.to_string_lossy().to_string();
+    let file = "notes/x.md";
+    let write = |ws: &Path, text: &str| {
+        std::fs::create_dir_all(ws.join("notes")).unwrap();
+        std::fs::write(ws.join(file), text).unwrap();
+        git.commit(ws, ws, text.trim()).unwrap();
+    };
+    let a = git.connect(&base.join("a"), &url, "main", true).unwrap();
+    git.set_identity(&a, "Imam", "imam@example.com").unwrap();
+    write(&a, "start\n");
+    std::fs::write(a.join("notes/keep.md"), "keep\n").unwrap();
+    git.commit(&a, &a, "keep").unwrap();
+    git.push(&a).unwrap();
+    let b = git.connect(&base.join("b"), &url, "main", true).unwrap();
+    git.set_identity(&b, "Rina", "rina@example.com").unwrap();
+    std::fs::remove_file(b.join(file)).unwrap();
+    git.commit(&b, &b, "gone").unwrap();
+    git.push(&b).unwrap();
+    write(&a, "imam\n");
+
+    assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Conflicts(_)));
+    let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
+    let mut merge = git.merge_files(&a, &merging).unwrap();
+    merge[0].conflict_mut(0).unwrap().choice = Some(Choice::Theirs);
+    let notes = a.join("notes");
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let held = git.finish_merge(&a, &merge);
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(held.is_err(), "the file couldn't be deleted");
+    assert!(a.join(file).exists());
+
+    git.finish_merge(&a, &merge).unwrap();
+    assert!(!a.join(file).exists(), "deleted, as chosen");
+    let _ = std::fs::remove_dir_all(base);
+}

@@ -80,6 +80,7 @@ async fn grpc_unary_with_tls() {
                 metadata: Vec::new(),
                 timeout: Duration::from_secs(20),
                 max_message_bytes: 4 << 20,
+                transport: Default::default(),
             },
             Arc::new(|_| {}),
         )

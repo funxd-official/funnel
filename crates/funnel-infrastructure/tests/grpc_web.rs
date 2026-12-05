@@ -216,3 +216,28 @@ async fn a_call_a_grpc_server_got_is_never_sent_again() {
         assert_eq!(posts.load(Ordering::SeqCst), 0, "not over gRPC-Web either");
     }
 }
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    // Another host: it must never see the call (or its metadata).
+    let (elsewhere, posts) = server(OK).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let moved = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{elsewhere}/hello.HelloService/SayHello\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(moved.as_bytes()).await;
+        }
+    });
+    let grpc = TonicGrpcTransport::new(Arc::new(ProtoxRegistry::new()));
+    let error = grpc
+        .unary(call(&address, GrpcTransportKind::GrpcWeb), Arc::new(|_| {}))
+        .await
+        .unwrap_err();
+    assert!(error.sentence().contains("HTTP 307"), "{}", error.sentence());
+    assert_eq!(posts.load(Ordering::SeqCst), 0, "the redirect wasn't followed");
+}

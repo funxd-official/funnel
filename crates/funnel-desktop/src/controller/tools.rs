@@ -464,6 +464,7 @@ impl Controller {
                 ttl: Duration::from_secs(8),
                 error: false,
                 links: Vec::new(),
+                note: None,
             });
         }
         if slot == Slot::Decode {
@@ -585,6 +586,7 @@ impl Controller {
                 ttl: Duration::from_secs(8),
                 error: false,
                 links: Vec::new(),
+                note: None,
             }),
             Err(e) => state.toast_error(format!("Couldn't save: {e}")),
         }

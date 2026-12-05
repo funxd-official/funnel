@@ -194,6 +194,8 @@ pub struct Toast {
     /// Buttons under the text (the first is the main one), with a × to
     /// close: "Open · Show in Finder" after saving a report.
     pub links: Vec<(String, crate::actions::Action)>,
+    /// A line before `links`, which then sit on the right: "Funnel is free…".
+    pub note: Option<String>,
 }
 
 /// A request or folder, its folder (`None`: the top level) and its index.
@@ -422,6 +424,7 @@ impl AppState {
             ttl: Duration::from_secs(4),
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 
@@ -435,6 +438,7 @@ impl AppState {
             ttl: Duration::from_secs(7),
             error: true,
             links: Vec::new(),
+            note: None,
         });
     }
 

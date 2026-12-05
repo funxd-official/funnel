@@ -1,5 +1,6 @@
 //! Dialogs and overlays. Every one has a × at the top right (rule 7).
 
+pub mod donate;
 mod env_files;
 mod git_connect;
 mod git_flow;
@@ -305,6 +306,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
         }
         Some(Dialog::Palette(_)) => {
             close = palette::show(ctx, state, out);
+        }
+        Some(Dialog::Donate) => {
+            close = donate::show(ctx, out);
         }
         Some(Dialog::Shortcuts) => {
             close = modal(ctx, "shortcuts", 420.0, "Keyboard shortcuts", None, |ui| {

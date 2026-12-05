@@ -25,6 +25,8 @@ pub enum Dialog {
     Palette(PaletteState),
     Rename(RenameDialog),
     Shortcuts,
+    /// Support Funnel: the QRIS code.
+    Donate,
     SwitchWorkspace(SwitchWorkspaceDialog),
     GitConnect(GitConnectDialog),
     /// Sign in to GitHub, GitLab or Bitbucket (21.1–21.4).

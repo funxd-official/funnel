@@ -380,7 +380,9 @@ fn compact_json(text: &str) -> String {
 /// Read the load settings from a pasted `ghz`, `oha` or `hey` command.
 /// Returns how many settings it found; unknown flags are ignored.
 pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
-    let words = split_words(command);
+    // Comment lines (the note on a gRPC-Web test's command) are a shell's to skip too.
+    let command: Vec<&str> = command.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    let words = split_words(&command.join("\n"));
     let mut found = 0;
     let secs = |v: &str| -> Option<u64> {
         let v = v.trim();
@@ -1396,5 +1398,13 @@ mod tests {
 
         apply_command(&mut oha, "ghz --rps 0.4");
         assert_eq!(oha.rate, Some(1), "0 would be no limit");
+    }
+
+    #[test]
+    fn a_comment_line_in_a_pasted_command_is_skipped() {
+        let mut t = LoadTest::new("t", CollectionId::new(), RequestId::new());
+        // Its apostrophe would otherwise open a quote and swallow the rest.
+        assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1"), 2);
+        assert_eq!((t.concurrency, t.stop), (7, StopWhen::Requests(100)));
     }
 }

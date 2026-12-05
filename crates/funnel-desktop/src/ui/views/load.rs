@@ -885,6 +885,16 @@ fn side_content(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &Loa
                     .selectable(true),
             );
         });
+    if preview.grpc_web {
+        ui.add(
+            egui::Label::new(
+                RichText::new("ghz can't send gRPC-Web: this command needs a server that takes normal gRPC.")
+                    .font(font::sans(11.0))
+                    .color(c::ACCENT),
+            )
+            .wrap(),
+        );
+    }
     ui.add(
         egui::Label::new(
             RichText::new("Updates as you edit. Run it in CI with the same settings.")

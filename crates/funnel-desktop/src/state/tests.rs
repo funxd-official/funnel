@@ -67,6 +67,8 @@ pub struct LoadPreview {
     /// Why it can't run yet (missing variable…).
     pub problem: Option<String>,
     pub grpc: bool,
+    /// Over gRPC-Web: ghz, the command shown, can't send that.
+    pub grpc_web: bool,
 }
 
 impl LoadState {

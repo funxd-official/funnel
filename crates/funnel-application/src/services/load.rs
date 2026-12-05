@@ -33,6 +33,8 @@ pub struct Resolved {
     pub target: String,
     pub host: String,
     pub headers: Vec<(String, String)>,
+    /// A gRPC call that goes over gRPC-Web (set, or a remembered server).
+    pub grpc_web: bool,
 }
 
 /// The request resolved for every data row, ready to send.
@@ -92,11 +94,13 @@ impl LoadService {
                     target: p.url.clone(),
                     host: host_of(&p.url),
                     headers: p.headers.clone(),
+                    grpc_web: false,
                 })
             }
             RequestKind::Grpc(g) => {
                 let p = prepare_grpc(g, &ctx.scope, &ctx.settings)?;
                 Ok(Resolved {
+                    grpc_web: p.transport == funnel_domain::request::GrpcTransportKind::GrpcWeb,
                     headers: p.metadata.clone(),
                     target: p.address.clone(),
                     host: p.address,

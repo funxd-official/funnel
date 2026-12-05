@@ -380,7 +380,9 @@ fn compact_json(text: &str) -> String {
 /// Read the load settings from a pasted `ghz`, `oha` or `hey` command.
 /// Returns how many settings it found; unknown flags are ignored.
 pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
-    let words = split_words(command);
+    // Comment lines (the note on a gRPC-Web test's command) are a shell's to skip too.
+    let command: Vec<&str> = command.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    let words = split_words(&command.join("\n"));
     let mut found = 0;
     let secs = |v: &str| -> Option<u64> {
         let v = v.trim();

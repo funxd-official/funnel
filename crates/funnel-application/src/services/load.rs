@@ -689,7 +689,7 @@ mod load_tests {
 pub fn repeat_command(test: &LoadTest, request: &Request, r: &Resolved, scope: &VariableScope) -> String {
     let command = funnel_domain::masking::repeat_command(test, request, &r.target, &r.headers, scope);
     if r.grpc_web {
-        format!("# ghz can't send gRPC-Web: this needs a server that takes normal gRPC.\n{command}")
+        format!("# ghz cannot send gRPC-Web: this needs a server that takes normal gRPC.\n{command}")
     } else {
         command
     }
@@ -721,7 +721,7 @@ mod tests {
         assert!(repeat_command(&test, &request, &r, &scope).starts_with("ghz"));
         r.grpc_web = true;
         let command = repeat_command(&test, &request, &r, &scope);
-        assert!(command.starts_with("# ghz can't send gRPC-Web"), "{command}");
+        assert!(command.starts_with("# ghz cannot send gRPC-Web"), "{command}");
         assert!(
             command.lines().nth(1).is_some_and(|l| l.starts_with("ghz")),
             "{command}"

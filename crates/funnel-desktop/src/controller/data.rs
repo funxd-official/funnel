@@ -867,6 +867,7 @@ impl Controller {
             ttl: UNDO_WINDOW,
             error: false,
             links: Vec::new(),
+            note: None,
         });
         self.flush(state);
     }
@@ -999,6 +1000,7 @@ impl Controller {
                     ttl: UNDO_WINDOW,
                     error: false,
                     links: Vec::new(),
+                    note: None,
                 });
                 return;
             }
@@ -1395,6 +1397,7 @@ impl Controller {
             ttl: UNDO_WINDOW,
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 }

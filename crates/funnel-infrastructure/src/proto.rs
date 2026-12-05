@@ -229,6 +229,8 @@ pub(crate) fn error_details() -> &'static DescriptorPool {
 
 /// JSON → protobuf message, reporting the line of the first problem.
 pub fn parse_message(desc: MessageDescriptor, json: &str) -> Result<DynamicMessage, SchemaIssue> {
+    // A message pasted from a file a Windows editor saved can start with a BOM.
+    let json = funnel_domain::without_bom(json);
     let text = if json.trim().is_empty() { "{}" } else { json };
     let mut de = serde_json::Deserializer::from_str(text);
     let issue = |e: serde_json::Error| SchemaIssue {
@@ -620,10 +622,14 @@ mod imports {
                 .filter(|i| self.skip.contains(*i))
                 .filter_map(|i| OPTION_ONLY.iter().find(|(dir, _)| i.starts_with(dir)).map(|(_, p)| *p))
                 .collect();
-            if skipped.is_empty() {
-                return File::open(name, &path);
+            // Notepad and other Windows editors save a byte order mark first,
+            // which protox reads as an invalid token.
+            let text = funnel_domain::without_bom(&source);
+            match (skipped.is_empty(), text.len() == source.len()) {
+                (true, true) => File::open(name, &path),
+                (true, false) => File::from_source(name, text),
+                (false, _) => File::from_source(name, &without_options(text, &self.skip, &skipped)),
             }
-            File::from_source(name, &without_options(&source, &self.skip, &skipped))
         }
     }
 
@@ -859,5 +865,17 @@ mod tests {
         let text = "syntax = \"proto3\";\nimport \"google/api/annotations.proto\";\nmessage A { string a = 1 [";
         std::fs::write(&file, text).unwrap();
         assert!(ProtoxRegistry::new().load(&[file]).is_err());
+    }
+
+    /// Saved by Notepad: a byte order mark first, CRLF line ends.
+    #[test]
+    fn a_proto_and_a_message_with_a_bom_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.proto");
+        let text = "\u{feff}syntax = \"proto3\";\r\npackage p;\r\nservice S { rpc M (A) returns (A); }\r\nmessage A { string a = 1; }\r\n";
+        std::fs::write(&file, text).unwrap();
+        let (registry, files) = (ProtoxRegistry::new(), [file]);
+        assert!(registry.load(&files).is_ok());
+        assert!(registry.validate(&files, "p.S", "M", "\u{feff}{\"a\": \"x\"}").is_ok());
     }
 }

@@ -51,7 +51,7 @@ fn bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 // Status pill + button need about 300 pt; the URL takes the rest.
-                let url_w = ui.available_width() - 320.0;
+                let url_w = (ui.available_width() - 320.0).max(0.0);
                 labeled(ui, "URL", None, |ui| {
                     input_with_vars(ui, &mut req.url, url_w, "wss://example.com/socket", 13.0);
                 });

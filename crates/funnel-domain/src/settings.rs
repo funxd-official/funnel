@@ -71,6 +71,10 @@ pub struct Settings {
     pub update_installing: Option<String>,
     /// Where the last report was saved (the Save dialog opens there).
     pub report_folder: Option<PathBuf>,
+    /// Keys this version doesn't know (written by a newer one), saved back as
+    /// they were: going back to an older version and forward again keeps them.
+    #[serde(flatten)]
+    pub unknown: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -160,6 +164,7 @@ impl Default for Settings {
             update_last_checked: None,
             update_installing: None,
             report_folder: None,
+            unknown: Default::default(),
         }
     }
 }
@@ -173,6 +178,16 @@ impl Settings {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn keys_from_a_newer_version_are_saved_back() {
+        let s: Settings = serde_json::from_str(r#"{"timeout_secs": 5, "from_the_future": {"a": [1]}}"#).unwrap();
+        assert_eq!(s.timeout_secs, 5);
+        let saved: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(saved["from_the_future"], serde_json::json!({"a": [1]}));
+        // A known key is not kept twice.
+        assert!(!s.unknown.contains_key("timeout_secs"));
+    }
 
     #[test]
     fn collapsed_folders_are_kept_per_workspace() {

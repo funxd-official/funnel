@@ -52,14 +52,13 @@ impl HttpUpdates {
             base: if base.ends_with('/') { base } else { format!("{base}/") },
             key: parse_public_key(&key),
             dir: data_dir.join("updates"),
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                // A stalled download stops instead of hanging (Try again resumes).
-                .read_timeout(Duration::from_secs(30))
-                .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
-                .tls_built_in_native_certs(true)
-                .build()
-                .unwrap_or_default(),
+            client: crate::tls::http_client(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    // A stalled download stops instead of hanging (Try again resumes).
+                    .read_timeout(Duration::from_secs(30))
+                    .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+            }),
             downloading: tokio::sync::Mutex::new(()),
         }
     }

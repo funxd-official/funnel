@@ -158,7 +158,7 @@ pub fn kv_to_json(rows: &[KeyValue]) -> String {
 /// nested object stays JSON. Descriptions and switched-off rows of `old`
 /// are kept.
 pub fn kv_from_json(text: &str, old: &[KeyValue]) -> Result<Vec<KeyValue>, String> {
-    let pairs: OrderedObject = serde_json::from_str(text).map_err(|e| {
+    let pairs: OrderedObject = serde_json::from_str(crate::without_bom(text)).map_err(|e| {
         if e.is_data() {
             "Expected an object like {\"key\": \"value\"}.".to_string()
         } else {
@@ -821,6 +821,8 @@ mod tests {
         assert_eq!(kv_to_json(&[]), "{}");
         assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
         assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
+        // Pasted from a file a Windows editor saved.
+        assert_eq!(kv_from_json("\u{feff}{\"a\": \"1\"}", &[]).unwrap()[0].key, "a");
     }
 
     #[test]

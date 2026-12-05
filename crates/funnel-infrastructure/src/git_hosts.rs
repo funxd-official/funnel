@@ -22,13 +22,12 @@ pub struct HttpGitHosts {
 impl Default for HttpGitHosts {
     fn default() -> Self {
         Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(15))
-                .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
-                // Company servers often use the company's own certificate authority.
-                .tls_built_in_native_certs(true)
-                .build()
-                .unwrap_or_default(),
+            // Company servers often use the company's own certificate authority.
+            client: crate::tls::http_client(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+            }),
         }
     }
 }

@@ -34,7 +34,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
             ctx.data_mut(|d| d.remove_temp::<f32>(id.with("dragging")));
             panel.exact_width(SIDEBAR_W)
         } else {
-            panel.default_width(state.settings.sidebar_width.unwrap_or(SIDEBAR_W))
+            // egui doesn't hold a default width to the range: a hand-edited settings.json could.
+            let width = state.settings.sidebar_width.unwrap_or(SIDEBAR_W);
+            panel.default_width(width.clamp(*SIDEBAR_RANGE.start(), *SIDEBAR_RANGE.end()))
         }
     } else {
         // Its own id, so the width dragged on the other pages is kept.

@@ -345,6 +345,7 @@ impl Controller {
             requests: a.requests + b.requests + s.requests,
             environments: a.environments + b.environments + s.environments,
             proto_files: a.proto_files + b.proto_files + s.proto_files,
+            already_there: 0,
         }
         .sentence()
     }
@@ -424,6 +425,7 @@ impl Controller {
                 summary.requests += s.requests;
                 summary.environments += s.environments;
                 summary.proto_files += s.proto_files;
+                summary.already_there += s.already_there;
             }
         }
         state.mark_collection_dirty(cid);

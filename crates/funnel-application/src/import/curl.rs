@@ -78,13 +78,15 @@ const IGNORED_WITH_VALUE: [&str; 19] = [
 ];
 
 pub fn looks_like_curl(text: &str) -> bool {
-    text.trim_start().starts_with("curl ")
+    let text = text.trim_start();
+    // `curl.exe`: in PowerShell `curl` is another command.
+    ["curl ", "curl.exe "].iter().any(|p| text.starts_with(p))
 }
 
 pub fn parse(command: &str) -> Result<HttpRequest, String> {
-    let words = shell_words(&from_cmd(command))?;
+    let words = shell_words(&from_cmd(&from_powershell(command)))?;
     let mut it = words.into_iter().peekable();
-    if it.next().as_deref() != Some("curl") {
+    if !matches!(it.next().as_deref(), Some("curl" | "curl.exe")) {
         return Err("Not a curl command.".into());
     }
 
@@ -430,13 +432,15 @@ fn pretty_json(s: &str) -> String {
     funnel_domain::json::pretty(s).unwrap_or_else(|| s.to_string())
 }
 
-/// Chrome's "Copy as cURL (cmd)": `^` escapes the next character, and the
-/// line break at the end of a line.
+/// A command for cmd.exe, as Chrome's "Copy as cURL (cmd)" writes it or
+/// typed with `^` at the end of each line: `^` escapes the next character,
+/// and the line break at the end of a line.
 fn from_cmd(command: &str) -> std::borrow::Cow<'_, str> {
     let Some(rest) = command.trim_start().strip_prefix("curl") else {
         return command.into();
     };
-    if !rest.trim_start().starts_with("^\"") {
+    let caret_lines = command.lines().any(|l| l.trim_end().ends_with('^'));
+    if !rest.trim_start().starts_with("^\"") && !caret_lines {
         return command.into();
     }
     let mut out = String::with_capacity(command.len());
@@ -450,6 +454,29 @@ fn from_cmd(command: &str) -> std::borrow::Cow<'_, str> {
                 }
             }
             c => out.push(c),
+        }
+    }
+    out.into()
+}
+
+/// A command for PowerShell: a backtick at the end of a line joins it to the
+/// next one. Other backticks are left as they are.
+fn from_powershell(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.lines().any(|l| l.trim_end().ends_with('`')) {
+        return command.into();
+    }
+    let lines: Vec<&str> = command.lines().collect();
+    let mut out = String::with_capacity(command.len());
+    for (i, line) in lines.iter().enumerate() {
+        match line.trim_end().strip_suffix('`') {
+            Some(joined) if i + 1 < lines.len() => {
+                out.push_str(joined);
+                out.push(' ');
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
     }
     out.into()
@@ -640,6 +667,30 @@ mod tests {
         );
         // A `^` anywhere else is itself.
         assert_eq!(parse("curl https://x.dev -d 'a^b=1'").unwrap().body.form[0].key, "a^b");
+    }
+
+    #[test]
+    fn a_command_typed_for_cmd_or_powershell_is_read_whole() {
+        // cmd: `^` at the end of each line.
+        let cmd = "curl ^\r\n  -X POST ^\r\n  -H \"X-Win: 1\" ^\r\n  \"https://x.dev/a\"";
+        assert!(looks_like_curl(cmd));
+        let r = parse(cmd).unwrap();
+        assert_eq!((r.method, r.url.as_str()), (HttpMethod::Post, "https://x.dev/a"));
+        assert_eq!((r.headers[0].key.as_str(), r.headers[0].value.as_str()), ("X-Win", "1"));
+
+        // PowerShell: `curl.exe`, and a backtick at the end of each line.
+        let ps = "curl.exe `\r\n  -X PUT `\n  -H \"X-Ps: 1\" `\r\n  \"https://x.dev/b\"";
+        assert!(looks_like_curl(ps));
+        let r = parse(ps).unwrap();
+        assert_eq!((r.method, r.url.as_str()), (HttpMethod::Put, "https://x.dev/b"));
+        assert_eq!(r.headers[0].key, "X-Ps");
+
+        // Elsewhere a backtick is itself, and bash's `\` still joins lines.
+        assert_eq!(parse("curl https://x.dev -d 'a`b=1'").unwrap().body.form[0].key, "a`b");
+        assert_eq!(
+            parse("curl \\\n  -X DELETE \\\n  https://x.dev/c").unwrap().method,
+            HttpMethod::Delete
+        );
     }
 
     #[test]

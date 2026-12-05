@@ -122,6 +122,8 @@ pub struct ImportSummary {
     pub requests: usize,
     pub environments: usize,
     pub proto_files: usize,
+    /// Collections left out because the same one is already there.
+    pub already_there: usize,
 }
 
 impl ImportSummary {
@@ -138,10 +140,16 @@ impl ImportSummary {
         if self.proto_files > 0 {
             parts.push(plural(self.proto_files, "proto file", "proto files"));
         }
-        if parts.is_empty() {
-            "Nothing to import yet".into()
-        } else {
-            format!("Adds {}", parts.join(", "))
+        let already = match self.already_there {
+            0 => String::new(),
+            1 => "1 collection was already there".into(),
+            n => format!("{n} collections were already there"),
+        };
+        match (parts.is_empty(), already.is_empty()) {
+            (true, true) => "Nothing to import yet".into(),
+            (true, false) => format!("Nothing new: {already}"),
+            (false, true) => format!("Adds {}", parts.join(", ")),
+            (false, false) => format!("Adds {} ({already})", parts.join(", ")),
         }
     }
 }
@@ -220,13 +228,24 @@ impl ImportService {
     }
 
     pub fn apply(&self, sources: &[ImportSource], target: &mut Collection, envs: &mut EnvironmentSet) -> ImportSummary {
-        let summary = self.summarize(sources);
+        let mut summary = self.summarize(sources);
         for src in sources.iter().filter(|s| s.is_importable()) {
             match &src.payload {
                 Payload::Proto { files, schema, server } => {
                     add_protos(target, envs, files, schema, server.as_ref(), self.protos.as_ref())
                 }
                 Payload::Postman(c) => {
+                    // The same file imported again: a second, identical folder
+                    // would only make the user pick between twins.
+                    let twin = target
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n, Node::Folder(f) if f.name == c.name && same_nodes(&f.children, &c.nodes)));
+                    if twin {
+                        summary.requests -= c.request_count;
+                        summary.already_there += 1;
+                        continue;
+                    }
                     let mut folder = Folder::new(&c.name);
                     folder.children = c.nodes.clone();
                     target.nodes.push(Node::Folder(folder));
@@ -462,6 +481,26 @@ fn detect_file(file: ImportFile) -> ImportSource {
 }
 
 /// What of a collection won't come along, for the Import dialog.
+/// Same names, requests and folders, whatever their ids (every import
+/// makes new ones).
+fn same_nodes(a: &[Node], b: &[Node]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (Node::Folder(x), Node::Folder(y)) => x.name == y.name && same_nodes(&x.children, &y.children),
+            (Node::Request(x), Node::Request(y)) => {
+                let Request {
+                    id: _,
+                    name,
+                    kind,
+                    captures,
+                    scripts,
+                } = x;
+                (name, kind, captures, scripts) == (&y.name, &y.kind, &y.captures, &y.scripts)
+            }
+            _ => false,
+        })
+}
+
 fn postman_warning(c: &postman::PostmanCollection) -> Option<String> {
     let mut parts = Vec::new();
     if c.script_count > 0 {
@@ -735,6 +774,28 @@ mod tests {
         assert_eq!(scope.get("baseUrl"), Some("https://a.dev"));
         let mine = envs.variables.iter().find(|v| v.name == "mine").unwrap();
         assert_eq!((mine.value_in(env), mine.global.as_str()), ("kept", ""));
+    }
+
+    #[test]
+    fn the_same_postman_file_twice_is_imported_once() {
+        let import = ImportService::new(Arc::new(FakeRegistry));
+        let file = |url: &str| ImportFile {
+            path: "shop.json".into(),
+            contents: Ok(format!(
+                r#"{{"info": {{"name": "Shop", "schema": "postman"}},
+                    "item": [{{"name": "Get", "request": {{"method": "GET", "url": "{url}"}}}}]}}"#
+            )),
+        };
+        let (mut target, mut envs) = (Collection::new("c"), EnvironmentSet::default());
+        let first = import.apply(&import.detect(vec![file("https://a.dev/x")]), &mut target, &mut envs);
+        assert_eq!(first.requests, 1);
+        let again = import.apply(&import.detect(vec![file("https://a.dev/x")]), &mut target, &mut envs);
+        assert_eq!((again.requests, again.already_there), (0, 1));
+        assert_eq!(again.sentence(), "Nothing new: 1 collection was already there");
+        assert_eq!(target.nodes.len(), 1);
+        // Changed since: it's another collection, and it's added.
+        import.apply(&import.detect(vec![file("https://a.dev/y")]), &mut target, &mut envs);
+        assert_eq!(target.nodes.len(), 2);
     }
 
     #[test]

@@ -234,11 +234,8 @@ impl Controller {
                     Ok(r) => LoadPreview {
                         test: Some(id),
                         target: target_label(&request),
-                        command: funnel_domain::masking::repeat_command(
-                            &test, &request, &r.target, &r.headers, &ctx.scope,
-                        ),
+                        command: funnel_application::services::load::repeat_command(&test, &request, &r, &ctx.scope),
                         headers: r.headers.len(),
-                        grpc_web: r.grpc_web,
                         host: r.host,
                         problem: None,
                         grpc,

@@ -116,9 +116,7 @@ impl LoadService {
     /// every secret masked (the panel on screen 19, the PDF and the JSON).
     pub fn command(&self, test: &LoadTest, request: &Request, ctx: &SendContext) -> Result<String, RequestError> {
         let r = self.describe(request, ctx)?;
-        Ok(funnel_domain::masking::repeat_command(
-            test, request, &r.target, &r.headers, &ctx.scope,
-        ))
+        Ok(repeat_command(test, request, &r, &ctx.scope))
     }
 
     pub async fn run(
@@ -683,5 +681,50 @@ mod load_tests {
                 run.headline()
             );
         }
+    }
+}
+
+/// The command for `r`, as resolved. Over gRPC-Web it says first that ghz
+/// can't do that (a shell skips the line), in the form and in every report.
+pub fn repeat_command(test: &LoadTest, request: &Request, r: &Resolved, scope: &VariableScope) -> String {
+    let command = funnel_domain::masking::repeat_command(test, request, &r.target, &r.headers, scope);
+    if r.grpc_web {
+        format!("# ghz can't send gRPC-Web: this needs a server that takes normal gRPC.\n{command}")
+    } else {
+        command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grpc_web_test_says_ghz_cant_repeat_it() {
+        let request = Request::new(
+            "Say hello",
+            RequestKind::Grpc(funnel_domain::GrpcRequest {
+                address: "api.test:443".into(),
+                service: "s.S".into(),
+                method: "M".into(),
+                ..Default::default()
+            }),
+        );
+        let mut r = Resolved {
+            target: "api.test:443".into(),
+            host: "api.test:443".into(),
+            headers: Vec::new(),
+            grpc_web: false,
+        };
+        let test = LoadTest::new("Load", Default::default(), request.id);
+        let scope = VariableScope::new();
+        assert!(repeat_command(&test, &request, &r, &scope).starts_with("ghz"));
+        r.grpc_web = true;
+        let command = repeat_command(&test, &request, &r, &scope);
+        assert!(command.starts_with("# ghz can't send gRPC-Web"), "{command}");
+        assert!(
+            command.lines().nth(1).is_some_and(|l| l.starts_with("ghz")),
+            "{command}"
+        );
     }
 }

@@ -569,10 +569,20 @@ fn done(
     out: &mut Vec<Action>,
 ) {
     let meta = format!(
-        "{} · {}",
+        "{} · {}{}",
         format_ms(resp.timing.total_ms),
-        format_bytes(resp.size_bytes)
+        format_bytes(resp.size_bytes),
+        if resp.grpc_web() { " · gRPC-Web" } else { "" }
     );
+    if let (true, funnel_domain::RequestKind::Grpc(g)) = (resp.switched_to_grpc_web(), &request.kind) {
+        let host = cx.envs.scope().interpolate(g.address.trim()).0;
+        let said = format!(
+            "Sent again over gRPC-Web, automatically. {host} only accepts gRPC-Web, so Funnel will use it for this server from now on."
+        );
+        if banner(ui, BannerKind::Info, "gRPC-Web", &said, None, Some("Change"), false).action {
+            out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
+        }
+    }
     if !*closed {
         let (kind, sentence, action) = status_message(resp, request, cx, tab_id);
         let error = !resp.status.is_success();
@@ -753,7 +763,7 @@ fn timing(ui: &mut Ui, t: &funnel_domain::Timing) {
             let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
             ui.painter().rect_filled(r, 4, c::INPUT);
             ui.painter().rect_filled(
-                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total) as f32).max(2.0), 8.0)),
+                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total).min(1.0) as f32).max(2.0), 8.0)),
                 4,
                 c::INFO,
             );

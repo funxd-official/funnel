@@ -1371,9 +1371,14 @@ impl GitPort for GitCli {
                 Merged::Text(t) => {
                     std::fs::write(&full, t).map_err(|e| GitError(format!("Can't write {path}: {e}")))?
                 }
-                Merged::Deleted => {
-                    let _ = std::fs::remove_file(&full);
-                }
+                // Not deleted (a file another program holds, on Windows): `git add`
+                // would keep it, and the merge would say otherwise.
+                Merged::Deleted => match std::fs::remove_file(&full) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(GitError(format!("Can't delete {path}: {e}")))
+                    }
+                    _ => {}
+                },
                 Merged::Ours => drop(run(root, &["checkout", "--quiet", "--ours", "--", &literal(path)])?),
                 Merged::Theirs => drop(run(root, &["checkout", "--quiet", "--theirs", "--", &literal(path)])?),
             }

@@ -75,6 +75,9 @@ pub struct PreparedGrpc {
     pub metadata: Vec<(String, String)>,
     pub timeout: Duration,
     pub max_message_bytes: usize,
+    /// What applies to this call: the request's own choice, else gRPC-Web
+    /// for a server remembered to need it, else the default from Settings.
+    pub transport: funnel_domain::request::GrpcTransportKind,
 }
 
 #[async_trait]

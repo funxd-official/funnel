@@ -322,7 +322,12 @@ fn kind_fields(r: &Request) -> Vec<Field> {
             field(
                 "options",
                 "Options",
-                format!("TLS: {}\nTimeout: {}", on_off(g.tls), timeout(g.timeout_secs)),
+                format!(
+                    "TLS: {}\nTimeout: {}\nTransport: {}",
+                    on_off(g.tls),
+                    timeout(g.timeout_secs),
+                    g.transport.map_or("default", |t| t.label())
+                ),
             ),
         ],
         RequestKind::WebSocket(w) => vec![

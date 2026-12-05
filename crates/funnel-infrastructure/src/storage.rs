@@ -485,7 +485,8 @@ impl YamlCollectionRepository {
             // someone else's repository: from there only a file inside the
             // workspace, and no {{variable}} (a script in it could point that
             // anywhere). This computer's own picks come from `local`.
-            if field.starts_with("multipart:") && (value.contains("{{") || !inside_workspace(Path::new(value.as_str())))
+            if field.starts_with("multipart:")
+                && (value.contains("{{") || !resolves_inside(&self.root, Path::new(value.as_str())))
             {
                 value.clear();
             }
@@ -544,6 +545,21 @@ fn remove_runs(path: &Path, ids: &[String]) -> StorageResult<()> {
 /// no root): what a shared file may point at.
 fn inside_workspace(path: &Path) -> bool {
     !is_machine_path(path) && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// [`inside_workspace`], also once symlinks are followed: a link committed to
+/// the repository (`files/logo.png -> ../.ssh/id_rsa`) can point anywhere.
+fn resolves_inside(root: &Path, rel: &Path) -> bool {
+    if !inside_workspace(rel) {
+        return false;
+    }
+    let full = root.join(rel);
+    match (fs::canonicalize(&full), fs::canonicalize(root)) {
+        (Ok(full), Ok(root)) => full.starts_with(root),
+        // Not there yet, so nothing to read, unless it is a link to nowhere.
+        (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => fs::symlink_metadata(&full).is_err(),
+        _ => false,
+    }
 }
 
 /// A path that only means something on this computer. On Windows `/x` and
@@ -933,8 +949,11 @@ impl LoadRepository for FileLoadRepository {
         let p = Path::new(path);
         let full = if p.is_absolute() {
             p.to_path_buf()
-        } else {
+        } else if resolves_inside(&self.workspace, p) {
             self.workspace.join(p)
+        } else {
+            // Checked on reading: the link may have come in with a pull.
+            return Err(StorageError("it leads outside the workspace".into()));
         };
         // Short reasons: the message is shown in the app, not a log.
         fs::read_to_string(&full).map_err(|e| {
@@ -1731,6 +1750,58 @@ mod tests {
         }
         repo.delete_test(t.id).unwrap();
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// A teammate commits `files/logo.png -> ../.ssh/id_rsa`: it is inside the
+    /// workspace by name only, so neither an upload nor a data file reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_workspace_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("files")).unwrap();
+        fs::write(dir.path().join("id_rsa"), "secret").unwrap();
+        fs::write(ws.join("files/real.csv"), "a\n1\n").unwrap();
+        symlink("../../id_rsa", ws.join("files/logo.png")).unwrap();
+        symlink("../../nowhere", ws.join("files/later.png")).unwrap();
+
+        let repo = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let field = |value: &str| funnel_domain::MultipartField {
+            enabled: true,
+            key: "f".into(),
+            value: value.into(),
+            is_file: true,
+        };
+        let mut http = HttpRequest::default();
+        http.body.multipart = [
+            "files/logo.png",
+            "files/later.png",
+            "files/real.csv",
+            "files/missing.png",
+        ]
+        .map(field)
+        .to_vec();
+        let mut c = Collection::new("Shared");
+        c.nodes
+            .push(Node::Request(Request::new("Upload", RequestKind::Http(http))));
+        let yaml = serde_yaml::to_string(&c).unwrap();
+        let c = repo
+            .restore_from_git(YamlFormat.parse_collection(&yaml).unwrap())
+            .unwrap();
+        let RequestKind::Http(h) = &c.requests()[0].kind else {
+            panic!()
+        };
+        let values: Vec<String> = h.body.multipart.iter().map(|f| f.value.clone()).collect();
+        let inside = |rel: &str| ws.join(rel).to_string_lossy().into_owned();
+        assert_eq!(
+            values,
+            ["", "", &inside("files/real.csv"), &inside("files/missing.png")]
+        );
+
+        let loads = FileLoadRepository::new(ws.clone(), dir.path().join("load_runs.jsonl"));
+        assert!(loads.read_data_file("files/logo.png").is_err());
+        assert_eq!(loads.read_data_file("files/real.csv").unwrap(), "a\n1\n");
     }
 
     #[test]

@@ -71,14 +71,17 @@ impl AccountService {
         self.tokens
             .set(&account.key(), token)
             .map_err(|e| HostError::Other(e.to_string()))?;
-        self.update(|list| {
-            if let Some(old) = list.iter().position(|a| a.key() == account.key()) {
-                account.workspaces = list[old].workspaces.clone();
-                list[old] = account.clone();
-            } else {
-                list.push(account.clone());
-            }
-        });
+        let mut accounts = self.accounts.lock().expect("accounts");
+        let mut list = accounts.clone();
+        if let Some(old) = list.iter().position(|a| a.key() == account.key()) {
+            account.workspaces = list[old].workspaces.clone();
+            list[old] = account.clone();
+        } else {
+            list.push(account.clone());
+        }
+        // Not saved: it would be gone after a restart, so it isn't signed in.
+        self.repo.save(&list).map_err(|e| HostError::Other(e.to_string()))?;
+        *accounts = list;
         Ok(account)
     }
 
@@ -252,6 +255,25 @@ mod tests {
             *self.0.lock().unwrap() = accounts.to_vec();
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_sign_in_that_cant_be_saved_fails() {
+        struct Full;
+        impl AccountRepository for Full {
+            fn load(&self) -> StorageResult<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn save(&self, _: &[Account]) -> StorageResult<()> {
+                Err(crate::ports::StorageError("disk full".into()))
+            }
+        }
+        let s = AccountService::new(Arc::new(Full), Arc::new(Api), Arc::new(Tokens::default()));
+        assert_eq!(
+            block(s.sign_in_with_token(Provider::GitLab, "git.company.id", "good", SignInMethod::Token)),
+            Err(HostError::Other("disk full".into()))
+        );
+        assert!(s.list().is_empty(), "not shown as signed in either");
     }
 
     #[derive(Default)]

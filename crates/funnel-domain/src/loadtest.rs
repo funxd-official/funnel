@@ -587,6 +587,8 @@ pub enum CallResult {
 /// Collects every call of a run; [`LoadStats::report`] turns it into numbers.
 #[derive(Clone, Debug, Default)]
 pub struct LoadStats {
+    /// Calls recorded; in a [`LoadStats::live_copy`] more than `latencies` holds.
+    count: u64,
     latencies: Vec<f32>,
     ok: u64,
     statuses: BTreeMap<String, (bool, u64)>,
@@ -601,6 +603,9 @@ pub struct LoadStats {
     /// The longest call that finished, in ms.
     slowest: f64,
 }
+
+/// Latencies a live copy keeps at most, so copying it stays quick.
+pub const LIVE_SAMPLES: usize = 200_000;
 
 /// Calls kept for the CSV export; a longer run keeps its first ones.
 pub const MAX_CALL_ROWS: usize = 200_000;
@@ -627,6 +632,7 @@ impl LoadStats {
     }
 
     pub fn record(&mut self, at_secs: f64, latency_ms: f64, result: CallResult) {
+        self.count += 1;
         self.slowest = self.slowest.max(latency_ms);
         self.latencies.push(latency_ms as f32);
         let sec = at_secs.max(0.0) as usize;
@@ -681,7 +687,29 @@ impl LoadStats {
     }
 
     pub fn count(&self) -> u64 {
-        self.latencies.len() as u64
+        self.count
+    }
+
+    /// What the live view needs, with every k-th latency up to [`LIVE_SAMPLES`]:
+    /// copying all of a long run under the lock held up every worker, which
+    /// showed in the latencies measured. Counts stay exact, percentiles near.
+    pub fn live_copy(&self) -> LoadStats {
+        let k = self.latencies.len().div_ceil(LIVE_SAMPLES).max(1);
+        LoadStats {
+            count: self.count,
+            latencies: self.latencies.iter().step_by(k).copied().collect(),
+            ok: self.ok,
+            statuses: self.statuses.clone(),
+            errors: self.errors.clone(),
+            seconds: self
+                .seconds
+                .iter()
+                .map(|(n, f, l, e)| (*n, *f, l.iter().step_by(k).copied().collect(), e.clone()))
+                .collect(),
+            calls: Vec::new(),
+            outcomes: Vec::new(),
+            slowest: self.slowest,
+        }
     }
 
     /// One CSV row per call, in the order they finished.
@@ -721,7 +749,7 @@ impl LoadStats {
     pub fn summary(&self, elapsed_ms: f64) -> LoadSummary {
         let mut sorted = self.latencies.clone();
         sorted.sort_by(f32::total_cmp);
-        let count = sorted.len() as u64;
+        let count = self.count;
         let pct = |p: f64| -> f64 {
             if sorted.is_empty() {
                 return 0.0;
@@ -743,8 +771,10 @@ impl LoadStats {
                 let i = (((*v as f64) - fastest) / width) as usize;
                 counts[i.min(9)] += 1;
             }
+            // A live copy holds a sample: scale it to every call.
+            let scale = |n: u64| n * count / sorted.len() as u64;
             for (i, n) in counts.iter().enumerate() {
-                histogram.push((fastest + width * (i + 1) as f64, *n));
+                histogram.push((fastest + width * (i + 1) as f64, scale(*n)));
             }
         }
         let mut statuses: Vec<StatusCount> = self
@@ -792,7 +822,7 @@ impl LoadStats {
                 0.0
             },
             avg_ms: if count > 0 {
-                sorted.iter().map(|v| *v as f64).sum::<f64>() / count as f64
+                sorted.iter().map(|v| *v as f64).sum::<f64>() / sorted.len() as f64
             } else {
                 0.0
             },
@@ -994,6 +1024,41 @@ impl LoadRun {
 mod tests {
     use super::*;
     use crate::request::{GrpcRequest, HttpMethod, HttpRequest};
+
+    #[test]
+    fn a_live_copy_is_short_and_still_counts_every_call() {
+        let mut s = LoadStats::default();
+        let n = LIVE_SAMPLES * 3 + 7;
+        for i in 0..n {
+            let result = if i % 10 == 0 {
+                CallResult::Failed("refused".into())
+            } else {
+                CallResult::Answered {
+                    status: "200".into(),
+                    ok: true,
+                }
+            };
+            // Spread over 0–100 ms in no regular pattern, as real calls are.
+            let latency = (i as u64).wrapping_mul(2_654_435_761) % 10_000;
+            s.record(i as f64 / 200_000.0, latency as f64 / 100.0, result);
+        }
+        let live = s.live_copy();
+        assert!(live.latencies.len() <= LIVE_SAMPLES);
+        assert!(live.calls.is_empty());
+        let (exact, near) = (s.summary(5_000.0), live.summary(5_000.0));
+        assert_eq!(
+            (near.count, near.failed, near.rps),
+            (exact.count, exact.failed, exact.rps)
+        );
+        assert_eq!(near.statuses, exact.statuses);
+        let calls: u64 = near.histogram.iter().map(|(_, c)| c).sum();
+        assert!(calls.abs_diff(n as u64) <= 10, "{calls}");
+        for ((p, a), (_, b)) in exact.percentiles.iter().zip(&near.percentiles) {
+            assert!((a - b).abs() <= 1.0, "p{p}: {a} vs {b}");
+        }
+        let ticks = |s: &LoadSummary| s.timeline.iter().map(|t| (t.calls, t.failed)).collect::<Vec<_>>();
+        assert_eq!(ticks(&near), ticks(&exact));
+    }
 
     #[test]
     fn many_different_errors_share_one_entry_in_the_call_log() {

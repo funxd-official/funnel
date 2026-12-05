@@ -162,6 +162,7 @@ impl Controller {
                         ("Open".into(), Action::OpenPath(saved.path.clone())),
                         (show_label().into(), Action::RevealPath(saved.path)),
                     ],
+                    note: None,
                 });
             }
             Err(reason) => {
@@ -180,6 +181,7 @@ impl Controller {
                         "Try again".into(),
                         Action::ExportReportTo(saved.run, saved.format, saved.path),
                     )],
+                    note: None,
                 });
             }
         }

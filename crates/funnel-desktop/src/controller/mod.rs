@@ -121,6 +121,7 @@ impl Controller {
                     ttl: Duration::from_secs(8),
                     error: false,
                     links: Vec::new(),
+                    note: None,
                 }),
                 Err(e) => state.toast_error(format!("Couldn't delete the example: {e}")),
             },
@@ -475,6 +476,16 @@ impl Controller {
             }
             Action::OpenPalette => state.dialog = Some(crate::state::Dialog::Palette(Default::default())),
             Action::OpenShortcuts => state.dialog = Some(crate::state::Dialog::Shortcuts),
+            Action::OpenDonate => state.dialog = Some(crate::state::Dialog::Donate),
+            Action::SaveDonateQr => {
+                // For scanning from the phone's gallery. Cancelled: the dialog stays.
+                if let Some(path) = rfd::FileDialog::new().set_file_name("funnel-qris.jpg").save_file() {
+                    match std::fs::write(&path, crate::ui::dialogs::donate::QRIS) {
+                        Ok(()) => state.toast("QR image saved"),
+                        Err(e) => state.toast_error(format!("Couldn't save {}: {e}", path.display())),
+                    }
+                }
+            }
             Action::CloseDialog => {
                 // A browser sign-in stops listening for the approval.
                 self.cancel_sign_in(state);
@@ -570,6 +581,7 @@ impl Controller {
             ttl: UNDO_WINDOW,
             error: true,
             links: Vec::new(),
+            note: None,
         });
         false
     }
@@ -647,6 +659,7 @@ impl Controller {
                 ttl: Duration::from_secs(10),
                 error: true,
                 links: Vec::new(),
+                note: None,
             });
         }
     }
@@ -866,6 +879,7 @@ impl Controller {
                 ttl: Duration::from_secs(5),
                 error: false,
                 links: Vec::new(),
+                note: None,
             });
         }
     }

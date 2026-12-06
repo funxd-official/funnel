@@ -1692,6 +1692,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "egui",
+ "encoding_rs",
  "funnel-domain",
  "rfd",
  "serde",

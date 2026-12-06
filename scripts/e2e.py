@@ -4207,7 +4207,10 @@ def tool_cases(tmp, platform=None):
         and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
     s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
     add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
-    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:no/such/folder.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    # A folder already has the name: the write fails on every system. (A path
+    # in the name no longer works: only its last part is used.)
+    os.makedirs(os.path.join(out_dir, "f3", "taken.pdf"), exist_ok=True)
+    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:taken.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
     add("T75 Negative: a save that fails says so", "Couldn't save" in field(s, "toasts"), s, "f3")
     s = app("f4", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump:ok,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,dump" % (as_pdf, wrong))
     add("T76 Negative: bad Base64 takes the old file away, so nothing stale is saved",
@@ -4438,7 +4441,8 @@ def main():
     import e2e_ne_data
     import e2e_ne_more
     import e2e_ne_requests
-    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more):
+    import e2e_ne2
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

@@ -315,14 +315,18 @@ impl Screenshot {
             // exportreport:pdf|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
+                // A format the menu doesn't offer exports nothing.
                 let format = match &s[13..] {
-                    "json" => ReportFormat::Json,
-                    "csv" => ReportFormat::Csv,
-                    "summary" => ReportFormat::Summary,
-                    "terminal" => ReportFormat::Terminal,
-                    _ => ReportFormat::Pdf,
+                    "pdf" => Some(ReportFormat::Pdf),
+                    "json" => Some(ReportFormat::Json),
+                    "csv" => Some(ReportFormat::Csv),
+                    "summary" => Some(ReportFormat::Summary),
+                    "terminal" => Some(ReportFormat::Terminal),
+                    _ => None,
                 };
-                out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));
+                if let Some(format) = format {
+                    out.extend(state.open_report().map(|r| Action::ExportReport(r, format)));
+                }
             }
             // scroll:X:Y:DY — the wheel over a point (negative DY scrolls down).
             s if s.starts_with("scroll:") => {
@@ -1422,6 +1426,12 @@ impl Screenshot {
             })
         });
         if let Some(image) = image {
+            // A window made huge on purpose (layout checks): encoding gigabytes
+            // of PNG in a debug build takes minutes. The state is dumped already.
+            if image.width() * image.height() > 8192 * 8192 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
             let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
             if let Some(img) = image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, bytes) {
                 let _ = img.save(path);

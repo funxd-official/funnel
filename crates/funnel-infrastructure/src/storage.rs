@@ -150,8 +150,18 @@ fn spaced(yaml: &str) -> String {
     out
 }
 
+/// A file's text without the byte-order mark a Windows editor can put first:
+/// YAML and JSON readers take it for part of the first key.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
-    match fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(err("Can't read file", e)),
@@ -168,7 +178,7 @@ fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> 
     let (mut out, mut problems) = (Vec::new(), Vec::new());
     let merging = crate::paths::merge_in_progress(workspace);
     for path in paths {
-        let read = fs::read_to_string(&path)
+        let read = read_text(&path)
             .map_err(|e| err(&file_label(&path), e))
             .and_then(|text| {
                 // Conflict markers are expected during a merge: your side
@@ -331,7 +341,7 @@ impl CollectionRepository for YamlCollectionRepository {
         let mut out = Vec::new();
         let local: LocalPaths = read_json(&self.local_paths)?;
         for path in self.collection_files() {
-            let text = fs::read_to_string(&path).map_err(|e| err("Can't read collection", e))?;
+            let text = read_text(&path).map_err(|e| err("Can't read collection", e))?;
             let mut collection: Collection = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
             self.restore_paths(&mut collection, &local);
             out.push(collection);
@@ -404,7 +414,7 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn load_env_template(&self) -> StorageResult<Option<EnvironmentTemplate>> {
         let path = self.root.join(ENV_TEMPLATE);
-        match fs::read_to_string(&path) {
+        match read_text(&path) {
             Ok(text) => serde_yaml::from_str(&text)
                 .map(Some)
                 .map_err(|e| err(&file_label(&path), e)),
@@ -1174,6 +1184,27 @@ mod history_prune_tests {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    /// Notepad and other Windows editors can save UTF-8 with a BOM first.
+    #[test]
+    fn a_collection_saved_with_a_byte_order_mark_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let collections = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let shop = Collection::new("Shop");
+        collections.save(&shop).unwrap();
+        let file = fs::read_dir(ws.join("collections"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("\u{feff}{text}")).unwrap();
+        let (read, problems) = collections.load_readable().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(read, [shop]);
+    }
 
     /// Saving one used to delete the other.
     #[test]

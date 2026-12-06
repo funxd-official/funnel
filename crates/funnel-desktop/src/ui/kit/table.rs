@@ -2,6 +2,7 @@ use super::buttons::small_link;
 use super::code::highlight_inline;
 use super::controls::checkbox;
 use super::layout::one_line;
+use super::text::{elided, elided_job};
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Margin, Rect, Sense, StrokeKind, TextEdit, Ui};
 use funnel_domain::{kv_from_json, KeyValue};
@@ -87,18 +88,22 @@ pub fn kv_table(
             vec2(14.0, 14.0),
         )));
         checkbox(&mut child, &mut on);
-        ui.painter().text(
-            pos2(col_x[1] + 10.0, mid),
-            Align2::LEFT_CENTER,
-            k,
-            font::mono(font::BODY),
-            c::TEXT,
-        );
-        let job = highlight_inline(v, font::mono(font::BODY), c::TEXT);
-        let galley = ui.fonts(|f| f.layout_job(job));
-        ui.painter()
-            .galley(pos2(col_x[2] + 10.0, mid - galley.size().y / 2.0), galley, c::TEXT);
-        let chip_text = ui.painter().layout_no_wrap(source.clone(), font::sans(10.5), c::SOFT);
+        // Cut to the cell with "…" (the full text on hover), so nothing runs into the next column.
+        let key = elided(ui, k, font::mono(font::BODY), c::TEXT, key_w - 20.0);
+        let value = elided_job(ui, highlight_inline(v, font::mono(font::BODY), c::TEXT), value_w - 20.0);
+        let cell_rect = |x: f32, w: f32| Rect::from_min_size(pos2(x, y), vec2(w, ROW_H));
+        for (n, (galley, x, w, full)) in [(key, col_x[1], key_w, k), (value, col_x[2], value_w, v)]
+            .into_iter()
+            .enumerate()
+        {
+            if galley.elided {
+                ui.interact(cell_rect(x, w), id.with(("fixed", k, n)), Sense::hover())
+                    .on_hover_text(full);
+            }
+            ui.painter()
+                .galley(pos2(x + 10.0, mid - galley.size().y / 2.0), galley, c::TEXT);
+        }
+        let chip_text = elided(ui, source, font::sans(10.5), c::SOFT, third_w - 26.0);
         let chip = Rect::from_min_size(pos2(col_x[3] + 8.0, mid - 9.0), chip_text.size() + vec2(10.0, 4.0));
         ui.painter().rect_filled(chip, 3, c::LINE);
         ui.painter()
@@ -276,6 +281,63 @@ mod tests {
             });
         });
         changed
+    }
+
+    /// Where each text was drawn, by its text, for a table with one auto header.
+    fn texts_with_fixed(value: &str) -> Vec<(String, Rect, bool)> {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 300.0))),
+            ..Default::default()
+        };
+        let fixed = [(
+            "Content-Type".to_string(),
+            value.to_string(),
+            "auto · from Body".to_string(),
+        )];
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                kv_table(ui, Id::new("t"), &mut Vec::new(), KvColumns::default(), &fixed, "+ Add");
+            });
+        });
+        fn walk(shape: &egui::Shape, found: &mut Vec<(String, Rect, bool)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    found.push((t.galley.text().to_string(), t.visual_bounding_rect(), t.galley.elided))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+        found
+    }
+
+    #[test]
+    fn a_long_auto_header_stays_in_its_column() {
+        let long = format!("multipart/form-data; boundary={}", "x".repeat(200));
+        let texts = texts_with_fixed(&long);
+        let at = |prefix: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t.starts_with(prefix))
+                .map(|(_, r, cut)| (*r, *cut))
+                .unwrap_or_else(|| panic!("no text {prefix:?} in {texts:?}"))
+        };
+        let (source, _) = at("Source");
+        let (value, cut) = at("multipart");
+        let (chip, _) = at("auto · from Body");
+        // The Source title sits 10 px into its column.
+        let column = source.min.x - 10.0;
+        assert!(cut, "a long value is cut with …");
+        assert!(
+            value.max.x <= column,
+            "value ends at {} past the column at {column}",
+            value.max.x
+        );
+        assert!(chip.min.x >= column, "{chip:?}");
     }
 
     fn row(value: &str, description: &str) -> Vec<KeyValue> {

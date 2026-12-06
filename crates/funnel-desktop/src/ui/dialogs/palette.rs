@@ -3,7 +3,7 @@
 use crate::actions::Action;
 use crate::state::{AppState, Dialog, Section, SettingsPage, Tool, ToolAction};
 use crate::ui::theme::{badge_color, c, font, stroke};
-use egui::{vec2, Align2, Frame, Margin, RichText, Sense};
+use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense};
 
 struct Entry {
     badge: String,
@@ -271,19 +271,22 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) ->
                             badge_color(&e.badge),
                         );
                     }
-                    ui.painter().text(
-                        rect.left_center() + vec2(52.0, 0.0),
-                        Align2::LEFT_CENTER,
+                    // Hint on the right (at most 40%), the label cut with "…" before it.
+                    let hint = crate::ui::kit::elided(ui, &e.hint, font::sans(11.0), c::DIM, rect.width() * 0.4);
+                    let hint_x = rect.max.x - 12.0 - hint.size().x;
+                    ui.painter()
+                        .galley(pos2(hint_x, rect.center().y - hint.size().y / 2.0), hint, c::DIM);
+                    let label = crate::ui::kit::elided(
+                        ui,
                         &e.label,
                         font::sans(13.0),
                         c::TEXT,
+                        hint_x - 12.0 - (rect.min.x + 52.0),
                     );
-                    ui.painter().text(
-                        rect.right_center() - vec2(12.0, 0.0),
-                        Align2::RIGHT_CENTER,
-                        &e.hint,
-                        font::sans(11.0),
-                        c::DIM,
+                    ui.painter().galley(
+                        pos2(rect.min.x + 52.0, rect.center().y - label.size().y / 2.0),
+                        label,
+                        c::TEXT,
                     );
                     if row.clicked() {
                         chosen = Some(e.action.clone());

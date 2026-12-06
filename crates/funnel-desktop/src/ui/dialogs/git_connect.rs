@@ -431,22 +431,24 @@ fn repo_combo(ui: &mut Ui, d: &mut GitConnectDialog, w: f32, signed_in: bool) {
                 if resp.hovered() {
                     ui.painter().rect_filled(r, 3, c::INPUT);
                 }
-                ui.painter().text(
-                    pos2(r.left() + 8.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    path,
-                    font::mono(12.0),
-                    c::TEXT,
-                );
+                let mut right = r.right() - 8.0;
                 if *funnel == Some(true) {
-                    ui.painter().text(
-                        pos2(r.right() - 8.0, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        "Funnel",
-                        font::sans(10.5),
-                        c::OK,
-                    );
+                    right = ui
+                        .painter()
+                        .text(
+                            pos2(r.right() - 8.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            "Funnel",
+                            font::sans(10.5),
+                            c::OK,
+                        )
+                        .min
+                        .x
+                        - 8.0;
                 }
+                let g = crate::ui::kit::elided(ui, path, font::mono(12.0), c::TEXT, right - (r.left() + 8.0));
+                ui.painter()
+                    .galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, c::TEXT);
                 if resp.clicked() {
                     picked = Some(path.clone());
                 }
@@ -630,11 +632,28 @@ fn repo_list(ui: &mut Ui, d: &mut GitConnectDialog) {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 0, c::PANEL);
                     }
-                    ui.painter().text(
-                        pos2(rect.left() + 12.0, rect.top() + 16.0),
-                        Align2::LEFT_CENTER,
+                    let when = r.updated.map_or("—".to_string(), |t| format!("updated {}", ago(t)));
+                    let when_x = ui
+                        .painter()
+                        .text(
+                            pos2(rect.right() - 12.0, rect.top() + 16.0),
+                            Align2::RIGHT_CENTER,
+                            when,
+                            font::sans(11.0),
+                            c::DIM,
+                        )
+                        .min
+                        .x;
+                    let g = crate::ui::kit::elided(
+                        ui,
                         &r.path,
                         font::mono_strong(12.5),
+                        c::TEXT,
+                        when_x - 12.0 - (rect.left() + 12.0),
+                    );
+                    ui.painter().galley(
+                        pos2(rect.left() + 12.0, rect.top() + 16.0 - g.size().y / 2.0),
+                        g,
                         c::TEXT,
                     );
                     let sub = match r.funnel {
@@ -648,14 +667,6 @@ fn repo_list(ui: &mut Ui, d: &mut GitConnectDialog) {
                         sub,
                         font::sans(11.0),
                         if r.funnel == Some(true) { c::SOFT } else { c::DIM },
-                    );
-                    let when = r.updated.map_or("—".to_string(), |t| format!("updated {}", ago(t)));
-                    ui.painter().text(
-                        pos2(rect.right() - 12.0, rect.top() + 16.0),
-                        Align2::RIGHT_CENTER,
-                        when,
-                        font::sans(11.0),
-                        c::DIM,
                     );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         d.clone_branch = r.default_branch.clone();

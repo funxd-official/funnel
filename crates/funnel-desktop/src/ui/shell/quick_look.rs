@@ -165,11 +165,18 @@ fn row(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, name: &str
     let secret = var.secret;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.min.y, stroke(1.0, c::LINE));
-    ui.painter().text(
-        pos2(rect.min.x, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        font::mono(12.5),
+    let label = elided(ui, name, font::mono(12.5), c::ACCENT, NAME_W - 10.0);
+    if label.elided {
+        ui.interact(
+            rect.with_max_x(rect.min.x + NAME_W),
+            ui.id().with(("ql-name", name)),
+            Sense::hover(),
+        )
+        .on_hover_text(name);
+    }
+    ui.painter().galley(
+        pos2(rect.min.x, rect.center().y - label.size().y / 2.0),
+        label,
         c::ACCENT,
     );
     let cell = Rect::from_min_max(
@@ -223,13 +230,14 @@ fn row(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, name: &str
             c::TEXT,
         );
     } else if value.is_empty() {
-        p.text(
-            pos2(cell.min.x, y),
-            Align2::LEFT_CENTER,
-            format!("{fallback}  · Globals"),
+        let g = elided(
+            ui,
+            &format!("{fallback}  · Globals"),
             font::mono(12.5),
             c::DIM,
+            cell.width(),
         );
+        p.galley(pos2(cell.min.x, y - g.size().y / 2.0), g, c::DIM);
     } else {
         let g = elided(ui, &value, font::mono(12.5), c::TEXT, cell.width());
         ui.painter().galley(pos2(cell.min.x, y - g.size().y / 2.0), g, c::TEXT);

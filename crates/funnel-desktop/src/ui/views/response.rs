@@ -1064,7 +1064,7 @@ fn failed(
 fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Action)>, out: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.max.y, stroke(1.0, c::LINE));
-    ui.painter().text(
+    let asked = ui.painter().text(
         rect.left_center(),
         Align2::LEFT_CENTER,
         question,
@@ -1091,13 +1091,10 @@ fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Act
         x = r.min.x - 12.0;
     }
     if !value.is_empty() {
-        ui.painter().text(
-            pos2(x, rect.center().y),
-            Align2::RIGHT_CENTER,
-            value,
-            font::mono(11.5),
-            c::MUTED,
-        );
+        // A long address is cut with "…" before the question.
+        let g = crate::ui::kit::elided(ui, value, font::mono(11.5), c::MUTED, x - asked.max.x - 16.0);
+        ui.painter()
+            .galley(pos2(x - g.size().x, rect.center().y - g.size().y / 2.0), g, c::MUTED);
     }
 }
 

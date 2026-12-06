@@ -563,10 +563,11 @@ impl Controller {
         let Some(loaded) = &decode.loaded else {
             return;
         };
+        let name = decode.save_name();
         let path = match super::report::scripted_report_dir() {
-            Some(dir) => dir.join(&decode.name),
+            Some(dir) => dir.join(&name),
             None => {
-                let mut dialog = rfd::FileDialog::new().set_file_name(&decode.name);
+                let mut dialog = rfd::FileDialog::new().set_file_name(&name);
                 if let Some(folder) = funnel_infrastructure::paths::downloads_dir() {
                     dialog = dialog.set_directory(folder);
                 }

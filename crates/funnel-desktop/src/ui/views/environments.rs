@@ -491,7 +491,8 @@ fn value_cell(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, row
                 };
                 (format!("{fb}  · from Globals"), c::DIM)
             };
-            p.text(pos2(x, line_y), Align2::LEFT_CENTER, text, font::mono(13.0), color);
+            let g = crate::ui::kit::elided(ui, &text, font::mono(13.0), color, text_rect.width() - 16.0);
+            p.galley(pos2(x, line_y - g.size().y / 2.0), g, color);
         } else if row.secret && !shown {
             p.text(
                 pos2(x, line_y),
@@ -526,11 +527,10 @@ fn value_cell(ui: &mut Ui, state: &mut AppState, env: Option<EnvironmentId>, row
         }
     }
     if let Some(auto) = &row.auto {
-        ui.painter().text(
-            pos2(cell.min.x + 14.0, cell.max.y - 12.0),
-            Align2::LEFT_CENTER,
-            auto,
-            font::sans(11.5),
+        let g = crate::ui::kit::elided(ui, auto, font::sans(11.5), c::MUTED, cell.width() - 28.0);
+        ui.painter().galley(
+            pos2(cell.min.x + 14.0, cell.max.y - 12.0 - g.size().y / 2.0),
+            g,
             c::MUTED,
         );
     }

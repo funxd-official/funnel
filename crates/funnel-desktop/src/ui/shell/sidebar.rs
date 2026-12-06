@@ -790,20 +790,22 @@ fn history(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     font::mono_strong(font::CAPTION),
                     badge_color(&e.badge),
                 );
-                ui.painter().text(
-                    pos2(rect.min.x + 56.0, top),
-                    Align2::LEFT_CENTER,
-                    &e.name,
-                    font::sans(font::BODY),
-                    c::TEXT,
-                );
-                ui.painter().text(
+                let time = ui.painter().text(
                     pos2(rect.max.x - 12.0, top),
                     Align2::RIGHT_CENTER,
                     local.format("%H:%M").to_string(),
                     font::mono(11.0),
                     c::DIM,
                 );
+                let name = elided(
+                    ui,
+                    &e.name,
+                    font::sans(font::BODY),
+                    c::TEXT,
+                    time.min.x - 8.0 - (rect.min.x + 56.0),
+                );
+                ui.painter()
+                    .galley(pos2(rect.min.x + 56.0, top - name.size().y / 2.0), name, c::TEXT);
                 let status_color = if e.succeeded() { c::OK } else { c::ERR };
                 let status = ui
                     .painter()
@@ -990,29 +992,24 @@ fn env_row(
         p.rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
     }
     mark(p, rect);
-    p.text(
-        pos2(rect.min.x + 34.0, rect.min.y + 17.0),
-        Align2::LEFT_CENTER,
-        name,
-        font::sans(font::BODY + 0.5),
-        c::TEXT,
-    );
-    p.text(
-        pos2(rect.min.x + 34.0, rect.min.y + 35.0),
-        Align2::LEFT_CENTER,
-        meta,
-        font::sans(11.5),
-        c::MUTED,
-    );
+    let x = rect.min.x + 34.0;
+    let mut name_right = rect.max.x - 12.0;
     if to_fill > 0 {
-        p.text(
-            pos2(rect.max.x - 12.0, rect.min.y + 17.0),
-            Align2::RIGHT_CENTER,
-            format!("{to_fill} to fill"),
-            font::sans(11.5),
-            c::ACCENT,
-        );
+        name_right =
+            p.text(
+                pos2(rect.max.x - 12.0, rect.min.y + 17.0),
+                Align2::RIGHT_CENTER,
+                format!("{to_fill} to fill"),
+                font::sans(11.5),
+                c::ACCENT,
+            )
+            .min
+            .x - 8.0;
     }
+    let name = elided(ui, name, font::sans(font::BODY + 0.5), c::TEXT, name_right - x);
+    p.galley(pos2(x, rect.min.y + 17.0 - name.size().y / 2.0), name, c::TEXT);
+    let meta = elided(ui, meta, font::sans(11.5), c::MUTED, rect.max.x - 12.0 - x);
+    p.galley(pos2(x, rect.min.y + 35.0 - meta.size().y / 2.0), meta, c::MUTED);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

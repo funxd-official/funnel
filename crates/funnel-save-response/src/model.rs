@@ -156,10 +156,25 @@ impl LiveResponse {
         match &self.snapshot {
             ResponseSnapshot::Grpc { .. } => true,
             ResponseSnapshot::Rest { .. } => {
-                std::str::from_utf8(&self.raw).is_ok() && !binary_type(self.content_type.as_deref())
+                let ct = self.content_type.as_deref();
+                (std::str::from_utf8(&self.raw).is_ok() || in_named_charset(ct, &self.raw)) && !binary_type(ct)
             }
         }
     }
+}
+
+/// Text in the charset its content-type names (latin-1, Shift_JIS…): the
+/// response panel shows it as text, so it saves as the text shown.
+fn in_named_charset(content_type: Option<&str>, raw: &[u8]) -> bool {
+    let charset = content_type.unwrap_or("").split(';').skip(1).find_map(|p| {
+        let (name, value) = p.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches(['"', '\'']))
+    });
+    charset
+        .and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes()))
+        .is_some_and(|e| e.decode_without_bom_handling_and_without_replacement(raw).is_some())
 }
 
 /// A body that is binary by its content-type. Apps that keep the body as

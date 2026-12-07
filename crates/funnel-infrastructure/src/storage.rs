@@ -150,8 +150,18 @@ fn spaced(yaml: &str) -> String {
     out
 }
 
+/// A file's text without the byte-order mark a Windows editor can put first:
+/// YAML and JSON readers take it for part of the first key.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> StorageResult<T> {
-    match fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| err(&file_label(path), e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(err("Can't read file", e)),
@@ -168,7 +178,7 @@ fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> 
     let (mut out, mut problems) = (Vec::new(), Vec::new());
     let merging = crate::paths::merge_in_progress(workspace);
     for path in paths {
-        let read = fs::read_to_string(&path)
+        let read = read_text(&path)
             .map_err(|e| err(&file_label(&path), e))
             .and_then(|text| {
                 // Conflict markers are expected during a merge: your side
@@ -331,7 +341,7 @@ impl CollectionRepository for YamlCollectionRepository {
         let mut out = Vec::new();
         let local: LocalPaths = read_json(&self.local_paths)?;
         for path in self.collection_files() {
-            let text = fs::read_to_string(&path).map_err(|e| err("Can't read collection", e))?;
+            let text = read_text(&path).map_err(|e| err("Can't read collection", e))?;
             let mut collection: Collection = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
             self.restore_paths(&mut collection, &local);
             out.push(collection);
@@ -404,7 +414,7 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn load_env_template(&self) -> StorageResult<Option<EnvironmentTemplate>> {
         let path = self.root.join(ENV_TEMPLATE);
-        match fs::read_to_string(&path) {
+        match read_text(&path) {
             Ok(text) => serde_yaml::from_str(&text)
                 .map(Some)
                 .map_err(|e| err(&file_label(&path), e)),
@@ -485,7 +495,8 @@ impl YamlCollectionRepository {
             // someone else's repository: from there only a file inside the
             // workspace, and no {{variable}} (a script in it could point that
             // anywhere). This computer's own picks come from `local`.
-            if field.starts_with("multipart:") && (value.contains("{{") || !inside_workspace(Path::new(value.as_str())))
+            if field.starts_with("multipart:")
+                && (value.contains("{{") || !resolves_inside(&self.root, Path::new(value.as_str())))
             {
                 value.clear();
             }
@@ -544,6 +555,21 @@ fn remove_runs(path: &Path, ids: &[String]) -> StorageResult<()> {
 /// no root): what a shared file may point at.
 fn inside_workspace(path: &Path) -> bool {
     !is_machine_path(path) && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// [`inside_workspace`], also once symlinks are followed: a link committed to
+/// the repository (`files/logo.png -> ../.ssh/id_rsa`) can point anywhere.
+fn resolves_inside(root: &Path, rel: &Path) -> bool {
+    if !inside_workspace(rel) {
+        return false;
+    }
+    let full = root.join(rel);
+    match (fs::canonicalize(&full), fs::canonicalize(root)) {
+        (Ok(full), Ok(root)) => full.starts_with(root),
+        // Not there yet, so nothing to read, unless it is a link to nowhere.
+        (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => fs::symlink_metadata(&full).is_err(),
+        _ => false,
+    }
 }
 
 /// A path that only means something on this computer. On Windows `/x` and
@@ -933,8 +959,11 @@ impl LoadRepository for FileLoadRepository {
         let p = Path::new(path);
         let full = if p.is_absolute() {
             p.to_path_buf()
-        } else {
+        } else if resolves_inside(&self.workspace, p) {
             self.workspace.join(p)
+        } else {
+            // Checked on reading: the link may have come in with a pull.
+            return Err(StorageError("it leads outside the workspace".into()));
         };
         // Short reasons: the message is shown in the app, not a log.
         fs::read_to_string(&full).map_err(|e| {
@@ -1155,6 +1184,27 @@ mod history_prune_tests {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    /// Notepad and other Windows editors can save UTF-8 with a BOM first.
+    #[test]
+    fn a_collection_saved_with_a_byte_order_mark_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let collections = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let shop = Collection::new("Shop");
+        collections.save(&shop).unwrap();
+        let file = fs::read_dir(ws.join("collections"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("\u{feff}{text}")).unwrap();
+        let (read, problems) = collections.load_readable().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(read, [shop]);
+    }
 
     /// Saving one used to delete the other.
     #[test]
@@ -1731,6 +1781,58 @@ mod tests {
         }
         repo.delete_test(t.id).unwrap();
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// A teammate commits `files/logo.png -> ../.ssh/id_rsa`: it is inside the
+    /// workspace by name only, so neither an upload nor a data file reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_workspace_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("files")).unwrap();
+        fs::write(dir.path().join("id_rsa"), "secret").unwrap();
+        fs::write(ws.join("files/real.csv"), "a\n1\n").unwrap();
+        symlink("../../id_rsa", ws.join("files/logo.png")).unwrap();
+        symlink("../../nowhere", ws.join("files/later.png")).unwrap();
+
+        let repo = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let field = |value: &str| funnel_domain::MultipartField {
+            enabled: true,
+            key: "f".into(),
+            value: value.into(),
+            is_file: true,
+        };
+        let mut http = HttpRequest::default();
+        http.body.multipart = [
+            "files/logo.png",
+            "files/later.png",
+            "files/real.csv",
+            "files/missing.png",
+        ]
+        .map(field)
+        .to_vec();
+        let mut c = Collection::new("Shared");
+        c.nodes
+            .push(Node::Request(Request::new("Upload", RequestKind::Http(http))));
+        let yaml = serde_yaml::to_string(&c).unwrap();
+        let c = repo
+            .restore_from_git(YamlFormat.parse_collection(&yaml).unwrap())
+            .unwrap();
+        let RequestKind::Http(h) = &c.requests()[0].kind else {
+            panic!()
+        };
+        let values: Vec<String> = h.body.multipart.iter().map(|f| f.value.clone()).collect();
+        let inside = |rel: &str| ws.join(rel).to_string_lossy().into_owned();
+        assert_eq!(
+            values,
+            ["", "", &inside("files/real.csv"), &inside("files/missing.png")]
+        );
+
+        let loads = FileLoadRepository::new(ws.clone(), dir.path().join("load_runs.jsonl"));
+        assert!(loads.read_data_file("files/logo.png").is_err());
+        assert_eq!(loads.read_data_file("files/real.csv").unwrap(), "a\n1\n");
     }
 
     #[test]

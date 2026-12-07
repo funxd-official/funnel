@@ -2,9 +2,10 @@ use crate::body::error_chain;
 use crate::proto::{parse_message, ProtoxRegistry};
 use async_trait::async_trait;
 use funnel_application::ports::{GrpcTransport, Phase, PreparedGrpc, ProgressSink};
+use funnel_domain::request::GrpcTransportKind;
 use funnel_domain::{RequestError, Response, ResponseStatus, Timing};
 use prost::Message;
-use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
+use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor, SerializeOptions};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,11 +17,235 @@ use tonic::{Code, Status};
 /// Unary gRPC calls built at runtime from .proto descriptors.
 pub struct TonicGrpcTransport {
     registry: Arc<ProtoxRegistry>,
+    /// For gRPC-Web, built on first use: it reads the system's certificates.
+    web: std::sync::OnceLock<Result<reqwest::Client, String>>,
 }
 
 impl TonicGrpcTransport {
     pub fn new(registry: Arc<ProtoxRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            web: Default::default(),
+        }
+    }
+}
+
+impl TonicGrpcTransport {
+    fn web_client(&self) -> Result<reqwest::Client, RequestError> {
+        self.web
+            .get_or_init(|| crate::grpc_web::client(false).map_err(|e| e.sentence()))
+            .clone()
+            .map_err(RequestError::Other)
+    }
+
+    /// Normal gRPC. The flag says the server didn't take the call as gRPC at
+    /// all, so sending it again another way can't run it twice.
+    async fn native(
+        &self,
+        call: &PreparedGrpc,
+        method: &MethodDescriptor,
+        message: DynamicMessage,
+        progress: &ProgressSink,
+    ) -> (Result<Response, RequestError>, bool) {
+        let host = call.address.clone();
+        let timeout_secs = call.timeout.as_secs() as u32;
+
+        let started = Instant::now();
+        let phase = |name: &str, done_ms: Option<f64>| {
+            progress(Phase {
+                name: name.into(),
+                done_ms,
+            })
+        };
+        let connecting = if call.tls {
+            "Connected · TLS handshake"
+        } else {
+            "Connected"
+        };
+        phase(connecting, None);
+        let channel = match connect(&call.address, call.tls, call.timeout).await {
+            Ok(channel) => channel,
+            // Nothing was sent yet. A server that is too slow is slow either way.
+            Err(e) => {
+                let slow = matches!(e, RequestError::Timeout { .. });
+                return (Err(e), !slow);
+            }
+        };
+        let connect_ms = ms(started);
+        phase(connecting, Some(connect_ms));
+
+        let mut client = tonic::client::Grpc::new(channel)
+            .max_decoding_message_size(call.max_message_bytes)
+            .max_encoding_message_size(call.max_message_bytes);
+        if let Err(e) = client.ready().await {
+            return (Err(RequestError::Other(error_chain(&e))), true);
+        }
+        let prepared = metadata(&call.metadata).and_then(|metadata| {
+            let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", call.service, call.method))
+                .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;
+            Ok((request(message, metadata, call.timeout), path))
+        });
+        let (request, path) = match prepared {
+            Ok(p) => p,
+            Err(e) => return (Err(e), false),
+        };
+
+        phase("Waiting for response", None);
+        let codec = DynamicCodec(method.output());
+        let Ok(result) = tokio::time::timeout(call.timeout, client.unary(request, path, codec)).await else {
+            return (
+                Err(RequestError::Timeout {
+                    after_secs: timeout_secs,
+                }),
+                false,
+            );
+        };
+        let total = ms(started);
+        phase("Waiting for response", Some(total - connect_ms));
+
+        let timing = Timing {
+            total_ms: total,
+            phases: vec![
+                ("Connect".into(), connect_ms),
+                ("Server processing & transfer".into(), total - connect_ms),
+            ],
+        };
+        match result {
+            Ok(resp) => {
+                let (metadata, msg, _) = resp.into_parts();
+                (Ok(answer(&msg, metadata_pairs(&metadata), timing)), false)
+            }
+            Err(status) => {
+                // A connection that broke says nothing by itself: the call may
+                // have run. Only a server that answers no gRPC at all didn't run it.
+                let broke = std::error::Error::source(&status).is_some();
+                let foreign = not_grpc(&status) || broke && !speaks_grpc(call, method).await;
+                (
+                    status_to_result(status, method.parent_pool(), &host, timing, timeout_secs),
+                    foreign,
+                )
+            }
+        }
+    }
+
+    /// The call over gRPC-Web. The flag says the server answered as gRPC-Web
+    /// (with a message or a gRPC status), whatever the answer was.
+    async fn web(
+        &self,
+        call: &PreparedGrpc,
+        method: &MethodDescriptor,
+        message: &DynamicMessage,
+        progress: &ProgressSink,
+        first_try_ms: Option<f64>,
+    ) -> (Result<Response, RequestError>, bool) {
+        let started = Instant::now();
+        let name = "Waiting for response · gRPC-Web";
+        progress(Phase {
+            name: name.into(),
+            done_ms: None,
+        });
+        let sent = async {
+            let client = self.web_client()?;
+            let metadata = metadata(&call.metadata)?;
+            let url = crate::grpc_web::url(&call.address, call.tls, &call.service, &call.method);
+            let bytes = message.encode_to_vec();
+            crate::grpc_web::call(
+                &client,
+                &url,
+                &call.address,
+                metadata,
+                &bytes,
+                call.timeout,
+                call.max_message_bytes,
+            )
+            .await
+            .map_err(crate::grpc_web::WebError::into_request_error)
+        };
+        let reply = match sent.await {
+            Ok(reply) => reply,
+            Err(e) => return (Err(e), false),
+        };
+        let took = ms(started);
+        progress(Phase {
+            name: name.into(),
+            done_ms: Some(took),
+        });
+        let mut phases = Vec::new();
+        if let Some(first) = first_try_ms {
+            phases.push((funnel_domain::response::GRPC_FIRST_TRY.to_string(), first));
+        }
+        phases.push(("gRPC-Web".to_string(), took));
+        // The server's own time: a test's time check must not count the refused try.
+        let timing = Timing { total_ms: took, phases };
+        let secs = call.timeout.as_secs() as u32;
+        let result = match reply.result {
+            Ok((bytes, trailers)) => match DynamicMessage::decode(method.output(), bytes.as_slice()) {
+                Ok(msg) => Ok(answer(&msg, metadata_pairs(&trailers), timing)),
+                Err(e) => Err(RequestError::Other(format!(
+                    "The answer isn't a {}: {e}",
+                    method.output().name()
+                ))),
+            },
+            Err(status) => status_to_result(status, method.parent_pool(), &call.address, timing, secs),
+        };
+        // The HTTP headers are what says it came over gRPC-Web.
+        (
+            result.map(|mut r| {
+                r.headers = reply.headers;
+                r
+            }),
+            true,
+        )
+    }
+}
+
+/// An OK answer.
+fn answer(msg: &DynamicMessage, trailers: Vec<(String, String)>, timing: Timing) -> Response {
+    Response {
+        status: ResponseStatus::Grpc {
+            code: 0,
+            name: "OK".into(),
+            message: String::new(),
+        },
+        headers: Vec::new(),
+        trailers,
+        body: to_json(msg),
+        raw: Default::default(),
+        size_bytes: msg.encoded_len(),
+        truncated: false,
+        timing,
+    }
+}
+
+/// What came back isn't a gRPC answer, and the call can't have run: the
+/// other side doesn't speak HTTP/2 (its HTTP/1.1 words read as a broken
+/// frame), an HTTP server refused the request itself (a 4xx without a gRPC
+/// status), or it sent a page where the message should be. A status a gRPC
+/// server sent is an answer, and so is a proxy's 5xx: the call may have run.
+fn not_grpc(status: &Status) -> bool {
+    let chain = std::error::Error::source(status).map(error_chain).unwrap_or_default();
+    chain.contains("frame with invalid size")
+        || status.message().contains("mapped from HTTP status code 4")
+        || status.message().contains("invalid compression flag")
+}
+
+/// Whether the server answers gRPC at all, asked with a method no server
+/// has: a gRPC server says so in a status, anything else breaks again.
+async fn speaks_grpc(call: &PreparedGrpc, method: &MethodDescriptor) -> bool {
+    let wait = call.timeout.min(Duration::from_secs(5));
+    let Ok(channel) = connect(&call.address, call.tls, wait).await else {
+        return false;
+    };
+    let mut client = tonic::client::Grpc::new(channel);
+    if client.ready().await.is_err() {
+        return false;
+    }
+    let nothing = tonic::Request::new(DynamicMessage::new(method.input()));
+    let path = http::uri::PathAndQuery::from_static("/funnel.Probe/None");
+    match tokio::time::timeout(wait, client.unary(nothing, path, DynamicCodec(method.output()))).await {
+        Ok(Err(status)) => std::error::Error::source(&status).is_none() && !not_grpc(&status),
+        // Slow or (oddly) fine: it is there, so nothing is sent a second time.
+        Ok(Ok(_)) | Err(_) => true,
     }
 }
 
@@ -40,83 +265,23 @@ impl GrpcTransport for TonicGrpcTransport {
             line: i.line,
             message: i.message,
         })?;
-
-        let host = call.address.clone();
-        let timeout_secs = call.timeout.as_secs() as u32;
-
-        let started = Instant::now();
-        let phase = |name: &str, done_ms: Option<f64>| {
-            progress(Phase {
-                name: name.into(),
-                done_ms,
-            })
-        };
-
-        phase(
-            if call.tls {
-                "Connected · TLS handshake"
-            } else {
-                "Connected"
-            },
-            None,
-        );
-        let channel = connect(&call.address, call.tls, call.timeout).await?;
-        let connect_ms = ms(started);
-        phase(
-            if call.tls {
-                "Connected · TLS handshake"
-            } else {
-                "Connected"
-            },
-            Some(connect_ms),
-        );
-
-        let mut client = tonic::client::Grpc::new(channel)
-            .max_decoding_message_size(call.max_message_bytes)
-            .max_encoding_message_size(call.max_message_bytes);
-        client.ready().await.map_err(|e| RequestError::Other(error_chain(&e)))?;
-
-        let request = request(message, metadata(&call.metadata)?, call.timeout);
-        let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", call.service, call.method))
-            .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;
-
-        phase("Waiting for response", None);
-        let codec = DynamicCodec(method.output());
-        let result = tokio::time::timeout(call.timeout, client.unary(request, path, codec))
-            .await
-            .map_err(|_| RequestError::Timeout {
-                after_secs: timeout_secs,
-            })?;
-        let total = ms(started);
-        phase("Waiting for response", Some(total - connect_ms));
-
-        let timing = Timing {
-            total_ms: total,
-            phases: vec![
-                ("Connect".into(), connect_ms),
-                ("Server processing & transfer".into(), total - connect_ms),
-            ],
-        };
-        match result {
-            Ok(resp) => {
-                let (metadata, msg, _) = resp.into_parts();
-                let size = msg.encoded_len();
-                Ok(Response {
-                    status: ResponseStatus::Grpc {
-                        code: 0,
-                        name: "OK".into(),
-                        message: String::new(),
-                    },
-                    headers: Vec::new(),
-                    trailers: metadata_pairs(&metadata),
-                    body: to_json(&msg),
-                    raw: Default::default(),
-                    size_bytes: size,
-                    truncated: false,
-                    timing,
-                })
+        match call.transport {
+            GrpcTransportKind::Grpc => self.native(&call, &method, message, &progress).await.0,
+            GrpcTransportKind::GrpcWeb => self.web(&call, &method, &message, &progress, None).await.0,
+            GrpcTransportKind::Auto => {
+                let started = Instant::now();
+                let (first, foreign) = self.native(&call, &method, message.clone(), &progress).await;
+                if !foreign {
+                    return first;
+                }
+                let (second, spoke_web) = self.web(&call, &method, &message, &progress, Some(ms(started))).await;
+                // Not gRPC-Web either: the first answer is the one to show.
+                if spoke_web {
+                    second
+                } else {
+                    first
+                }
             }
-            Err(status) => status_to_result(status, method.parent_pool(), &host, timing, timeout_secs),
         }
     }
 

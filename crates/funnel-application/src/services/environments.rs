@@ -38,7 +38,8 @@ impl EnvironmentService {
                 var.global = value;
             }
         }
-        (set, problem)
+        // Secrets that couldn't be read look empty: say so.
+        (set, problem.or(self.secrets.take_error().map(StorageError)))
     }
 
     pub fn save(&self, set: &EnvironmentSet) -> StorageResult<()> {
@@ -132,6 +133,27 @@ mod tests {
         fn delete(&self, key: &str) {
             self.0.lock().unwrap().remove(key);
         }
+    }
+
+    #[test]
+    fn a_keychain_that_cant_be_read_is_reported() {
+        struct Locked;
+        impl SecretStore for Locked {
+            fn get(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) {}
+            fn take_error(&self) -> Option<String> {
+                Some("locked".into())
+            }
+        }
+        let service = EnvironmentService::new(Arc::new(MemRepo::default()), Arc::new(Locked), "ws");
+        assert_eq!(service.load().1.map(|e| e.to_string()).as_deref(), Some("locked"));
+        let fine = EnvironmentService::new(Arc::new(MemRepo::default()), Arc::new(MemSecrets::default()), "ws");
+        assert!(fine.load().1.is_none());
     }
 
     #[test]

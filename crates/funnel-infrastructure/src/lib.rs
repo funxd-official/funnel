@@ -4,6 +4,7 @@ mod body;
 pub mod git;
 pub mod git_hosts;
 pub mod grpc;
+mod grpc_web;
 pub mod http;
 pub mod load;
 pub mod oauth_apps;

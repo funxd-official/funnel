@@ -913,25 +913,8 @@ fn case_row(ui: &mut Ui, case: &CaseResult, show_iteration: bool, open: bool) ->
         font::mono_strong(font::CAPTION),
         badge_color(&case.badge),
     );
-    let name = ui
-        .painter()
-        .layout_no_wrap(case.request_name.clone(), font::sans(font::BODY), c::TEXT);
-    let name_w = name.size().x;
-    ui.painter()
-        .galley(pos2(x + 40.0, y - name.size().y / 2.0), name, c::TEXT);
-    let mut where_ = format!("Step {}", case.step + 1);
-    if show_iteration {
-        where_.push_str(&format!(" · iteration {}", case.iteration));
-    }
-    ui.painter().text(
-        pos2(x + 52.0 + name_w, y),
-        Align2::LEFT_CENTER,
-        where_,
-        font::sans(11.0),
-        c::DIM,
-    );
-
-    // Right: status · time.
+    // Right first (status · time), so the name is cut with "…" before it.
+    let mut right = rect.max.x - 14.0;
     if case.outcome != CaseOutcome::Skipped {
         let ok_status = case.error.is_none() && !case.status.starts_with(['4', '5']) && case.status != "UNAVAILABLE";
         let status_color = if ok_status && case.status == "OK" || case.status.starts_with(['2', '3']) {
@@ -944,14 +927,23 @@ fn case_row(ui: &mut Ui, case: &CaseResult, show_iteration: bool, open: bool) ->
         let tw = tg.size().x;
         ui.painter()
             .galley(pos2(rect.max.x - 14.0 - tw, y - tg.size().y / 2.0), tg, c::DIM);
-        ui.painter().text(
-            pos2(rect.max.x - 14.0 - tw, y),
-            Align2::RIGHT_CENTER,
-            &case.status,
-            font::mono(11.5),
-            status_color,
-        );
+        let sg = crate::ui::kit::elided(ui, &case.status, font::mono(11.5), status_color, rect.width() * 0.3);
+        right = rect.max.x - 14.0 - tw - sg.size().x;
+        ui.painter()
+            .galley(pos2(right, y - sg.size().y / 2.0), sg, status_color);
     }
+    let mut where_ = format!("Step {}", case.step + 1);
+    if show_iteration {
+        where_.push_str(&format!(" · iteration {}", case.iteration));
+    }
+    let wg = ui.painter().layout_no_wrap(where_, font::sans(11.0), c::DIM);
+    let name_max = right - 16.0 - wg.size().x - 12.0 - (x + 40.0);
+    let name = crate::ui::kit::elided(ui, &case.request_name, font::sans(font::BODY), c::TEXT, name_max);
+    let name_w = name.size().x;
+    ui.painter()
+        .galley(pos2(x + 40.0, y - name.size().y / 2.0), name, c::TEXT);
+    ui.painter()
+        .galley(pos2(x + 52.0 + name_w, y - wg.size().y / 2.0), wg, c::DIM);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 

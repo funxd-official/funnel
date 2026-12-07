@@ -401,6 +401,18 @@ impl DecodeTool {
         };
         self.name = format!("{stem}.{}", self.kind().extension());
     }
+
+    /// The name a save uses: only the part after the last `/` or `\` (a typed
+    /// `..\..\x.pdf` would otherwise save outside the chosen folder), spaces and
+    /// dots around it dropped (Windows refuses a name ending in them),
+    /// "decoded.<ext>" when nothing is left.
+    pub fn save_name(&self) -> String {
+        let name = self.name.rsplit(['/', '\\']).next().unwrap_or_default();
+        match name.trim().trim_end_matches(['.', ' ']) {
+            n if n.trim_matches(['.', ' ']).is_empty() => format!("decoded.{}", self.kind().extension()),
+            n => n.to_string(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -542,5 +554,26 @@ mod tests {
         d.kind = Some(FileType::Png);
         d.name_after_kind();
         assert_eq!(d.name, "report.final");
+    }
+
+    #[test]
+    fn a_blank_name_saves_as_decoded() {
+        let mut d = DecodeTool {
+            kind: Some(FileType::Pdf),
+            ..Default::default()
+        };
+        for (typed, saved) in [
+            ("   ", "decoded.pdf"),
+            (" . ", "decoded.pdf"),
+            ("", "decoded.pdf"),
+            (" a.pdf. ", "a.pdf"),
+            ("..\\..\\escape.pdf", "escape.pdf"),
+            ("sub/escape2.pdf", "escape2.pdf"),
+            ("../", "decoded.pdf"),
+            ("..", "decoded.pdf"),
+        ] {
+            d.name = typed.into();
+            assert_eq!(d.save_name(), saved, "{typed:?}");
+        }
     }
 }

@@ -493,6 +493,7 @@ impl Controller {
                     ttl: Duration::from_secs(10),
                     error: true,
                     links: Vec::new(),
+                    note: None,
                 });
             }
         }
@@ -547,6 +548,7 @@ impl Controller {
             ttl: Duration::from_secs(10),
             error: false,
             links: Vec::new(),
+            note: None,
         });
         self.refresh_accounts(state);
     }
@@ -583,6 +585,7 @@ impl Controller {
                     ttl: Duration::from_secs(10),
                     error: true,
                     links: Vec::new(),
+                    note: None,
                 });
             }
             _ => state.toast_error(e.0),
@@ -829,6 +832,7 @@ impl Controller {
                     ttl: super::UNDO_WINDOW,
                     error: false,
                     links: Vec::new(),
+                    note: None,
                 });
                 state.git.tab = GitTab::Changes;
             }
@@ -1146,6 +1150,7 @@ impl Controller {
             ttl: super::UNDO_WINDOW,
             error: false,
             links: Vec::new(),
+            note: None,
         });
         self.git_refresh(state);
     }
@@ -1466,6 +1471,7 @@ impl Controller {
                 ttl: Duration::from_secs(60),
                 error: false,
                 links: Vec::new(),
+                note: None,
             });
             return;
         }

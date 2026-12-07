@@ -119,6 +119,44 @@ fn two_columns(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut 
     });
 }
 
+/// The servers Auto found to take only gRPC-Web, each with Forget.
+fn remembered_servers(ui: &mut Ui, hosts: &mut Vec<String>) {
+    if hosts.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Remembered servers · {} (gRPC-Web)", hosts.len()))
+                .font(font::sans(12.5))
+                .color(c::TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if hosts.len() > 1 && small_link(ui, "Forget all", c::SOFT).clicked() {
+                hosts.clear();
+            }
+        });
+    });
+    let mut forget = None;
+    for (i, host) in hosts.iter().enumerate() {
+        ui.horizontal(|ui| {
+            mono(ui, host.clone(), c::SOFT);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if small_link(ui, "Forget", c::SOFT).clicked() {
+                    forget = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = forget {
+        hosts.remove(i);
+    }
+    muted(
+        ui,
+        "Forget a server if its setup changed. Funnel checks it again on the next request.",
+    );
+}
+
 fn requests(ui: &mut Ui, s: &mut Settings) {
     two_columns(
         ui,
@@ -155,6 +193,17 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
             setting_row(ui, "Max message size", "Larger responses are rejected", |ui| {
                 number(ui, &mut s.grpc_max_message_mb, "MB")
             });
+            setting_row(
+                ui,
+                "Transport",
+                "Auto tries normal gRPC first, and gRPC-Web when a server doesn't take it",
+                |ui| {
+                    use funnel_domain::request::GrpcTransportKind::{Auto, Grpc, GrpcWeb};
+                    let options = [Auto, Grpc, GrpcWeb].map(|kind| (kind, kind.label()));
+                    segmented(ui, &mut s.grpc_transport, &options);
+                },
+            );
+            remembered_servers(ui, &mut s.grpc_web_hosts);
             ui.add_space(18.0);
             caption(ui, "Editor");
             ui.add_space(4.0);
@@ -409,6 +458,7 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.follow_redirects = d.follow_redirects;
             s.verify_tls = d.verify_tls;
             s.grpc_max_message_mb = d.grpc_max_message_mb;
+            s.grpc_transport = d.grpc_transport;
             s.ws_keep_messages = d.ws_keep_messages;
             s.schema_check = d.schema_check;
             s.format_json_on_paste = d.format_json_on_paste;

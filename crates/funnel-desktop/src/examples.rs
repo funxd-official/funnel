@@ -359,6 +359,12 @@ mod tests {
             "saved as received"
         );
         assert!(live(&response(201, "{}")).can_save_as_example());
+        let mut latin = response(200, "café");
+        latin.headers = vec![("Content-Type".into(), "text/plain; charset=iso-8859-1".into())];
+        latin.raw = b"caf\xe9".to_vec().into();
+        assert!(live(&latin).can_save_as_example(), "text in the charset it names");
+        latin.headers = vec![("Content-Type".into(), "text/plain".into())];
+        assert!(!live(&latin).can_save_as_example(), "not UTF-8 and no charset named");
     }
 
     /// Send → Save as example → YAML on disk → tab open; the request in the

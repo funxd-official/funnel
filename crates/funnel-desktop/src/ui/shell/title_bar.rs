@@ -233,13 +233,15 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 ui.painter().rect_filled(r, 3, c::INPUT);
             }
             ui.painter().circle_filled(r.left_center() + vec2(12.0, 0.0), 3.5, dot);
-            ui.painter().text(
-                r.left_center() + vec2(24.0, 0.0),
-                Align2::LEFT_CENTER,
-                &env.name,
-                font::sans(font::BODY),
-                c::TEXT,
-            );
+            // Up to the ✓ on the right (24 px in from each side).
+            let name = crate::ui::kit::elided(ui, &env.name, font::sans(font::BODY), c::TEXT, r.width() - 48.0);
+            let resp = if name.elided {
+                resp.on_hover_text(&env.name)
+            } else {
+                resp
+            };
+            ui.painter()
+                .galley(r.left_center() + vec2(24.0, -name.size().y / 2.0), name, c::TEXT);
             if Some(env.id) == state.envs.active {
                 crate::ui::kit::icons::mark(ui.painter(), r.right_center() - vec2(14.0, 0.0), true, c::ACCENT);
             }

@@ -269,12 +269,7 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
                         out.push(Action::AskRename(RenameTarget::LoadTest(id)));
                     }
                 });
-                let kind = if preview.grpc {
-                    "options shown for gRPC"
-                } else {
-                    "options shown for REST"
-                };
-                target_line(ui, &preview.target, &format!("· {kind}"));
+                target_line(ui, &preview.target, "");
             });
         },
         |ui, out| {
@@ -317,6 +312,11 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
                     ui.set_max_width(w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     form_body(ui, &mut test, &preview, &requests, scripted, env.as_deref(), out);
+                    // Without the panel on the right, the limits are the form's last section.
+                    if !side {
+                        rule(ui);
+                        pass_if(ui, &mut test.limits, false);
+                    }
                 });
         });
     let foot = Rect::from_min_max(pos2(left.min.x, left.max.y - footer_h), left.max);
@@ -326,7 +326,7 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
 
     if side {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(16.0, 16.0))));
-        side_panel(&mut child, state, id, &preview, out);
+        side_panel(&mut child, state, id, &preview, &mut test.limits, out);
     }
     ui.allocate_rect(body, Sense::hover());
 
@@ -365,14 +365,37 @@ fn rule(ui: &mut Ui) {
 
 /// Label on the left, control and a short hint on the right.
 fn row(ui: &mut Ui, label: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
+    row_at(ui, LABEL_W, (label, ""), hint, control);
+}
+
+/// A row whose label has a "?" that explains it on hover.
+fn row_help(ui: &mut Ui, label: &str, help: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
+    row_at(ui, LABEL_W, (label, help), hint, control);
+}
+
+fn row_at(ui: &mut Ui, label_w: f32, (label, help): (&str, &str), hint: &str, control: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
     // Each row gets its own id space: two segmented controls never clash.
     ui.push_id(label, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, 28.0), Sense::hover());
-            ui.painter()
+            let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), Sense::hover());
+            let text = ui
+                .painter()
                 .text(r.left_center(), Align2::LEFT_CENTER, label, font::sans(12.5), c::TEXT);
+            if !help.is_empty() {
+                let at = pos2(text.right() + 13.0, r.center().y);
+                let icon = Rect::from_center_size(at, vec2(20.0, 20.0));
+                let resp = ui.interact(icon, ui.id().with("help"), Sense::hover());
+                let color = if resp.hovered() { c::ACCENT } else { c::MUTED };
+                ui.painter().circle_stroke(at, 7.0, stroke(1.0, color));
+                ui.painter()
+                    .text(at, Align2::CENTER_CENTER, "?", font::strong(10.0), color);
+                resp.on_hover_ui(|ui| {
+                    ui.set_max_width(320.0);
+                    ui.label(help);
+                });
+            }
             control(ui);
             if !hint.is_empty() {
                 ui.add_space(4.0);
@@ -526,38 +549,43 @@ fn form_body(
 
     rule(ui);
     section(ui, "Load");
-    row(ui, "Concurrency", "Calls sent in parallel.", |ui| {
+    row_help(ui, "Concurrency", HELP_CONCURRENCY, "Calls sent in parallel.", |ui| {
         num(ui, &mut test.concurrency, "workers", 1)
     });
-    row(ui, "Rate limit", "Leave empty for no limit.", |ui| {
+    row_help(ui, "Rate limit", HELP_RATE, "Leave empty for no limit.", |ui| {
         opt_num(ui, &mut test.rate, "rps", "")
     });
-    row(ui, "Ramp-up", "Optional.", |ui| {
+    row_help(ui, "Ramp-up", HELP_RAMP, "", |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        opt_num(ui, &mut test.ramp_from, "", "from");
-        ui.label(RichText::new("→").font(font::sans(12.5)).color(c::MUTED));
-        ui.label(
-            RichText::new(test.concurrency.to_string())
-                .font(font::mono(12.5))
-                .color(c::SOFT),
-        );
-        ui.label(RichText::new("over").font(font::sans(12.0)).color(c::MUTED));
-        num(ui, &mut test.ramp_secs, "s", 0);
+        let words = |ui: &mut Ui, text: String| {
+            ui.label(RichText::new(text).font(font::sans(12.0)).color(c::MUTED));
+        };
+        words(ui, "Start at".into());
+        opt_num(ui, &mut test.ramp_from, "workers", "off");
+        words(ui, format!("and reach {} over", test.concurrency));
+        // Saved as a number: 0 is "no ramp-up", shown as an empty box.
+        let mut secs = Some(test.ramp_secs).filter(|s| *s > 0);
+        opt_num(ui, &mut secs, "s", "off");
+        test.ramp_secs = secs.unwrap_or(0);
     });
+    // Under the row: next to two boxes there is no room for it.
+    let ramp = ramp_hint(test.ramp_from, test.ramp_secs, test.concurrency);
+    if !ramp.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(LABEL_W + 8.0);
+            ui.label(RichText::new(ramp).font(font::sans(11.5)).color(c::ACCENT));
+        });
+    }
 
     rule(ui);
-    section(
-        ui,
-        if preview.grpc {
-            "Connection · gRPC"
-        } else {
-            "Connection · REST"
-        },
-    );
+    section(ui, "Connection");
     if preview.grpc {
-        row(ui, "Connections", "Shared HTTP/2 connections.", |ui| {
-            num(ui, &mut test.connections, "", 1)
-        });
+        row(
+            ui,
+            "Connections",
+            "Shared HTTP/2 connections. gRPC-Web: one per worker.",
+            |ui| num(ui, &mut test.connections, "", 1),
+        );
     }
     row(ui, "Timeout per call", "Calls slower than this fail.", |ui| {
         num(ui, &mut test.timeout_secs, "s", 1)
@@ -566,8 +594,12 @@ fn form_body(
     rule(ui);
     section(ui, "Data");
     let mut from_file = test.data_file.is_some();
-    row(ui, if preview.grpc { "Message" } else { "Body" }, "", |ui| {
-        if segmented(ui, &mut from_file, &[(false, "From request"), (true, "Data file")]) {
+    let from = match env {
+        Some(_) => "From environment",
+        None => "None",
+    };
+    row(ui, "Variables", "", |ui| {
+        if segmented(ui, &mut from_file, &[(false, from), (true, "Data file")]) {
             test.data_file = from_file.then(String::new);
         }
     });
@@ -604,39 +636,69 @@ fn form_body(
             );
         }
     });
+}
 
-    rule(ui);
-    section(ui, "Pass if");
-    ui.label(
-        RichText::new("The report says Passed only when every limit below holds. Leave a box empty to skip it.")
-            .font(font::sans(11.5))
-            .color(c::DIM),
-    );
-    // One limit per row, each saying what it checks (all four on one line
-    // are wider than the form).
-    let l = &mut test.limits;
+const HELP_CONCURRENCY: &str =
+    "How many calls run at the same time. Each worker sends a call, waits for the answer, then sends the next one.";
+const HELP_RATE: &str =
+    "The most calls per second, across all workers. Empty: workers send as fast as the server answers.";
+const HELP_RAMP: &str = "Starts with a few workers and adds more until it reaches Concurrency, so the server isn't hit by all of them at once.\n\nExample: start at 1 and reach 10 over 30 s adds one worker about every 3 s.\n\nEmpty: all workers start together.";
+const HELP_P95: &str =
+    "95 of every 100 calls were faster than this. It shows what most users get, without the few slowest calls.";
+const HELP_P99: &str =
+    "99 of every 100 calls were faster than this. It catches the rare slow calls that an average hides.";
+
+/// Why a filled Ramp-up does nothing: it only runs with both boxes, and from fewer workers.
+fn ramp_hint(from: Option<u32>, secs: u32, concurrency: u32) -> &'static str {
+    match (from, secs > 0) {
+        (Some(_), false) | (None, true) => "Fill both boxes to ramp up; with one it is off.",
+        (Some(start), true) if start >= concurrency => "Start with fewer workers than Concurrency; now it is off.",
+        _ => "",
+    }
+}
+
+/// The limits a run must keep to pass. In the side panel (`narrow`) the rows
+/// have no room for their hints.
+fn pass_if(ui: &mut Ui, l: &mut Limits, narrow: bool) {
+    let (label_w, about) = if narrow {
+        (120.0, "Every limit must hold. Empty: skipped.")
+    } else {
+        section(ui, "Pass if");
+        (
+            LABEL_W,
+            "The report says Passed only when every limit below holds. Leave a box empty to skip it.",
+        )
+    };
+    ui.add(egui::Label::new(RichText::new(about).font(font::sans(11.5)).color(c::DIM)).wrap());
     let avg = latency_hint(
         l.avg_ms,
         "the average call takes",
         "Mean time per call, e.g. 3000 ms = 3 s.",
     );
-    row(ui, "Average latency", &avg, |ui| {
-        opt_num(ui, &mut l.avg_ms, "ms", "off")
-    });
     let p95 = latency_hint(l.p95_ms, "95% of calls take", "95% of calls must be faster than this.");
-    row(ui, "p95 latency", &p95, |ui| opt_num(ui, &mut l.p95_ms, "ms", "off"));
     let p99 = latency_hint(
         l.p99_ms,
         "99% of calls take",
         "99% of calls must be faster; catches rare spikes.",
     );
-    row(ui, "p99 latency", &p99, |ui| opt_num(ui, &mut l.p99_ms, "ms", "off"));
     let errors = match l.error_pct {
         Some(e) if e <= 0.0 => "Passes only when no call fails.".into(),
         Some(e) => format!("Passes when at most {} of calls fail.", limit_label(e)),
         None => "Share of calls that fail (any status but OK).".into(),
     };
-    row(ui, "Error rate", &errors, |ui| opt_pct(ui, &mut l.error_pct, "off"));
+    let hint = |text: &str| if narrow { String::new() } else { text.to_string() };
+    row_at(ui, label_w, ("Average latency", ""), &hint(&avg), |ui| {
+        opt_num(ui, &mut l.avg_ms, "ms", "off")
+    });
+    row_at(ui, label_w, ("p95 latency", HELP_P95), &hint(&p95), |ui| {
+        opt_num(ui, &mut l.p95_ms, "ms", "off")
+    });
+    row_at(ui, label_w, ("p99 latency", HELP_P99), &hint(&p99), |ui| {
+        opt_num(ui, &mut l.p99_ms, "ms", "off")
+    });
+    row_at(ui, label_w, ("Error rate", ""), &hint(&errors), |ui| {
+        opt_pct(ui, &mut l.error_pct, "off")
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -730,8 +792,29 @@ fn start_row(
 }
 
 /// Paste a command to fill the form; the same settings as a ghz / oha command.
-fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadPreview, out: &mut Vec<Action>) {
+fn side_panel(
+    ui: &mut Ui,
+    state: &mut AppState,
+    id: LoadTestId,
+    preview: &LoadPreview,
+    limits: &mut Limits,
+    out: &mut Vec<Action>,
+) {
+    // In a short window it scrolls instead of running over the status bar.
+    ScrollArea::vertical().id_salt("load_side").show(ui, |ui| {
+        side_content(ui, state, id, preview, out);
+        ui.add_space(12.0);
+        caption(ui, "Pass if");
+        ui.spacing_mut().item_spacing.y = 0.0;
+        pass_if(ui, limits, true);
+        ui.add_space(12.0);
+    });
+    side_note(ui, preview.grpc);
+}
+
+fn side_content(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadPreview, out: &mut Vec<Action>) {
     ui.spacing_mut().item_spacing.y = 6.0;
+    ui.set_width(ui.available_width());
     caption(ui, "Paste a command");
     let w = ui.available_width();
     let mut hint = egui::text::LayoutJob::default();
@@ -776,7 +859,7 @@ fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadP
     }
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        caption(ui, "Same as");
+        caption(ui, "Equivalent command");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !preview.command.is_empty() && small_link(ui, "Copy", c::ACCENT).clicked() {
                 out.push(Action::Copy(preview.command.clone()));
@@ -795,14 +878,12 @@ fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadP
             } else {
                 preview.command.as_str()
             };
-            // Lines stay whole, like in a terminal; a long one scrolls sideways.
-            ScrollArea::horizontal().id_salt("load_command").show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(text).font(font::mono(11.0)).color(c::SOFT))
-                        .extend()
-                        .selectable(true),
-                );
-            });
+            // Wrapped, so a long URL is read without scrolling; Copy takes it whole.
+            ui.add(
+                egui::Label::new(RichText::new(text).font(font::mono(11.0)).color(c::SOFT))
+                    .wrap()
+                    .selectable(true),
+            );
         });
     ui.add(
         egui::Label::new(
@@ -812,9 +893,11 @@ fn side_panel(ui: &mut Ui, state: &mut AppState, id: LoadTestId, preview: &LoadP
         )
         .wrap(),
     );
+}
 
-    // Protocol note at the bottom, as in the mock.
-    let note = if preview.grpc {
+/// The protocol's note at the bottom of the panel, when there is room left.
+fn side_note(ui: &mut Ui, grpc: bool) {
+    let note = if grpc {
         (
             "For gRPC requests",
             "Connections are shared HTTP/2 channels; workers take turns on them. Copies as ghz.",
@@ -1412,4 +1495,18 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ramp_up_that_does_nothing_says_why() {
+        assert_eq!(ramp_hint(None, 0, 10), "", "empty is off, nothing to say");
+        assert_eq!(ramp_hint(Some(1), 30, 10), "", "it runs");
+        assert!(ramp_hint(Some(1), 0, 10).starts_with("Fill both"));
+        assert!(ramp_hint(None, 30, 10).starts_with("Fill both"));
+        assert!(ramp_hint(Some(10), 30, 10).starts_with("Start with fewer"));
+    }
 }

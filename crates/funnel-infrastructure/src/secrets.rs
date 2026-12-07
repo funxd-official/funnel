@@ -18,6 +18,8 @@ const STORE_NAME: &str = if cfg!(target_os = "windows") {
 pub struct KeyringSecretStore {
     service: &'static str,
     cache: Mutex<HashMap<String, Option<String>>>,
+    /// The first read that failed, until it's reported.
+    error: Mutex<Option<String>>,
 }
 
 impl Default for KeyringSecretStore {
@@ -36,6 +38,7 @@ impl KeyringSecretStore {
         Self {
             service,
             cache: Mutex::default(),
+            error: Mutex::default(),
         }
     }
 }
@@ -75,11 +78,21 @@ impl SecretStore for KeyringSecretStore {
         if let Some(v) = self.cached(key) {
             return v;
         }
-        let value = keyring::Entry::new(self.service, key)
-            .ok()
-            .and_then(|e| e.get_password().ok());
+        let value = match read(keyring::Entry::new(self.service, key).and_then(|e| e.get_password())) {
+            Ok(value) => value,
+            Err(e) => {
+                self.error.lock().expect("secret error").get_or_insert(e);
+                None
+            }
+        };
+        // A failed read is remembered as "not there" too: asking again would
+        // prompt again, and `delete` then leaves the value it couldn't see.
         self.remember(key, value.clone());
         value
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().expect("secret error").take()
     }
 
     // The cache lock is never held during a keychain call: it can block,
@@ -105,5 +118,29 @@ impl SecretStore for KeyringSecretStore {
             let _ = entry.delete_credential();
         }
         self.remember(key, None);
+    }
+}
+
+/// A keychain read: `Ok(None)` only when the item really isn't there.
+fn read(result: keyring::Result<String>) -> Result<Option<String>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!(
+            "Couldn't read secrets from {STORE_NAME}: {e}. Their values are empty until Funnel is opened again."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keychain_that_cant_be_read_isnt_an_empty_one() {
+        assert_eq!(read(Ok("v".into())), Ok(Some("v".into())));
+        assert_eq!(read(Err(keyring::Error::NoEntry)), Ok(None));
+        let refused = read(Err(keyring::Error::NoStorageAccess("denied".into())));
+        assert!(refused.is_err_and(|e| e.contains("Couldn't read secrets")));
     }
 }

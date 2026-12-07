@@ -16,6 +16,7 @@ serde_yaml = "0.9.34"
 serde_json = "1.0.128"
 chrono = { version = "0.4.38", default-features = false, features = ["serde", "clock"] }
 thiserror = "1.0.64"
+encoding_rs = "0.8"
 egui = { version = "0.31.1", optional = true }
 rfd = { version = "0.15.3", optional = true }
 

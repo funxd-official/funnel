@@ -57,8 +57,13 @@ def grpc_server(tmp):
     """Start the gRPC server of these cases: HelloService over TLS, with
     reflection. Returns its address and its certificate."""
     cert, key = os.path.join(tmp, "cert.pem"), os.path.join(tmp, "key.pem")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE",
+    # Our own config: OpenSSL 1.1.1 (Git for Windows) would add CA:TRUE from its
+    # openssl.cnf next to -addext's CA:FALSE, and rustls refuses the doubled extension.
+    cnf = os.path.join(tmp, "cert.cnf")
+    with open(cnf, "w") as f:
+        f.write("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n"
+                "[ext]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", cnf,
                     "-keyout", key, "-out", cert],
                    check=True, stderr=subprocess.DEVNULL)
     server = subprocess.Popen([GRPC_BIN, cert, key], stdout=subprocess.PIPE, text=True)
@@ -422,6 +427,53 @@ def git_cases(tmp):
     results.append(("59 Git switch back and read the commits",
                     'branch=Some("main")' in s and "Get user 42" in field(s, "git_commits")
                     and "M Get user | URL changed" in field(s, "git_commit_items"), s, a))
+    return results
+
+
+def discard_eol_cases(tmp):
+    """Discard in a repository without .gitattributes, with core.autocrlf=true
+    (what Git for Windows sets): the file comes back as committed, and the
+    next save doesn't make it look changed again."""
+    results = []
+    h = os.path.join(tmp, "discard_eol")
+    ws = os.path.join(h, "workspace")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", ws, *args], capture_output=True,
+                              encoding="utf-8", errors="replace").stdout
+
+    def collection():
+        return glob.glob(os.path.join(ws, "collections", "*.yaml"))[0]
+
+    run_app(h, "sample,x")
+    git("init", "-q")
+    for k, v in (("user.name", "e2e"), ("user.email", "e2e@x"), ("core.autocrlf", "true")):
+        git("config", k, v)
+    git("add", "-A")
+    git("commit", "-q", "-m", "one")
+    f = collection()
+    committed = git("show", "HEAD:" + os.path.relpath(f, ws).replace(os.sep, "/"))
+    # Another tool rewrites the file: the same collection, only quoted
+    # differently. That is listed as a file, and Discard hands it to Git.
+    text = open(f, encoding="utf-8", newline="").read()
+    open(f, "w", encoding="utf-8", newline="").write(text.replace("\nname: Shop Backend\n", '\nname: "Shop Backend"\n', 1))
+
+    s = run_app(h, "git,gitwait,x,dump")
+    results.append(("DE1 A file only written differently is listed as reformatted",
+                    "Reformatted" in field(s, "git_changes") and '"Shop Backend"' in read(f)
+                    and not os.path.exists(os.path.join(ws, ".gitattributes")), s, h))
+
+    s = run_app(h, "git,gitwait,x,gitsel:0,gitdiscard,gitwait,x,dump")
+    raw = open(f, "rb").read()
+    results.append(("DE2 Discard puts the file back exactly as committed",
+                    "git_changes=[]" in s and git("status", "--porcelain") == ""
+                    and raw.decode("utf-8") == committed, s, h))
+
+    # The app saves the collection again: edit a request, then discard that edit.
+    s = run_app(h, "tab:1,seturl:{{api}}/get?user=EOL,x,x,git,gitwait,x,gitsel:0,gitdiscard,gitwait,x,dump")
+    results.append(("DE3 Negative: after Discard, saving the collection again shows no phantom change",
+                    "git_changes=[]" in s and git("status", "--porcelain") == ""
+                    and b"\r\n" not in open(f, "rb").read(), s + "\nstatus=" + git("status", "--porcelain"), h))
     return results
 
 
@@ -2452,6 +2504,29 @@ def safety_cases(tmp):
     add("S8 Edge: a data file picked on this computer outside the workspace works after restart, not in the YAML",
         sent("/user/SECRETROW") and rows not in yaml and "rows.csv" in read(os.path.join(d, "s8", "load-local-paths.json")),
         s, "s8")
+
+    # A pasted command names the data file as a shell would: in quotes, or
+    # with its space escaped. Windows backslashes stay what they are.
+    def spaced_rows(home, name):
+        p = os.path.join(d, home, "workspace", "my data", "users.csv")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("user\n%s\n" % name)
+        return p
+    # S8b a quoted path with a space
+    p = spaced_rows("s8b", "QUOTEDROW")
+    data_home("s8b", '"%s"' % p)
+    s = run_app(os.path.join(d, "s8b"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8b", "tests"))
+    add("S8b Edge: a pasted data file in quotes with a space (Windows backslashes) is read and saved relative",
+        sent("/user/QUOTEDROW") and "my data/users.csv" in yaml and p not in yaml, s, "s8b")
+    # S8c the same path with its space escaped (\ ), not quoted
+    p = spaced_rows("s8c", "ESCAPEDROW")
+    data_home("s8c", p.replace(" ", "\\ "))
+    s = run_app(os.path.join(d, "s8c"), "tests,x,runload,loadwait,x,dump")
+    yaml = "".join(read(f) for f in yaml_files("s8c", "tests"))
+    add("S8c Edge: a pasted data file with an escaped space is read and saved relative",
+        sent("/user/ESCAPEDROW") and "my data/users.csv" in yaml, s, "s8c")
     got.clear()
 
     # S9 History hides a typed-in password (the server still gets it).
@@ -2805,7 +2880,7 @@ def edge_cases(tmp, platform=None):
         ("10 REST empty URL", "sample,tab:1,seturl:,send,x,dump",
          lambda h, s: field(s, "error") != ""),
         # --- gRPC
-        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,dump" % closed,
+        ("11 gRPC closed port: refused", "sample,tab:0,setaddr:%s,send,x,x,x,x,x,x,dump" % closed,
          lambda h, s: "refused" in field(s, "error") or "connect" in field(s, "error").lower()),
         ("12 gRPC message of the wrong type names the field, before sending",
          "sample,tab:0,setaddr:%s,setmsgfile:%s,send,x,dump" % (closed, fx("grpc-bad-message.json")),
@@ -4132,7 +4207,10 @@ def tool_cases(tmp, platform=None):
         and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
     s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
     add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
-    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:no/such/folder.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
+    # A folder already has the name: the write fails on every system. (A path
+    # in the name no longer works: only its last part is used.)
+    os.makedirs(os.path.join(out_dir, "f3", "taken.pdf"), exist_ok=True)
+    s = app("f3", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:taken.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
     add("T75 Negative: a save that fails says so", "Couldn't save" in field(s, "toasts"), s, "f3")
     s = app("f4", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,dump:ok,toolpaste:decode:%s,x,toolwait,x,key:cmd+S,x,dump" % (as_pdf, wrong))
     add("T76 Negative: bad Base64 takes the old file away, so nothing stale is saved",
@@ -4323,6 +4401,8 @@ def main():
         results += group("load", lambda: load_cases(tmp))
     if not args.k or args.k.lower() in ("git", "gitpanel"):
         results += group("git", lambda: git_cases(tmp))
+    if not args.k or args.k.lower() in ("git", "discard", "eol", "crlf", "windows", "negative"):
+        results += group("discard_eol", lambda: discard_eol_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowmac"):
         results += group("git_flow", lambda: git_flow_cases(tmp))
     if not args.k or args.k.lower() in ("git", "flow", "gitflow", "flowwin"):
@@ -4354,6 +4434,18 @@ def main():
         results += group("tools (windows)", lambda: tool_cases(tmp, "windows"))
     if not args.k or args.k.lower() in ("privacy", "path", "paths"):
         results += group("privacy", lambda: privacy_cases(tmp))
+
+    # Negative and edge cases of every feature (scripts/e2e_ne_*.py).
+    import e2e_ne_common
+    e2e_ne_common.H = sys.modules[__name__]
+    import e2e_ne_data
+    import e2e_ne_more
+    import e2e_ne_requests
+    import e2e_ne2
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2):
+        for name, keys, run in module.GROUPS:
+            if not args.k or args.k.lower() in keys or args.k.lower() == name:
+                results += group(name, lambda run=run: run(tmp))
 
     for what, script, details, home in CRASHES:
         results.append(("!! %s: %s" % (what, script[:90]), False, details, home))

@@ -1660,6 +1660,7 @@ dependencies = [
  "funnel-domain",
  "futures-util",
  "getrandom 0.2.17",
+ "h2",
  "http",
  "keyring",
  "krilla",
@@ -1691,6 +1692,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "egui",
+ "encoding_rs",
  "funnel-domain",
  "rfd",
  "serde",

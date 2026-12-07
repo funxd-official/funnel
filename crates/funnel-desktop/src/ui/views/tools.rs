@@ -749,7 +749,7 @@ fn rows(ui: &mut Ui, result: &mut DiffResult, half: f32, lang: Lang, out: &mut V
                 ui.scroll_with_delta(vec2(0.0, -over.clamp(-LINE_HEIGHT, LINE_HEIGHT)));
                 ui.ctx().request_repaint();
             }
-            pos2(p.x, p.y.clamp(seen.top(), seen.bottom() - 1.0))
+            pos2(p.x, p.y.clamp(seen.top(), (seen.bottom() - 1.0).max(seen.top())))
         });
         for item in &result.items[range] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click_and_drag());

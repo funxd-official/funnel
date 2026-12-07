@@ -75,6 +75,9 @@ pub struct PreparedGrpc {
     pub metadata: Vec<(String, String)>,
     pub timeout: Duration,
     pub max_message_bytes: usize,
+    /// What applies to this call: the request's own choice, else gRPC-Web
+    /// for a server remembered to need it, else the default from Settings.
+    pub transport: funnel_domain::request::GrpcTransportKind,
 }
 
 #[async_trait]
@@ -240,6 +243,11 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> StorageResult<()>;
     fn delete(&self, key: &str);
+    /// Why values couldn't be read since the last call (a locked keychain,
+    /// access refused), once: `get` only says "not there".
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HistoryRepository: Send + Sync {

@@ -5,8 +5,9 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{HttpPane, Tab};
 use crate::ui::kit::{
-    caption, checkbox, code_editor, dashed_rect, highlight_inline, input, input_with_vars, kv_table, link, muted, pill,
-    segmented, small_link, tab_strip, KvColumns, Lang, TabItem,
+    caption, checkbox, code_editor, dashed_rect, highlight_inline, input, input_with_vars,
+    input_with_vars_keeping_breaks, kv_table, link, muted, pill, segmented, small_link, tab_strip, KvColumns, Lang,
+    TabItem,
 };
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Id, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
@@ -260,7 +261,10 @@ fn params_pane(ui: &mut Ui, req: &mut HttpRequest) {
         ui,
         Id::new("params"),
         &mut req.params,
-        KvColumns { description: true },
+        KvColumns {
+            description: true,
+            ..Default::default()
+        },
         &[],
         "+ Add parameter",
     ) {
@@ -278,8 +282,6 @@ fn params_pane(ui: &mut Ui, req: &mut HttpRequest) {
     ui.add_space(8.0);
     caption(ui, "Path variables");
     let vars = req.path_variables();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    dashed_rect(ui, rect, c::LINE_STRONG);
     let text = if vars.is_empty() {
         "None in this URL. Write a segment like /users/:id and replace it with a value or {{variable}}.".to_string()
     } else {
@@ -288,11 +290,14 @@ fn params_pane(ui: &mut Ui, req: &mut HttpRequest) {
             vars.iter().map(|v| format!(":{v}")).collect::<Vec<_>>().join(", ")
         )
     };
-    ui.painter().text(
-        rect.left_center() + vec2(12.0, 0.0),
-        Align2::LEFT_CENTER,
-        text,
-        font::sans(11.5),
+    // Wraps inside the box (which grows with it) rather than running out of it.
+    let width = ui.available_width();
+    let galley = ui.painter().layout(text, font::sans(11.5), c::MUTED, width - 24.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, (galley.size().y + 24.0).max(40.0)), Sense::hover());
+    dashed_rect(ui, rect, c::LINE_STRONG);
+    ui.painter().galley(
+        egui::pos2(rect.min.x + 12.0, rect.center().y - galley.size().y / 2.0),
+        galley,
         c::MUTED,
     );
 }
@@ -375,7 +380,10 @@ fn body_pane(ui: &mut Ui, req: &mut HttpRequest, format_on_paste: bool) {
                 ui,
                 Id::new("form"),
                 &mut req.body.form,
-                KvColumns::default(),
+                KvColumns {
+                    multiline: true,
+                    ..Default::default()
+                },
                 &[],
                 "+ Add field",
             );
@@ -508,7 +516,7 @@ fn multipart_table(ui: &mut Ui, fields: &mut Vec<MultipartField>) {
                     }
                 }
             } else {
-                input_with_vars(ui, &mut f.value, w.max(60.0), "value", font::BODY);
+                input_with_vars_keeping_breaks(ui, &mut f.value, w.max(60.0), "value", font::BODY);
             }
             if link(ui, "×", c::DIM).clicked() {
                 remove = Some(i);

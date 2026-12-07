@@ -54,7 +54,8 @@ impl Controller {
             .filter(|f| f.is_dir())
             .or_else(funnel_infrastructure::paths::downloads_dir);
         let path = match scripted_report_dir() {
-            Some(dir) => dir.join(&name),
+            // No dialog to ask before replacing: keep both, as a person would.
+            Some(dir) => free_path(&dir, &name),
             None => {
                 let mut dialog = rfd::FileDialog::new().set_file_name(&name);
                 if let Some(f) = &folder {
@@ -162,6 +163,7 @@ impl Controller {
                         ("Open".into(), Action::OpenPath(saved.path.clone())),
                         (show_label().into(), Action::RevealPath(saved.path)),
                     ],
+                    note: None,
                 });
             }
             Err(reason) => {
@@ -180,6 +182,7 @@ impl Controller {
                         "Try again".into(),
                         Action::ExportReportTo(saved.run, saved.format, saved.path),
                     )],
+                    note: None,
                 });
             }
         }
@@ -227,6 +230,19 @@ pub(super) fn scripted_report_dir() -> Option<PathBuf> {
         return None;
     }
     std::env::var_os("FUNNEL_REPORT_DIR").map(PathBuf::from)
+}
+
+/// `name` in `dir`, or `name (2)`, `name (3)`… when it's taken.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    (1..)
+        .map(|n| match (n, ext) {
+            (1, _) => dir.join(name),
+            (_, "") => dir.join(format!("{stem} ({n})")),
+            _ => dir.join(format!("{stem} ({n}).{ext}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(name))
 }
 
 /// `Show in Finder`, `Show in folder` (Windows).

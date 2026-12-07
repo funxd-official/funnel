@@ -158,7 +158,7 @@ pub fn kv_to_json(rows: &[KeyValue]) -> String {
 /// nested object stays JSON. Descriptions and switched-off rows of `old`
 /// are kept.
 pub fn kv_from_json(text: &str, old: &[KeyValue]) -> Result<Vec<KeyValue>, String> {
-    let pairs: OrderedObject = serde_json::from_str(text).map_err(|e| {
+    let pairs: OrderedObject = serde_json::from_str(crate::without_bom(text)).map_err(|e| {
         if e.is_data() {
             "Expected an object like {\"key\": \"value\"}.".to_string()
         } else {
@@ -567,6 +567,28 @@ impl HttpRequest {
     }
 }
 
+/// How a gRPC call travels. Some servers sit behind a proxy that only
+/// passes gRPC-Web (one plain HTTP POST per call) through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrpcTransportKind {
+    /// Normal gRPC first; gRPC-Web when the server doesn't take it.
+    #[default]
+    Auto,
+    Grpc,
+    GrpcWeb,
+}
+
+impl GrpcTransportKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Grpc => "gRPC",
+            Self::GrpcWeb => "gRPC-Web",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GrpcRequest {
     /// `host:port`, may contain variables like `{{host}}`.
@@ -588,6 +610,9 @@ pub struct GrpcRequest {
     pub auth: Auth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
+    /// `None`: the default from Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<GrpcTransportKind>,
 }
 
 impl GrpcRequest {
@@ -796,6 +821,8 @@ mod tests {
         assert_eq!(kv_to_json(&[]), "{}");
         assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
         assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
+        // Pasted from a file a Windows editor saved.
+        assert_eq!(kv_from_json("\u{feff}{\"a\": \"1\"}", &[]).unwrap()[0].key, "a");
     }
 
     #[test]

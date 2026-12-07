@@ -25,16 +25,26 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
     let panel = if resizable {
         let handle = ctx.read_response(id.with("__resize"));
         // Double-click on the edge: back to the default width.
-        let reset = handle.is_some_and(|r| r.hovered())
+        let reset = handle.as_ref().is_some_and(|r| r.hovered())
             && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        // egui takes the width as the pointer's distance from the panel's left
+        // edge, either side: dragged past it (the pointer can leave the window
+        // while it drags), the panel would jump to its widest. There it's the narrowest.
+        let left = ctx.data(|d| d.get_temp::<f32>(id.with("left")));
+        let past_left = handle.as_ref().is_some_and(|r| r.dragged())
+            && ctx.pointer_latest_pos().zip(left).is_some_and(|(p, l)| p.x < l);
         let panel = egui::SidePanel::left(id).width_range(SIDEBAR_RANGE).resizable(true);
         if reset {
             out.push(Action::SetSidebarWidth(None));
             // The second click's release also ends a "drag": not a new width.
             ctx.data_mut(|d| d.remove_temp::<f32>(id.with("dragging")));
             panel.exact_width(SIDEBAR_W)
+        } else if past_left {
+            panel.exact_width(*SIDEBAR_RANGE.start())
         } else {
-            panel.default_width(state.settings.sidebar_width.unwrap_or(SIDEBAR_W))
+            // egui doesn't hold a default width to the range: a hand-edited settings.json could.
+            let width = state.settings.sidebar_width.unwrap_or(SIDEBAR_W);
+            panel.default_width(width.clamp(*SIDEBAR_RANGE.start(), *SIDEBAR_RANGE.end()))
         }
     } else {
         // Its own id, so the width dragged on the other pages is kept.
@@ -55,6 +65,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) {
         }
     });
     if resizable {
+        ctx.data_mut(|d| d.insert_temp(id.with("left"), shown.response.rect.left()));
         // Saved once, when a drag of the edge ends (not when the window shrinks).
         // Only a drag that changed the width: pressing the edge counts as a
         // drag too, and would save the default right after a double-click
@@ -788,20 +799,22 @@ fn history(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     font::mono_strong(font::CAPTION),
                     badge_color(&e.badge),
                 );
-                ui.painter().text(
-                    pos2(rect.min.x + 56.0, top),
-                    Align2::LEFT_CENTER,
-                    &e.name,
-                    font::sans(font::BODY),
-                    c::TEXT,
-                );
-                ui.painter().text(
+                let time = ui.painter().text(
                     pos2(rect.max.x - 12.0, top),
                     Align2::RIGHT_CENTER,
                     local.format("%H:%M").to_string(),
                     font::mono(11.0),
                     c::DIM,
                 );
+                let name = elided(
+                    ui,
+                    &e.name,
+                    font::sans(font::BODY),
+                    c::TEXT,
+                    time.min.x - 8.0 - (rect.min.x + 56.0),
+                );
+                ui.painter()
+                    .galley(pos2(rect.min.x + 56.0, top - name.size().y / 2.0), name, c::TEXT);
                 let status_color = if e.succeeded() { c::OK } else { c::ERR };
                 let status = ui
                     .painter()
@@ -988,29 +1001,24 @@ fn env_row(
         p.rect_filled(rect, 0, c::INPUT.gamma_multiply(0.5));
     }
     mark(p, rect);
-    p.text(
-        pos2(rect.min.x + 34.0, rect.min.y + 17.0),
-        Align2::LEFT_CENTER,
-        name,
-        font::sans(font::BODY + 0.5),
-        c::TEXT,
-    );
-    p.text(
-        pos2(rect.min.x + 34.0, rect.min.y + 35.0),
-        Align2::LEFT_CENTER,
-        meta,
-        font::sans(11.5),
-        c::MUTED,
-    );
+    let x = rect.min.x + 34.0;
+    let mut name_right = rect.max.x - 12.0;
     if to_fill > 0 {
-        p.text(
-            pos2(rect.max.x - 12.0, rect.min.y + 17.0),
-            Align2::RIGHT_CENTER,
-            format!("{to_fill} to fill"),
-            font::sans(11.5),
-            c::ACCENT,
-        );
+        name_right =
+            p.text(
+                pos2(rect.max.x - 12.0, rect.min.y + 17.0),
+                Align2::RIGHT_CENTER,
+                format!("{to_fill} to fill"),
+                font::sans(11.5),
+                c::ACCENT,
+            )
+            .min
+            .x - 8.0;
     }
+    let name = elided(ui, name, font::sans(font::BODY + 0.5), c::TEXT, name_right - x);
+    p.galley(pos2(x, rect.min.y + 17.0 - name.size().y / 2.0), name, c::TEXT);
+    let meta = elided(ui, meta, font::sans(11.5), c::MUTED, rect.max.x - 12.0 - x);
+    p.galley(pos2(x, rect.min.y + 35.0 - meta.size().y / 2.0), meta, c::MUTED);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

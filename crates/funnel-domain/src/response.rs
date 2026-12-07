@@ -64,7 +64,28 @@ pub struct Response {
     pub timing: Timing,
 }
 
+/// The timing phase of a gRPC call that the server didn't take as normal
+/// gRPC, before it was sent again over gRPC-Web.
+pub const GRPC_FIRST_TRY: &str = "First try · normal gRPC (rejected)";
+
 impl Response {
+    /// It came over gRPC-Web (a gRPC answer otherwise has no HTTP headers).
+    pub fn grpc_web(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.starts_with("application/grpc-web"))
+    }
+
+    /// Normal gRPC was tried first and the server didn't take it.
+    pub fn switched_to_grpc_web(&self) -> bool {
+        self.grpc_web()
+            && self
+                .timing
+                .phases
+                .first()
+                .is_some_and(|(name, _)| name == GRPC_FIRST_TRY)
+    }
+
     /// The body as JSON, from the received bytes when the shown text is cut.
     pub fn json(&self) -> Option<serde_json::Value> {
         if self.truncated && !self.raw.is_empty() {

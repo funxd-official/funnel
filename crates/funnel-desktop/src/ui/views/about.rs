@@ -504,6 +504,16 @@ fn about(ui: &mut Ui, out: &mut Vec<Action>) {
             out.push(Action::CopyVersionInfo);
         }
     });
+    setting_row(
+        ui,
+        "Support Funnel",
+        "Funnel is free. If it saves you time, you can support its development.",
+        |ui| {
+            if primary_button(ui, "Donate").clicked() {
+                out.push(Action::OpenDonate);
+            }
+        },
+    );
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;

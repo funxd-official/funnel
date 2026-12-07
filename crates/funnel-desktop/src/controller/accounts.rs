@@ -379,6 +379,7 @@ impl Controller {
             ttl: super::UNDO_WINDOW,
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 }

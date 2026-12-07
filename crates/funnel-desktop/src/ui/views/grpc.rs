@@ -52,7 +52,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     let mut reload = false;
     let example = tab.example.is_some();
     common::request_bar(ui, sending, &mut on_send, example, |ui| {
-        let total = ui.available_width() - 76.0 - 20.0;
+        let total = (ui.available_width() - 76.0 - 20.0).max(0.0);
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
             let (field, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
@@ -71,7 +71,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 )
                 .size()
                 .x;
-            let addr_w = (text_w + 26.0).clamp(90.0, total * 0.4);
+            let addr_w = (text_w + 26.0).max(90.0).min(total * 0.4); // not clamp: a narrow window puts the max under 90
             let addr = egui::Rect::from_min_size(field.min, vec2(addr_w, field.height()));
             let mut layouter = |ui: &Ui, s: &str, _w: f32| {
                 let job = highlight_inline(s, font::mono(13.0), c::TEXT);
@@ -438,6 +438,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Options => {
             padded(ui, |ui| {
                 timeout_row(ui, &mut req.timeout_secs, cx.settings.timeout_secs);
+                transport_row(ui, req, cx);
                 ui.add_space(6.0);
                 crate::ui::kit::muted(ui, "Proto files:");
                 for f in &req.proto_files {
@@ -453,4 +454,30 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             });
         }
     });
+}
+
+/// Options › Transport: the default from Settings, or this request's own.
+fn transport_row(ui: &mut Ui, req: &mut funnel_domain::GrpcRequest, cx: &Cx) {
+    use funnel_domain::request::GrpcTransportKind::{Grpc, GrpcWeb};
+    let default = format!("Use default · {}", cx.settings.grpc_transport.label());
+    crate::ui::kit::setting_row(
+        ui,
+        "Transport",
+        "gRPC-Web is for servers behind a proxy that doesn't pass normal gRPC through",
+        |ui| {
+            let options = [
+                (None, default.as_str()),
+                (Some(Grpc), "gRPC"),
+                (Some(GrpcWeb), "gRPC-Web"),
+            ];
+            crate::ui::kit::segmented(ui, &mut req.transport, &options);
+        },
+    );
+    let host = cx.envs.scope().interpolate(req.address.trim()).0;
+    if req.transport.is_none() && cx.settings.grpc_web_hosts.contains(&host) {
+        crate::ui::kit::muted(
+            ui,
+            format!("Currently using gRPC-Web for {host}: it didn't accept normal gRPC, so Funnel switched and remembers it. Forget it in Settings › Requests."),
+        );
+    }
 }

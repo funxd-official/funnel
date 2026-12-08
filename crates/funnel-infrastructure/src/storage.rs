@@ -817,11 +817,22 @@ impl TestRepository for FileTestRepository {
 pub struct FileLoadRepository {
     workspace: PathBuf,
     runs_file: PathBuf,
+    /// A run ends on its own thread while Reports can delete: the run list
+    /// is read and rewritten by one at a time, so neither undoes the other.
+    writing: std::sync::Mutex<()>,
 }
 
 impl FileLoadRepository {
     pub fn new(workspace: PathBuf, runs_file: PathBuf) -> Self {
-        Self { workspace, runs_file }
+        Self {
+            workspace,
+            runs_file,
+            writing: Default::default(),
+        }
+    }
+
+    fn one_at_a_time(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn dir(&self) -> PathBuf {
@@ -926,6 +937,7 @@ impl LoadRepository for FileLoadRepository {
 
     fn append_run(&self, run: &LoadRun, keep: usize) -> StorageResult<()> {
         let line = serde_json::to_string(run).map_err(|e| err("Can't encode load test report", e))?;
+        let _guard = self.one_at_a_time();
         append_kept(&self.runs_file, &line, keep)
     }
 
@@ -933,6 +945,7 @@ impl LoadRepository for FileLoadRepository {
         let dir = self.calls_dir();
         fs::create_dir_all(&dir).map_err(|e| err("Can't write the call log", e))?;
         write_atomic(&dir.join(format!("{run}.csv")), csv.as_bytes())?;
+        let _guard = self.one_at_a_time();
         // Only the runs still kept keep their calls (also runs this version
         // can't read: their id is all that's needed).
         let text = fs::read_to_string(&self.runs_file).unwrap_or_default();
@@ -951,6 +964,7 @@ impl LoadRepository for FileLoadRepository {
     }
 
     fn delete_runs(&self, ids: &[String]) -> StorageResult<()> {
+        let _guard = self.one_at_a_time();
         remove_runs(&self.runs_file, ids)?;
         for id in ids {
             let _ = fs::remove_file(self.calls_dir().join(format!("{id}.csv")));
@@ -1358,6 +1372,51 @@ mod tests {
         }
         assert_eq!(repo.load().unwrap().len(), 320);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_run_ending_while_reports_are_deleted_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::sync::Arc::new(FileLoadRepository::new(
+            dir.path().join("ws"),
+            dir.path().join("load_runs.jsonl"),
+        ));
+        let config = LoadTest::new("t", CollectionId::new(), funnel_domain::RequestId::new());
+        let run = LoadRun {
+            id: LoadRunId::new(),
+            test: config.id,
+            name: "t".into(),
+            number: 1,
+            started_at: chrono::Utc::now(),
+            environment: None,
+            target: String::new(),
+            host: String::new(),
+            scheme: String::new(),
+            command: String::new(),
+            config,
+            summary: Default::default(),
+            cancelled: false,
+            error: None,
+            not_saved: None,
+        };
+        let ending = {
+            let repo = repo.clone();
+            std::thread::spawn(move || {
+                for _ in 0..60 {
+                    let run = LoadRun {
+                        id: LoadRunId::new(),
+                        ..run.clone()
+                    };
+                    repo.append_run(&run, 1000).unwrap();
+                }
+            })
+        };
+        // Deleting a report rewrites the list: it must never drop a new run.
+        for _ in 0..200 {
+            repo.delete_runs(&["gone".into()]).unwrap();
+        }
+        ending.join().unwrap();
+        assert_eq!(repo.load_runs().unwrap().len(), 60);
     }
 
     #[test]

@@ -835,6 +835,7 @@ impl LoadStats {
             statuses,
             errors,
             timeline,
+            samples: Vec::new(),
         }
     }
 }
@@ -879,6 +880,10 @@ pub struct LoadSummary {
     /// The most common failures, most frequent first.
     pub errors: Vec<(String, u64)>,
     pub timeline: Vec<Tick>,
+    /// What the server really sent: `(status, body)` of the first success
+    /// and the first failure. Not kept with the report: a body can hold a token.
+    #[serde(skip)]
+    pub samples: Vec<(String, String)>,
 }
 
 impl LoadSummary {

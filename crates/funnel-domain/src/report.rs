@@ -884,6 +884,7 @@ mod tests {
                     p99_ms: Some(260.0),
                     error: None,
                 }],
+                samples: Vec::new(),
             },
             cancelled: false,
             error: None,

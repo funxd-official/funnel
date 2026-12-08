@@ -1,7 +1,7 @@
 //! Load test targets: one prepared request, sent many times over shared
 //! connections (one keep-alive reqwest pool, or N gRPC channels).
 
-use crate::grpc::{code_name, connect, metadata, request, timed_out, DynamicCodec};
+use crate::grpc::{code_name, connect, metadata, request, timed_out, to_json, DynamicCodec};
 use crate::http::{map_error, multipart};
 use crate::proto::{parse_message, ProtoxRegistry};
 use async_trait::async_trait;
@@ -11,10 +11,101 @@ use funnel_domain::url::host_of;
 use funnel_domain::RequestError;
 use prost_reflect::DynamicMessage;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
+
+/// A sample body is cut here: it is read by a person, not measured.
+const SAMPLE_BYTES: usize = 16 * 1024;
+
+/// An answer as it came: turned into text only when the run is over, so
+/// the call that keeps it isn't timed as slower than it was.
+enum Raw {
+    /// A REST body, cut at [`SAMPLE_BYTES`].
+    Body(Vec<u8>),
+    Message(DynamicMessage),
+    /// A gRPC-Web answer, still encoded.
+    Encoded(Vec<u8>, prost_reflect::MessageDescriptor),
+    /// A gRPC error's message.
+    Text(String),
+}
+
+impl Raw {
+    fn text(&self) -> String {
+        let mut text = match self {
+            Raw::Body(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Raw::Message(m) => to_json(m),
+            Raw::Encoded(bytes, output) => match DynamicMessage::decode(output.clone(), bytes.as_slice()) {
+                Ok(m) => to_json(&m),
+                Err(e) => format!("<could not read the answer: {e}>"),
+            },
+            Raw::Text(t) => t.clone(),
+        };
+        if text.len() > SAMPLE_BYTES {
+            let mut end = SAMPLE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n… (cut)");
+        }
+        text
+    }
+}
+
+/// One kind of answer: the first call to claim it keeps it, the others do nothing.
+#[derive(Default)]
+struct Slot {
+    claimed: AtomicBool,
+    kept: OnceLock<(String, Raw)>,
+}
+
+/// The first success and the first failure, as the server sent them. Only
+/// those two calls keep their answer, so the run isn't slowed.
+#[derive(Default)]
+struct Samples {
+    ok: Slot,
+    failed: Slot,
+}
+
+impl Samples {
+    fn slot(&self, ok: bool) -> &Slot {
+        if ok {
+            &self.ok
+        } else {
+            &self.failed
+        }
+    }
+
+    /// True for exactly one call per kind, which must then [`keep`] or [`release`].
+    fn claim(&self, ok: bool) -> bool {
+        !self.slot(ok).claimed.swap(true, Ordering::Relaxed)
+    }
+
+    /// The claiming call failed before its answer was whole: the next may try.
+    fn release(&self, ok: bool) {
+        self.slot(ok).claimed.store(false, Ordering::Relaxed);
+    }
+
+    fn keep(&self, ok: bool, status: &str, raw: Raw) {
+        let _ = self.slot(ok).kept.set((status.to_string(), raw));
+    }
+
+    /// Claim and keep in one, for an answer already whole.
+    fn offer(&self, ok: bool, status: &str, raw: impl FnOnce() -> Raw) {
+        if self.claim(ok) {
+            self.keep(ok, status, raw());
+        }
+    }
+
+    fn list(&self) -> Vec<(String, String)> {
+        [&self.ok, &self.failed]
+            .into_iter()
+            .filter_map(|s| s.kept.get().map(|(status, raw)| (status.clone(), raw.text())))
+            .collect()
+    }
+}
 
 pub struct NativeLoadTransport {
     registry: Arc<ProtoxRegistry>,
@@ -56,7 +147,11 @@ impl LoadTransport for NativeLoadTransport {
                 .map_err(|e| RequestError::InvalidTarget(format!("{} is not a valid URL ({e}).", p.url)))?;
             requests.push((method, url, p));
         }
-        Ok(Arc::new(HttpTarget { client, requests }))
+        Ok(Arc::new(HttpTarget {
+            client,
+            requests,
+            samples: Samples::default(),
+        }))
     }
 
     async fn grpc(&self, variants: Vec<PreparedGrpc>, connections: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
@@ -94,6 +189,8 @@ impl LoadTransport for NativeLoadTransport {
                 timeout: first.timeout,
                 max_bytes: first.max_message_bytes,
                 host: first.address.clone(),
+                output: method.output(),
+                samples: Samples::default(),
             }));
         }
         let mut channels = Vec::new();
@@ -111,6 +208,7 @@ impl LoadTransport for NativeLoadTransport {
             timeout: first.timeout,
             max_bytes: first.max_message_bytes,
             host: first.address.clone(),
+            samples: Samples::default(),
         }))
     }
 }
@@ -118,6 +216,7 @@ impl LoadTransport for NativeLoadTransport {
 struct HttpTarget {
     client: reqwest::Client,
     requests: Vec<(reqwest::Method, reqwest::Url, PreparedHttp)>,
+    samples: Samples,
 }
 
 #[async_trait]
@@ -144,20 +243,37 @@ impl LoadTarget for HttpTarget {
             Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
         };
         let status = resp.status();
+        let ok = status.is_success() || status.is_redirection();
+        let label = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default())
+            .trim()
+            .to_string();
+        let mut sample = self.samples.claim(ok).then(Vec::new);
         // The whole body counts: the time is until the last byte.
         loop {
             match resp.chunk().await {
-                Ok(Some(_)) => {}
+                Ok(Some(chunk)) => {
+                    if let Some(kept) = sample.as_mut().filter(|k| k.len() <= SAMPLE_BYTES) {
+                        kept.extend_from_slice(&chunk);
+                    }
+                }
                 Ok(None) => break,
-                Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
+                Err(e) => {
+                    if sample.is_some() {
+                        self.samples.release(ok);
+                    }
+                    return CallResult::Failed(map_error(e, &host, secs).sentence());
+                }
             }
         }
-        CallResult::Answered {
-            status: format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default())
-                .trim()
-                .to_string(),
-            ok: status.is_success() || status.is_redirection(),
+        if let Some(mut kept) = sample {
+            kept.truncate(SAMPLE_BYTES + 4);
+            self.samples.keep(ok, &label, Raw::Body(kept));
         }
+        CallResult::Answered { status: label, ok }
+    }
+
+    fn samples(&self) -> Vec<(String, String)> {
+        self.samples.list()
     }
 }
 
@@ -169,6 +285,8 @@ struct WebTarget {
     timeout: std::time::Duration,
     max_bytes: usize,
     host: String,
+    output: prost_reflect::MessageDescriptor,
+    samples: Samples,
 }
 
 #[async_trait]
@@ -193,15 +311,30 @@ impl LoadTarget for WebTarget {
                 let after_secs = self.timeout.as_secs() as u32;
                 CallResult::Failed(RequestError::Timeout { after_secs }.sentence())
             }
-            Ok(_) => CallResult::Answered {
-                status: "OK".into(),
-                ok: true,
-            },
-            Err(status) => CallResult::Answered {
-                status: code_name(status.code()),
-                ok: false,
-            },
+            Ok((bytes, _)) => {
+                self.samples
+                    .offer(true, "OK", || Raw::Encoded(bytes, self.output.clone()));
+                CallResult::Answered {
+                    status: "OK".into(),
+                    ok: true,
+                }
+            }
+            Err(status) => failed(&self.samples, &status),
         }
+    }
+
+    fn samples(&self) -> Vec<(String, String)> {
+        self.samples.list()
+    }
+}
+
+/// A call the server ended with an error status; its message is the sample.
+fn failed(samples: &Samples, status: &tonic::Status) -> CallResult {
+    let name = code_name(status.code());
+    samples.offer(false, &name, || Raw::Text(status.message().to_string()));
+    CallResult::Answered {
+        status: name,
+        ok: false,
     }
 }
 
@@ -215,6 +348,7 @@ struct GrpcTarget {
     timeout: std::time::Duration,
     max_bytes: usize,
     host: String,
+    samples: Samples,
 }
 
 #[async_trait]
@@ -247,14 +381,18 @@ impl LoadTarget for GrpcTarget {
         {
             Err(_) => too_slow(),
             Ok(Err(status)) if timed_out(&status) => too_slow(),
-            Ok(Ok(_)) => CallResult::Answered {
-                status: "OK".into(),
-                ok: true,
-            },
-            Ok(Err(status)) => CallResult::Answered {
-                status: code_name(status.code()),
-                ok: false,
-            },
+            Ok(Ok(answer)) => {
+                self.samples.offer(true, "OK", || Raw::Message(answer.into_inner()));
+                CallResult::Answered {
+                    status: "OK".into(),
+                    ok: true,
+                }
+            }
+            Ok(Err(status)) => failed(&self.samples, &status),
         }
+    }
+
+    fn samples(&self) -> Vec<(String, String)> {
+        self.samples.list()
     }
 }

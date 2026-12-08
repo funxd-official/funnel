@@ -464,7 +464,7 @@ fn metadata_pairs(md: &MetadataMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn to_json(msg: &DynamicMessage) -> String {
+pub(crate) fn to_json(msg: &DynamicMessage) -> String {
     let mut buf = Vec::new();
     let mut ser = serde_json::Serializer::pretty(&mut buf);
     let options = SerializeOptions::new()

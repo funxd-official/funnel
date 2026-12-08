@@ -89,6 +89,14 @@ async fn http_load_test_counts_every_call_and_reuses_connections() {
     // Keep-alive: about one connection per worker, not one per call.
     assert!(connections.load(Ordering::Relaxed) <= 20, "{connections:?}");
     assert_eq!(service.load_runs().len(), 1);
+    // What the server really sent, once per kind; a body can hold a token,
+    // so the saved run has none.
+    let sample = |status: &str, body: &str| (status.to_string(), body.to_string());
+    assert_eq!(
+        run.summary.samples,
+        vec![sample("200 OK", "ok"), sample("503 Service Unavailable", "busy")]
+    );
+    assert!(service.load_runs()[0].summary.samples.is_empty());
 
     // Saved tests round-trip through the workspace.
     service.save_test(&test).unwrap();

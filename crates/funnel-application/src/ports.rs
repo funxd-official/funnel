@@ -619,6 +619,10 @@ pub trait GitHostApi: Send + Sync {
 pub trait LoadTarget: Send + Sync {
     /// Send variant `variant` (one per data-file row, round-robin).
     async fn hit(&self, variant: usize) -> funnel_domain::loadtest::CallResult;
+    /// `(status, body)` of the first success and the first failure so far.
+    fn samples(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Builds [`LoadTarget`]s. Connecting happens here, so a wrong address fails

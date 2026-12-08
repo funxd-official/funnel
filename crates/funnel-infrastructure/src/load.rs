@@ -11,7 +11,7 @@ use funnel_domain::url::host_of;
 use funnel_domain::RequestError;
 use prost_reflect::DynamicMessage;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
@@ -19,16 +19,58 @@ use tonic::transport::Channel;
 /// A sample body is cut here: it is read by a person, not measured.
 const SAMPLE_BYTES: usize = 16 * 1024;
 
+/// An answer as it came: turned into text only when the run is over, so
+/// the call that keeps it isn't timed as slower than it was.
+enum Raw {
+    /// A REST body, cut at [`SAMPLE_BYTES`].
+    Body(Vec<u8>),
+    Message(DynamicMessage),
+    /// A gRPC-Web answer, still encoded.
+    Encoded(Vec<u8>, prost_reflect::MessageDescriptor),
+    /// A gRPC error's message.
+    Text(String),
+}
+
+impl Raw {
+    fn text(&self) -> String {
+        let mut text = match self {
+            Raw::Body(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Raw::Message(m) => to_json(m),
+            Raw::Encoded(bytes, output) => match DynamicMessage::decode(output.clone(), bytes.as_slice()) {
+                Ok(m) => to_json(&m),
+                Err(e) => format!("<could not read the answer: {e}>"),
+            },
+            Raw::Text(t) => t.clone(),
+        };
+        if text.len() > SAMPLE_BYTES {
+            let mut end = SAMPLE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n… (cut)");
+        }
+        text
+    }
+}
+
+/// One kind of answer: the first call to claim it keeps it, the others do nothing.
+#[derive(Default)]
+struct Slot {
+    claimed: AtomicBool,
+    kept: OnceLock<(String, Raw)>,
+}
+
 /// The first success and the first failure, as the server sent them. Only
-/// those two calls keep their body, so the run isn't slowed.
+/// those two calls keep their answer, so the run isn't slowed.
 #[derive(Default)]
 struct Samples {
-    ok: OnceLock<(String, String)>,
-    failed: OnceLock<(String, String)>,
+    ok: Slot,
+    failed: Slot,
 }
 
 impl Samples {
-    fn slot(&self, ok: bool) -> &OnceLock<(String, String)> {
+    fn slot(&self, ok: bool) -> &Slot {
         if ok {
             &self.ok
         } else {
@@ -36,29 +78,31 @@ impl Samples {
         }
     }
 
-    fn wants(&self, ok: bool) -> bool {
-        self.slot(ok).get().is_none()
+    /// True for exactly one call per kind, which must then [`keep`] or [`release`].
+    fn claim(&self, ok: bool) -> bool {
+        !self.slot(ok).claimed.swap(true, Ordering::Relaxed)
     }
 
-    fn keep(&self, ok: bool, status: &str, body: impl FnOnce() -> String) {
-        if self.wants(ok) {
-            let mut body = body();
-            if body.len() > SAMPLE_BYTES {
-                let mut end = SAMPLE_BYTES;
-                while !body.is_char_boundary(end) {
-                    end -= 1;
-                }
-                body.truncate(end);
-                body.push_str("\n… (cut)");
-            }
-            let _ = self.slot(ok).set((status.to_string(), body));
+    /// The claiming call failed before its answer was whole: the next may try.
+    fn release(&self, ok: bool) {
+        self.slot(ok).claimed.store(false, Ordering::Relaxed);
+    }
+
+    fn keep(&self, ok: bool, status: &str, raw: Raw) {
+        let _ = self.slot(ok).kept.set((status.to_string(), raw));
+    }
+
+    /// Claim and keep in one, for an answer already whole.
+    fn offer(&self, ok: bool, status: &str, raw: impl FnOnce() -> Raw) {
+        if self.claim(ok) {
+            self.keep(ok, status, raw());
         }
     }
 
     fn list(&self) -> Vec<(String, String)> {
         [&self.ok, &self.failed]
             .into_iter()
-            .filter_map(|s| s.get().cloned())
+            .filter_map(|s| s.kept.get().map(|(status, raw)| (status.clone(), raw.text())))
             .collect()
     }
 }
@@ -203,7 +247,7 @@ impl LoadTarget for HttpTarget {
         let label = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default())
             .trim()
             .to_string();
-        let mut sample = self.samples.wants(ok).then(Vec::new);
+        let mut sample = self.samples.claim(ok).then(Vec::new);
         // The whole body counts: the time is until the last byte.
         loop {
             match resp.chunk().await {
@@ -213,12 +257,17 @@ impl LoadTarget for HttpTarget {
                     }
                 }
                 Ok(None) => break,
-                Err(e) => return CallResult::Failed(map_error(e, &host, secs).sentence()),
+                Err(e) => {
+                    if sample.is_some() {
+                        self.samples.release(ok);
+                    }
+                    return CallResult::Failed(map_error(e, &host, secs).sentence());
+                }
             }
         }
-        if let Some(kept) = sample {
-            self.samples
-                .keep(ok, &label, || String::from_utf8_lossy(&kept).into_owned());
+        if let Some(mut kept) = sample {
+            kept.truncate(SAMPLE_BYTES + 4);
+            self.samples.keep(ok, &label, Raw::Body(kept));
         }
         CallResult::Answered { status: label, ok }
     }
@@ -263,12 +312,8 @@ impl LoadTarget for WebTarget {
                 CallResult::Failed(RequestError::Timeout { after_secs }.sentence())
             }
             Ok((bytes, _)) => {
-                self.samples.keep(true, "OK", || {
-                    match DynamicMessage::decode(self.output.clone(), bytes.as_slice()) {
-                        Ok(message) => to_json(&message),
-                        Err(e) => format!("<could not read the answer: {e}>"),
-                    }
-                });
+                self.samples
+                    .offer(true, "OK", || Raw::Encoded(bytes, self.output.clone()));
                 CallResult::Answered {
                     status: "OK".into(),
                     ok: true,
@@ -286,7 +331,7 @@ impl LoadTarget for WebTarget {
 /// A call the server ended with an error status; its message is the sample.
 fn failed(samples: &Samples, status: &tonic::Status) -> CallResult {
     let name = code_name(status.code());
-    samples.keep(false, &name, || status.message().to_string());
+    samples.offer(false, &name, || Raw::Text(status.message().to_string()));
     CallResult::Answered {
         status: name,
         ok: false,
@@ -337,7 +382,7 @@ impl LoadTarget for GrpcTarget {
             Err(_) => too_slow(),
             Ok(Err(status)) if timed_out(&status) => too_slow(),
             Ok(Ok(answer)) => {
-                self.samples.keep(true, "OK", || to_json(answer.get_ref()));
+                self.samples.offer(true, "OK", || Raw::Message(answer.into_inner()));
                 CallResult::Answered {
                     status: "OK".into(),
                     ok: true,

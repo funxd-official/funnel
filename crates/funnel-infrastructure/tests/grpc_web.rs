@@ -244,3 +244,27 @@ async fn a_redirect_is_not_followed() {
     assert!(error.sentence().contains("HTTP 307"), "{}", error.sentence());
     assert_eq!(posts.load(Ordering::SeqCst), 0, "the redirect wasn't followed");
 }
+
+#[tokio::test]
+async fn a_load_test_keeps_the_answer_and_the_error_as_sent() {
+    use funnel_application::ports::LoadTransport;
+    use funnel_infrastructure::NativeLoadTransport;
+    let load = NativeLoadTransport::new(Arc::new(ProtoxRegistry::new()));
+    for (reply, status, said) in [
+        (OK, "OK", "\"reply\": \"hi\""),
+        (DENIED, "PERMISSION_DENIED", "not you"),
+    ] {
+        let (address, _) = server(reply).await;
+        let target = load
+            .grpc(vec![call(&address, GrpcTransportKind::GrpcWeb)], 1)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            target.hit(i).await;
+        }
+        let samples = target.samples();
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(samples[0].0, status);
+        assert!(samples[0].1.contains(said), "{samples:?}");
+    }
+}

@@ -36,7 +36,7 @@ fn err(context: &str, e: impl std::fmt::Display) -> StorageError {
 /// Write via a temp file + rename so a crash never leaves half a file.
 /// Each write has its own temp file, so two writes of the same file (from
 /// two threads) never mix.
-fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| err("Can't create folder", e))?;

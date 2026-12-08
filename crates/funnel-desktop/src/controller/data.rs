@@ -981,8 +981,8 @@ impl Controller {
             }
             Some(Undo::File(path, bytes)) => {
                 let restored = match bytes {
-                    Some(b) => std::fs::write(&path, b),
-                    None => std::fs::remove_file(&path),
+                    Some(b) => funnel_infrastructure::storage::write_atomic(&path, &b).map_err(|e| e.0),
+                    None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
                 };
                 if let Err(e) = restored {
                     state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
@@ -1009,8 +1009,8 @@ impl Controller {
             Some(Undo::Files(files)) => {
                 for (path, bytes) in files {
                     let restored = match bytes {
-                        Some(b) => std::fs::write(&path, b),
-                        None => std::fs::remove_file(&path),
+                        Some(b) => funnel_infrastructure::storage::write_atomic(&path, &b).map_err(|e| e.0),
+                        None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
                     };
                     if let Err(e) = restored {
                         state.toast_error(format!("Couldn't restore {}: {e}", path.display()));

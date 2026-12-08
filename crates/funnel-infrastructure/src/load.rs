@@ -9,6 +9,7 @@ use funnel_application::ports::{LoadTarget, LoadTransport, PreparedBody, Prepare
 use funnel_domain::loadtest::CallResult;
 use funnel_domain::url::host_of;
 use funnel_domain::RequestError;
+use futures_util::{StreamExt, TryStreamExt};
 use prost_reflect::DynamicMessage;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,12 +97,16 @@ impl LoadTransport for NativeLoadTransport {
                 host: first.address.clone(),
             }));
         }
-        let mut channels = Vec::new();
-        for _ in 0..connections.max(1) {
-            // Calls may have no timeout; a server that can't be reached still fails here.
-            let wait = first.timeout.min(std::time::Duration::from_secs(20));
-            channels.push(connect(&first.address, first.tls, wait).await?);
-        }
+        // Calls may have no timeout; a server that can't be reached still fails here.
+        let wait = match first.timeout.as_secs() {
+            secs if secs >= u64::from(u32::MAX) => std::time::Duration::from_secs(20),
+            _ => first.timeout,
+        };
+        // A connection per worker can be thousands: opened 50 at a time.
+        let opening: Vec<_> = (0..connections.max(1))
+            .map(|_| connect(&first.address, first.tls, wait))
+            .collect();
+        let channels: Vec<Channel> = futures_util::stream::iter(opening).buffered(50).try_collect().await?;
         let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", first.service, first.method))
             .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;
         Ok(Arc::new(GrpcTarget {

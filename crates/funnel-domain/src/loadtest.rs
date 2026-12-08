@@ -403,6 +403,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
     let command: Vec<&str> = command.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
     let words = split_words(&command.join("\n"));
     let mut found = 0;
+    let mut timed = false;
     let secs = |v: &str| -> Option<u64> {
         let v = v.trim();
         if let Some(m) = v.strip_suffix('m') {
@@ -448,6 +449,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             "-t" | "--timeout" => {
                 if let Some(s) = value.as_deref().and_then(secs) {
                     test.timeout_secs = s as u32;
+                    timed = true;
                     used = true;
                 }
             }
@@ -490,6 +492,10 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
         }
         i += 1;
+    }
+    // oha waits for ever unless told a timeout; ghz and hey have their own.
+    if found > 0 && !timed && words.first().is_some_and(|w| w == "oha") {
+        test.timeout_secs = 0;
     }
     found
 }
@@ -640,9 +646,11 @@ impl LoadStats {
     /// A call still waiting when a timed run ends. Usually it only started
     /// late and doesn't count; one that has waited a second, and twice as long
     /// as any that finished, is stuck: left out, a hung server would look fast.
-    pub fn record_cut(&mut self, at_secs: f64, waited_ms: f64) {
+    /// Without a timeout nothing else ever counts it, so a run where no call
+    /// finished counts it too.
+    pub fn record_cut(&mut self, at_secs: f64, waited_ms: f64, no_timeout: bool) {
         let slowest = self.slowest;
-        if slowest > 0.0 && waited_ms > (slowest * 2.0).max(1000.0) {
+        if (slowest > 0.0 || no_timeout) && waited_ms > (slowest * 2.0).max(1000.0) {
             self.record(
                 at_secs,
                 waited_ms,
@@ -1373,6 +1381,8 @@ mod tests {
 
         let mut oha = LoadTest::new("z", CollectionId::new(), RequestId::new());
         assert_eq!(apply_command(&mut oha, "oha -z 2m -c 20 -q 100 'https://x'"), 3);
+        assert_eq!(oha.timeout_secs, 0, "oha without -t waits for ever");
+        assert_eq!(apply_command(&mut oha, "oha -t 20s"), 1);
         assert_eq!(oha.stop, StopWhen::Seconds(120));
         let http = Request::new(
             "Get user",
@@ -1417,6 +1427,16 @@ mod tests {
 
         apply_command(&mut oha, "ghz --rps 0.4");
         assert_eq!(oha.rate, Some(1), "0 would be no limit");
+    }
+
+    #[test]
+    fn without_a_timeout_a_run_where_nothing_answered_still_says_so() {
+        let mut stats = LoadStats::default();
+        stats.record_cut(0.0, 5000.0, false);
+        assert_eq!(stats.count(), 0, "with a timeout it may only have started late");
+        stats.record_cut(0.0, 5000.0, true);
+        stats.record_cut(0.0, 5000.0, true);
+        assert_eq!(stats.count(), 2);
     }
 
     #[test]

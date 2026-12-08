@@ -235,7 +235,8 @@ impl LoadService {
                     let at = t.duration_since(started).as_secs_f64();
                     let Some(result) = result else {
                         if !cancel.load(Ordering::Relaxed) {
-                            stats.lock().expect("load stats").record_cut(at, latency);
+                            let no_timeout = test.timeout_secs == 0;
+                            stats.lock().expect("load stats").record_cut(at, latency, no_timeout);
                         }
                         return;
                     };

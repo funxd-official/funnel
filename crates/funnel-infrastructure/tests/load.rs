@@ -69,6 +69,8 @@ async fn http_load_test_counts_every_call_and_reuses_connections() {
     let mut test = LoadTest::new("Health · load", Default::default(), request.id);
     test.stop = StopWhen::Requests(500);
     test.concurrency = 10;
+    // No timeout: calls must still be sent and answered as usual.
+    test.timeout_secs = 0;
     test.limits.error_pct = Some(15.0);
     test.limits.p95_ms = Some(2000);
     let ctx = SendContext {

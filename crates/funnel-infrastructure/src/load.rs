@@ -98,7 +98,9 @@ impl LoadTransport for NativeLoadTransport {
         }
         let mut channels = Vec::new();
         for _ in 0..connections.max(1) {
-            channels.push(connect(&first.address, first.tls, first.timeout).await?);
+            // Calls may have no timeout; a server that can't be reached still fails here.
+            let wait = first.timeout.min(std::time::Duration::from_secs(20));
+            channels.push(connect(&first.address, first.tls, wait).await?);
         }
         let path = http::uri::PathAndQuery::from_str(&format!("/{}/{}", first.service, first.method))
             .map_err(|e| RequestError::InvalidTarget(e.to_string()))?;

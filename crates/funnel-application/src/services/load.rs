@@ -299,7 +299,11 @@ impl LoadService {
         ctx: &SendContext,
     ) -> Result<(Arc<dyn LoadTarget>, String), String> {
         let scopes = self.scopes(test, &ctx.scope)?;
-        let timeout = Duration::from_secs(test.timeout_secs.max(1) as u64);
+        // No timeout is the longest wait a u32 of seconds can say (136 years).
+        let timeout = Duration::from_secs(match test.timeout_secs {
+            0 => u32::MAX,
+            secs => secs,
+        } as u64);
         let variants = match &request.kind {
             RequestKind::Http(h) => Variants::Http(
                 scopes
@@ -334,7 +338,7 @@ impl LoadService {
             }
             Variants::Grpc(v) => {
                 let host = v[0].address.clone();
-                (host, self.transport.grpc(v, test.connections.max(1) as usize).await)
+                (host, self.transport.grpc(v, test.connection_count() as usize).await)
             }
         };
         target.map(|t| (t, host)).map_err(|e| e.sentence())

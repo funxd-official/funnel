@@ -213,14 +213,21 @@ impl Report {
             if grpc {
                 format!(
                     "gRPC · {} connection{}",
-                    c.connections,
-                    if c.connections == 1 { "" } else { "s" }
+                    c.connection_count(),
+                    if c.connection_count() == 1 { "" } else { "s" }
                 )
             } else {
                 "HTTP keep-alive".into()
             },
         ));
-        config.push(("Timeout".into(), format!("{} s", c.timeout_secs)));
+        config.push((
+            "Timeout".into(),
+            if c.timeout_secs == 0 {
+                "none".into()
+            } else {
+                format!("{} s", c.timeout_secs)
+            },
+        ));
         config.push((
             "Environment".into(),
             match &run.environment {
@@ -753,7 +760,7 @@ fn safe_command(run: &LoadRun) -> String {
             "ghz --call {} {stop} -c {}{rate} --connections {} {host}",
             call.replace('/', "."),
             c.concurrency,
-            c.connections
+            c.connection_count()
         )
     } else {
         let (method, path) = run.target.split_once(' ').unwrap_or(("GET", run.target.as_str()));

@@ -188,9 +188,11 @@ pub struct LoadTest {
     pub ramp_from: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ramp_secs: u32,
-    /// gRPC: connections shared by the workers. REST uses keep-alive.
+    /// gRPC: connections shared by the workers; 0 is one per worker
+    /// (see [`LoadTest::connection_count`]). REST uses keep-alive.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub connections: u32,
+    /// 0 is no timeout: a call waits for as long as the server takes.
     pub timeout_secs: u32,
     /// CSV whose columns become `{{variables}}`, one row per call (round-robin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +214,15 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl LoadTest {
+    /// gRPC connections the run opens: the number set, or one per worker.
+    pub fn connection_count(&self) -> u32 {
+        if self.connections == 0 {
+            self.concurrency.max(1)
+        } else {
+            self.connections
+        }
+    }
+
     pub fn new(name: impl Into<String>, collection: CollectionId, request: RequestId) -> Self {
         Self {
             id: LoadTestId::new(),
@@ -281,7 +292,12 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
                 load.push(format!("--rps {r}"));
             }
             lines.push(load.join(" "));
-            lines.push(format!("--connections {} -t {}s", test.connections, test.timeout_secs));
+            // ghz reads `-t 0` as no timeout.
+            lines.push(format!(
+                "--connections {} -t {}s",
+                test.connection_count(),
+                test.timeout_secs
+            ));
             if let Some(start) = test.ramp_from.filter(|_| test.ramp_secs > 0) {
                 lines.push("--concurrency-schedule line".into());
                 lines.push(format!(
@@ -314,7 +330,10 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
             if let Some(r) = test.rate {
                 load.push(format!("-q {r}"));
             }
-            load.push(format!("-t {}s", test.timeout_secs));
+            // oha has no timeout unless told one.
+            if test.timeout_secs > 0 {
+                load.push(format!("-t {}s", test.timeout_secs));
+            }
             lines.push(load.join(" "));
             if let RequestKind::Http(h) = &request.kind {
                 if h.method.as_str() != "GET" {
@@ -1398,6 +1417,21 @@ mod tests {
 
         apply_command(&mut oha, "ghz --rps 0.4");
         assert_eq!(oha.rate, Some(1), "0 would be no limit");
+    }
+
+    #[test]
+    fn an_empty_timeout_or_connections_is_said_in_the_command() {
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        (t.concurrency, t.connections, t.timeout_secs) = (8, 0, 0);
+        assert_eq!(t.connection_count(), 8);
+        let grpc = Request::new("r", RequestKind::Grpc(Default::default()));
+        let cmd = command_for(&t, &grpc, "localhost:50051", &[]);
+        assert!(cmd.contains("--connections 8 -t 0s"), "{cmd}");
+        let http = Request::new("r", RequestKind::Http(Default::default()));
+        let cmd = command_for(&t, &http, "https://api/x", &[]);
+        assert!(!cmd.contains("-t "), "{cmd}");
+        t.connections = 3;
+        assert_eq!(t.connection_count(), 3);
     }
 
     #[test]

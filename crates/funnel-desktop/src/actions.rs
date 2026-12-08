@@ -72,6 +72,8 @@ pub enum Action {
     ShowTerminal(bool),
     /// The Terminal was dragged to this height (`None` = back to the default).
     SetTerminalHeight(Option<f32>),
+    /// The Terminal's text was zoomed to this size.
+    SetTerminalFont(f32),
     OpenRequest {
         collection: CollectionId,
         request: RequestId,

@@ -1273,6 +1273,35 @@ fn top_errors(ui: &mut Ui, summary: &LoadSummary, width: f32) {
     });
 }
 
+/// What the server really sent, once per kind: the first success and the
+/// first failure. Nothing to show for a run opened from disk.
+fn sample_answers(ui: &mut Ui, summary: &LoadSummary) {
+    if summary.samples.is_empty() {
+        return;
+    }
+    card(ui, ui.available_width(), |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("Sample answers").font(font::strong(12.5)).color(c::TEXT));
+        muted(
+            ui,
+            "The first success and the first failure, as the server sent them. Shown until Funnel closes; not saved with the report.",
+        );
+        for (i, (status, body)) in summary.samples.iter().enumerate() {
+            ui.label(RichText::new(status).font(font::mono(12.0)).color(c::SOFT));
+            if body.trim().is_empty() {
+                muted(ui, "Empty body.");
+            } else {
+                let lang = if body.trim_start().starts_with(['{', '[']) {
+                    crate::ui::kit::Lang::Json
+                } else {
+                    crate::ui::kit::Lang::Plain
+                };
+                crate::ui::kit::code_view(ui, ("load_sample", i), body, lang);
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------- report (20)
 
 fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
@@ -1385,6 +1414,7 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                         });
                     });
                     card(ui, ui.available_width(), |ui| timeline(ui, s, &run.config.limits));
+                    sample_answers(ui, s);
                 });
             });
     });

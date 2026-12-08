@@ -276,6 +276,7 @@ impl LoadService {
         let _ = live.0.await;
 
         run.summary = stats.lock().expect("load stats").summary(elapsed_ms);
+        run.summary.samples = target.samples();
         run.cancelled = cancel.load(Ordering::Relaxed);
         let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
         let saved = self

@@ -18,6 +18,8 @@ const BAR_H: f32 = 40.0;
 const DEFAULT_H: f32 = 240.0;
 /// Dragged lower than this, it closes.
 const MIN_H: f32 = 100.0;
+const DEFAULT_FONT: f32 = 12.0;
+const FONTS: std::ops::RangeInclusive<f32> = 9.0..=20.0;
 
 pub enum Source<'a> {
     /// `None`: no numbers yet.
@@ -77,13 +79,27 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     ui.data_mut(|d| d.insert_temp(egui::Id::new("terminal_last"), last.clone()));
     // The header's Stop is under the Terminal: a running test keeps one in sight.
     let stop = top < area.top() && matches!(source, Source::Live(_));
-    title_row(ui, bar, (open, stop), &source, &last, out);
+    // A size from a hand-edited settings file is kept in range too.
+    let size = state
+        .settings
+        .terminal_font
+        .unwrap_or(DEFAULT_FONT)
+        .clamp(*FONTS.start(), *FONTS.end());
+    title_row(ui, bar, (open, stop), &source, &last, size, out);
     if open && body.height() >= 1.0 {
         ui.painter()
             .hline(panel.x_range(), bar.bottom() + 0.5, stroke(1.0, c::LINE));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
-        text(&mut child, &source);
+        // ⌘/Ctrl + scroll, or a pinch, over the lines.
+        let zoom = ui.input(|i| i.zoom_delta());
+        if zoom != 1.0 && ui.rect_contains_pointer(body) {
+            let zoomed = (size * zoom).clamp(*FONTS.start(), *FONTS.end());
+            if zoomed != size {
+                out.push(Action::SetTerminalFont(zoomed));
+            }
+        }
+        text(&mut child, &source, size);
     }
     if open {
         edge(ui, id, reach, panel, state.settings.terminal_height, out);
@@ -91,7 +107,15 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     ui.allocate_rect(area, Sense::hover());
 }
 
-fn title_row(ui: &mut Ui, bar: Rect, (open, stop): (bool, bool), source: &Source, last: &str, out: &mut Vec<Action>) {
+fn title_row(
+    ui: &mut Ui,
+    bar: Rect,
+    (open, stop): (bool, bool),
+    source: &Source,
+    last: &str,
+    size: f32,
+    out: &mut Vec<Action>,
+) {
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar.shrink2(vec2(PAD as f32, 0.0)))
@@ -131,6 +155,18 @@ fn title_row(ui: &mut Ui, bar: Rect, (open, stop): (bool, bool), source: &Source
         if stop && crate::ui::kit::danger_outline_button(ui, "Stop").clicked() {
             out.push(Action::StopLoadTest);
         }
+        if open {
+            // Right to left: A− ends up left of A+.
+            for (label, step, hint) in [("A+", 1.0, "Bigger text"), ("A−", -1.0, "Smaller text")] {
+                let next = (size.round() + step).clamp(*FONTS.start(), *FONTS.end());
+                if secondary_button(ui, label)
+                    .on_hover_text(format!("{hint} (⌘/Ctrl + scroll)"))
+                    .clicked()
+                {
+                    out.push(Action::SetTerminalFont(next));
+                }
+            }
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let w = ui.available_width();
             if !open {
@@ -146,7 +182,7 @@ fn title_row(ui: &mut Ui, bar: Rect, (open, stop): (bool, bool), source: &Source
 }
 
 /// The lines, only those in view laid out: an hour-long test has 3,600.
-fn text(ui: &mut Ui, source: &Source) {
+fn text(ui: &mut Ui, source: &Source, size: f32) {
     let rows: Vec<LayoutJob> = match source {
         Source::Report(run) => report_lines(run),
         Source::Live(_) => Vec::new(),
@@ -159,7 +195,7 @@ fn text(ui: &mut Ui, source: &Source) {
                 ui.max_rect().left_top() + vec2(PAD as f32, 12.0),
                 Align2::LEFT_TOP,
                 waiting(*run),
-                font::mono(12.0),
+                font::mono(size),
                 c::DIM,
             );
             return;
@@ -174,14 +210,17 @@ fn text(ui: &mut Ui, source: &Source) {
         })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let row_h = ui.fonts(|f| f.row_height(&font::mono(12.0)));
+            let row_h = ui.fonts(|f| f.row_height(&font::mono(size)));
             ScrollArea::both()
                 .id_salt(("load_terminal", run.id, live))
                 .auto_shrink([false, false])
                 .stick_to_bottom(live)
                 .show_rows(ui, row_h, n, |ui, range| {
                     for i in range {
-                        let job = if live { line(&run.summary, i) } else { rows[i].clone() };
+                        let mut job = if live { line(&run.summary, i) } else { rows[i].clone() };
+                        for section in &mut job.sections {
+                            section.format.font_id.size = size;
+                        }
                         ui.add(egui::Label::new(job).extend().selectable(true));
                     }
                 });
@@ -377,6 +416,7 @@ mod tests {
             match a {
                 Action::ShowTerminal(open) => state.tests.load.terminal_open = open,
                 Action::SetTerminalHeight(h) => state.settings.terminal_height = h,
+                Action::SetTerminalFont(size) => state.settings.terminal_font = Some(size),
                 Action::StopLoadTest => stopped = true,
                 _ => {}
             }
@@ -467,6 +507,22 @@ mod tests {
             stops(&mut state, 720.0 - full),
             "a running test keeps a Stop in its bar"
         );
+        // Zoom over the lines sizes their text, within limits; elsewhere it doesn't.
+        let zoom = |state: &mut AppState, y: f32, by: f32| {
+            for events in [vec![Event::PointerMoved(pos2(300.0, y))], vec![Event::Zoom(by)], vec![]] {
+                time.set(time.get() + 0.3);
+                frame(&ctx, state, time.get(), events);
+            }
+        };
+        // The click above, with no Stop there, was on A+.
+        assert_eq!(state.settings.terminal_font, Some(13.0));
+        state.settings.terminal_font = None;
+        zoom(&mut state, 400.0, 1.5);
+        assert_eq!(state.settings.terminal_font, Some(18.0));
+        zoom(&mut state, 400.0, 3.0);
+        assert_eq!(state.settings.terminal_font, Some(20.0));
+        zoom(&mut state, 720.0 - full, 0.1);
+        assert_eq!(state.settings.terminal_font, Some(20.0), "the bar isn't the text");
         drag(&mut state, 702.0 - full, 690.0);
         assert!(!state.tests.load.terminal_open, "all the way down closes it");
         assert_eq!(state.settings.terminal_height, Some(full), "and keeps its height");

@@ -99,6 +99,10 @@ impl Controller {
                 state.settings.terminal_height = height;
                 state.mark_settings_dirty();
             }
+            Action::SetTerminalFont(size) => {
+                state.settings.terminal_font = Some(size);
+                state.mark_settings_dirty();
+            }
             Action::SaveResponseAsExample(tab) => {
                 if let Err(e) = crate::examples::save_as_example(state, tab) {
                     state.toast_error(format!("Couldn't save the example: {e}"));

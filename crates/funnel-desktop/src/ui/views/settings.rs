@@ -466,7 +466,10 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.confirm_production = d.confirm_production;
             s.preview_tabs = d.preview_tabs;
         }
-        SettingsPage::Appearance => s.ui_scale = d.ui_scale,
+        SettingsPage::Appearance => {
+            s.ui_scale = d.ui_scale;
+            s.terminal_font = d.terminal_font;
+        }
         _ => {}
     }
 }

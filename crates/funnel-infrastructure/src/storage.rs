@@ -53,6 +53,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
         return Err(err("Can't write file", e));
     }
     // The new file would get default permissions: keep a script executable.
+    // Not on Windows: its only flag is read-only, and a read-only temp file
+    // couldn't be deleted when the rename below fails.
+    #[cfg(unix)]
     if let Ok(m) = fs::metadata(path) {
         let _ = fs::set_permissions(&tmp, m.permissions());
     }

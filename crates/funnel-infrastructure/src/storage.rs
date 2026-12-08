@@ -47,7 +47,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| err("Can't write file", e))?;
+    if let Err(e) = fs::write(&tmp, bytes) {
+        // A full disk can leave half of it: never a stray file in the workspace.
+        let _ = fs::remove_file(&tmp);
+        return Err(err("Can't write file", e));
+    }
     // Windows refuses to replace a file another program has open for a
     // moment (an editor saving, git status reading it): try a few times.
     let mut tries = 0;

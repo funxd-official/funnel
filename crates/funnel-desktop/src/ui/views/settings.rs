@@ -469,6 +469,7 @@ fn reset(s: &mut Settings, page: SettingsPage) {
         SettingsPage::Appearance => {
             s.ui_scale = d.ui_scale;
             s.terminal_font = d.terminal_font;
+            s.response_below = d.response_below;
         }
         _ => {}
     }

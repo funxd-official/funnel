@@ -146,7 +146,15 @@ impl LoadService {
             not_saved: None,
         };
         run.command = self.command(&test, &request, &ctx).unwrap_or_default();
-        let target = match self.connect(&test, &request, &ctx).await {
+        // Stop works while connecting too: a server that never answers can take as long as the timeout.
+        let connected = tokio::select! {
+            c = self.connect(&test, &request, &ctx) => c,
+            _ = stopped(&cancel, None) => {
+                run.cancelled = true;
+                Err("Stopped before the first call.".into())
+            }
+        };
+        let target = match connected {
             Ok((target, host)) => {
                 match host.split_once("://") {
                     Some((scheme, h)) => {
@@ -629,6 +637,35 @@ mod load_tests {
         let run = service.run(test, request, ctx, 1, cancel, |_| {}).await;
         assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
         assert!(run.cancelled);
+    }
+
+    /// Connecting never ends, as with a server that drops every packet.
+    struct ConnectHangs;
+    #[async_trait]
+    impl LoadTransport for ConnectHangs {
+        async fn http(&self, _: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Arc::new(Hangs))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_works_while_connecting() {
+        let (_, test, request, ctx) = hanging_run(StopWhen::Requests(10));
+        let service = LoadService::new(Arc::new(ConnectHangs), Arc::new(NoProtos), Arc::new(Repo));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let run = service.run(test, request, ctx, 1, cancel, |_| {}).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        assert!(run.cancelled && run.summary.count == 0, "{run:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

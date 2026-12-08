@@ -923,8 +923,11 @@ impl LoadRepository for FileLoadRepository {
         fs::create_dir_all(&dir).map_err(|e| err("Can't write the call log", e))?;
         write_atomic(&dir.join(format!("{run}.csv")), csv.as_bytes())?;
         // Only the runs still kept keep their calls (also runs this version
-        // can't read: their id is all that's needed).
-        let text = fs::read_to_string(&self.runs_file).unwrap_or_default();
+        // can't read: their id is all that's needed). A list that can't be
+        // read now says nothing about which: every log stays.
+        let Ok(text) = fs::read_to_string(&self.runs_file) else {
+            return Ok(());
+        };
         let kept: Vec<String> = text
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -1848,6 +1851,22 @@ mod tests {
         append_kept(&log, "{\"id\":\"c\"}", 3).unwrap();
         let text = fs::read_to_string(&log).unwrap();
         assert_eq!(text, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "the newest 3");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_run_list_that_cant_be_read_keeps_every_call_log() {
+        let base = std::env::temp_dir().join(format!("funnel-calls-{}", CollectionId::new()));
+        fs::create_dir_all(base.join("load_calls")).unwrap();
+        fs::write(base.join("load_calls/old.csv"), "time_ms\n").unwrap();
+        // A folder where the run list should be: reading it fails.
+        let log = base.join("load_runs.jsonl");
+        fs::create_dir_all(&log).unwrap();
+        let repo = FileLoadRepository::new(base.join("ws"), log);
+        let run = LoadRunId::new();
+        repo.save_calls(run, "time_ms\n").unwrap();
+        assert!(base.join("load_calls/old.csv").exists());
+        assert!(base.join(format!("load_calls/{run}.csv")).exists());
         let _ = fs::remove_dir_all(base);
     }
 

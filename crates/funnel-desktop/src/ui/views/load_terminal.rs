@@ -85,7 +85,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
         .terminal_font
         .unwrap_or(DEFAULT_FONT)
         .clamp(*FONTS.start(), *FONTS.end());
-    title_row(ui, bar, (open, stop), &source, &last, size, out);
+    title_row(ui, bar, (open, stop), &source, &last, out);
     if open && body.height() >= 1.0 {
         ui.painter()
             .hline(panel.x_range(), bar.bottom() + 0.5, stroke(1.0, c::LINE));
@@ -107,15 +107,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
     ui.allocate_rect(area, Sense::hover());
 }
 
-fn title_row(
-    ui: &mut Ui,
-    bar: Rect,
-    (open, stop): (bool, bool),
-    source: &Source,
-    last: &str,
-    size: f32,
-    out: &mut Vec<Action>,
-) {
+fn title_row(ui: &mut Ui, bar: Rect, (open, stop): (bool, bool), source: &Source, last: &str, out: &mut Vec<Action>) {
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar.shrink2(vec2(PAD as f32, 0.0)))
@@ -154,18 +146,6 @@ fn title_row(
         }
         if stop && crate::ui::kit::danger_outline_button(ui, "Stop").clicked() {
             out.push(Action::StopLoadTest);
-        }
-        if open {
-            // Right to left: A− ends up left of A+.
-            for (label, step, hint) in [("A+", 1.0, "Bigger text"), ("A−", -1.0, "Smaller text")] {
-                let next = (size.round() + step).clamp(*FONTS.start(), *FONTS.end());
-                if secondary_button(ui, label)
-                    .on_hover_text(format!("{hint} (⌘/Ctrl + scroll)"))
-                    .clicked()
-                {
-                    out.push(Action::SetTerminalFont(next));
-                }
-            }
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let w = ui.available_width();
@@ -514,9 +494,6 @@ mod tests {
                 frame(&ctx, state, time.get(), events);
             }
         };
-        // The click above, with no Stop there, was on A+.
-        assert_eq!(state.settings.terminal_font, Some(13.0));
-        state.settings.terminal_font = None;
         zoom(&mut state, 400.0, 1.5);
         assert_eq!(state.settings.terminal_font, Some(18.0));
         zoom(&mut state, 400.0, 3.0);

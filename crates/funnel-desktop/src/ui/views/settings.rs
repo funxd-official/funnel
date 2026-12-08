@@ -422,6 +422,7 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         (shortcut("I"), "Import"),
         (shortcut("S"), "Save now"),
         (shortcut("W"), "Close tab"),
+        (shortcut("scroll"), "Load test Terminal: text size"),
         (crate::platform::shift_shortcut("T"), "Reopen closed tab"),
         (shortcut("D"), "Duplicate selected request"),
         ("F2".into(), "Rename selected request"),

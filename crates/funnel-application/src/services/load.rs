@@ -146,7 +146,15 @@ impl LoadService {
             not_saved: None,
         };
         run.command = self.command(&test, &request, &ctx).unwrap_or_default();
-        let target = match self.connect(&test, &request, &ctx).await {
+        // Stop works while connecting too: a server that never answers can take as long as the timeout.
+        let connected = tokio::select! {
+            c = self.connect(&test, &request, &ctx) => c,
+            _ = stopped(&cancel, None) => {
+                run.cancelled = true;
+                Err("Stopped before the first call.".into())
+            }
+        };
+        let target = match connected {
             Ok((target, host)) => {
                 match host.split_once("://") {
                     Some((scheme, h)) => {
@@ -235,7 +243,8 @@ impl LoadService {
                     let at = t.duration_since(started).as_secs_f64();
                     let Some(result) = result else {
                         if !cancel.load(Ordering::Relaxed) {
-                            stats.lock().expect("load stats").record_cut(at, latency);
+                            let no_timeout = test.timeout_secs == 0;
+                            stats.lock().expect("load stats").record_cut(at, latency, no_timeout);
                         }
                         return;
                     };
@@ -300,7 +309,11 @@ impl LoadService {
         ctx: &SendContext,
     ) -> Result<(Arc<dyn LoadTarget>, String), String> {
         let scopes = self.scopes(test, &ctx.scope)?;
-        let timeout = Duration::from_secs(test.timeout_secs.max(1) as u64);
+        // No timeout is the longest wait a u32 of seconds can say (136 years).
+        let timeout = Duration::from_secs(match test.timeout_secs {
+            0 => u32::MAX,
+            secs => secs,
+        } as u64);
         let variants = match &request.kind {
             RequestKind::Http(h) => Variants::Http(
                 scopes
@@ -335,7 +348,7 @@ impl LoadService {
             }
             Variants::Grpc(v) => {
                 let host = v[0].address.clone();
-                (host, self.transport.grpc(v, test.connections.max(1) as usize).await)
+                (host, self.transport.grpc(v, test.connection_count() as usize).await)
             }
         };
         target.map(|t| (t, host)).map_err(|e| e.sentence())
@@ -625,6 +638,35 @@ mod load_tests {
         let run = service.run(test, request, ctx, 1, cancel, |_| {}).await;
         assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
         assert!(run.cancelled);
+    }
+
+    /// Connecting never ends, as with a server that drops every packet.
+    struct ConnectHangs;
+    #[async_trait]
+    impl LoadTransport for ConnectHangs {
+        async fn http(&self, _: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Arc::new(Hangs))
+        }
+        async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_works_while_connecting() {
+        let (_, test, request, ctx) = hanging_run(StopWhen::Requests(10));
+        let service = LoadService::new(Arc::new(ConnectHangs), Arc::new(NoProtos), Arc::new(Repo));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let run = service.run(test, request, ctx, 1, cancel, |_| {}).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        assert!(run.cancelled && run.summary.count == 0, "{run:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

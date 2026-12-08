@@ -433,6 +433,13 @@ fn num64(ui: &mut Ui, value: &mut u64, unit: &str) {
     }
 }
 
+/// Saved as a number: 0 is "none", shown as an empty box.
+fn zero_is_empty(ui: &mut Ui, value: &mut u32, unit: &str, hint: &str) {
+    let mut some = Some(*value).filter(|v| *v > 0);
+    opt_num(ui, &mut some, unit, hint);
+    *value = some.unwrap_or(0);
+}
+
 /// Empty means "none".
 fn opt_num(ui: &mut Ui, value: &mut Option<u32>, unit: &str, hint: &str) {
     let mut text = value.map(|v| v.to_string()).unwrap_or_default();
@@ -563,10 +570,7 @@ fn form_body(
         words(ui, "Start at".into());
         opt_num(ui, &mut test.ramp_from, "workers", "off");
         words(ui, format!("and reach {} over", test.concurrency));
-        // Saved as a number: 0 is "no ramp-up", shown as an empty box.
-        let mut secs = Some(test.ramp_secs).filter(|s| *s > 0);
-        opt_num(ui, &mut secs, "s", "off");
-        test.ramp_secs = secs.unwrap_or(0);
+        zero_is_empty(ui, &mut test.ramp_secs, "s", "off");
     });
     // Under the row: next to two boxes there is no room for it.
     let ramp = ramp_hint(test.ramp_from, test.ramp_secs, test.concurrency);
@@ -583,13 +587,16 @@ fn form_body(
         row(
             ui,
             "Connections",
-            "Shared HTTP/2 connections. gRPC-Web: one per worker.",
-            |ui| num(ui, &mut test.connections, "", 1),
+            "Shared HTTP/2 connections. Leave empty for one per worker, as gRPC-Web always has.",
+            |ui| zero_is_empty(ui, &mut test.connections, "", "per worker"),
         );
     }
-    row(ui, "Timeout per call", "Calls slower than this fail.", |ui| {
-        num(ui, &mut test.timeout_secs, "s", 1)
-    });
+    row(
+        ui,
+        "Timeout per call",
+        "Calls slower than this fail. Leave empty for no timeout.",
+        |ui| zero_is_empty(ui, &mut test.timeout_secs, "s", "none"),
+    );
 
     rule(ui);
     section(ui, "Data");
@@ -1339,7 +1346,7 @@ fn report(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Action>) {
                     plural(run.config.concurrency as usize, "worker"),
                 ];
                 if run.target.starts_with("RPC") {
-                    rest.push(plural(run.config.connections as usize, "connection"));
+                    rest.push(plural(run.config.connection_count() as usize, "connection"));
                 } else {
                     rest.push("keep-alive".into());
                 }

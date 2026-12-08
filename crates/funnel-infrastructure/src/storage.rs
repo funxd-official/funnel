@@ -52,6 +52,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> StorageResult<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err("Can't write file", e));
     }
+    // The new file would get default permissions: keep a script executable.
+    if let Ok(m) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp, m.permissions());
+    }
     // Windows refuses to replace a file another program has open for a
     // moment (an editor saving, git status reading it): try a few times.
     let mut tries = 0;
@@ -1188,6 +1192,19 @@ mod history_prune_tests {
 mod tests {
     use super::*;
     use funnel_domain::{HttpRequest, Node, Request, RequestKind};
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_a_file_keeps_it_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "echo old").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_atomic(&script, b"echo new").unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "echo new");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+    }
 
     /// Notepad and other Windows editors can save UTF-8 with a BOM first.
     #[test]

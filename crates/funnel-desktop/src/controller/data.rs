@@ -1007,6 +1007,7 @@ impl Controller {
                 return;
             }
             Some(Undo::Files(files)) => {
+                let mut failed = false;
                 for (path, bytes) in files {
                     let restored = match bytes {
                         Some(b) => funnel_infrastructure::storage::write_atomic(&path, &b).map_err(|e| e.0),
@@ -1014,10 +1015,16 @@ impl Controller {
                     };
                     if let Err(e) = restored {
                         state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
+                        failed = true;
                     }
                 }
                 self.reload_from_disk(state);
                 self.git_refresh(state);
+                if failed {
+                    // The error toasts say what didn't come back: no "Restored" under them.
+                    self.flush(state);
+                    return;
+                }
             }
             None => {}
         }

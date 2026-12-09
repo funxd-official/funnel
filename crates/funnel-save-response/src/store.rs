@@ -117,7 +117,11 @@ pub fn write(request_file: &Path, ex: &Example) -> Result<PathBuf, StoreError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.yaml.{}-{n}.tmp", ex.id, std::process::id()));
-    fs::write(&tmp, text).map_err(io_err(&tmp))?;
+    if let Err(e) = fs::write(&tmp, text) {
+        // A full disk can leave half of it: never a stray file in the workspace.
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(&tmp)(e));
+    }
     for tries in 1.. {
         match fs::rename(&tmp, &path) {
             Ok(()) => break,

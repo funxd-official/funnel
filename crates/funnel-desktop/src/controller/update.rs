@@ -457,30 +457,10 @@ impl Controller {
         self.write_session(&self.session_json(state)?)
     }
 
-    /// A temp file then a rename: a crash while writing leaves the last
-    /// whole session, never half of one. Windows can hold the file open for
-    /// a moment (an antivirus scan): a few tries.
+    /// A crash while writing leaves the last whole session, never half of one.
     fn write_session(&self, json: &str) -> std::io::Result<()> {
-        let path = self.session_file();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        let mut tries = 0;
-        loop {
-            match std::fs::rename(&tmp, &path) {
-                Ok(()) => return Ok(()),
-                Err(e) if tries < 4 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(40 * tries));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
-                }
-            }
-        }
+        funnel_infrastructure::storage::write_atomic(&self.session_file(), json.as_bytes())
+            .map_err(|e| std::io::Error::other(e.0))
     }
 
     fn session_json(&self, state: &AppState) -> std::io::Result<String> {

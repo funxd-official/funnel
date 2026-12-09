@@ -422,6 +422,7 @@ pub fn shortcut_rows() -> Vec<(String, &'static str)> {
         (shortcut("I"), "Import"),
         (shortcut("S"), "Save now"),
         (shortcut("W"), "Close tab"),
+        (shortcut("scroll"), "Load test Terminal: text size"),
         (crate::platform::shift_shortcut("T"), "Reopen closed tab"),
         (shortcut("D"), "Duplicate selected request"),
         ("F2".into(), "Rename selected request"),
@@ -465,7 +466,11 @@ fn reset(s: &mut Settings, page: SettingsPage) {
             s.confirm_production = d.confirm_production;
             s.preview_tabs = d.preview_tabs;
         }
-        SettingsPage::Appearance => s.ui_scale = d.ui_scale,
+        SettingsPage::Appearance => {
+            s.ui_scale = d.ui_scale;
+            s.terminal_font = d.terminal_font;
+            s.response_below = d.response_below;
+        }
         _ => {}
     }
 }

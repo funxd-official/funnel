@@ -1175,6 +1175,7 @@ mod tests {
                         error: None,
                     })
                     .collect(),
+                samples: Vec::new(),
             },
             cancelled: false,
             error: None,

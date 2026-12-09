@@ -981,8 +981,8 @@ impl Controller {
             }
             Some(Undo::File(path, bytes)) => {
                 let restored = match bytes {
-                    Some(b) => std::fs::write(&path, b),
-                    None => std::fs::remove_file(&path),
+                    Some(b) => funnel_infrastructure::storage::write_atomic(&path, &b).map_err(|e| e.0),
+                    None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
                 };
                 if let Err(e) = restored {
                     state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
@@ -1007,17 +1007,24 @@ impl Controller {
                 return;
             }
             Some(Undo::Files(files)) => {
+                let mut failed = false;
                 for (path, bytes) in files {
                     let restored = match bytes {
-                        Some(b) => std::fs::write(&path, b),
-                        None => std::fs::remove_file(&path),
+                        Some(b) => funnel_infrastructure::storage::write_atomic(&path, &b).map_err(|e| e.0),
+                        None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
                     };
                     if let Err(e) = restored {
                         state.toast_error(format!("Couldn't restore {}: {e}", path.display()));
+                        failed = true;
                     }
                 }
                 self.reload_from_disk(state);
                 self.git_refresh(state);
+                if failed {
+                    // The error toasts say what didn't come back: no "Restored" under them.
+                    self.flush(state);
+                    return;
+                }
             }
             None => {}
         }

@@ -458,6 +458,11 @@ impl Screenshot {
                 let id = state.envs.environments.iter().find(|e| e.name == s[10..]).map(|e| e.id);
                 out.extend(id.map(|id| Action::AskRename(crate::state::RenameTarget::Environment(id))));
             }
+            // askrenamecol:NAME — the Rename dialog of a collection, as its menu opens it.
+            s if s.starts_with("askrenamecol:") => {
+                let id = state.collections.iter().find(|c| c.name == s[13..]).map(|c| c.id);
+                out.extend(id.map(|id| Action::AskRename(crate::state::RenameTarget::Collection(id))));
+            }
             s if s.starts_with("renameto:") => {
                 if let Some(crate::state::Dialog::Rename(r)) = &mut state.dialog {
                     r.name = s[9..].to_string();

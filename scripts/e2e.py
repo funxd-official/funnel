@@ -4442,7 +4442,8 @@ def main():
     import e2e_ne_more
     import e2e_ne_requests
     import e2e_ne2
-    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2):
+    import e2e_ne3
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

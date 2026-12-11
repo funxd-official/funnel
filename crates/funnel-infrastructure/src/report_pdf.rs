@@ -621,9 +621,16 @@ impl Canvas<'_, '_> {
             }
             text(self.s, &self.f.sans, 8.5, ink(), x, self.y + 8.0, &l.label);
             x += self.f.sans.width(&l.label, 8.5) + 5.0;
-            check_mark(self.s, x, self.y + 5.0, l.pass);
-            x += 10.0;
-            let color = if l.pass { green() } else { red() };
+            // Not measured (the test didn't start): no mark, the words in grey.
+            if l.measured {
+                check_mark(self.s, x, self.y + 5.0, l.pass);
+                x += 10.0;
+            }
+            let color = match (l.measured, l.pass) {
+                (false, _) => dim(),
+                (true, true) => green(),
+                (true, false) => red(),
+            };
             text(self.s, &self.f.bold, 8.5, color, x, self.y + 8.0, &l.actual_label);
             x += self.f.bold.width(&l.actual_label, 8.5) + 8.0;
         }

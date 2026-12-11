@@ -16,7 +16,7 @@ pub use buttons::{
     small_link,
 };
 pub use code::{
-    code_editor, code_view, code_view_menu, highlight, highlight_inline, message_editor, numbered_editor,
+    code_editor, code_view, code_view_menu, highlight, highlight_inline, line_start, message_editor, numbered_editor,
     wrapped_editor, Lang, Place, LINE_HEIGHT,
 };
 pub use controls::{caret, checkbox, segmented, segmented_sized, tab_strip, toggle, TabItem};

@@ -5,6 +5,7 @@
 
 use funnel_domain::loadtest::{pct_label, LoadSummary};
 use funnel_domain::report::{thousands, LimitCheck, Report, ReportBody, StepLine, Verdict};
+use funnel_domain::report_html::FXD_PATHS;
 use funnel_domain::response::format_ms;
 use funnel_domain::testing::CaseOutcome;
 use krilla::color::rgb;
@@ -423,19 +424,9 @@ fn funnel_mark(s: &mut Surface, x: f32, y: f32, height: f32) {
     }
 }
 
-/// The FXD mark, traced from the brand artwork
-/// (crates/funnel-desktop/assets/brand/logo-fxd.svg, from logo-fxd.png),
-/// coordinates in its 1932 px drawing.
-const FXD_PATHS: [&str; 5] = [
-    "M453 595 L757 595 L871 737 L582 737 L582 921 L820 921 L869 987 L826 1047 L582 1047 L582 1382 L453 1382 Z",
-    "M776 595 L1260 595 C1330 603 1410 630 1460 660 C1540 705 1586 830 1586 990 C1586 1150 1540 1260 1470 1310 \
-     C1390 1365 1280 1380 1237 1380 L806 1380 L878 1273 L981 1131 L1022 1192 L1047 1235 L1225 1238 \
-     C1300 1238 1390 1190 1420 1120 C1450 1060 1445 1000 1437 960 C1425 880 1390 810 1330 770 \
-     C1280 742 1240 735 1210 735 L1044 735 L1027 765 L979 845 Z",
-    "M733 757 L876 757 L980 878 L981 1095 L898 990 Z",
-    "M898 990 L981 1095 L780 1373 L624 1374 Z",
-    "M981 878 L1061 757 L1211 758 L1063 987 L1220 1213 L1061 1212 L981 1095 Z",
-];
+// The FXD mark (FXD_PATHS) is traced from the brand artwork
+// (crates/funnel-desktop/assets/brand/logo-fxd.svg, from logo-fxd.png),
+// coordinates in its 1932 px drawing; the HTML report draws it too.
 const FXD_CENTER: (f32, f32) = (1020.0, 990.0);
 const FXD_WIDTH: f32 = 1133.0;
 
@@ -881,15 +872,11 @@ fn load_page_one(c: &mut Canvas, r: &Report, s: &LoadSummary) {
         // Percentiles with a limit are marked; with none, p95 as before.
         let marked: Vec<u8> = [(95, "p95_ms"), (99, "p99_ms")]
             .into_iter()
-            .filter(|(_, m)| limit_of(r, m).is_some())
+            .filter(|(_, m)| r.limit(m).is_some())
             .map(|(p, _)| p)
             .collect();
         c.percentiles(&s.percentiles, if marked.is_empty() { &[95] } else { &marked });
     }
-}
-
-fn limit_of(r: &Report, metric: &str) -> Option<f64> {
-    r.limits.iter().find(|l| l.metric == metric).map(|l| l.max)
 }
 
 fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String, String)]) {
@@ -899,7 +886,7 @@ fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String,
         c.caption("Throughput · req/s");
         let calls: Vec<f64> = s.timeline.iter().map(|t| t.calls as f64).collect();
         c.bars(&calls, teal(), None, &end);
-        for (p, limit, latency) in s.latency_timelines(limit_of(r, "p95_ms"), limit_of(r, "p99_ms")) {
+        for (p, limit, latency) in s.latency_timelines(r.limit("p95_ms"), r.limit("p99_ms")) {
             c.caption(&match limit {
                 Some(l) => format!("p{p} latency · limit {l} ms"),
                 None => format!("p{p} latency"),

@@ -147,6 +147,11 @@ pub struct Report {
 
 impl Report {
     /// A load test run. Host names are shortened in the command.
+    /// The limit set on a metric (`p95_ms`, …), if any.
+    pub fn limit(&self, metric: &str) -> Option<f64> {
+        self.limits.iter().find(|l| l.metric == metric).map(|l| l.max)
+    }
+
     pub fn from_load(run: &LoadRun) -> Self {
         let s = &run.summary;
         let verdict = if run.error.is_some() {

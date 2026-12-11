@@ -61,13 +61,20 @@ pub fn export_button(ui: &mut Ui, run: ReportRun, out: &mut Vec<Action>) {
         |ui| {
             ui.set_width(MENU_W);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let items: [(&str, egui::Color32, &str, &str, ReportFormat); 3] = [
+            let items: [(&str, egui::Color32, &str, &str, ReportFormat); 4] = [
                 (
                     "PDF",
                     c::ERR,
                     "PDF report",
                     "For people: summary, charts, errors, config",
                     ReportFormat::Pdf,
+                ),
+                (
+                    "HTML",
+                    c::ACCENT,
+                    "HTML report",
+                    "One file for any browser: hover charts, light and dark",
+                    ReportFormat::Html,
                 ),
                 (
                     "JSON",

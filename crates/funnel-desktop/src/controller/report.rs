@@ -1,4 +1,4 @@
-//! Export a test report (screens 20.1–20.2): PDF, JSON, CSV or a summary
+//! Export a test report (screens 20.1–20.2): PDF, HTML, JSON, CSV or a summary
 //! for chat. The file is written in the background; the UI never waits.
 
 use super::Controller;
@@ -107,6 +107,7 @@ impl Controller {
         self.runtime.spawn_blocking(move || {
             let bytes: Result<(Vec<u8>, usize), String> = match format {
                 ReportFormat::Pdf => pdf.pdf(&report).map(|b| (b, 2)),
+                ReportFormat::Html => Ok((funnel_domain::report_html::render(&report, &version).into_bytes(), 0)),
                 ReportFormat::Json => serde_json::to_vec_pretty(&report.to_json(&version))
                     .map(|b| (b, 0))
                     .map_err(|e| e.to_string()),

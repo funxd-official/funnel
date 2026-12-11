@@ -18,6 +18,8 @@ pub enum ReportRun {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportFormat {
     Pdf,
+    /// One page for any browser, offline.
+    Html,
     Json,
     Csv,
     /// Plain text for chat, to the clipboard.
@@ -30,6 +32,7 @@ impl ReportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             ReportFormat::Pdf => "pdf",
+            ReportFormat::Html => "html",
             ReportFormat::Json => "json",
             ReportFormat::Csv => "csv",
             ReportFormat::Summary | ReportFormat::Terminal => "txt",

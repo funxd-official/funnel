@@ -83,19 +83,23 @@ fn entries(state: &AppState) -> Vec<Entry> {
         );
         list.insert(
             1,
-            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
+            cmd("Export report as HTML", Action::ExportReport(run, ReportFormat::Html)),
         );
         list.insert(
             2,
-            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
         );
         list.insert(
             3,
+            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+        );
+        list.insert(
+            4,
             cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
         );
         if matches!(run, crate::actions::ReportRun::Load(_)) {
             list.insert(
-                4,
+                5,
                 cmd(
                     "Copy terminal output",
                     Action::ExportReport(run, ReportFormat::Terminal),

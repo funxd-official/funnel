@@ -3575,7 +3575,7 @@ def report_cases(tmp):
     # A load test of a request with Basic auth and a saved Authorization header.
     load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
             "runload,loadwait,x," % base)
-    s = app("r1", load + "exportreport:pdf,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
+    s = app("r1", load + "exportreport:pdf,x,x,exportreport:html,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
     panel = read(os.path.join(d, "r1", "state-panel.txt"))
     pdf, js, csv = saved("pdf"), saved("json"), saved("csv")
     stamp = re.compile(r"Funnel Report - Load Test - Get user · load - \d{4}-\d{2}-\d{2} \d{4}\.pdf$")
@@ -3603,6 +3603,13 @@ def report_cases(tmp):
     add("R5b Copy terminal output reads like oha, its secrets masked",
         "Terminal output copied" in field(s5, "toasts") and text.startswith("❯ oha") and "\nSummary:\n  Count:        300\n" in text
         and "Response time histogram:" in text and "[503 Service Unavailable]" in text and "b2xkOm9sZA" not in text, s5, "r5b")
+    page = read(saved("html")) if saved("html") else ""
+    add("R1h Export HTML writes one offline page with every section, its secrets masked",
+        saved("html").endswith(".html") and page.startswith("<!doctype html>") and "Load test report" in page
+        and all(t in page for t in ("Second by second", "Response time histogram", "Latency percentiles",
+                                    "Status codes", "Test config", "503 Service Unavailable", 'id="cmd"'))
+        and "Authorization: ••••" in page and "b2xkOm9sZA" not in page
+        and page.count("<script>") == 1, s, "r1")
     add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
     add("R6 The command panel on the load test page masks the same way",
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
@@ -3723,7 +3730,7 @@ def report_cases(tmp):
         runs and "load_chart=p95 limit=None" in s and "Passed" in headline(s), s, "r24")
 
     # A functional run's report.
-    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
+    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,exportreport:html,x,x,dump" % base)
     try:
         j = json.loads(read(saved("json")))
     except (ValueError, OSError):
@@ -3731,6 +3738,9 @@ def report_cases(tmp):
     add("R7 A functional run exports as a Scenario Test report",
         j.get("kind") == "scenario_test" and j.get("title") == "Funnel Report - Scenario Test" and j.get("steps"),
         s, "r7")
+    page = read(saved("html")) if saved("html") else ""
+    add("R7h A functional run exports as an HTML Scenario test report",
+        "Scenario test report" in page and "<h2>Steps</h2>" in page and "Second by second" not in page, s, "r7")
     return results
 
 

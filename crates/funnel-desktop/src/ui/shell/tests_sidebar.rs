@@ -425,6 +425,9 @@ fn export_menu(ui: &mut egui::Ui, run: crate::actions::ReportRun, out: &mut Vec<
     ) {
         out.push(Action::ExportReport(run, ReportFormat::Pdf));
     }
+    if menu::item(ui, "Export as HTML…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Html));
+    }
     if menu::item(ui, "Export as JSON…", "", true) {
         out.push(Action::ExportReport(run, ReportFormat::Json));
     }

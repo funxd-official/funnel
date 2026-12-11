@@ -312,12 +312,13 @@ impl Screenshot {
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
             s if s.starts_with("terminal:") => out.push(Action::ShowTerminal(&s[9..] == "open")),
-            // exportreport:pdf|json|csv|summary|terminal — the open report.
+            // exportreport:pdf|html|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
                 // A format the menu doesn't offer exports nothing.
                 let format = match &s[13..] {
                     "pdf" => Some(ReportFormat::Pdf),
+                    "html" => Some(ReportFormat::Html),
                     "json" => Some(ReportFormat::Json),
                     "csv" => Some(ReportFormat::Csv),
                     "summary" => Some(ReportFormat::Summary),

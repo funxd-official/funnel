@@ -308,7 +308,8 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
             if let Some(f) = &test.data_file {
                 lines.push(format!("--data-file {}", shell_arg(f)));
             } else if !g.message.trim().is_empty() {
-                lines.push(format!("-d {}", shell_quote(&compact_json(&g.message))));
+                let data = crate::variables::for_ghz(&compact_json(&g.message));
+                lines.push(format!("-d {}", shell_quote(&data)));
             }
             if !headers.is_empty() {
                 let meta: BTreeMap<_, _> = headers.iter().cloned().collect();
@@ -1465,5 +1466,22 @@ mod tests {
         // Its apostrophe would otherwise open a quote and swallow the rest.
         assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1"), 2);
         assert_eq!((t.concurrency, t.stop), (7, StopWhen::Requests(100)));
+    }
+
+    #[test]
+    fn a_random_int_goes_to_ghz_as_its_own_template() {
+        let request = Request::new(
+            "Inquiry",
+            RequestKind::Grpc(crate::GrpcRequest {
+                address: "localhost:8081".into(),
+                service: "s.S".into(),
+                method: "M".into(),
+                message: "{\"batchNo\": \"{{$randomInt 2 99}}\"}".into(),
+                ..Default::default()
+            }),
+        );
+        let test = LoadTest::new("Load", Default::default(), request.id);
+        let cmd = command_for(&test, &request, "localhost:8081", &[]);
+        assert!(cmd.contains(r#"-d '{"batchNo":"{{randomInt 2 100}}"}'"#), "{cmd}");
     }
 }

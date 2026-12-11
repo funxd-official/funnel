@@ -5,7 +5,8 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{GrpcPane, Tab};
 use crate::ui::kit::{
-    banner, code_editor, highlight_inline, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
+    banner, highlight_inline, kv_table, line_start, numbered_editor, small_link, tab_strip, BannerKind, KvColumns,
+    Lang, Place, TabItem,
 };
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Sense, StrokeKind, Ui};
@@ -373,14 +374,29 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             };
             let editor = egui::Rect::from_min_max(rect.min + vec2(0.0, 6.0), rect.max - vec2(0.0, banner_h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(editor));
-            code_editor(
+            let issue = view.schema.clone().filter(|_| !view.schema_closed);
+            // Scrolled to once per problem; marked for as long as it lasts.
+            let shown_id = Id::new(("schema_shown", tab_id.0));
+            let problem = issue.as_ref().map(|i| (i.line, i.message.clone()));
+            let new = problem.is_some()
+                && ui.data(|d| d.get_temp::<Option<(usize, String)>>(shown_id)) != Some(problem.clone());
+            let place = Place {
+                go_to: None,
+                wrong: issue.as_ref().map(|i| line_start(&req.message, i.line)),
+                reveal: new,
+            };
+            let out = numbered_editor(
                 &mut child,
                 ("grpc_msg", tab_id.0),
                 &mut req.message,
                 Lang::Json,
                 editor.height() - 10.0,
+                place,
             );
-            if let Some(issue) = view.schema.clone().filter(|_| !view.schema_closed) {
+            if new && !out.response.has_focus() {
+                ui.data_mut(|d| d.insert_temp(shown_id, problem));
+            }
+            if let Some(issue) = issue {
                 let b = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x + 14.0, rect.max.y - banner_h + 6.0),
                     rect.max - vec2(14.0, 12.0),

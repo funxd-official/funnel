@@ -284,6 +284,7 @@ fn editor(
     let place = Place {
         go_to,
         wrong: input.note.as_ref().filter(|n| n.error).and_then(|n| n.at),
+        reveal: false,
     };
     let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     let height = ui.available_height();

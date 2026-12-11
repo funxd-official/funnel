@@ -6,6 +6,7 @@ use crate::SendContext;
 use chrono::Utc;
 use funnel_domain::loadtest::{parse_csv, LoadRun, LoadRunId, LoadStats, LoadTest, LoadTestId, StopWhen};
 use funnel_domain::url::host_of;
+use funnel_domain::variables::{is_dynamic, segments, Segment};
 use funnel_domain::{Request, RequestError, RequestKind, VariableScope};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -308,7 +309,7 @@ impl LoadService {
         request: &Request,
         ctx: &SendContext,
     ) -> Result<(Arc<dyn LoadTarget>, String), String> {
-        let scopes = self.scopes(test, &ctx.scope)?;
+        let scopes = fresh_copies(self.scopes(test, &ctx.scope)?, request);
         // No timeout is the longest wait a u32 of seconds can say (136 years).
         let timeout = Duration::from_secs(match test.timeout_secs {
             0 => u32::MAX,
@@ -376,6 +377,29 @@ impl LoadService {
             })
             .collect())
     }
+}
+
+/// Calls prepared for a request that makes up values (`{{$randomInt 2 99}}`):
+/// every copy draws its own, and the calls go round them.
+/// shortcut: values repeat after `POOL` calls rather than being new on every
+/// call; resolve per call if a test ever needs every value to be unique.
+const POOL: usize = 1000;
+/// The copies together stay under this, for a request with a big body.
+const POOL_BYTES: usize = 64 << 20;
+
+/// The data rows (or the one environment scope) repeated so that each
+/// prepared call draws its own made-up values; rows keep their order.
+fn fresh_copies(scopes: Vec<VariableScope>, request: &Request) -> Vec<VariableScope> {
+    let text = serde_json::to_string(&request.kind).unwrap_or_default();
+    let makes_up = segments(&text)
+        .iter()
+        .any(|s| matches!(s, Segment::Var { name, .. } if is_dynamic(name)));
+    if !makes_up || scopes.is_empty() {
+        return scopes;
+    }
+    let rows = scopes.len();
+    let copies = (POOL / rows).min(POOL_BYTES / text.len().max(1)).max(1);
+    scopes.into_iter().cycle().take(rows * copies).collect()
 }
 
 /// Resolves once Stop is pressed or a timed run reaches its end.
@@ -544,6 +568,41 @@ mod load_tests {
         fn descriptor_set(&self, _: &[std::path::PathBuf]) -> Result<Vec<u8>, String> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn made_up_values_get_a_pool_of_calls_and_rows_keep_their_order() {
+        let http = HttpRequest {
+            url: "https://api.test/b/{{$randomInt 1 1000000}}/{{user}}".into(),
+            ..Default::default()
+        };
+        let request = Request::new("Batch", RequestKind::Http(http.clone()));
+        let rows: Vec<VariableScope> = ["ana", "bo"]
+            .iter()
+            .map(|u| {
+                let mut s = VariableScope::new();
+                s.insert("user", *u, false);
+                s
+            })
+            .collect();
+        let pool = fresh_copies(rows.clone(), &request);
+        assert_eq!(pool.len(), POOL);
+        let urls: Vec<String> = pool
+            .iter()
+            .map(|s| prepare_http(&http, s, &Settings::default()).unwrap().url)
+            .collect();
+        assert!(urls[0].ends_with("/ana") && urls[1].ends_with("/bo") && urls[2].ends_with("/ana"));
+        let different: std::collections::HashSet<_> = urls.iter().collect();
+        assert!(different.len() > 900, "every call draws its own value");
+        // Without a made-up value a test keeps one call per row.
+        let plain = Request::new(
+            "User",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/{{user}}".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(fresh_copies(rows, &plain).len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

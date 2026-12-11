@@ -67,6 +67,8 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
         _ => None,
     };
     let undo_w = undo.as_ref().map_or(0.0, |(g, _, _)| g.size().x + 20.0 + 10.0);
+    // Room for the × in the top right corner, on every toast.
+    let close_w = 20.0 + 8.0;
     Frame::new()
         .inner_margin(Margin::symmetric(PAD as i8, 12))
         .show(ui, |ui| {
@@ -81,7 +83,7 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
                 // Dot centred on the first line of the title.
                 let (slot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
                 ui.painter().circle_filled(slot.center(), 3.5, dot);
-                let text_w = WIDTH - PAD * 2.0 - 8.0 - ui.spacing().item_spacing.x - undo_w;
+                let text_w = WIDTH - PAD * 2.0 - 8.0 - ui.spacing().item_spacing.x - undo_w - close_w;
                 ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(text_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -98,6 +100,19 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         out.push(action);
                     }
+                }
+                // × in the top right closes it.
+                ui.add_space(8.0);
+                let (close, resp) = ui.allocate_exact_size(vec2(20.0, 18.0), Sense::click());
+                ui.painter().text(
+                    close.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    font::sans(14.0),
+                    if resp.hovered() { c::TEXT } else { c::DIM },
+                );
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    out.push(Action::DismissToast(toast.created));
                 }
             });
         });
@@ -139,9 +154,9 @@ fn links(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
             font::sans(12.0),
             c::SOFT,
         );
-        // The buttons end where the × begins.
+        // The buttons end at the right edge.
         let buttons: f32 = galleys.iter().map(|g| g.size().x + 24.0 + 8.0).sum();
-        x = row.right() - PAD - 16.0 - 8.0 - buttons;
+        x = row.right() - PAD + 8.0 - buttons;
     }
     for (i, ((_, action), g)) in toast.links.iter().zip(galleys).enumerate() {
         let primary = i == 0;
@@ -160,23 +175,6 @@ fn links(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
             out.push(action.clone());
         }
         x = r.right() + 8.0;
-    }
-    // × at the end of the row closes it.
-    let close = Rect::from_center_size(pos2(row.right() - PAD - 6.0, top + 15.0), vec2(20.0, 20.0));
-    let resp = ui.interact(
-        close,
-        ui.id().with(("toast_close", toast.title.as_str())),
-        Sense::click(),
-    );
-    ui.painter().text(
-        close.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        font::sans(14.0),
-        if resp.hovered() { c::TEXT } else { c::DIM },
-    );
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        out.push(Action::DismissToast(toast.created));
     }
 }
 

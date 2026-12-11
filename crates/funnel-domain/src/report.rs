@@ -78,9 +78,12 @@ pub struct LimitCheck {
     pub label: String,
     pub max: f64,
     pub actual: f64,
-    /// `212 ms`, `1.2%`.
+    /// `212 ms`, `1.2%`, or `not measured`.
     pub actual_label: String,
     pub pass: bool,
+    /// False when the test didn't start or no call finished: nothing was
+    /// judged, so the limit neither passed nor failed (`pass` is false).
+    pub measured: bool,
 }
 
 /// One step of a scenario run (its last iteration's result).
@@ -164,6 +167,7 @@ impl Report {
             Verdict::Failed
         };
         let mut limits = Vec::new();
+        let measured = run.error.is_none() && s.count > 0;
         let l = &run.config.limits;
         let latency = [
             ("avg_ms", "avg", l.avg_ms, s.avg_ms),
@@ -179,6 +183,7 @@ impl Report {
                     actual: actual.round(),
                     actual_label: format_ms(actual),
                     pass: crate::loadtest::latency_within(actual, max),
+                    measured,
                 });
             }
         }
@@ -192,7 +197,12 @@ impl Report {
                 actual: (e * 100.0).round() / 100.0,
                 actual_label,
                 pass: crate::loadtest::errors_within(e, max),
+                measured,
             });
+        }
+        for l in limits.iter_mut().filter(|_| !measured) {
+            l.pass = false;
+            l.actual_label = "not measured".into();
         }
         let reason = load_reason(run, &limits);
         let c = &run.config;
@@ -389,7 +399,8 @@ impl Report {
             "target": self.target,
             "environment": self.environment,
             "limits": self.limits.iter().map(|l| serde_json::json!({
-                "metric": l.metric, "max": l.max, "actual": l.actual, "pass": l.pass,
+                "metric": l.metric, "max": l.max, "pass": l.pass,
+                "actual": if l.measured { serde_json::json!(l.actual) } else { serde_json::Value::Null },
             })).collect::<Vec<_>>(),
         });
         match &self.body {
@@ -913,6 +924,24 @@ mod tests {
         assert_eq!(r.reason, NO_CALL_FINISHED);
         assert!(!run.passed());
         assert_eq!(run.headline(), "Failed · no call finished");
+    }
+
+    #[test]
+    fn limits_of_a_run_that_measured_nothing_are_not_judged() {
+        let mut run = load_run();
+        run.summary = LoadSummary::default();
+        run.error = Some("connection refused".into());
+        let r = Report::from_load(&run);
+        assert_eq!(r.verdict, Verdict::NotStarted);
+        assert_eq!(r.limits.len(), 3, "the limits that were set are still listed");
+        assert!(r
+            .limits
+            .iter()
+            .all(|l| !l.measured && !l.pass && l.actual_label == "not measured"));
+        let j = r.to_json("1.0");
+        assert!(j["limits"][0]["actual"].is_null() && j["limits"][0]["pass"] == false);
+        // A run that measured something is judged as before.
+        assert!(Report::from_load(&load_run()).limits.iter().all(|l| l.measured));
     }
 
     #[test]

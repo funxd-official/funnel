@@ -237,17 +237,17 @@ fn limits(out: &mut String, limits: &[LimitCheck]) {
     }
     out.push_str("<section class=\"limits\" aria-label=\"Pass limits\">");
     for l in limits {
-        let (class, icon, word) = if l.pass {
-            ("", ICON_OK, "Pass")
-        } else {
-            (" fail", ICON_X, "Fail")
+        let (class, icon, word, tone) = match (l.measured, l.pass) {
+            (false, _) => ("", ICON_DASH, "Not judged", ""),
+            (true, true) => ("", ICON_OK, "Pass", "ok"),
+            (true, false) => (" fail", ICON_X, "Fail", "err"),
         };
         let _ = write!(
             out,
             "<div class=\"card limit{class}\"><span class=\"lhead\"><span class=\"muted small\">{}</span>\
-             <span class=\"verdict {}\">{icon}{word}</span></span><span class=\"num big\">{}</span></div>",
+             <span class=\"verdict {tone}\">{icon}{word}</span></span><span class=\"num big{}\">{}</span></div>",
             esc(&l.label),
-            if l.pass { "ok" } else { "err" },
+            if l.measured { "" } else { " muted" },
             esc(&l.actual_label),
         );
     }
@@ -929,6 +929,7 @@ mod tests {
                 actual: 342.0,
                 actual_label: "342 ms".into(),
                 pass: false,
+                measured: true,
             }],
             body: ReportBody::Load {
                 summary,
@@ -1039,6 +1040,16 @@ mod tests {
         let html = render(&r, "1.8.0");
         assert!(html.contains("DIDN&#39;T START") || html.contains("DIDN'T START"));
         assert!(!html.contains("Second by second") && !html.contains("Status codes"));
+    }
+
+    #[test]
+    fn a_limit_that_measured_nothing_is_neither_green_nor_red() {
+        let mut r = load_report();
+        r.limits[0].measured = false;
+        r.limits[0].actual_label = "not measured".into();
+        let html = render(&r, "1.8.0");
+        assert!(html.contains("Not judged") && html.contains("not measured"));
+        assert!(!html.contains("limit fail") && !html.contains(">Pass<"));
     }
 
     #[test]

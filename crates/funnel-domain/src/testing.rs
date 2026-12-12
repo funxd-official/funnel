@@ -315,9 +315,14 @@ fn plain_number(s: &str) -> Option<f64> {
 }
 
 /// `data.items[0].id`, `$.user.name`, `items.0.id`. Keys may contain any
-/// character except `.` and `[`.
+/// character except `.` and `[`. Nothing, `$` and `.` are the whole body; a
+/// part with nothing in it (`...`, `data..token`, `data.`) is a slip of the
+/// hand and finds nothing — read as the whole body, `...` saved every
+/// answer whole into the variable.
 pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
-    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let path = path.trim();
+    let path = path.strip_prefix('$').unwrap_or(path);
+    let path = path.strip_prefix('.').unwrap_or(path);
     let mut current = json;
     if path.is_empty() {
         return Some(current);
@@ -327,6 +332,9 @@ pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
             Some(i) => (&part[..i], &part[i..]),
             None => (part, ""),
         };
+        if key.is_empty() && indexes.is_empty() {
+            return None;
+        }
         if !key.is_empty() {
             current = match current {
                 Value::Object(map) => map.get(key)?,
@@ -359,9 +367,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// `None` for a `null` too: there is nothing there to save, and the
+    /// word "null" in the next step's URL or token helps nobody.
     pub fn value(&self, response: &Response) -> Option<String> {
         let json = response.json()?;
-        lookup(&json, &self.path).map(value_text)
+        lookup(&json, &self.path).filter(|v| !v.is_null()).map(value_text)
     }
 }
 

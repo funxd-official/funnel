@@ -250,7 +250,8 @@ impl LoadTest {
     pub fn estimate(&self) -> (Option<u64>, Option<u64>) {
         match self.stop {
             StopWhen::Requests(n) => (Some(n), self.rate.filter(|r| *r > 0).map(|r| n.div_ceil(r as u64))),
-            StopWhen::Seconds(s) => (self.rate.map(|r| r as u64 * s), Some(s)),
+            // A rate and a time from a pasted command can be any size.
+            StopWhen::Seconds(s) => (self.rate.map(|r| (r as u64).saturating_mul(s)), Some(s)),
         }
     }
 
@@ -405,14 +406,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
     let words = split_words(&command.join("\n"));
     let mut found = 0;
     let mut timed = false;
-    let secs = |v: &str| -> Option<u64> {
-        let v = v.trim();
-        if let Some(m) = v.strip_suffix('m') {
-            m.parse::<u64>().ok().map(|m| m * 60)
-        } else {
-            v.trim_end_matches('s').parse().ok()
-        }
-    };
+    let secs = duration_secs;
     let mut i = 0;
     while i < words.len() {
         let (flag, inline) = match words[i].split_once('=') {
@@ -449,7 +443,9 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "-t" | "--timeout" => {
                 if let Some(s) = value.as_deref().and_then(secs) {
-                    test.timeout_secs = s as u32;
+                    // Longer than the form can hold is the longest it can
+                    // hold: cut to 32 bits, 4294967296 s read as 0, no timeout.
+                    test.timeout_secs = u32::try_from(s).unwrap_or(u32::MAX);
                     timed = true;
                     used = true;
                 }
@@ -474,7 +470,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "--concurrency-step-duration" => {
                 if let Some(s) = value.as_deref().and_then(secs) {
-                    test.ramp_secs = s as u32;
+                    test.ramp_secs = u32::try_from(s).unwrap_or(u32::MAX);
                     used = true;
                 }
             }
@@ -499,6 +495,35 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
         test.timeout_secs = 0;
     }
     found
+}
+
+/// A time as oha, ghz and hey write it: `90`, `90s`, `2m`, `1h`, `1m30s`,
+/// `500ms` (part of a second counts as a whole one). `None` for anything
+/// else, and for a time longer than a number of seconds can say: `-z 1h`
+/// used to be left out without a word, the test then ran its 1000 calls.
+fn duration_secs(text: &str) -> Option<u64> {
+    let mut rest = text.trim();
+    if let Ok(secs) = rest.parse() {
+        return Some(secs);
+    }
+    let mut ms: u128 = 0;
+    let mut parts = 0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).filter(|i| *i > 0)?;
+        let n: u128 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (unit, len) = match rest {
+            r if r.starts_with("ms") => (1, 2),
+            r if r.starts_with('h') => (3_600_000, 1),
+            r if r.starts_with('m') => (60_000, 1),
+            r if r.starts_with('s') => (1000, 1),
+            _ => return None,
+        };
+        ms = ms.checked_add(n.checked_mul(unit)?)?;
+        rest = &rest[len..];
+        parts += 1;
+    }
+    (parts > 0).then(|| u64::try_from(ms.div_ceil(1000)).ok()).flatten()
 }
 
 /// Shell-like split: quotes group words, `\` + newline joins lines.
@@ -1466,6 +1491,52 @@ mod tests {
         // Its apostrophe would otherwise open a quote and swallow the rest.
         assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1"), 2);
         assert_eq!((t.concurrency, t.stop), (7, StopWhen::Requests(100)));
+    }
+
+    #[test]
+    fn a_pasted_time_is_read_in_hours_minutes_and_seconds_or_not_at_all() {
+        for (text, secs) in [
+            ("90", 90),
+            ("90s", 90),
+            ("2m", 120),
+            ("1h", 3600),
+            ("1m30s", 90),
+            ("1h30m", 5400),
+            ("500ms", 1),
+            ("1500ms", 2),
+            ("0s", 0),
+            (" 20s ", 20),
+        ] {
+            assert_eq!(duration_secs(text), Some(secs), "{text}");
+        }
+        // Not a time, or too long to count: no overflow, no half reading.
+        for text in [
+            "",
+            "s",
+            "abc",
+            "1x",
+            "1.5s",
+            "-5s",
+            "5 s",
+            "400000000000000000m",
+            "99999999999999999999999999999999999999999s",
+        ] {
+            assert_eq!(duration_secs(text), None, "{text}");
+        }
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        assert_eq!(apply_command(&mut t, "oha -z 1h -c 2"), 2);
+        assert_eq!(t.stop, StopWhen::Seconds(3600));
+        assert_eq!(apply_command(&mut t, "oha -z 1m30s"), 1);
+        assert_eq!(t.stop, StopWhen::Seconds(90));
+        // A time too long to count changes nothing, and stops nothing.
+        assert_eq!(apply_command(&mut t, "oha -z 400000000000000000m -c 3"), 1);
+        assert_eq!((t.stop, t.concurrency), (StopWhen::Seconds(90), 3));
+        // A timeout past 32 bits is the longest one, not "no timeout".
+        assert_eq!(apply_command(&mut t, "oha -n 2 -t 4294967296s"), 2);
+        assert_eq!(t.timeout_secs, u32::MAX);
+        // The estimate of a huge rate for a huge time is a huge number.
+        apply_command(&mut t, "oha -z 9999999999999s -q 4000000000");
+        assert_eq!(t.estimate(), (Some(u64::MAX), Some(9999999999999)));
     }
 
     #[test]

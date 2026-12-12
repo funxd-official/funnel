@@ -180,8 +180,15 @@ impl LoadService {
         let done = Arc::new(AtomicBool::new(false));
         let test = Arc::new(test);
 
+        // No more workers than calls to make, or than one computer has ports
+        // for: `-c 4000000000` from a slip of the hand would start that many
+        // tasks before the first call.
+        let most = match test.stop {
+            StopWhen::Requests(n) => n.clamp(1, MAX_WORKERS as u64) as u32,
+            StopWhen::Seconds(_) => MAX_WORKERS,
+        };
         let mut workers = Vec::new();
-        for k in 0..test.concurrency.max(1) {
+        for k in 0..test.concurrency.clamp(1, most) {
             let (target, stats, sent, slots, cancel, done, test) = (
                 target.clone(),
                 stats.clone(),
@@ -223,7 +230,8 @@ impl LoadService {
                     // Stop and the end of a timed run cut a wait or a slow call
                     // short instead of waiting for its timeout.
                     let end = match test.stop {
-                        StopWhen::Seconds(s) => Some(started + Duration::from_secs(s)),
+                        // A time too far away to be a moment has no end to wait for.
+                        StopWhen::Seconds(s) => started.checked_add(Duration::from_secs(s)),
                         StopWhen::Requests(_) => None,
                     };
                     // Rate limit: call number N may start at N / rps seconds.
@@ -384,6 +392,8 @@ impl LoadService {
 /// shortcut: values repeat after `POOL` calls rather than being new on every
 /// call; resolve per call if a test ever needs every value to be unique.
 const POOL: usize = 1000;
+/// The most workers a run starts, whatever Concurrency says.
+const MAX_WORKERS: u32 = 65_535;
 /// The copies together stay under this, for a request with a big body.
 const POOL_BYTES: usize = 64 << 20;
 

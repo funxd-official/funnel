@@ -695,7 +695,7 @@ fn list_branches_when_ready(ui: &Ui, d: &mut GitConnectDialog, out: &mut Vec<Act
     const REST: std::time::Duration = std::time::Duration::from_millis(600);
     let typed = d.clone_from.is_none();
     match d.clone_url_edited {
-        Some(t) if typed && t.elapsed() < REST => ui.ctx().request_repaint_after(REST - t.elapsed()),
+        Some(t) if typed && t.elapsed() < REST => ui.ctx().request_repaint_after(REST.saturating_sub(t.elapsed())),
         _ => {
             d.clone_branches = BranchList::Loading { url: url.clone() };
             out.push(Action::ListCloneBranches(url));

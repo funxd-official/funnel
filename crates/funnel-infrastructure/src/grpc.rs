@@ -337,6 +337,8 @@ pub(crate) fn timed_out(status: &Status) -> bool {
 
 /// Open a channel to `address` (host:port), mapping failures to plain errors.
 pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Result<Channel, RequestError> {
+    // Also for the calls that don't come from a prepared request (reflection, a reload).
+    let address = funnel_domain::url::grpc_authority(address);
     let host = address.to_string();
     let scheme = if tls { "https" } else { "http" };
     let mut endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))

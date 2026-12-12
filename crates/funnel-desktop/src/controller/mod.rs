@@ -283,9 +283,14 @@ impl Controller {
                 self.open_history(state, id);
             }
             Action::ClearHistory => match self.services.history.clear() {
-                Ok(()) => {
+                Ok(cleared) => {
                     state.history.selected = None;
                     state.toast("History cleared");
+                    // One click clears it all: it can be taken back, like a delete.
+                    if let Some(toast) = state.toasts.last_mut().filter(|_| !cleared.is_empty()) {
+                        toast.undo = Some(crate::state::Undo::History(cleared));
+                        toast.ttl = UNDO_WINDOW;
+                    }
                 }
                 Err(e) => state.toast_error(e.to_string()),
             },
@@ -842,10 +847,16 @@ impl Controller {
     fn close_tabs(&mut self, state: &mut AppState, close: impl Fn(usize, &Tab) -> bool) {
         self.flush(state);
         let active_id = state.active_tab().map(|t| t.id);
+        let active_at = state.active;
+        // The tabs that stay left of the active one: where its neighbour ends up.
+        let mut kept_before = 0;
         let mut idx = 0;
         let mut closed = Vec::new();
         state.tabs.retain_mut(|t| {
             let remove = close(idx, t);
+            if !remove && active_at.is_some_and(|a| idx < a) {
+                kept_before += 1;
+            }
             idx += 1;
             if remove && t.example.is_none() {
                 closed.push((t.collection, t.draft.id));
@@ -860,9 +871,12 @@ impl Controller {
             }
             !remove
         });
+        // The active tab closed: the one on its right takes its place (or the
+        // one on its left, at the end), as in a browser. It used to be the
+        // last tab, a jump across the whole strip.
         state.active = active_id
             .and_then(|id| state.tab_index(id))
-            .or_else(|| (!state.tabs.is_empty()).then(|| state.tabs.len() - 1));
+            .or_else(|| (!state.tabs.is_empty()).then(|| kept_before.min(state.tabs.len() - 1)));
         state.sync_tree_selection();
         if !closed.is_empty() {
             let title = match closed.len() {

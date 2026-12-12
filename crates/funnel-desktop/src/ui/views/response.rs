@@ -209,6 +209,8 @@ pub fn example(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 
 /// A status banner folds away by itself, 3 s after a success and 8 s after an
 /// error, but not while the pointer is on it; the header keeps a short label.
+/// Nor while a mouse button is held: the text under a selection being
+/// dragged would jump up, and the selection with it.
 fn folding(
     ui: &mut Ui,
     closed: &mut bool,
@@ -219,13 +221,15 @@ fn folding(
     let shown = ui.scope(show);
     if let Some(at) = *since {
         let stay = Duration::from_secs(if error { 8 } else { 3 });
+        let held = ui.input(|i| i.pointer.any_down());
         if ui.rect_contains_pointer(shown.response.rect) {
             *since = Some(Instant::now());
-        } else if at.elapsed() >= stay {
+        } else if at.elapsed() >= stay && !held {
             *closed = true;
             *since = None;
         } else {
-            ui.ctx().request_repaint_after(stay - at.elapsed());
+            // The time is read again here: it can have passed `stay` since.
+            ui.ctx().request_repaint_after(stay.saturating_sub(at.elapsed()));
         }
     }
     shown.inner

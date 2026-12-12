@@ -10,23 +10,41 @@ use crate::variables::VariableScope;
 /// What a hidden value is printed as.
 pub const MASK: &str = "••••";
 
-/// `Authorization`, `Cookie`, `X-Api-Key` (any case) and their kin.
+/// `Authorization`, `Cookie`, `X-Api-Key` (any case) and their kin: the
+/// names everyone uses, and any name that says what it carries, as a JSON
+/// key does (`Private-Token`, `X-Amz-Security-Token`, `X-Vault-Token`,
+/// `X-Client-Secret`). A list of names alone left those in History and in
+/// reports as they were typed.
 pub fn is_sensitive_header(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" | "x-auth-token"
-    )
+        name.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "ocp-apim-subscription-key"
+            | "x-functions-key"
+    ) || names_a_secret(&name)
 }
 
 /// JSON and form keys whose values are hidden: anything with password,
 /// secret, token or api_key in its name, and `code` itself.
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
-    let squashed: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    k == "code"
-        || ["password", "passwd", "secret", "token", "apikey"]
-            .iter()
-            .any(|w| squashed.contains(w))
+    k == "code" || names_a_secret(&k)
+}
+
+/// Password, secret, token or api key somewhere in a lower-case name,
+/// however it is joined (`api_key`, `api-key`, `apiKey`).
+fn names_a_secret(name: &str) -> bool {
+    let squashed: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    ["password", "passwd", "secret", "token", "apikey"]
+        .iter()
+        .any(|w| squashed.contains(w))
 }
 
 /// A copy of `request` that is safe to print: header values, auth,
@@ -379,6 +397,36 @@ fn api_key_name(auth: &Auth, env: &VariableScope) -> ApiKeyName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_that_names_a_secret_is_sensitive_whatever_list_it_is_on() {
+        for name in [
+            "Authorization",
+            "cookie",
+            "X-API-Key",
+            "Private-Token",
+            "X-Amz-Security-Token",
+            "X-Vault-Token",
+            "x-csrf-token",
+            "X-Client-Secret",
+            "X-Goog-Api-Key",
+            "Ocp-Apim-Subscription-Key",
+            " X-Password ",
+        ] {
+            assert!(is_sensitive_header(name), "{name}");
+        }
+        for name in [
+            "Accept",
+            "Content-Type",
+            "X-Client",
+            "X-Request-Id",
+            "Code",
+            "Idempotency-Key",
+            "User-Agent",
+        ] {
+            assert!(!is_sensitive_header(name), "{name}");
+        }
+    }
     use crate::request::{BodyKind, HttpMethod, HttpRequest};
 
     fn http(url: &str) -> HttpRequest {

@@ -966,6 +966,10 @@ impl Controller {
                     state.mark_envs_dirty();
                 }
             }
+            Some(Undo::History(cleared)) => match self.services.history.restore(cleared) {
+                Ok(()) => state.toast("History is back"),
+                Err(e) => state.toast_error(e.to_string()),
+            },
             Some(Undo::Suite(suite)) => {
                 let id = suite.id;
                 match state.tests.suite_mut(id) {

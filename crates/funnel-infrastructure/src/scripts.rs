@@ -48,11 +48,25 @@ const PRELUDE: &str = r#"
     }
     return v;
   };
+  // As a send fills them in: a variable, or a value Funnel makes up
+  // ({{$randomInt 2 99}}). A made-up one is no variable: reading it by
+  // name isn't "empty".
   const replaceIn = function funnel_replace_in(s) {
     return String(s).replace(/\{\{\s*([^{}]+?)\s*\}\}/g, function funnel_sub(m, n) {
+      const made = __dynamic(n);
+      if (made != null && !own.call(local, n) && vars[n] === undefined) return made;
       const v = read(n);
       return v === undefined ? m : v;
     });
+  };
+  // A name `{{name}}` can stand for. An empty one made a variable nobody
+  // could use or see a name of on the Environments page.
+  const named = function funnel_named(name) {
+    name = String(name);
+    if (name.trim() === "" || name.includes("{{") || name.includes("}}")) {
+      throw new Error("a variable needs a name (got " + JSON.stringify(name) + ")");
+    }
+    return name;
   };
 
   const headerList = function funnel_header_list(pairs, writable) {
@@ -377,7 +391,7 @@ const PRELUDE: &str = r#"
       get: read,
       has: function funnel_env_has(n) { return read(n) !== undefined; },
       set: function funnel_set(name, value) {
-        name = String(name);
+        name = named(name);
         value = text(value);
         vars[name] = value;
         out.sets.push([name, value]);
@@ -388,7 +402,7 @@ const PRELUDE: &str = r#"
       get: function funnel_gget(n) { const v = globals[String(n)]; return v === "" ? undefined : v; },
       has: function funnel_ghas(n) { return own.call(globals, String(n)) && globals[String(n)] !== ""; },
       set: function funnel_gset(name, value) {
-        name = String(name);
+        name = named(name);
         value = text(value);
         globals[name] = value;
         if (!own.call(vars, name) || vars[name] === "") vars[name] = value;
@@ -399,7 +413,7 @@ const PRELUDE: &str = r#"
       get: read,
       has: function funnel_vhas(n) { return read(n) !== undefined; },
       set: function funnel_vset(name, value) {
-        name = String(name);
+        name = named(name);
         local[name] = text(value);
         out.localSets.push([name, local[name]]);
       },
@@ -498,6 +512,12 @@ fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
             .map_err(js)?;
         globals
             .set("__uuid", Function::new(ctx.clone(), uuid_v4).map_err(js)?)
+            .map_err(js)?;
+        globals
+            .set(
+                "__dynamic",
+                Function::new(ctx.clone(), |name: String| funnel_domain::variables::dynamic(&name)).map_err(js)?,
+            )
             .map_err(js)?;
         ctx.eval::<(), _>(PRELUDE).map_err(js)?;
         let error = ctx
@@ -812,6 +832,32 @@ mod tests {
         assert_eq!(out.tests[3].message, "expected 200 to equal 201 (line 7)");
         assert_eq!(out.tests[5].message, "skipped");
         assert_eq!(out.logs, ["application/json 42 Testing"]);
+    }
+
+    #[test]
+    fn replace_in_makes_up_values_as_a_send_does_and_a_variable_needs_a_name() {
+        let out = QuickJsRunner.run(
+            Phase::Before,
+            &input(
+                "console.log(funnel.variables.replaceIn('{{$randomInt 5 5}}/{{ $randomInt 7 7 }}/{{client_id}}/{{$randomInt x}}/{{nope}}'));\
+                 const n = Number(funnel.env.replaceIn('{{$randomInt 10 20}}')); console.log(n >= 10 && n <= 20);",
+            ),
+        );
+        assert_eq!(out.logs, ["5/7/abc/{{$randomInt x}}/{{nope}}", "true"]);
+        assert_eq!(out.error, None);
+        for code in [
+            "funnel.env.set('', 'x')",
+            "funnel.globals.set('  ', 'x')",
+            "funnel.variables.set('a{{b}}', 'x')",
+        ] {
+            let out = QuickJsRunner.run(Phase::Before, &input(code));
+            assert!(
+                out.error.as_ref().is_some_and(|e| e.message.contains("needs a name")),
+                "{code}: {:?}",
+                out.error
+            );
+            assert!(out.sets.is_empty() && out.global_sets.is_empty() && out.local_sets.is_empty());
+        }
     }
 
     #[test]

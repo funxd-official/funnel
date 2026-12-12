@@ -54,6 +54,24 @@ pub fn host_of(target: &str) -> String {
     authority.rsplit('@').next().unwrap_or(authority).to_string()
 }
 
+/// A gRPC address as it is dialled: `host:port`, without the scheme a URL
+/// copied from a browser, a README or grpcurl's `-plaintext` habit brings
+/// along (`https://`, `http://`, `grpc://`, `grpcs://`). Left in, the
+/// address was dialled as `https://https://host:port` and the answer was
+/// "https://host:port wasn't found". TLS stays what the request says.
+pub fn grpc_authority(address: &str) -> &str {
+    let address = address.trim();
+    for scheme in ["https://", "http://", "grpcs://", "grpc://"] {
+        if address.len() >= scheme.len() && address.is_char_boundary(scheme.len()) {
+            let (start, rest) = address.split_at(scheme.len());
+            if start.eq_ignore_ascii_case(scheme) {
+                return rest;
+            }
+        }
+    }
+    address
+}
+
 pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.char_indices().peekable();
@@ -112,6 +130,23 @@ fn hex(b: Option<&u8>) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grpc_address_is_dialled_without_a_scheme() {
+        for (typed, dialled) in [
+            ("localhost:50051", "localhost:50051"),
+            (" grpcb.in:9001 ", "grpcb.in:9001"),
+            ("https://api.example.com:443", "api.example.com:443"),
+            ("HTTP://localhost:8081", "localhost:8081"),
+            ("grpc://[::1]:50051", "[::1]:50051"),
+            ("grpcs://api.example.com", "api.example.com"),
+            ("ftp://x:1", "ftp://x:1"),
+            ("héllo", "héllo"),
+            ("", ""),
+        ] {
+            assert_eq!(grpc_authority(typed), dialled, "{typed:?}");
+        }
+    }
 
     #[test]
     fn round_trips_query_with_variables() {

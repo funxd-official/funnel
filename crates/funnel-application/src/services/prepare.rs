@@ -74,6 +74,12 @@ pub fn prepare_http(
     for h in req.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
         let key = r.resolve(h.key.trim());
         let value = r.resolve(&h.value);
+        // The body is counted when it is sent. A Content-Length typed by
+        // hand (or left in a pasted cURL) that doesn't match would cut the
+        // body short for the server, the rest read as a second request.
+        if key.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         headers.push((key, value));
     }
 
@@ -148,7 +154,7 @@ pub fn prepare_grpc(
         ));
     }
     let mut r = Resolver::new(scope);
-    let address = r.resolve(req.address.trim());
+    let address = funnel_domain::url::grpc_authority(&r.resolve(req.address.trim())).to_string();
     if address.is_empty() {
         return Err(RequestError::InvalidTarget(
             "Enter the server address (host:port).".into(),
@@ -288,6 +294,38 @@ mod tests {
         };
         let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
         assert_eq!(p.url, "http://x/a?p=1&k=a%2Bb%26c%3Dd#top");
+    }
+
+    #[test]
+    fn a_typed_content_length_is_left_to_the_transport() {
+        let req = HttpRequest {
+            url: "http://x/a".into(),
+            headers: vec![KeyValue::new("content-LENGTH", "5"), KeyValue::new("X-Keep", "1")],
+            ..Default::default()
+        };
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert!(p.headers.contains(&("X-Keep".into(), "1".into())));
+        assert!(!p.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+    }
+
+    #[test]
+    fn a_grpc_address_pasted_with_a_scheme_is_dialled_without_it() {
+        let mut scope = VariableScope::new();
+        scope.insert("host", "https://api.test:443", false);
+        let address = |typed: &str| {
+            let request = GrpcRequest {
+                address: typed.into(),
+                proto_files: vec!["a.proto".into()],
+                service: "s.S".into(),
+                method: "M".into(),
+                ..Default::default()
+            };
+            prepare_grpc(&request, &scope, &Settings::default()).unwrap().address
+        };
+        assert_eq!(address("https://localhost:50051"), "localhost:50051");
+        assert_eq!(address(" grpc://localhost:50051 "), "localhost:50051");
+        assert_eq!(address("{{host}}"), "api.test:443", "also when a variable brings it");
+        assert_eq!(address("localhost:50051"), "localhost:50051");
     }
 
     #[test]

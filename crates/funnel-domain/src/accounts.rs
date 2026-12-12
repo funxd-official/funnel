@@ -225,7 +225,17 @@ pub fn host_of(server: &str) -> String {
 
 /// `git.company.id` → `https://git.company.id`; keeps a given scheme.
 pub fn server_url(input: &str) -> String {
-    let s = input.trim().trim_end_matches('/');
+    let mut s = input.trim().trim_end_matches('/');
+    // The API path people copy along from the docs or another tool's
+    // settings: Funnel adds it itself. With `…/api/v4` typed it asked
+    // `/api/v4/api/v4/user`, and "didn't say who the token belongs to".
+    for api in ["/api/v4", "/api/v3", "/rest/api/1.0", "/rest/api/latest"] {
+        let at = s.len().saturating_sub(api.len());
+        if at > 0 && s.is_char_boundary(at) && s[at..].eq_ignore_ascii_case(api) {
+            s = s[..at].trim_end_matches('/');
+            break;
+        }
+    }
     if s.contains("://") {
         s.to_string()
     } else {
@@ -423,6 +433,23 @@ mod tests {
     fn hosts_and_keys() {
         assert_eq!(host_of("https://git.company.id/"), "git.company.id");
         assert_eq!(server_url("git.company.id/"), "https://git.company.id");
+        // Pasted with the API path from the docs: the server is the part before it.
+        assert_eq!(server_url("https://gitlab.acme.dev/api/v4"), "https://gitlab.acme.dev");
+        assert_eq!(
+            server_url("http://127.0.0.1:8080/gitlab/API/V4/"),
+            "http://127.0.0.1:8080/gitlab"
+        );
+        assert_eq!(
+            server_url("bitbucket.acme.dev/rest/api/1.0"),
+            "https://bitbucket.acme.dev"
+        );
+        assert_eq!(server_url("ghe.acme.dev/api/v3"), "https://ghe.acme.dev");
+        assert_eq!(server_url("https://acme.dev/api/v44"), "https://acme.dev/api/v44");
+        assert_eq!(
+            server_url("/api/v4"),
+            "https:///api/v4",
+            "nothing before it: left as typed"
+        );
         let a = Account {
             provider: Provider::GitLab,
             server: "https://git.company.id".into(),

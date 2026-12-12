@@ -93,7 +93,9 @@ pub fn value_of(from: SaveFrom, path: &str, response: &Response) -> Option<Strin
     match from {
         SaveFrom::Body => {
             let json = response.json()?;
-            lookup(&json, path).map(value_text)
+            // A `null` is nothing to save: `"token": null` after a logout
+            // would turn a good token into the word "null".
+            lookup(&json, path).filter(|v| !v.is_null()).map(value_text)
         }
         SaveFrom::Header => {
             let name = path.trim();
@@ -275,6 +277,29 @@ mod tests {
             truncated: false,
             timing: Timing::default(),
         }
+    }
+
+    #[test]
+    fn a_null_and_a_path_with_an_empty_part_save_nothing() {
+        let r = response(
+            200,
+            r#"{"data": {"token": "t-1", "nil": null, "items": [{"id": 7}], "zero": 0, "no": false}}"#,
+        );
+        let body = |path: &str| value_of(SaveFrom::Body, path, &r);
+        assert_eq!(body("data.token").as_deref(), Some("t-1"));
+        assert_eq!(body("$.data.items[0].id").as_deref(), Some("7"));
+        // What looks empty but isn't is saved as it is.
+        assert_eq!(body("data.zero").as_deref(), Some("0"));
+        assert_eq!(body("data.no").as_deref(), Some("false"));
+        // `null`: nothing there, the variable keeps its value.
+        assert_eq!(body("data.nil"), None);
+        // Dots alone, two in a row, one at the end: a slip, not the whole body.
+        for slip in ["..", "...", "data..token", "data.", "$..", "data.items[0]."] {
+            assert_eq!(body(slip), None, "{slip:?}");
+        }
+        // `$` and `.` still are the whole body.
+        assert!(body("$").is_some_and(|v| v.starts_with('{')));
+        assert!(body(".").is_some_and(|v| v.starts_with('{')));
     }
 
     const LOGIN: &str = r#"{

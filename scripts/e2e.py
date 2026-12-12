@@ -1359,6 +1359,14 @@ def banner_cases(tmp):
         and field(s, "response").startswith("500"), s, "b2")
     s = app("b3", "sample,tab:1,seturl:%s/ok,send,x%s,send,x,dump" % (base, wait))
     add("B3 Sending again shows the banner again", field(s, "banner_folded") == "Some(false)", s, "b3")
+    # A drag begun under the banner (2 s) and still held at 7 s: the banner
+    # waits, so the line being selected doesn't move away under the pointer.
+    s = app("b4", "sample,tab:1,seturl:%s/token,send,x,draghold:888:295:1200:295,x,x,x,x,dump" % base)
+    add("B4 The banner doesn't fold while text is being selected under it",
+        field(s, "banner_folded") == "Some(false)" and field(s, "view_selected") == '"\\"token\\": \\"t-1\\""', s, "b4")
+    s = app("b5", "sample,tab:1,seturl:%s/token,send,x,drag:888:295:1200:295,x,x,x,x,dump" % base)
+    add("B5 Once the mouse is let go it folds, and the selection stays",
+        field(s, "banner_folded") == "Some(true)" and field(s, "view_selected") == '"\\"token\\": \\"t-1\\""', s, "b5")
     return results
 
 
@@ -1778,11 +1786,14 @@ def capture_cases(tmp):
     # Dragging over the "token" line of the response body selects it, read-only.
     # Past the end of the line: ending on its last character is a pixel away
     # from leaving the closing quote out, depending on how the system draws text.
-    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:1200:295,x,x," % base
-    s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
+    # Five seconds after the response: its banner folds at three and moves the
+    # text up a line, and a drag begun right then starts on one line and ends
+    # on the next (B4 is about a drag that is under way when it would fold).
+    select = "sample,tab:1,seturl:%s/token,send,x,x,x,x,drag:888:277:1200:277,x,x," % base
+    s = app("s12", select + "dump:picked,rclick:940:277,x,dump")
     picked = read(os.path.join(d, "s12", "state-picked.txt"))
     add("S12 Text in the response can be selected, and stays selected on a right-click",
-        '\\"token\\": \\"t-1\\"' in field(picked, "view_selected")
+        field(picked, "view_selected") == '"\\"token\\": \\"t-1\\""'
         and field(s, "view_selected") == field(picked, "view_selected"), s, "s12")
 
     s = app("s13", "sample,tab:1,seturl:%s/token,send,x,x,click:940:295,x,key:cmd+A,x,x,dump" % base)
@@ -4453,7 +4464,10 @@ def main():
     import e2e_ne_requests
     import e2e_ne2
     import e2e_ne3
-    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3):
+    import e2e_ne4_data
+    import e2e_ne4_more
+    import e2e_ne4_requests
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3, e2e_ne4_requests, e2e_ne4_data, e2e_ne4_more):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

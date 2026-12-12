@@ -48,8 +48,10 @@ impl eframe::App for FunnelApp {
         if !scripted && ctx.input(|i| i.viewport().close_requested()) && !self.controller.may_quit(&mut self.state) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if self.zoom != self.state.settings.ui_scale {
-            self.zoom = self.state.settings.ui_scale;
+        // `zoom()`, not `ui_scale` as it is saved: a size out of range stops the app.
+        let zoom = self.state.settings.zoom();
+        if self.zoom != zoom {
+            self.zoom = zoom;
             ctx.set_zoom_factor(self.zoom);
         }
 

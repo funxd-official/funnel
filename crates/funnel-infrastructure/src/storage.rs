@@ -12,6 +12,7 @@ use funnel_domain::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_yaml::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -185,7 +186,11 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> StorageResult<()> {
 }
 
 /// Every file that can be read, and what's wrong with the others.
-fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> (Vec<(PathBuf, T)>, Vec<String>) {
+fn read_readable<T: DeserializeOwned>(
+    paths: Vec<PathBuf>,
+    workspace: &Path,
+    seen: impl Fn(&str, &T),
+) -> (Vec<(PathBuf, T)>, Vec<String>) {
     let (mut out, mut problems) = (Vec::new(), Vec::new());
     let merging = crate::paths::merge_in_progress(workspace);
     for path in paths {
@@ -195,7 +200,9 @@ fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> 
                 // Conflict markers are expected during a merge: your side
                 // shows until it's finished. Without a merge they're damage.
                 let text = ours_side(&text).filter(|_| merging).unwrap_or(text);
-                serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))
+                let item: T = serde_yaml::from_str(&text).map_err(|e| err(&file_label(&path), e))?;
+                seen(&text, &item);
+                Ok(item)
             });
         match read {
             Ok(item) => out.push((path, item)),
@@ -203,6 +210,50 @@ fn read_readable<T: DeserializeOwned>(paths: Vec<PathBuf>, workspace: &Path) -> 
         }
     }
     (out, problems)
+}
+
+/// The file an item was read from, when it isn't the name Funnel gives it (a
+/// teammate's `shop.yaml`, a `.yml`). A save or a delete of the item is
+/// about that file too: left where it is, it would stay next to the file
+/// Funnel writes, and the next start would find two files with one id (an
+/// old copy of the collection, back from the dead).
+#[derive(Default)]
+struct ReadFrom(std::sync::Mutex<std::collections::HashMap<String, PathBuf>>);
+
+impl ReadFrom {
+    fn paths(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, PathBuf>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What `own_ids` kept under its id was read from these `paths`.
+    fn note<T>(
+        &self,
+        items: &[(T, Option<PathBuf>)],
+        paths: &[PathBuf],
+        id: impl Fn(&T) -> String,
+        file: impl Fn(&T) -> PathBuf,
+    ) {
+        let mut map = self.paths();
+        for ((item, renewed), path) in items.iter().zip(paths) {
+            if renewed.is_none() {
+                if *path == file(item) {
+                    map.remove(&id(item));
+                } else {
+                    map.insert(id(item), path.clone());
+                }
+            }
+        }
+    }
+
+    /// `files`, and the file the item was read from while it still holds it:
+    /// a copy made by hand since then is somebody's own file.
+    fn with(&self, id: &str, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let line = format!("id: {id}");
+        let from = self.paths().get(id).cloned();
+        let holds = |p: &PathBuf| read_text(p).is_ok_and(|text| text.lines().any(|l| l.trim_end() == line));
+        files.extend(from.filter(|p| !files.contains(p) && holds(p)));
+        files
+    }
 }
 
 /// Two files with one id (a file copied by hand, a name two people changed):
@@ -285,6 +336,188 @@ fn write_unless_locked<T: Serialize>(path: &Path, value: &T, locked: &AtomicBool
     write_json(path, value)
 }
 
+// ------------------------------------------- fields a newer version wrote
+
+/// One step from the top of a file down to a field: a key, or the entry of a
+/// list with that `id` (requests and folders move; their ids stay).
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Key(Value),
+    Id(String),
+}
+
+/// A field this version doesn't read, and where it sits.
+#[derive(Clone, Debug, PartialEq)]
+struct UnreadField {
+    at: Vec<Step>,
+    key: Value,
+    value: Value,
+}
+
+/// What each file holds that this version doesn't read (a setting a newer
+/// Funnel added), by item id. A save writes the item as this version knows
+/// it, which used to take those fields out of the file, and the next push
+/// out of a teammate's: they're written back where they were instead.
+#[derive(Default)]
+struct Unread(std::sync::Mutex<std::collections::HashMap<String, Vec<UnreadField>>>);
+
+impl Unread {
+    fn fields(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<UnreadField>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remember what `text`, read as `item`, says besides it.
+    fn note<T: Serialize + DeserializeOwned + PartialEq>(&self, id: String, text: &str, item: &T) {
+        let found = unread_fields(text, item);
+        let mut fields = self.fields();
+        if found.is_empty() {
+            fields.remove(&id);
+        } else {
+            fields.insert(id, found);
+        }
+    }
+
+    /// `item` as YAML, with the fields noted for `id` back in it.
+    fn yaml<T: Serialize + DeserializeOwned + PartialEq>(
+        &self,
+        id: &str,
+        item: &T,
+    ) -> Result<String, serde_yaml::Error> {
+        let fields = self.fields().get(id).cloned().unwrap_or_default();
+        match with_unread(item, &fields) {
+            Some(text) => Ok(text),
+            None => serde_yaml::to_string(item),
+        }
+    }
+}
+
+/// A file with more candidates than this has them checked together only,
+/// not read again once for each.
+const UNREAD_CHECKS: usize = 64;
+
+/// The fields of `text` that reading it as `item` left out.
+fn unread_fields<T: Serialize + DeserializeOwned + PartialEq>(text: &str, item: &T) -> Vec<UnreadField> {
+    let (Ok(raw), Ok(known)) = (serde_yaml::from_str::<Value>(text), serde_yaml::to_value(item)) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    absent(&raw, &known, &mut Vec::new(), &mut found);
+    if found.is_empty() {
+        return found;
+    }
+    // Unread: the file says the same without it. A field this version reads
+    // in an older spelling is not: written back, it would say it twice.
+    let same_without = |fields: &[UnreadField]| {
+        let mut cut = raw.clone();
+        for f in fields {
+            if let Some(Value::Mapping(map)) = at_mut(&mut cut, &f.at) {
+                map.remove(&f.key);
+            }
+        }
+        reads_as(serde_yaml::to_string(&cut).ok().as_deref(), item)
+    };
+    if same_without(&found) {
+        return found;
+    }
+    found.truncate(UNREAD_CHECKS);
+    found
+        .into_iter()
+        .filter(|f| same_without(std::slice::from_ref(f)))
+        .collect()
+}
+
+/// `item` as YAML with `fields` back in their places. `None` when none has a
+/// place any more (its request was deleted), or when the result wouldn't read
+/// as `item`: then the file is written as before.
+fn with_unread<T: Serialize + DeserializeOwned + PartialEq>(item: &T, fields: &[UnreadField]) -> Option<String> {
+    if fields.is_empty() {
+        return None;
+    }
+    let mut value = serde_yaml::to_value(item).ok()?;
+    let mut back = false;
+    for f in fields {
+        if let Some(Value::Mapping(map)) = at_mut(&mut value, &f.at) {
+            if !map.contains_key(&f.key) {
+                map.insert(f.key.clone(), f.value.clone());
+                back = true;
+            }
+        }
+    }
+    let text = back.then(|| serde_yaml::to_string(&value).ok()).flatten()?;
+    reads_as(Some(&text), item).then_some(text)
+}
+
+fn reads_as<T: DeserializeOwned + PartialEq>(text: Option<&str>, item: &T) -> bool {
+    text.and_then(|t| serde_yaml::from_str::<T>(t).ok())
+        .is_some_and(|read| read == *item)
+}
+
+/// The keys of `raw` that `known` (the same file, as this version writes it)
+/// doesn't have. Lists are followed by `id` only: a place in a list that can
+/// be reordered says nothing about whose field it was.
+fn absent(raw: &Value, known: &Value, at: &mut Vec<Step>, found: &mut Vec<UnreadField>) {
+    match (untagged(raw), untagged(known)) {
+        (Value::Mapping(raw), Value::Mapping(known)) => {
+            for (key, value) in raw {
+                match known.get(key) {
+                    Some(same) => {
+                        at.push(Step::Key(key.clone()));
+                        absent(value, same, at, found);
+                        at.pop();
+                    }
+                    None => found.push(UnreadField {
+                        at: at.clone(),
+                        key: key.clone(),
+                        value: value.clone(),
+                    }),
+                }
+            }
+        }
+        (Value::Sequence(raw), Value::Sequence(known)) => {
+            for (i, item) in raw.iter().enumerate() {
+                let Some(id) = id_of(item) else { continue };
+                // Mostly in the same place: a long list isn't searched for each.
+                let is_it = |k: &&Value| id_of(k) == Some(id);
+                if let Some(same) = known.get(i).filter(is_it).or_else(|| known.iter().find(is_it)) {
+                    at.push(Step::Id(id.to_string()));
+                    absent(item, same, at, found);
+                    at.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn untagged(value: &Value) -> &Value {
+    match value {
+        Value::Tagged(tagged) => untagged(&tagged.value),
+        other => other,
+    }
+}
+
+fn untagged_mut(value: &mut Value) -> &mut Value {
+    match value {
+        Value::Tagged(tagged) => untagged_mut(&mut tagged.value),
+        other => other,
+    }
+}
+
+fn id_of(value: &Value) -> Option<&str> {
+    untagged(value).get("id")?.as_str()
+}
+
+fn at_mut<'a>(mut value: &'a mut Value, at: &[Step]) -> Option<&'a mut Value> {
+    for step in at {
+        value = match (untagged_mut(value), step) {
+            (Value::Mapping(map), Step::Key(key)) => map.get_mut(key)?,
+            (Value::Sequence(list), Step::Id(id)) => list.iter_mut().find(|v| id_of(v) == Some(id.as_str()))?,
+            _ => return None,
+        };
+    }
+    Some(untagged_mut(value))
+}
+
 // ------------------------------------------------------------ collections
 
 /// The workspace YAML formats, read from text (e.g. an older version from Git).
@@ -311,6 +544,8 @@ impl WorkspaceFormat for YamlFormat {
 pub struct YamlCollectionRepository {
     root: PathBuf,
     local_paths: PathBuf,
+    read_from: ReadFrom,
+    unread: Unread,
 }
 
 /// `"<collection>/<request>/<field>"` → absolute path on this computer.
@@ -318,7 +553,12 @@ type LocalPaths = std::collections::BTreeMap<String, String>;
 
 impl YamlCollectionRepository {
     pub fn new(root: PathBuf, local_paths: PathBuf) -> Self {
-        Self { root, local_paths }
+        Self {
+            root,
+            local_paths,
+            read_from: ReadFrom::default(),
+            unread: Unread::default(),
+        }
     }
 
     fn dir(&self) -> PathBuf {
@@ -343,7 +583,8 @@ impl YamlCollectionRepository {
     }
 
     fn files_with_id(&self, id: CollectionId) -> Vec<PathBuf> {
-        files_of(&self.dir(), &id.to_string())
+        let id = id.to_string();
+        self.read_from.with(&id, files_of(&self.dir(), &id))
     }
 }
 
@@ -362,7 +603,9 @@ impl CollectionRepository for YamlCollectionRepository {
 
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         let local: LocalPaths = read_json(&self.local_paths)?;
-        let (mut read, mut problems) = read_readable::<Collection>(self.collection_files(), &self.root);
+        let (mut read, mut problems) = read_readable::<Collection>(self.collection_files(), &self.root, |text, c| {
+            self.unread.note(c.id.to_string(), text, c)
+        });
         for (_, collection) in &mut read {
             self.restore_paths(collection, &local);
         }
@@ -370,7 +613,10 @@ impl CollectionRepository for YamlCollectionRepository {
             c.id = CollectionId::new();
             c.own_ids(&mut c.keys());
         };
+        let paths: Vec<PathBuf> = read.iter().map(|(p, _)| p.clone()).collect();
         let items = own_ids(read, |c| c.id, |c| self.file_for(c), renew);
+        self.read_from
+            .note(&items, &paths, |c| c.id.to_string(), |c| self.file_for(c));
         let mut out = keep_own_ids(items, &self.root, &mut problems, |c| self.save(c));
         // Requests too: a merge can leave one in two places.
         let mut seen = std::collections::HashSet::new();
@@ -391,7 +637,11 @@ impl CollectionRepository for YamlCollectionRepository {
     fn save(&self, collection: &Collection) -> StorageResult<()> {
         let mut portable = collection.clone();
         self.make_portable(&mut portable)?;
-        let yaml = spaced(&serde_yaml::to_string(&portable).map_err(|e| err("Can't encode collection", e))?);
+        let yaml = self
+            .unread
+            .yaml(&collection.id.to_string(), &portable)
+            .map_err(|e| err("Can't encode collection", e))?;
+        let yaml = spaced(&yaml);
         let header = "# Funnel collection. Environment values and secrets are never stored here.\n";
         replace_by_id(
             &self.file_for(collection),
@@ -737,6 +987,8 @@ pub struct FileTestRepository {
     workspace: PathBuf,
     suites_dir: PathBuf,
     runs_file: PathBuf,
+    read_from: ReadFrom,
+    unread: Unread,
 }
 
 impl FileTestRepository {
@@ -745,6 +997,8 @@ impl FileTestRepository {
             suites_dir: workspace.join("tests"),
             workspace,
             runs_file,
+            read_from: ReadFrom::default(),
+            unread: Unread::default(),
         }
     }
 
@@ -754,7 +1008,8 @@ impl FileTestRepository {
     }
 
     fn files_with_id(&self, id: SuiteId) -> Vec<PathBuf> {
-        files_of(&self.suites_dir, &id.to_string())
+        let id = id.to_string();
+        self.read_from.with(&id, files_of(&self.suites_dir, &id))
     }
 }
 
@@ -769,15 +1024,24 @@ impl TestRepository for FileTestRepository {
             .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
             .collect();
         paths.sort();
-        let (read, mut problems) = read_readable::<TestSuite>(paths, &self.workspace);
+        let (read, mut problems) = read_readable::<TestSuite>(paths, &self.workspace, |text, s| {
+            self.unread.note(s.id.to_string(), text, s)
+        });
+        let paths: Vec<PathBuf> = read.iter().map(|(p, _)| p.clone()).collect();
         let items = own_ids(read, |s| s.id, |s| self.file_for(s), |s| s.id = SuiteId::new());
+        self.read_from
+            .note(&items, &paths, |s| s.id.to_string(), |s| self.file_for(s));
         let out = keep_own_ids(items, &self.workspace, &mut problems, |s| self.save_suite(s));
         Ok((out, problems))
     }
 
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()> {
         let target = self.file_for(suite);
-        let yaml = spaced(&serde_yaml::to_string(suite).map_err(|e| err("Can't encode test suite", e))?);
+        let yaml = self
+            .unread
+            .yaml(&suite.id.to_string(), suite)
+            .map_err(|e| err("Can't encode test suite", e))?;
+        let yaml = spaced(&yaml);
         replace_by_id(
             &target,
             self.files_with_id(suite.id),
@@ -820,6 +1084,8 @@ pub struct FileLoadRepository {
     /// A run ends on its own thread while Reports can delete: the run list
     /// is read and rewritten by one at a time, so neither undoes the other.
     writing: std::sync::Mutex<()>,
+    read_from: ReadFrom,
+    unread: Unread,
 }
 
 impl FileLoadRepository {
@@ -828,6 +1094,8 @@ impl FileLoadRepository {
             workspace,
             runs_file,
             writing: Default::default(),
+            read_from: ReadFrom::default(),
+            unread: Unread::default(),
         }
     }
 
@@ -849,7 +1117,8 @@ impl FileLoadRepository {
     }
 
     fn files_with_id(&self, id: LoadTestId) -> Vec<PathBuf> {
-        files_of(&self.dir(), &id.to_string())
+        let id = id.to_string();
+        self.read_from.with(&id, files_of(&self.dir(), &id))
     }
 
     /// Data files outside the workspace chosen on this computer, by load
@@ -871,7 +1140,9 @@ impl LoadRepository for FileLoadRepository {
             .collect();
         paths.sort();
         let local: LocalPaths = read_json(&self.local_paths())?;
-        let (mut read, mut problems) = read_readable::<LoadTest>(paths, &self.workspace);
+        let (mut read, mut problems) = read_readable::<LoadTest>(paths, &self.workspace, |text, t| {
+            self.unread.note(t.id.to_string(), text, t)
+        });
         for (_, test) in &mut read {
             // Its rows are sent to the server: from the YAML, only a file
             // inside the workspace; this computer's outside pick from `local`.
@@ -881,7 +1152,10 @@ impl LoadRepository for FileLoadRepository {
                 .filter(|f| inside_workspace(Path::new(f)))
                 .or_else(|| local.get(&test.id.to_string()).cloned());
         }
+        let paths: Vec<PathBuf> = read.iter().map(|(p, _)| p.clone()).collect();
         let items = own_ids(read, |t| t.id, |t| self.file_for(t), |t| t.id = LoadTestId::new());
+        self.read_from
+            .note(&items, &paths, |t| t.id.to_string(), |t| self.file_for(t));
         let out = keep_own_ids(items, &self.workspace, &mut problems, |t| self.save_test(t));
         Ok((out, problems))
     }
@@ -907,7 +1181,10 @@ impl LoadRepository for FileLoadRepository {
         }
         let test = &portable;
         let target = self.file_for(test);
-        let yaml = serde_yaml::to_string(test).map_err(|e| err("Can't encode load test", e))?;
+        let yaml = self
+            .unread
+            .yaml(&test.id.to_string(), test)
+            .map_err(|e| err("Can't encode load test", e))?;
         let text = format!("# Funnel load test.\n{yaml}");
         let olds = self.files_with_id(test.id);
         if olds == [target.clone()] && fs::read_to_string(&target).is_ok_and(|old| old == text) {
@@ -1302,6 +1579,223 @@ mod tests {
         let before = fs::read_dir(ws.join("collections")).unwrap().count();
         assert_eq!(collections.load_readable().unwrap().0.len(), 3);
         assert_eq!(fs::read_dir(ws.join("collections")).unwrap().count(), before);
+    }
+
+    /// Saved, it used to leave `shop.yaml` beside Funnel's own file, and the
+    /// next start showed the old copy as a second collection; deleted, it
+    /// came back.
+    #[test]
+    fn a_file_named_by_hand_is_replaced_and_deleted_with_its_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let collections = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let suites = FileTestRepository::new(ws.clone(), dir.path().join("runs.jsonl"));
+        let loads = FileLoadRepository::new(ws.clone(), dir.path().join("load.jsonl"));
+        let mut shop = Collection::new("Shop");
+        shop.nodes
+            .push(Node::Request(Request::new("A", RequestKind::Http(Default::default()))));
+        let suite = TestSuite::new("Smoke");
+        let load = LoadTest::new("Peak", shop.id, shop.requests()[0].id);
+        collections.save(&shop).unwrap();
+        suites.save_suite(&suite).unwrap();
+        loads.save_test(&load).unwrap();
+        // A teammate's names: `mine.yml`, with a byte-order mark.
+        let yaml = |folder: &str| -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = fs::read_dir(ws.join(folder))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+                .collect();
+            files.sort();
+            files
+        };
+        for folder in ["collections", "tests", "tests/load"] {
+            let file = yaml(folder).remove(0);
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(file.with_file_name("mine.yml"), format!("\u{feff}{text}")).unwrap();
+            fs::remove_file(file).unwrap();
+        }
+        let by_hand = |folder: &str| yaml(folder) == [ws.join(folder).join("mine.yml")];
+
+        assert_eq!(collections.load_readable().unwrap().0, [shop.clone()]);
+        assert!(by_hand("collections"), "reading renames nothing");
+        shop.name = "Shop 2".into();
+        collections.save(&shop).unwrap();
+        assert_eq!(yaml("collections"), [collections.file_for(&shop)], "one file, Funnel's");
+        assert_eq!(
+            collections.load_readable().unwrap().0,
+            [shop.clone()],
+            "and no second collection"
+        );
+
+        assert_eq!(suites.load_suites().unwrap().0, std::slice::from_ref(&suite));
+        suites.save_suite(&suite).unwrap();
+        assert_eq!(yaml("tests"), [suites.file_for(&suite)]);
+        assert_eq!(loads.load_tests().unwrap().0, std::slice::from_ref(&load));
+        assert!(by_hand("tests/load"));
+        loads.delete_test(load.id).unwrap();
+        assert!(yaml("tests/load").is_empty(), "deleted, it doesn't come back");
+
+        // A copy made by hand after the read is somebody's own file: a save leaves it.
+        let own = collections.file_for(&shop);
+        fs::write(own.with_file_name("backup.yaml"), fs::read_to_string(&own).unwrap()).unwrap();
+        collections.save(&shop).unwrap();
+        assert_eq!(yaml("collections").len(), 2);
+        // Read by hand-given name, then deleted in Funnel: gone.
+        fs::remove_file(&own).unwrap();
+        assert_eq!(collections.load_readable().unwrap().0, [shop.clone()]);
+        collections.delete(shop.id).unwrap();
+        assert!(yaml("collections").is_empty());
+    }
+
+    /// A teammate on a newer Funnel saved a setting this version doesn't
+    /// know. An edit here used to write the file without it, and the next
+    /// push took it out of theirs.
+    #[test]
+    fn fields_a_newer_version_wrote_stay_when_the_file_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let collections = YamlCollectionRepository::new(ws.clone(), dir.path().join("local.json"));
+        let suites = FileTestRepository::new(ws.clone(), dir.path().join("runs.jsonl"));
+        let loads = FileLoadRepository::new(ws.clone(), dir.path().join("load.jsonl"));
+        let mut shop = Collection::new("Shop");
+        let mut folder = funnel_domain::Folder::new("Users");
+        folder.children.push(Node::Request(Request::new(
+            "Inner",
+            RequestKind::Http(Default::default()),
+        )));
+        shop.nodes.push(Node::Request(Request::new(
+            "Outer",
+            RequestKind::Http(Default::default()),
+        )));
+        shop.nodes.push(Node::Folder(folder));
+        let suite = TestSuite::new("Smoke");
+        let load = LoadTest::new("Peak", shop.id, shop.requests()[0].id);
+        collections.save(&shop).unwrap();
+        suites.save_suite(&suite).unwrap();
+        loads.save_test(&load).unwrap();
+        // The newer version's fields: at the top, in a request, in a request
+        // inside a folder, and one whose value is a whole block.
+        let newer = |file: &Path, edit: &dyn Fn(String) -> String| {
+            fs::write(file, edit(fs::read_to_string(file).unwrap())).unwrap();
+        };
+        let file = collections.file_for(&shop);
+        newer(&file, &|text| {
+            text.replace("name: Outer\n", "name: Outer\n  x_retry: 3\n").replace(
+                "name: Inner\n",
+                "name: Inner\n    x_mock:\n      status: 204\n      body: gone\n",
+            ) + "x_shared_with:\n- team-a\n"
+        });
+        newer(&suites.file_for(&suite), &|text| text + "x_schedule: nightly\n");
+        newer(&loads.file_for(&load), &|text| text + "x_region: sgp\n");
+
+        let mut read = collections.load_readable().unwrap().0.remove(0);
+        assert_eq!(read, shop, "it reads as before");
+        read.name = "Shop 2".into();
+        match &mut read.nodes[0] {
+            Node::Request(r) => r.name = "Outer 2".into(),
+            other => panic!("{other:?}"),
+        }
+        collections.save(&read).unwrap();
+        let text = fs::read_to_string(collections.file_for(&read)).unwrap();
+        for kept in [
+            "x_retry: 3",
+            "x_mock:",
+            "status: 204",
+            "body: gone",
+            "x_shared_with:",
+            "- team-a",
+        ] {
+            assert!(text.contains(kept), "{kept} is still there:\n{text}");
+        }
+        assert!(
+            text.contains("name: Outer 2") && text.contains("name: Shop 2"),
+            "{text}"
+        );
+        assert_eq!(
+            collections.load_readable().unwrap().0,
+            [read.clone()],
+            "and reads as it was saved"
+        );
+
+        // The request is deleted: its field goes with it, the others stay.
+        read.nodes.remove(0);
+        collections.save(&read).unwrap();
+        let text = fs::read_to_string(collections.file_for(&read)).unwrap();
+        assert!(
+            !text.contains("x_retry") && text.contains("x_mock:") && text.contains("x_shared_with:"),
+            "{text}"
+        );
+        assert_eq!(collections.load_readable().unwrap().0, [read]);
+
+        let mut read = suites.load_suites().unwrap().0.remove(0);
+        read.name = "Smoke 2".into();
+        suites.save_suite(&read).unwrap();
+        let text = fs::read_to_string(suites.file_for(&read)).unwrap();
+        assert!(
+            text.contains("x_schedule: nightly") && text.contains("Smoke 2"),
+            "{text}"
+        );
+
+        let mut read = loads.load_tests().unwrap().0.remove(0);
+        read.name = "Peak 2".into();
+        loads.save_test(&read).unwrap();
+        let text = fs::read_to_string(loads.file_for(&read)).unwrap();
+        assert!(text.contains("x_region: sgp") && text.contains("Peak 2"), "{text}");
+    }
+
+    /// Only what this version doesn't read is written back: a field it reads
+    /// (here a header list written out empty) follows the edit, and a file
+    /// without any is written exactly as before.
+    #[test]
+    fn only_unread_fields_are_written_back() {
+        let mut shop = Collection::new("Shop");
+        shop.nodes
+            .push(Node::Request(Request::new("A", RequestKind::Http(Default::default()))));
+        let plain = serde_yaml::to_string(&shop).unwrap();
+        assert!(unread_fields(&plain, &shop).is_empty());
+        assert_eq!(with_unread(&shop, &[]), None);
+        assert_eq!(Unread::default().yaml("x", &shop).unwrap(), plain);
+
+        let newer = plain.replace("name: A\n", "name: A\n  x_new: 1\n");
+        let found = unread_fields(&newer, &shop);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let text = with_unread(&shop, &found).unwrap();
+        assert!(text.contains("x_new: 1"), "{text}");
+        assert_eq!(serde_yaml::from_str::<Collection>(&text).unwrap(), shop);
+        // The same text through a value and straight from the item: a file
+        // with a newer field isn't reformatted for it.
+        assert_eq!(text.replace("  x_new: 1\n", ""), plain);
+
+        // A field this version reads, written out though empty: it follows
+        // the edit and is said once.
+        let empty = plain.replace("name: A\n", "name: A\n  headers: []\n");
+        assert_eq!(serde_yaml::from_str::<Collection>(&empty).unwrap(), shop);
+        let found = unread_fields(&empty, &shop);
+        let mut edited = shop.clone();
+        match &mut edited.nodes[0] {
+            Node::Request(Request {
+                kind: RequestKind::Http(http),
+                ..
+            }) => http.headers.push(funnel_domain::KeyValue::new("X-A", "1")),
+            other => panic!("{other:?}"),
+        }
+        let text = with_unread(&edited, &found).unwrap_or_else(|| serde_yaml::to_string(&edited).unwrap());
+        assert_eq!(text.matches("headers:").count(), 1, "{text}");
+        assert_eq!(serde_yaml::from_str::<Collection>(&text).unwrap(), edited);
+
+        // An older spelling this version still reads is no newer field: it's
+        // written the new way only, next to the one that is.
+        let mut load = LoadTest::new("Load", shop.id, shop.requests()[0].id);
+        load.stop = funnel_domain::loadtest::StopWhen::Requests(500);
+        let new = serde_yaml::to_string(&load).unwrap();
+        assert!(new.contains("stop:\n  requests: 500"), "{new}");
+        let old = new.replace("stop:\n  requests: 500", "stop: !requests 500") + "x_region: sgp\n";
+        assert_eq!(serde_yaml::from_str::<LoadTest>(&old).unwrap(), load);
+        let found = unread_fields(&old, &load);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let text = with_unread(&load, &found).unwrap();
+        assert_eq!(text, new + "x_region: sgp\n");
     }
 
     #[test]

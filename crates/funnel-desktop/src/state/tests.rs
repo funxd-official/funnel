@@ -93,7 +93,7 @@ impl LoadState {
             .map(|r| r.number)
             .max()
             .unwrap_or(0)
-            + 1
+            .saturating_add(1)
     }
 
     pub fn is_running(&self, test: LoadTestId) -> bool {
@@ -155,7 +155,7 @@ impl TestsState {
             .map(|r| r.number)
             .max()
             .unwrap_or(0)
-            + 1
+            .saturating_add(1)
     }
 
     pub fn is_running(&self, suite: SuiteId) -> bool {

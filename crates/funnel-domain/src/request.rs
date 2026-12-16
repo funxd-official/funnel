@@ -1,6 +1,7 @@
 use crate::ids::RequestId;
 use crate::url;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -165,16 +166,21 @@ pub fn kv_from_json(text: &str, old: &[KeyValue]) -> Result<Vec<KeyValue>, Strin
             format!("Line {}, column {}: {}", e.line(), e.column(), plain_json_error(&e))
         }
     })?;
-    let as_text = |v: &serde_json::Value| match v {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+    // A number stays as it was typed: read as a value, 1.10 would come back as 1.1.
+    // What only looks like JSON (half a surrogate pair, a number too big to
+    // count) is refused here, as it was when the whole text was read at once.
+    let as_text = |key: &str, raw: &RawValue| match serde_json::from_str(raw.get()) {
+        Ok(serde_json::Value::String(s)) => Ok(s),
+        Ok(serde_json::Value::Null) => Ok(String::new()),
+        Ok(serde_json::Value::Number(_)) => Ok(raw.get().to_string()),
+        Ok(other) => Ok(other.to_string()),
+        Err(e) => Err(format!("{key}: {}", plain_json_error(&e))),
     };
     let mut rows = Vec::new();
     for (key, value) in pairs.0 {
-        let values = match &value {
-            serde_json::Value::Array(items) => items.iter().map(as_text).collect(),
-            v => vec![as_text(v)],
+        let values: Vec<String> = match serde_json::from_str::<Vec<&RawValue>>(value.get()) {
+            Ok(items) => items.into_iter().map(|v| as_text(&key, v)).collect::<Result<_, _>>()?,
+            Err(_) => vec![as_text(&key, &value)?],
         };
         for value in values {
             let description = old
@@ -201,7 +207,7 @@ fn plain_json_error(e: &serde_json::Error) -> String {
 }
 
 /// A JSON object read in the order it was written.
-struct OrderedObject(Vec<(String, serde_json::Value)>);
+struct OrderedObject(Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for OrderedObject {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -215,7 +221,7 @@ impl<'de> Deserialize<'de> for OrderedObject {
 
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<OrderedObject, A::Error> {
                 let mut out = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                while let Some((k, v)) = map.next_entry::<String, Box<RawValue>>()? {
                     out.push((k, v));
                 }
                 Ok(OrderedObject(out))
@@ -820,9 +826,21 @@ mod tests {
         assert_eq!(kv_from_json(&json, &[]).unwrap().len(), 5);
         assert_eq!(kv_to_json(&[]), "{}");
         assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
+        let typed = kv_from_json(
+            r#"{"a": 123456789012345678901234567890, "b": [1.10, true], "c": {"d": 1}}"#,
+            &[],
+        )
+        .unwrap();
+        let values: Vec<&str> = typed.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(values, ["123456789012345678901234567890", "1.10", "true", r#"{"d":1}"#]);
         assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
         // Pasted from a file a Windows editor saved.
         assert_eq!(kv_from_json("\u{feff}{\"a\": \"1\"}", &[]).unwrap()[0].key, "a");
+        // Half a surrogate pair isn't text: refused, alone or in a list.
+        assert!(kv_from_json(r#"{"X-U": "\ud83d"}"#, &[])
+            .unwrap_err()
+            .starts_with("X-U: "));
+        assert!(kv_from_json(r#"{"X-U": ["ok", "\ud83d"]}"#, &[]).is_err());
     }
 
     #[test]

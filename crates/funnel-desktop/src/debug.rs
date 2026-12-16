@@ -1451,6 +1451,7 @@ impl Screenshot {
 /// written to `$FUNNEL_HOME/state.txt`.
 fn dump(state: &AppState, ctx: &egui::Context) {
     let toast_area = ctx.memory(|m| m.area_rect(egui::Id::new("toasts")));
+    let toast_bottom = ctx.data(|d| d.get_temp::<f32>(crate::ui::dialogs::toasts::bottom_id()));
     use crate::state::Dialog;
     let dialog = match &state.dialog {
         None => "none".to_string(),
@@ -1863,6 +1864,11 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "toast_bottom={:?} screen_bottom={}",
+        toast_bottom,
+        ctx.screen_rect().bottom()
+    ));
     lines.push(format!(
         "view_selected={:?}",
         ctx.data(|d| d.get_temp::<String>(egui::Id::new("view_selected")))

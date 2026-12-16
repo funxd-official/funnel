@@ -381,7 +381,19 @@ impl Report {
     /// `Funnel Report - Load Test - Create session - 2026-10-30 1659.pdf`.
     pub fn file_name(&self, extension: &str) -> String {
         let stamp = self.started_at.with_timezone(&Local).format("%Y-%m-%d %H%M");
-        let name = format!("Funnel Report - {} - {} - {stamp}", self.kind.feature(), self.name);
+        // A file name gets 255 bytes: a long test name is cut, the rest stays.
+        let most = self
+            .name
+            .char_indices()
+            .map(|(at, c)| at + c.len_utf8())
+            .take_while(|end| *end <= 120)
+            .last()
+            .unwrap_or(0);
+        let name = format!(
+            "Funnel Report - {} - {} - {stamp}",
+            self.kind.feature(),
+            &self.name[..most]
+        );
         format!("{}.{extension}", safe_file_name(&name))
     }
 
@@ -1015,6 +1027,13 @@ mod tests {
         let name = Report::from_load(&run).file_name("pdf");
         assert!(name.starts_with("Funnel Report - Load Test - Create-session- v2- - "));
         assert!(name.ends_with(".pdf"));
+        // A name longer than a file name may be is cut, at a whole character.
+        run.name = "é".repeat(300);
+        let name = Report::from_load(&run).file_name("html");
+        assert!(
+            name.len() < 200 && name.contains(&"é".repeat(60)) && name.ends_with(".html"),
+            "{name}"
+        );
         let csv = to_csv(&[CsvRow {
             time_ms: 12.4,
             step: "Create, session".into(),

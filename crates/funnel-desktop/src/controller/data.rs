@@ -754,7 +754,7 @@ impl Controller {
                 let Some((removed, _)) = c.remove_request(id) else {
                     return;
                 };
-                self.drop_tabs_for(state, |t| t.request_id == id);
+                self.drop_tabs_for(state, |t| t.of_request() == id);
                 state.mark_collection_dirty(collection);
                 (format!("Deleted \"{}\"", removed.name), None, undo)
             }
@@ -767,7 +767,7 @@ impl Controller {
                 c.remove_folder(id);
                 let remaining: Vec<_> = c.requests().iter().map(|r| r.id).collect();
                 self.drop_tabs_for(state, |t| {
-                    t.collection == collection && !remaining.contains(&t.request_id)
+                    t.collection == collection && !remaining.contains(&t.of_request())
                 });
                 state.mark_collection_dirty(collection);
                 (format!("Deleted \"{name}\""), None, undo)

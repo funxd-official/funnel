@@ -5,6 +5,7 @@ use crate::ports::{
 use crate::SendContext;
 use chrono::Utc;
 use funnel_domain::loadtest::{parse_csv, LoadRun, LoadRunId, LoadStats, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::report::thousands;
 use funnel_domain::url::host_of;
 use funnel_domain::variables::{is_dynamic, segments, Segment};
 use funnel_domain::{Request, RequestError, RequestKind, VariableScope};
@@ -373,9 +374,15 @@ impl LoadService {
             reason => format!("Can't read the data file {file}: {reason}."),
         })?;
         let rows = parse_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+        if rows.len() > MAX_ROWS {
+            return Err(format!(
+                "Data file {file} has {} rows. A load test reads up to {}: take rows out or split the file.",
+                thousands(rows.len() as u64),
+                thousands(MAX_ROWS as u64)
+            ));
+        }
         Ok(rows
             .into_iter()
-            .take(MAX_ROWS)
             .map(|row| {
                 let mut scope = base.clone();
                 for (k, v) in row {
@@ -505,9 +512,23 @@ mod load_tests {
         fn append_run(&self, _: &LoadRun, _: usize) -> StorageResult<()> {
             Ok(())
         }
-        fn read_data_file(&self, _: &str) -> StorageResult<String> {
-            Ok("user\nana\nbo\n".into())
+        fn read_data_file(&self, file: &str) -> StorageResult<String> {
+            Ok(match file {
+                "big.csv" => format!("user\n{}", "x\n".repeat(MAX_ROWS + 1)),
+                _ => "user\nana\nbo\n".into(),
+            })
         }
+    }
+
+    #[test]
+    fn a_data_file_past_the_row_limit_is_refused_not_cut_off() {
+        let service = LoadService::new(Arc::new(FakeTransport), Arc::new(NoProtos), Arc::new(Repo));
+        let mut test = LoadTest::new("x", Default::default(), funnel_domain::RequestId::new());
+        test.data_file = Some("big.csv".into());
+        let said = service.scopes(&test, &VariableScope::new()).err().unwrap();
+        assert!(said.contains("10,001 rows") && said.contains("up to 10,000"), "{said}");
+        test.data_file = Some("users.csv".into());
+        assert_eq!(service.scopes(&test, &VariableScope::new()).unwrap().len(), 2);
     }
 
     /// Every write fails, as on a full disk.

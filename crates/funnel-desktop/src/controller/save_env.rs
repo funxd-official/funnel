@@ -25,7 +25,7 @@ pub(super) fn confirm_save_variable(state: &mut AppState) {
         state.toast_error("That value isn't in the response any more.");
         return;
     };
-    if d.every_send {
+    if d.every_send && funnel_domain::env_save::valid_variable(&name) {
         add_rule(state, d.tab, &name, &d.path);
     }
     let env = state.envs.active_env().map(|e| e.id);

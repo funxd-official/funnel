@@ -4,7 +4,7 @@
 use super::menu;
 use crate::actions::Action;
 use crate::state::{AppState, GitTab, RepoAuth};
-use crate::ui::kit::{ago, caption, elided, input, muted, plural, segmented, sized_button, small_link};
+use crate::ui::kit::{ago, caption, elided, input, link_within, muted, plural, segmented, sized_button, small_link};
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, ScrollArea, Sense, StrokeKind, Ui};
 use funnel_domain::changes::{ChangeKind, ItemKey};
@@ -62,6 +62,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     ScrollArea::vertical()
         .id_salt("git_list")
         .auto_shrink([false, false])
+        // Little room over a tall commit box: scroll in it, don't run into the box.
+        .min_scrolled_height(0.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match state.git.tab {
@@ -138,7 +140,8 @@ fn not_connected(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 },
             );
             ui.add_space(4.0);
-            if small_link(ui, &format!("Reconnect to {name}"), c::ACCENT).clicked() {
+            let (text, w) = (format!("Reconnect to {name}"), ui.available_width());
+            if link_within(ui, &text, c::ACCENT, font::sans(font::SMALL + 0.5), w).clicked() {
                 out.push(Action::GitReconnect);
             }
         }
@@ -710,7 +713,8 @@ fn branch_popup(ui: &mut Ui, state: &mut AppState, popup: egui::Id, out: &mut Ve
     Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(W - 24.0);
         ui.spacing_mut().item_spacing.y = 6.0;
-        if small_link(ui, &format!("+ New branch from {current}…"), c::TEXT).clicked() {
+        let (text, w) = (format!("+ New branch from {current}…"), ui.available_width());
+        if link_within(ui, &text, c::TEXT, font::sans(font::SMALL + 0.5), w).clicked() {
             out.push(Action::OpenNewBranch);
             close = true;
         }
@@ -935,6 +939,8 @@ fn commits_list(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add_space(12.0);
+        // A long branch name must not push the sidebar wider.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         caption(ui, &state.git.branch_label().unwrap_or_default());
     });
     ui.add_space(6.0);

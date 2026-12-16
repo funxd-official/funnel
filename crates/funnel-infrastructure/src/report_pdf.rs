@@ -38,7 +38,7 @@ pub struct PdfReports {
 }
 
 impl funnel_application::ports::ReportPdf for PdfReports {
-    fn pdf(&self, report: &Report) -> Result<Vec<u8>, String> {
+    fn pdf(&self, report: &Report) -> Result<(Vec<u8>, usize), String> {
         render(
             report,
             self.fonts,
@@ -90,14 +90,13 @@ fn drop_amber() -> rgb::Color {
     rgb::Color::new(0xdb, 0xae, 0x66)
 }
 
-/// Build the PDF.
-pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<Vec<u8>, String> {
+/// Build the PDF: the file and how many pages it has.
+pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<(Vec<u8>, usize), String> {
     let f = Fonts::load(fonts)?;
     // A long command can need more pages; the first pass counts them so
     // the footer can say "Page X of Y".
     let (_, pages) = build(report, &f, info, None)?;
-    let (bytes, _) = build(report, &f, info, Some(pages))?;
-    Ok(bytes)
+    build(report, &f, info, Some(pages))
 }
 
 fn build(report: &Report, f: &Fonts, info: &PdfInfo, total: Option<usize>) -> Result<(Vec<u8>, usize), String> {
@@ -1180,7 +1179,7 @@ mod tests {
     #[test]
     fn a_load_report_is_a_two_page_pdf() {
         let report = Report::from_load(&load_run());
-        let pdf = render(
+        let (pdf, _) = render(
             &report,
             FONTS,
             &PdfInfo {
@@ -1237,7 +1236,7 @@ mod tests {
             cancelled: false,
         };
         let report = Report::from_test(&run, vec!["host".into(), "token".into(), "cart_id".into()]);
-        let pdf = render(
+        let (pdf, _) = render(
             &report,
             FONTS,
             &PdfInfo {
@@ -1313,7 +1312,8 @@ mod tests {
         let report = Report::from_load(&run);
         let (_, pages) = build(&report, &f, &info, None).unwrap();
         assert!(pages >= 3, "{pages} pages");
-        let pdf = render(&report, FONTS, &info).unwrap();
+        let (pdf, counted) = render(&report, FONTS, &info).unwrap();
+        assert_eq!(counted, pages, "what the toast says");
         if let Ok(dir) = std::env::var("REPORT_PDF_OUT") {
             std::fs::write(format!("{dir}/long.pdf"), &pdf).unwrap();
         }

@@ -101,6 +101,13 @@ impl HttpGitHosts {
             if who.status().is_success() {
                 login = who.text().await.unwrap_or_default().trim().to_string();
             }
+            // A sign-in page (a proxy, a session that ended) answers 200 too.
+            if !is_user_name(&login) {
+                return Err(HostError::Other(format!(
+                    "{} sent an answer Funnel can't read.",
+                    host_of(server)
+                )));
+            }
         }
         if login.is_empty() {
             return Err(HostError::Unauthorized);
@@ -230,6 +237,11 @@ impl HttpGitHosts {
             _ => None,
         }
     }
+}
+
+/// What Bitbucket's who-am-I answers with: one name, not a page.
+fn is_user_name(text: &str) -> bool {
+    text.len() <= 255 && !text.contains(['<', '>']) && !text.chars().any(char::is_control)
 }
 
 async fn read_json(resp: reqwest::Response) -> Result<Value, ()> {
@@ -497,6 +509,37 @@ mod tests {
         assert!(data_center(Provider::Bitbucket, "https://bitbucket.company.id"));
         assert!(!data_center(Provider::Bitbucket, "https://bitbucket.org"));
         assert_eq!(urlencode("imam.h/sandbox"), "imam.h%2Fsandbox");
+    }
+
+    /// Bitbucket Data Center behind a sign-in page: the page is not a user.
+    #[tokio::test]
+    async fn a_sign_in_page_is_not_a_user() {
+        use std::io::{Read, Write};
+        assert!(is_user_name("imam.hidayat@company.id"));
+        assert!(!is_user_name(
+            "<html><body><form>Sign in to continue</form></body></html>"
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = match head.contains("application-properties") {
+                    true => r#"{"version":"8.19.0"}"#,
+                    false => "<html><body><form>Sign in to continue</form></body></html>",
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let user = HttpGitHosts::default().user(Provider::Bitbucket, &server, "t").await;
+        assert!(matches!(user, Err(HostError::Other(_))), "{user:?}");
     }
 
     /// 250 repositories: GitHub and GitLab say nothing, a full page means more.

@@ -22,7 +22,7 @@ impl Controller {
         let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.is_sending() {
+        if tab.is_sending() || tab.example.is_some() {
             return;
         }
         if matches!(tab.draft.kind, RequestKind::WebSocket(_)) {
@@ -97,7 +97,14 @@ impl Controller {
             })
         });
         let handle = self.runtime.spawn(async move {
-            let result = service.send(request, ctx, progress).await;
+            let mut work = tokio::task::JoinSet::new();
+            work.spawn(async move { service.send(request, ctx, progress).await });
+            let result = match work.join_next().await {
+                Some(Ok(result)) => result,
+                _ => Err(RequestError::Other(
+                    "Funnel hit a bug while handling this request.".into(),
+                )),
+            };
             emitter.emit(AppEvent::Finished {
                 tab: tab_id,
                 job,
@@ -231,7 +238,7 @@ impl Controller {
             Ok(()) => tab
                 .view
                 .ws
-                .push(WsDir::Sent, compact_json(&text), chrono::Local::now(), keep),
+                .push(WsDir::Sent, scope.mask(&text), chrono::Local::now(), keep),
             Err(e) => tab.view.ws.push(WsDir::Error, e, chrono::Local::now(), keep),
         }
     }
@@ -279,7 +286,11 @@ impl Controller {
         let live = crate::examples::live(resp);
         if let Some(path) = funnel_save_response::ui::pick_save_path(&live) {
             match funnel_save_response::export::save_to(&path, &live) {
-                Ok(()) => state.toast(format!("Saved to {}", path.display())),
+                Ok(()) => {
+                    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    let toast = super::report::saved_toast("Response saved", path, 0, bytes);
+                    state.toasts.push(toast);
+                }
                 Err(e) => state.toast_error(format!("Couldn't save: {e}")),
             }
         }
@@ -487,6 +498,7 @@ pub(super) fn apply_captures(
     };
     let mut saved = Vec::new();
     let mut missing = Vec::new();
+    let mut found_nothing = Vec::new();
     for outcome in saves {
         match outcome {
             SaveOutcome::Saved { variable, value } => {
@@ -510,6 +522,7 @@ pub(super) fn apply_captures(
             }
             SaveOutcome::Missing { variable, source } => {
                 missing.push(format!("{variable}: no {source} in the response"));
+                found_nothing.push(variable);
             }
         }
     }
@@ -518,7 +531,13 @@ pub(super) fn apply_captures(
         state.toast(format!("Saved {} to {}", saved.join(", "), env.1));
     }
     if !missing.is_empty() {
-        state.toast_error(format!("Not saved, kept the old value · {}", missing.join(" · ")));
+        // Not when another rule did save that variable just now.
+        let kept = if found_nothing.iter().any(|v| saved.contains(v)) {
+            ""
+        } else {
+            ", kept the old value"
+        };
+        state.toast_error(format!("Not saved{kept} · {}", missing.join(" · ")));
     }
 }
 
@@ -581,12 +600,6 @@ pub(super) fn on_ws_event(state: &mut AppState, tab: TabId, attempt: u64, event:
             ws.status = WsStatus::Closed { reason };
         }
     }
-}
-
-fn compact_json(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| text.to_string())
 }
 
 /// The new method's example with values copied from the old message for

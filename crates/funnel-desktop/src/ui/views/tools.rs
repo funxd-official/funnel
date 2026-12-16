@@ -88,6 +88,7 @@ fn with_footer(ui: &mut Ui, show: bool, body: impl FnOnce(&mut Ui), footer: impl
         return;
     }
     ui.painter().hline(rect.x_range(), y, stroke(1.0, c::LINE));
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), Rect::from_min_max(pos2(rect.min.x, y), rect.max));
     let bar = Rect::from_min_max(
         pos2(rect.min.x + PAD as f32, y),
         pos2(rect.max.x - PAD as f32, rect.max.y),
@@ -1159,6 +1160,8 @@ fn decoded(ui: &mut Ui, tool: &mut DecodeTool, out: &mut Vec<ToolAction>) {
             );
             preview(ui, top, loaded);
             let below = Rect::from_min_max(pos2(top.min.x, top.max.y + 14.0), pos2(top.max.x, rect.max.y));
+            // Type and File name are what a save is checked against: a toast stays off them.
+            crate::ui::dialogs::toasts::keep_clear(ui.ctx(), below);
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(below)

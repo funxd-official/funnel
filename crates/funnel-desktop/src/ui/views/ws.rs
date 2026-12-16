@@ -101,17 +101,12 @@ fn status_pill(ui: &mut Ui, status: &WsStatus) {
 fn log(ui: &mut Ui, tab: &mut Tab) {
     let ws = &mut tab.view.ws;
     Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [200.0, CONTROL_H],
-                egui::TextEdit::singleline(&mut ws.query)
-                    .font(font::mono(11.5))
-                    .margin(Margin::symmetric(8, 6))
-                    .hint_text(RichText::new("filter: text in message").color(c::DIM)),
-            );
+        // In a narrow pane the kinds of message get a line of their own.
+        let one_row = ui.available_width() >= 570.0;
+        let kinds = |ui: &mut Ui, filter: &mut WsFilter| {
             segmented(
                 ui,
-                &mut ws.filter,
+                filter,
                 &[
                     (WsFilter::All, "All"),
                     (WsFilter::Sent, "Sent"),
@@ -119,6 +114,19 @@ fn log(ui: &mut Ui, tab: &mut Tab) {
                     (WsFilter::Errors, "Errors"),
                 ],
             );
+        };
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 140.0).clamp(80.0, 200.0);
+            ui.add_sized(
+                [width, CONTROL_H],
+                egui::TextEdit::singleline(&mut ws.query)
+                    .font(font::mono(11.5))
+                    .margin(Margin::symmetric(8, 6))
+                    .hint_text(RichText::new("filter: text in message").color(c::DIM)),
+            );
+            if one_row {
+                kinds(ui, &mut ws.filter);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 auto_scroll_mark(ui, !ws.paused);
                 ui.label(RichText::new("·").font(font::sans(12.0)).color(c::DIM));
@@ -127,6 +135,10 @@ fn log(ui: &mut Ui, tab: &mut Tab) {
                 }
             });
         });
+        if !one_row {
+            ui.add_space(6.0);
+            kinds(ui, &mut ws.filter);
+        }
     });
     crate::ui::kit::hline(ui);
 

@@ -22,12 +22,21 @@ use crate::naming;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("could not read or write {path}: {source}")]
+    #[error("could not read or write {}: {source}", label(path))]
     Io { path: PathBuf, source: io::Error },
-    #[error("{path} is not a valid example file: {source}")]
+    #[error("{} is not a valid example file: {source}", label(path))]
     Parse { path: PathBuf, source: serde_yaml::Error },
     #[error("example not found: {0}")]
     NotFound(String),
+}
+
+/// `<request>.examples/201-created.yaml`: enough to find the file, without
+/// the whole path of this computer in a message.
+fn label(path: &Path) -> String {
+    let mut parts: Vec<_> = path.components().rev().take(2).collect();
+    parts.reverse();
+    let parts: Vec<_> = parts.iter().map(|c| c.as_os_str().to_string_lossy()).collect();
+    parts.join("/")
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> StoreError + '_ {
@@ -63,7 +72,8 @@ pub fn list_readable(request_file: &Path) -> Result<(Vec<Example>, Vec<StoreErro
             continue;
         }
         let read = fs::read_to_string(&path).map_err(io_err(&path)).and_then(|text| {
-            serde_yaml::from_str::<Example>(&text).map_err(|source| StoreError::Parse {
+            // A byte-order mark (an editor on Windows) isn't part of the YAML.
+            serde_yaml::from_str::<Example>(text.trim_start_matches('\u{feff}')).map_err(|source| StoreError::Parse {
                 path: path.clone(),
                 source,
             })

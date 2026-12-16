@@ -75,6 +75,16 @@ impl HttpUpdates {
         self.dir.join("staged.json")
     }
 
+    /// Only what Funnel unpacked into its updates folder is ever installed:
+    /// `staged.json` is a file anything can write, and the installer moves
+    /// what it names. Real paths, so `..` and links don't pass.
+    fn unpacked_here(&self, payload: &Path) -> bool {
+        match (payload.canonicalize(), self.dir.canonicalize()) {
+            (Ok(payload), Ok(dir)) => payload.starts_with(dir),
+            _ => false,
+        }
+    }
+
     /// The manifest, when it is signed and written for `channel`.
     fn verify(&self, raw: &str, channel: Channel) -> Result<Manifest, UpdateCheckError> {
         let key = self.key.as_ref().ok_or(UpdateCheckError::BadSignature)?;
@@ -314,7 +324,7 @@ impl Updates for HttpUpdates {
     fn staged(&self) -> Option<StagedUpdate> {
         let text = std::fs::read_to_string(self.staged_file()).ok()?;
         let staged: StagedUpdate = serde_json::from_str(&text).ok()?;
-        staged.payload.exists().then_some(staged)
+        self.unpacked_here(&staged.payload).then_some(staged)
     }
 
     fn discard(&self) {
@@ -329,6 +339,9 @@ impl Updates for HttpUpdates {
         let target = install_target().ok_or("Funnel can't find where it is installed.")?;
         let relaunch = std::env::var_os("FUNNEL_UPDATE_NO_RELAUNCH").is_none();
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        if !self.unpacked_here(&staged.payload) {
+            return Err("The downloaded update is damaged. Check for updates again.".into());
+        }
         spawn_installer(&self.dir, std::process::id(), &staged.payload, &target, relaunch)
     }
 }
@@ -662,6 +675,35 @@ mod tests {
         u.base = base.into();
         u.key = parse_public_key(public);
         u
+    }
+
+    #[test]
+    fn a_staged_payload_outside_the_updates_folder_is_not_an_update() {
+        let tmp = std::env::temp_dir().join(format!("funnel-updater-test-outside-{}", std::process::id()));
+        let u = updates_with(&tmp, "https://x/", "");
+        let (inside, outside) = (u.stage_dir("9.9.9").join("Funnel.app"), tmp.join("precious"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // (offered at launch, taken by the installer)
+        let staged = |payload: PathBuf| {
+            let staged = StagedUpdate {
+                version: "9.9.9".into(),
+                payload,
+                notes: String::new(),
+            };
+            std::fs::write(u.staged_file(), serde_json::to_string(&staged).unwrap()).unwrap();
+            (u.staged().is_some(), u.unpacked_here(&staged.payload))
+        };
+        assert_eq!(staged(inside), (true, true));
+        assert_eq!(staged(outside.clone()), (false, false));
+        assert_eq!(staged(u.dir.join("../precious")), (false, false));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, u.dir.join("link")).unwrap();
+            assert_eq!(staged(u.dir.join("link")), (false, false));
+        }
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

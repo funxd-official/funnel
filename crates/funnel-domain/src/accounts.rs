@@ -236,10 +236,23 @@ pub fn server_url(input: &str) -> String {
             break;
         }
     }
-    if s.contains("://") {
+    without_sign_in(&if s.contains("://") {
         s.to_string()
     } else {
         format!("https://{s}")
+    })
+}
+
+/// `https://user:token@host/path` without the `user:token@`: an address that
+/// is saved or shown never carries a password.
+pub fn without_sign_in(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -433,6 +446,20 @@ mod tests {
     fn hosts_and_keys() {
         assert_eq!(host_of("https://git.company.id/"), "git.company.id");
         assert_eq!(server_url("git.company.id/"), "https://git.company.id");
+        // A token pasted into the address is not part of the server.
+        assert_eq!(
+            server_url("http://oauth2:glpat-x@127.0.0.1:8080/gitlab"),
+            "http://127.0.0.1:8080/gitlab"
+        );
+        assert_eq!(server_url("imam:pw@git.company.id"), "https://git.company.id");
+        assert_eq!(
+            without_sign_in("https://oauth2:glpat-x@gitlab.com/a/b.git?x=@"),
+            "https://gitlab.com/a/b.git?x=@"
+        );
+        assert_eq!(
+            without_sign_in("git@github.com:acme/api.git"),
+            "git@github.com:acme/api.git"
+        );
         // Pasted with the API path from the docs: the server is the part before it.
         assert_eq!(server_url("https://gitlab.acme.dev/api/v4"), "https://gitlab.acme.dev");
         assert_eq!(

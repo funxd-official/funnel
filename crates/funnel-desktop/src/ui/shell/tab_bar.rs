@@ -80,11 +80,13 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                     // A tab that just became active (from the sidebar, the ⋯ list,
                     // a new request) scrolls into sight, and so does one that
                     // grew: renamed to a longer name, its end and its close
-                    // button were left past the edge of the strip.
+                    // button were left past the edge of the strip. The same
+                    // when the strip changed size (the sidebar was dragged wider).
                     if state.active == Some(i) {
                         let seen = egui::Id::new("tab_seen_active");
-                        let now = (tab.id.0, resp.rect.width().round() as i32);
-                        if ui.ctx().data(|d| d.get_temp::<(u64, i32)>(seen)) != Some(now) {
+                        let width = |r: Rect| r.width().round() as i32;
+                        let now = (tab.id.0, width(resp.rect), width(tabs_rect));
+                        if ui.ctx().data(|d| d.get_temp::<(u64, i32, i32)>(seen)) != Some(now) {
                             ui.ctx().data_mut(|d| d.insert_temp(seen, now));
                             resp.scroll_to_me(None);
                         }

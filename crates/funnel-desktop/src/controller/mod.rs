@@ -852,6 +852,7 @@ impl Controller {
         let mut kept_before = 0;
         let mut idx = 0;
         let mut closed = Vec::new();
+        let mut cancelled = false;
         state.tabs.retain_mut(|t| {
             let remove = close(idx, t);
             if !remove && active_at.is_some_and(|a| idx < a) {
@@ -864,6 +865,7 @@ impl Controller {
             if remove {
                 if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
                     handle.abort();
+                    cancelled = true;
                 }
                 if let Some(c) = &t.view.ws.conn {
                     c.close();
@@ -878,6 +880,9 @@ impl Controller {
             .and_then(|id| state.tab_index(id))
             .or_else(|| (!state.tabs.is_empty()).then(|| kept_before.min(state.tabs.len() - 1)));
         state.sync_tree_selection();
+        if cancelled {
+            state.set_status("Request cancelled", StatusKind::Normal);
+        }
         if !closed.is_empty() {
             let title = match closed.len() {
                 1 => "Tab closed".to_string(),
@@ -908,12 +913,9 @@ impl Controller {
             return;
         };
         let mut opened = 0;
-        for (collection, request) in closed {
-            let exists = state
-                .collections
-                .iter()
-                .any(|c| c.id == collection && c.find_request(request).is_some());
-            if exists {
+        for (_, request) in closed {
+            let holder = state.collections.iter().find(|c| c.find_request(request).is_some());
+            if let Some(collection) = holder.map(|c| c.id) {
                 self.open_request(state, collection, request, false);
                 opened += 1;
             }

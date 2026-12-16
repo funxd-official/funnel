@@ -148,6 +148,9 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 }
                 "-H" | "--header" => {
                     let h = value(&flag)?;
+                    if h.starts_with('@') {
+                        return Err(format!("The headers are in a file ({h}). Paste them instead."));
+                    }
                     if let Some((k, v)) = h.split_once(':') {
                         // `Name:` leaves out a header curl would set itself.
                         if !v.trim().is_empty() {
@@ -170,6 +173,10 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                     data.push(match v.split_once('=') {
                         Some(("", text)) => url::encode(text),
                         Some((name, text)) => format!("{name}={}", url::encode(text)),
+                        // `name@file`, for curl.
+                        None if v.contains('@') => {
+                            return Err(format!("The text is in a file ({v}). Paste its text instead."));
+                        }
                         None => url::encode(&v),
                     });
                 }
@@ -206,7 +213,11 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 "-L" | "--location" | "--location-trusted" => req.options.follow_redirects = true,
                 "-I" | "--head" => method = Some(HttpMethod::Head),
                 "-m" | "--max-time" => {
-                    req.options.timeout_secs = value(&flag)?.parse::<f64>().ok().map(|s| s.ceil() as u32)
+                    req.options.timeout_secs = value(&flag)?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|s| *s >= 0.0)
+                        .map(|s| s.ceil() as u32)
                 }
                 "-A" | "--user-agent" => req.headers.push(KeyValue::new("User-Agent", value(&flag)?)),
                 "-e" | "--referer" => req.headers.push(KeyValue::new("Referer", value(&flag)?)),
@@ -809,6 +820,8 @@ mod tests {
 
         for (command, says) in [
             ("curl https://x.dev -d @body.json", "@body.json"),
+            ("curl https://x.dev -H @headers.txt", "@headers.txt"),
+            ("curl https://x.dev --data-urlencode q@body.txt", "q@body.txt"),
             ("curl --cert me.pem https://x.dev", "--cert"),
             ("curl https://x.dev -T up.bin", "-T"),
             ("curl -b cookies.txt https://x.dev", "cookies.txt"),

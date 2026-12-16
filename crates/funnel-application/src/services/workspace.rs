@@ -224,6 +224,7 @@ fn stem_of(files: &[PathBuf]) -> String {
         .first()
         .and_then(|f| f.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim_matches('.').is_empty())
         .unwrap_or_else(|| "schema".into())
 }
 
@@ -357,6 +358,12 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stem_of_dots_is_not_a_folder_name() {
+        assert_eq!(stem_of(&["/a/orders.proto".into()]), "orders");
+        assert_eq!(stem_of(&["/a/...proto".into()]), "schema");
     }
 
     #[test]

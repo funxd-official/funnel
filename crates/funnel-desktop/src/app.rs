@@ -88,7 +88,15 @@ impl eframe::App for FunnelApp {
             self.controller.dispatch(&mut self.state, action, ctx);
         }
         #[cfg(feature = "screenshot")]
-        self.shot.capture(ctx);
+        {
+            let place = format!(
+                "{:?}{}",
+                self.state.section,
+                if self.state.dialog.is_some() { " + dialog" } else { "" }
+            );
+            crate::overlap::check(ctx, &place);
+            self.shot.capture(ctx);
+        }
     }
 
     /// Nothing outside the panels should ever show; match the work area.
@@ -125,7 +133,7 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 out.push(Action::RunSuite(id));
             }
         }
-        if i.consume_shortcut(&cmd(Key::Enter)) {
+        if i.consume_shortcut(&cmd(Key::Enter)) && state.section == Section::Collections {
             if let Some(t) = tab {
                 let live_ws = state.active_tab().is_some_and(|t| t.view.ws.conn.is_some());
                 out.push(if live_ws { Action::WsSend(t) } else { Action::Send(t) });

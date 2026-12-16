@@ -197,10 +197,17 @@ fn reload(state: &mut AppState, request: RequestId) {
 /// "e.g." row and open it in a tab.
 pub fn save_as_example(state: &mut AppState, tab_id: TabId) -> Result<(), String> {
     let tab = state.tabs.iter().find(|t| t.id == tab_id).ok_or("The tab is closed.")?;
+    // An example's tab has an id no request has: its examples would be orphans.
+    if tab.example.is_some() {
+        return Err("This is an example already. Open its request to save another.".into());
+    }
     let crate::state::RunState::Done(resp) = &tab.view.run else {
         return Err("Send the request first.".into());
     };
-    let live = live(resp);
+    // The file is shared through Git: without the secrets the answer echoes or sets.
+    let mut kept = resp.clone();
+    funnel_domain::masking::mask_response(&mut kept, &state.envs.scope());
+    let live = live(&kept);
     if !live.can_save_as_example() {
         return Err("Binary response. Use Save response to file.".into());
     }

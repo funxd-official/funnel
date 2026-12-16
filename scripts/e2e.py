@@ -30,7 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-BIN = os.path.join(ROOT, "target", "debug", "funnel" + EXE)
+# FUNNEL_BIN: a build somewhere else (a second target folder), to run beside another e2e.
+BIN = os.environ.get("FUNNEL_BIN") or os.path.join(ROOT, "target", "debug", "funnel" + EXE)
 GRPC_BIN = os.path.join(ROOT, "target", "debug", "examples", "grpc_server" + EXE)
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
 
@@ -88,6 +89,9 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     except FileNotFoundError:
         pass
     extra = env or {}
+    # FUNNEL_PRE: steps before every script ("winsize:1024:640," with FUNNEL_OVERLAPS
+    # sweeps the screens at the smallest size; clicks by position then miss).
+    script = os.environ.get("FUNNEL_PRE", "") + script
     if "{grpc}" in script:
         script = script.replace("{grpc}", GRPC[0])
         extra = dict(extra, SSL_CERT_FILE=GRPC[1])
@@ -136,6 +140,16 @@ def toast_height(state):
     """Height in points of the toast area, from `toast_area=Some([[x y] - [x y]])`."""
     m = re.search(r"toast_area=Some\(\[\[[\d.]+ ([\d.]+)\] - \[[\d.]+ ([\d.]+)\]\]\)", state)
     return float(m.group(2)) - float(m.group(1)) if m else None
+
+
+def toast_lift(state):
+    """How far above its usual place (just over the status bar) the toast area ends, in
+    points, when a view's bottom bar holds it up; None when it isn't drawn where it says."""
+    area = re.search(r"toast_area=Some\(\[\[[\d.]+ [\d.]+\] - \[[\d.]+ ([\d.]+)\]\]\)", state)
+    said = re.search(r"toast_bottom=Some\(([\d.]+)\) screen_bottom=([\d.]+)", state)
+    if not area or not said or float(area.group(1)) > float(said.group(1)) + 1:
+        return None
+    return float(said.group(2)) - 38 - float(said.group(1))
 
 
 def env_values(home):
@@ -4227,7 +4241,11 @@ def tool_cases(tmp, platform=None):
         field(kept("f1", "xlsx"), "tool_decoded_as") == 'Xlsx name="decoded.xlsx"' and saved("f1", "decoded.xlsx") == pdf
         and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
     s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
-    add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
+    add("T74 The file name can be typed",
+        saved("f2", "Laporan Q3 ☕.pdf") == pdf and "File saved — Laporan Q3 ☕.pdf" in field(s, "toasts"), s, "f2")
+    add("T74b The toast after saving is short (name, folder, size) and sits above the file name and Save as…, not on them",
+        "/T/funnel-e2e" not in field(s, "toasts") and "Show in" in field(s, "toast_links")
+        and (toast_height(s) or 999) < 130 and (toast_lift(s) or 0) > 140, s, "f2")
     # A folder already has the name: the write fails on every system. (A path
     # in the name no longer works: only its last part is used.)
     os.makedirs(os.path.join(out_dir, "f3", "taken.pdf"), exist_ok=True)
@@ -4337,6 +4355,7 @@ def main():
     ap.add_argument("-k", default="", help="only cases whose name contains this text")
     ap.add_argument("-j", type=int, default=3, help="parallel app instances (default 3)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary folders")
+    ap.add_argument("--mac", action="store_true", help="skip the groups that repeat with the Windows look")
     ap.add_argument("--verbose", action="store_true", help="print all of a failed case's state")
     args = ap.parse_args()
 
@@ -4364,6 +4383,8 @@ def main():
 
     def group(name, run):
         # Each group reports as soon as it ends; one that breaks doesn't lose the others.
+        if args.mac and name.endswith("(windows)"):
+            return []
         try:
             got = run()
         except Exception as e:  # noqa: BLE001 - a broken group is a failed result, not a stopped run
@@ -4467,7 +4488,12 @@ def main():
     import e2e_ne4_data
     import e2e_ne4_more
     import e2e_ne4_requests
-    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3, e2e_ne4_requests, e2e_ne4_data, e2e_ne4_more):
+    import e2e_ne5_app
+    import e2e_ne5_data
+    import e2e_ne5_more
+    import e2e_ne5_requests
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3, e2e_ne4_requests, e2e_ne4_data, e2e_ne4_more,
+                   e2e_ne5_requests, e2e_ne5_data, e2e_ne5_more, e2e_ne5_app):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

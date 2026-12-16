@@ -98,15 +98,19 @@ impl WsTransport for TungsteniteWsTransport {
             .as_str()
             .into_client_request()
             .map_err(|e| RequestError::InvalidTarget(format!("{url} is not a valid WebSocket URL ({e}).")))?;
-        for (k, v) in headers {
+        for (i, (k, v)) in headers.iter().enumerate() {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| RequestError::InvalidTarget(format!("\"{k}\" can't be a header name.")))?;
-            let value = HeaderValue::from_str(&v).map_err(|_| {
+            let value = HeaderValue::from_str(v).map_err(|_| {
                 RequestError::InvalidTarget(format!(
                     "The value of header \"{k}\" has characters that can't be sent."
                 ))
             })?;
-            request.headers_mut().insert(name, value);
+            if headers[..i].iter().any(|(earlier, _)| earlier.eq_ignore_ascii_case(k)) {
+                request.headers_mut().append(name, value);
+            } else {
+                request.headers_mut().insert(name, value);
+            }
         }
 
         let tcp = connect_tcp(request.uri())
@@ -224,12 +228,22 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&buf[..n]).into_owned()
         });
-        let result = TungsteniteWsTransport.connect(url, Vec::new(), Arc::new(|_| {})).await;
+        let twice = vec![
+            ("X-M".to_string(), "a".to_string()),
+            ("x-m".to_string(), "b".to_string()),
+        ];
+        let result = TungsteniteWsTransport.connect(url, twice, Arc::new(|_| {})).await;
         let said = result.err().unwrap().sentence();
         assert!(
             said.contains("401 Unauthorized") && said.contains("bad token"),
             "{said}"
         );
-        assert!(asked.join().unwrap().starts_with("GET /%C3%A9%20b?q=%C3%BC HTTP/1.1"));
+        let asked = asked.join().unwrap();
+        assert!(asked.starts_with("GET /%C3%A9%20b?q=%C3%BC HTTP/1.1"));
+        assert_eq!(
+            asked.to_lowercase().matches("x-m: ").count(),
+            2,
+            "a name on two rows: {asked}"
+        );
     }
 }

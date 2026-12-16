@@ -163,7 +163,7 @@ impl TestService {
                     .as_ref()
                     .map(|r| (r.name.clone(), r.badge().to_string()))
                     .unwrap_or_else(|| ("Deleted request".into(), "?".into()));
-                let case = match request {
+                let mut case = match request {
                     _ if broken => CaseResult::skipped(i, iteration, &name, &badge, "Skipped: an earlier step failed."),
                     None => CaseResult::failed(
                         i,
@@ -254,6 +254,13 @@ impl TestService {
                     }
                 };
                 broken |= case.outcome == CaseOutcome::Failed;
+                // The run is kept and exported: what a check found, an error
+                // and the answer can each quote a secret.
+                for a in &mut case.assertions {
+                    a.actual = scope.mask(&a.actual);
+                }
+                case.error = case.error.map(|e| scope.mask(&e));
+                case.body = case.body.map(|b| scope.mask(&b));
                 run.cases.push(case);
                 run.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
                 progress(&run);
@@ -522,6 +529,49 @@ mod runner_tests {
             .await;
         let statuses: Vec<_> = run.cases.iter().map(|c| c.status.as_str()).collect();
         assert_eq!(statuses, ["200", "200"], "{:#?}", run.cases);
+    }
+
+    #[tokio::test]
+    async fn a_secret_a_failed_check_found_is_masked_in_the_run() {
+        let requests = Arc::new(RequestService::new(
+            Arc::new(FakeHttp),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(HistoryService::new(Arc::new(MemoryHistory::default()), 30)),
+        ));
+        let service = TestService::new(Arc::new(NoRepo), requests, Arc::new(FakeScripts));
+        let login = get("Login", "http://api/login");
+        let mut step = TestStep::new(CollectionId::new(), login.id);
+        step.assertions.push(Assertion {
+            target: Target::Body("token".into()),
+            op: Op::Equals,
+            expected: "nope".into(),
+            enabled: true,
+        });
+        let mut suite = TestSuite::new("Secret");
+        suite.steps = vec![step];
+        let mut scope = VariableScope::new();
+        scope.insert("token", "abc", true);
+        let ctx = SendContext {
+            scope,
+            settings: Settings::default(),
+            environment: None,
+        };
+        let (run, _) = service
+            .run(
+                suite,
+                vec![Some(login)],
+                ctx,
+                Vec::new(),
+                1,
+                |_| {},
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        let kept = serde_json::to_string(&run).unwrap();
+        assert_eq!(run.cases[0].outcome, CaseOutcome::Failed);
+        assert!(!kept.contains("abc"), "{kept}");
     }
 
     /// Stands in for QuickJS: each script's code names what it does.

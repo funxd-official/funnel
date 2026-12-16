@@ -135,7 +135,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 let right_w = if hovered {
                     32.0
                 } else {
-                    right.as_ref().map_or(0.0, |_| 52.0)
+                    // `running` is wider than a run number.
+                    right.as_ref().map_or(0.0, |_| if running { 76.0 } else { 52.0 })
                 };
                 let name_x = chip.max.x + 8.0;
                 let g = elided(

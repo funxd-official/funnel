@@ -5,28 +5,66 @@
 
 use crate::loadtest::{command_for, LoadTest};
 use crate::request::{ApiKeyLocation, Auth, KeyValue, Request, RequestKind};
+use crate::response::Response;
 use crate::variables::VariableScope;
 
 /// What a hidden value is printed as.
 pub const MASK: &str = "••••";
 
-/// `Authorization`, `Cookie`, `X-Api-Key` (any case) and their kin.
+/// `Authorization`, `Cookie`, `X-Api-Key` (any case) and their kin: the
+/// names everyone uses, and any name that says what it carries, as a JSON
+/// key does (`Private-Token`, `X-Amz-Security-Token`, `X-Vault-Token`,
+/// `X-Client-Secret`). A list of names alone left those in History and in
+/// reports as they were typed.
 pub fn is_sensitive_header(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" | "x-auth-token"
-    )
+        name.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "ocp-apim-subscription-key"
+            | "x-functions-key"
+    ) || names_a_secret(&name)
 }
 
 /// JSON and form keys whose values are hidden: anything with password,
 /// secret, token or api_key in its name, and `code` itself.
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
-    let squashed: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    k == "code"
-        || ["password", "passwd", "secret", "token", "apikey"]
-            .iter()
-            .any(|w| squashed.contains(w))
+    k == "code" || names_a_secret(&k)
+}
+
+/// Password, secret, token, api key… somewhere in a name, however it is
+/// joined (`api_key`, `api-key`, `apiKey`): the words that make a variable
+/// a secret, so `pwd` or `X-Auth-Key` isn't hidden in one place only.
+fn names_a_secret(name: &str) -> bool {
+    let squashed: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    crate::environment::looks_secret(&squashed)
+}
+
+/// A query parameter that is hidden: a sensitive key, or `key` itself
+/// (`?key=AIza…`), which in a body is too common a name to hide.
+fn is_sensitive_param(name: &str) -> bool {
+    is_sensitive_key(name) || name.trim().eq_ignore_ascii_case("key")
+}
+
+/// A response as History and example files keep it: environment secrets
+/// hidden (as `env` masks them) in headers, trailers and body, and headers
+/// like `Set-Cookie` hidden whole. What the tab shows stays as received.
+pub fn mask_response(response: &mut Response, env: &VariableScope) {
+    for (name, value) in response.headers.iter_mut().chain(&mut response.trailers) {
+        *value = if is_sensitive_header(name) {
+            MASK.to_string()
+        } else {
+            env.mask(value)
+        };
+    }
+    response.body = env.mask(&response.body);
 }
 
 /// A copy of `request` that is safe to print: header values, auth,
@@ -41,7 +79,7 @@ pub fn mask_secrets(request: &Request, env: &VariableScope) -> Request {
                 is_sensitive_header(k) || extra.header == Some(k.to_ascii_lowercase())
             });
             mask_pairs(&mut h.params, |k| {
-                is_sensitive_key(k) || extra.query == Some(k.to_ascii_lowercase())
+                is_sensitive_param(k) || extra.query == Some(k.to_ascii_lowercase())
             });
             h.url = mask_url(&h.url, extra.query.as_deref());
             mask_auth(&mut h.auth);
@@ -188,8 +226,8 @@ pub fn mask_text(text: &str, env: &VariableScope) -> String {
 }
 
 /// Query parameters with a sensitive name (or the API key's) hidden:
-/// `…?token=abc&page=2` → `…?token=••••&page=2`, and so is a name and
-/// password before the host.
+/// `…?token=abc&page=2` → `…?token=••••&page=2`, the same after a `#`
+/// (`#access_token=…`), and so is a name and password before the host.
 pub fn mask_url(url: &str, api_key_param: Option<&str>) -> String {
     let start = url.find("://").map_or(0, |i| i + 3);
     let end = start + url[start..].find(['/', '?', '#']).unwrap_or(url.len() - start);
@@ -197,33 +235,46 @@ pub fn mask_url(url: &str, api_key_param: Option<&str>) -> String {
         .rfind('@')
         .map(|at| format!("{}{MASK}{}", &url[..start], &url[start + at..]));
     let url = masked.as_deref().unwrap_or(url);
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
+    let (rest, fragment) = match url.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (url, None),
     };
-    let (query, fragment) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
+    let (base, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
     };
-    let parts: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) if is_sensitive_key(k) || api_key_param.is_some_and(|p| p.eq_ignore_ascii_case(k)) => {
-                format!("{k}={MASK}")
-            }
-            _ => pair.to_string(),
+    let pairs = |text: &str| {
+        mask_form(text, |k| {
+            is_sensitive_param(k) || api_key_param.is_some_and(|p| p.eq_ignore_ascii_case(k))
         })
-        .collect();
-    let mut out = format!("{base}?{}", parts.join("&"));
-    if let Some(f) = fragment {
-        out.push('#');
-        out.push_str(f);
+    };
+    let mut out = base.to_string();
+    for (mark, part) in [('?', query), ('#', fragment)] {
+        if let Some(part) = part {
+            out.push(mark);
+            out.push_str(&pairs(part));
+        }
     }
     out
 }
 
+/// `a=1&password=x` → `a=1&password=••••`, for every name `hide` picks.
+fn mask_form(text: &str, hide: impl Fn(&str) -> bool) -> String {
+    let parts: Vec<String> = text
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if hide(k) => format!("{k}={MASK}"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    parts.join("&")
+}
+
 /// Sensitive fields of a JSON body hidden, the rest kept as written.
 /// Text that isn't JSON (a body with `{{variables}}` in number places)
-/// has `"key": "value"` pairs with sensitive keys hidden.
+/// has `"key": "value"` pairs with sensitive keys hidden, XML its
+/// `<password>…</password>` elements, a form typed as text
+/// (`grant_type=password&password=…`) its sensitive fields.
 pub fn mask_json(text: &str) -> String {
     if text.trim().is_empty() {
         return text.to_string();
@@ -239,8 +290,42 @@ pub fn mask_json(text: &str) -> String {
                 v.to_string()
             }
         }
-        Err(_) => mask_json_like(text),
+        Err(_) if text.trim_start().starts_with('<') => mask_xml(text),
+        // A form field's name is one bare word: a `=` after anything else is prose or JSON.
+        Err(_) => mask_form(&mask_json_like(text), |k| {
+            is_sensitive_key(k) && !k.trim().contains([' ', '"', '\n'])
+        }),
     }
+}
+
+/// `<password>x</password>` → `<password>••••</password>`: what is inside an
+/// element whose name says it is a secret (`<code>` is left: HTML has one).
+fn mask_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((open, end)) = rest
+        .find('<')
+        .and_then(|open| Some((open, open + rest[open..].find('>')? + 1)))
+    {
+        let tag = &rest[open + 1..end - 1];
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        let name = tag.split_whitespace().next().unwrap_or("");
+        // Its end is looked for only when the name is a secret's: a long
+        // page of tags that are never closed isn't searched once for each.
+        if tag.starts_with(['/', '?', '!']) || tag.ends_with('/') || !names_a_secret(name) {
+            continue;
+        }
+        if let Some(inside) = rest
+            .find(&format!("</{name}"))
+            .filter(|i| !rest[..*i].trim().is_empty())
+        {
+            out.push_str(MASK);
+            rest = &rest[inside..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Returns whether anything was hidden.
@@ -293,7 +378,7 @@ fn mask_json_like(text: &str) -> String {
 }
 
 /// Bytes of the JSON string `text` starts with, quotes included.
-fn string_len(text: &str) -> usize {
+pub(crate) fn string_len(text: &str) -> usize {
     let mut escaped = false;
     for (i, b) in text.bytes().enumerate().skip(1) {
         match b {
@@ -379,6 +464,42 @@ fn api_key_name(auth: &Auth, env: &VariableScope) -> ApiKeyName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_that_names_a_secret_is_sensitive_whatever_list_it_is_on() {
+        for name in [
+            "Authorization",
+            "cookie",
+            "X-API-Key",
+            "Private-Token",
+            "X-Amz-Security-Token",
+            "X-Vault-Token",
+            "x-csrf-token",
+            "X-Client-Secret",
+            "X-Goog-Api-Key",
+            "Ocp-Apim-Subscription-Key",
+            " X-Password ",
+            "X-Auth-Key",
+            "X-Authentication",
+            "X-Author-Token",
+        ] {
+            assert!(is_sensitive_header(name), "{name}");
+        }
+        for name in [
+            "Accept",
+            "Content-Type",
+            "X-Client",
+            "X-Request-Id",
+            "Code",
+            "Idempotency-Key",
+            "User-Agent",
+            "X-Author",
+            "X-Authority",
+            "WWW-Authenticate",
+        ] {
+            assert!(!is_sensitive_header(name), "{name}");
+        }
+    }
     use crate::request::{BodyKind, HttpMethod, HttpRequest};
 
     fn http(url: &str) -> HttpRequest {
@@ -461,6 +582,13 @@ mod tests {
         );
         assert_eq!(mask_json(r#"{"a":1}"#), r#"{"a":1}"#, "nothing to hide: unchanged");
         assert_eq!(mask_json(""), "");
+        // A form typed as text; a `=` inside half-JSON is not a form field.
+        assert_eq!(
+            mask_json("grant_type=password&username=ana&password=hunter2&client_secret=x"),
+            "grant_type=password&username=ana&password=••••&client_secret=••••"
+        );
+        let prose = r#"{"note": "the password docs", "url": "x?a=b&c=d", "n": {{n}}}"#;
+        assert_eq!(mask_json(prose), prose);
     }
 
     #[test]
@@ -493,6 +621,54 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(mask_json(text), want);
         }
+    }
+
+    #[test]
+    fn what_is_kept_of_a_request_and_its_response_has_no_secret() {
+        // After the #, and the key of a `?key=`; a `key` field in a body stays.
+        assert_eq!(
+            mask_url("https://x.dev/cb?key=AIza&page=2#access_token=abc&state=1", None),
+            "https://x.dev/cb?key=••••&page=2#access_token=••••&state=1"
+        );
+        assert_eq!(
+            mask_url("https://x.dev/#/route?tab=1", None),
+            "https://x.dev/#/route?tab=1"
+        );
+        assert_eq!(
+            mask_json(r#"{"key":"color","pwd":"p"}"#),
+            r#"{"key":"color","pwd":"••••"}"#
+        );
+        assert!(is_sensitive_header("X-Auth-Key") && is_sensitive_key("private_key"));
+        // XML: what is inside an element named like a secret.
+        assert_eq!(
+            mask_json(
+                "<login><user>a</user><ns:Password kind=\"x\">hunter2</ns:Password><token/><code>1</code></login>"
+            ),
+            "<login><user>a</user><ns:Password kind=\"x\">••••</ns:Password><token/><code>1</code></login>"
+        );
+        // A response: Set-Cookie whole, an echoed environment secret as the scope masks it.
+        let mut r = Response {
+            status: crate::response::ResponseStatus::Http {
+                code: 200,
+                reason: "OK".into(),
+            },
+            headers: vec![
+                ("Set-Cookie".into(), "sid=1".into()),
+                ("X-Echo".into(), "s3cret-value".into()),
+            ],
+            trailers: vec![("x-token".into(), "t".into())],
+            body: r#"{"authorization":"Bearer s3cret-value","access_token":"at-1"}"#.into(),
+            raw: Default::default(),
+            size_bytes: 0,
+            truncated: false,
+            timing: Default::default(),
+        };
+        let mut scope = VariableScope::new();
+        scope.insert("token", "s3cret-value", true);
+        mask_response(&mut r, &scope);
+        assert_eq!((r.headers[0].1.as_str(), r.trailers[0].1.as_str()), (MASK, MASK));
+        assert!(!format!("{r:?}").contains("s3cret-value"), "{r:?}");
+        assert!(r.body.contains("at-1"), "a token the server made is kept: {}", r.body);
     }
 
     #[test]

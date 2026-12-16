@@ -147,7 +147,11 @@ impl ScriptResponse {
         Self {
             status,
             status_text,
-            body: r.body.clone(),
+            body: if r.truncated && !r.raw.is_empty() {
+                String::from_utf8_lossy(&r.raw).into_owned()
+            } else {
+                r.body.clone()
+            },
             headers: if matches!(r.status, ResponseStatus::Grpc { .. }) {
                 r.trailers.clone()
             } else {
@@ -163,7 +167,6 @@ impl ScriptResponse {
 pub struct ScriptResponse {
     /// HTTP status, or the gRPC code (0 = OK).
     pub status: i64,
-    /// `OK`, `Not Found`, `UNAVAILABLE`…
     pub status_text: String,
     pub body: String,
     pub headers: Vec<(String, String)>,

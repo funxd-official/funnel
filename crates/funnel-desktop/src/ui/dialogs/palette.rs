@@ -83,19 +83,23 @@ fn entries(state: &AppState) -> Vec<Entry> {
         );
         list.insert(
             1,
-            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
+            cmd("Export report as HTML", Action::ExportReport(run, ReportFormat::Html)),
         );
         list.insert(
             2,
-            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
         );
         list.insert(
             3,
+            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+        );
+        list.insert(
+            4,
             cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
         );
         if matches!(run, crate::actions::ReportRun::Load(_)) {
             list.insert(
-                4,
+                5,
                 cmd(
                     "Copy terminal output",
                     Action::ExportReport(run, ReportFormat::Terminal),
@@ -120,7 +124,12 @@ fn entries(state: &AppState) -> Vec<Entry> {
         if state.section == Section::Collections {
             list.insert(0, cmd("Send request", Action::Send(tab.id)));
         }
-        list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id)));
+        // Each kind of request has its own; a WebSocket has none.
+        match tab.draft.kind {
+            funnel_domain::RequestKind::Http(_) => list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id))),
+            funnel_domain::RequestKind::Grpc(_) => list.push(cmd("Copy as grpcurl", Action::CopyAsGrpcurl(tab.id))),
+            _ => {}
+        }
         list.push(cmd(
             "Duplicate request",
             Action::Duplicate {

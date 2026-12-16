@@ -34,9 +34,9 @@ pub struct HistoryService {
 
 impl HistoryService {
     pub fn new(repo: Arc<dyn HistoryRepository>, keep_days: u32) -> Self {
-        let cutoff = Utc::now() - Duration::days(keep_days as i64);
-        // The file holds no more than the list shows, so a busy month
-        // doesn't make every start read thousands of entries.
+        let cutoff = Utc::now()
+            .checked_sub_signed(Duration::days(keep_days as i64))
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
         let _ = repo.prune(cutoff, MAX_ENTRIES);
         let mut entries = repo.load().unwrap_or_default();
         entries.retain(|e| e.at >= cutoff);
@@ -93,10 +93,26 @@ impl HistoryService {
             .cloned()
     }
 
-    pub fn clear(&self) -> StorageResult<()> {
+    /// Empty History. What was in it comes back, for an Undo: one click on
+    /// a small link is all Clear takes.
+    pub fn clear(&self) -> StorageResult<Vec<Arc<HistoryEntry>>> {
         let mut entries = self.entries.lock().expect("history lock");
         self.repo.replace_all(&[])?;
-        entries.clear();
+        let cleared = std::mem::take(&mut *entries);
+        drop(entries);
+        *self.revision.lock().expect("history lock") += 1;
+        Ok(cleared)
+    }
+
+    /// Put back what a Clear took, with whatever was sent since.
+    pub fn restore(&self, cleared: Vec<Arc<HistoryEntry>>) -> StorageResult<()> {
+        let mut entries = self.entries.lock().expect("history lock");
+        let mut all: Vec<Arc<HistoryEntry>> = entries.iter().cloned().chain(cleared).collect();
+        all.sort_by_key(|e| std::cmp::Reverse(e.at));
+        all.truncate(MAX_ENTRIES);
+        let files: Vec<HistoryEntry> = all.iter().map(|e| (**e).clone()).collect();
+        self.repo.replace_all(&files)?;
+        *entries = all;
         drop(entries);
         *self.revision.lock().expect("history lock") += 1;
         Ok(())
@@ -150,6 +166,49 @@ mod tests {
             }),
             duration_ms: 1.0,
         }
+    }
+
+    /// Keeps what it is given, as the file does.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<HistoryEntry>>);
+
+    impl HistoryRepository for Kept {
+        fn load(&self) -> StorageResult<Vec<HistoryEntry>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn append(&self, entry: &HistoryEntry) -> StorageResult<()> {
+            self.0.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+        fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()> {
+            *self.0.lock().unwrap() = entries.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cleared_history_can_be_put_back_with_what_was_sent_since() {
+        let repo = Arc::new(Kept::default());
+        let history = HistoryService::new(repo.clone(), 30);
+        for body in ["one", "two", "three"] {
+            history.record(entry(body.into()));
+        }
+        let cleared = history.clear().unwrap();
+        assert_eq!(cleared.len(), 3);
+        assert!(
+            history.list().is_empty() && repo.load().unwrap().is_empty(),
+            "list and file are empty"
+        );
+        history.record(entry("after".into()));
+        history.restore(cleared).unwrap();
+        let bodies = |list: Vec<Arc<HistoryEntry>>| list.iter().map(|e| e.sent.body.clone()).collect::<Vec<_>>();
+        assert_eq!(bodies(history.list()), ["after", "three", "two", "one"], "newest first");
+        assert_eq!(repo.load().unwrap().len(), 4, "and on disk again");
+        // Nothing to clear is nothing to put back; no number of days stops the start.
+        assert!(HistoryService::new(Arc::new(Kept::default()), u32::MAX)
+            .clear()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

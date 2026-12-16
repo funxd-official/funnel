@@ -230,6 +230,8 @@ pub enum Undo {
     File(std::path::PathBuf, Option<Vec<u8>>),
     /// Files a restore rewrote (23).
     Files(Vec<(std::path::PathBuf, Option<Vec<u8>>)>),
+    /// What Clear history took.
+    History(Vec<std::sync::Arc<funnel_domain::HistoryEntry>>),
 }
 
 pub struct AppState {

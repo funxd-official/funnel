@@ -30,7 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-BIN = os.path.join(ROOT, "target", "debug", "funnel" + EXE)
+# FUNNEL_BIN: a build somewhere else (a second target folder), to run beside another e2e.
+BIN = os.environ.get("FUNNEL_BIN") or os.path.join(ROOT, "target", "debug", "funnel" + EXE)
 GRPC_BIN = os.path.join(ROOT, "target", "debug", "examples", "grpc_server" + EXE)
 FX = os.path.join(ROOT, "tests", "e2e", "fixtures")
 
@@ -88,6 +89,9 @@ def run_app(home, script, wait=800, timeout=120, env=None):
     except FileNotFoundError:
         pass
     extra = env or {}
+    # FUNNEL_PRE: steps before every script ("winsize:1024:640," with FUNNEL_OVERLAPS
+    # sweeps the screens at the smallest size; clicks by position then miss).
+    script = os.environ.get("FUNNEL_PRE", "") + script
     if "{grpc}" in script:
         script = script.replace("{grpc}", GRPC[0])
         extra = dict(extra, SSL_CERT_FILE=GRPC[1])
@@ -136,6 +140,16 @@ def toast_height(state):
     """Height in points of the toast area, from `toast_area=Some([[x y] - [x y]])`."""
     m = re.search(r"toast_area=Some\(\[\[[\d.]+ ([\d.]+)\] - \[[\d.]+ ([\d.]+)\]\]\)", state)
     return float(m.group(2)) - float(m.group(1)) if m else None
+
+
+def toast_lift(state):
+    """How far above its usual place (just over the status bar) the toast area ends, in
+    points, when a view's bottom bar holds it up; None when it isn't drawn where it says."""
+    area = re.search(r"toast_area=Some\(\[\[[\d.]+ [\d.]+\] - \[[\d.]+ ([\d.]+)\]\]\)", state)
+    said = re.search(r"toast_bottom=Some\(([\d.]+)\) screen_bottom=([\d.]+)", state)
+    if not area or not said or float(area.group(1)) > float(said.group(1)) + 1:
+        return None
+    return float(said.group(2)) - 38 - float(said.group(1))
 
 
 def env_values(home):
@@ -1359,6 +1373,14 @@ def banner_cases(tmp):
         and field(s, "response").startswith("500"), s, "b2")
     s = app("b3", "sample,tab:1,seturl:%s/ok,send,x%s,send,x,dump" % (base, wait))
     add("B3 Sending again shows the banner again", field(s, "banner_folded") == "Some(false)", s, "b3")
+    # A drag begun under the banner (2 s) and still held at 7 s: the banner
+    # waits, so the line being selected doesn't move away under the pointer.
+    s = app("b4", "sample,tab:1,seturl:%s/token,send,x,draghold:888:295:1200:295,x,x,x,x,dump" % base)
+    add("B4 The banner doesn't fold while text is being selected under it",
+        field(s, "banner_folded") == "Some(false)" and field(s, "view_selected") == '"\\"token\\": \\"t-1\\""', s, "b4")
+    s = app("b5", "sample,tab:1,seturl:%s/token,send,x,drag:888:295:1200:295,x,x,x,x,dump" % base)
+    add("B5 Once the mouse is let go it folds, and the selection stays",
+        field(s, "banner_folded") == "Some(true)" and field(s, "view_selected") == '"\\"token\\": \\"t-1\\""', s, "b5")
     return results
 
 
@@ -1778,11 +1800,14 @@ def capture_cases(tmp):
     # Dragging over the "token" line of the response body selects it, read-only.
     # Past the end of the line: ending on its last character is a pixel away
     # from leaving the closing quote out, depending on how the system draws text.
-    select = "sample,tab:1,seturl:%s/token,send,x,x,drag:888:295:1200:295,x,x," % base
-    s = app("s12", select + "dump:picked,rclick:940:295,x,dump")
+    # Five seconds after the response: its banner folds at three and moves the
+    # text up a line, and a drag begun right then starts on one line and ends
+    # on the next (B4 is about a drag that is under way when it would fold).
+    select = "sample,tab:1,seturl:%s/token,send,x,x,x,x,drag:888:277:1200:277,x,x," % base
+    s = app("s12", select + "dump:picked,rclick:940:277,x,dump")
     picked = read(os.path.join(d, "s12", "state-picked.txt"))
     add("S12 Text in the response can be selected, and stays selected on a right-click",
-        '\\"token\\": \\"t-1\\"' in field(picked, "view_selected")
+        field(picked, "view_selected") == '"\\"token\\": \\"t-1\\""'
         and field(s, "view_selected") == field(picked, "view_selected"), s, "s12")
 
     s = app("s13", "sample,tab:1,seturl:%s/token,send,x,x,click:940:295,x,key:cmd+A,x,x,dump" % base)
@@ -3575,7 +3600,7 @@ def report_cases(tmp):
     # A load test of a request with Basic auth and a saved Authorization header.
     load = ("sample,tab:1,seturl:%s/users/1,authclash,x,newload:1,close,loadcmd:oha -n 300 -c 10 -t 5s,x,dump:panel,"
             "runload,loadwait,x," % base)
-    s = app("r1", load + "exportreport:pdf,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
+    s = app("r1", load + "exportreport:pdf,x,x,exportreport:html,x,x,exportreport:json,x,x,exportreport:csv,x,x,exportreport:summary,x,dump")
     panel = read(os.path.join(d, "r1", "state-panel.txt"))
     pdf, js, csv = saved("pdf"), saved("json"), saved("csv")
     stamp = re.compile(r"Funnel Report - Load Test - Get user · load - \d{4}-\d{2}-\d{2} \d{4}\.pdf$")
@@ -3603,6 +3628,13 @@ def report_cases(tmp):
     add("R5b Copy terminal output reads like oha, its secrets masked",
         "Terminal output copied" in field(s5, "toasts") and text.startswith("❯ oha") and "\nSummary:\n  Count:        300\n" in text
         and "Response time histogram:" in text and "[503 Service Unavailable]" in text and "b2xkOm9sZA" not in text, s5, "r5b")
+    page = read(saved("html")) if saved("html") else ""
+    add("R1h Export HTML writes one offline page with every section, its secrets masked",
+        saved("html").endswith(".html") and page.startswith("<!doctype html>") and "Load test report" in page
+        and all(t in page for t in ("Second by second", "Response time histogram", "Latency percentiles",
+                                    "Status codes", "Test config", "503 Service Unavailable", 'id="cmd"'))
+        and "Authorization: ••••" in page and "b2xkOm9sZA" not in page
+        and page.count("<script>") == 1, s, "r1")
     add("R5 Copy summary puts a short text on the clipboard", "Summary copied" in field(s, "toasts"), s, "r1")
     add("R6 The command panel on the load test page masks the same way",
         "Authorization: ••••" in field(panel, "load_command") and "b2xkOm9sZA" not in field(panel, "load_command"),
@@ -3723,7 +3755,7 @@ def report_cases(tmp):
         runs and "load_chart=p95 limit=None" in s and "Passed" in headline(s), s, "r24")
 
     # A functional run's report.
-    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,dump" % base)
+    s = app("r7", "sample,tab:1,seturl:%s/users/1,x,addtest:1,runtest,x,x,x,x,exportreport:json,x,x,exportreport:html,x,x,dump" % base)
     try:
         j = json.loads(read(saved("json")))
     except (ValueError, OSError):
@@ -3731,6 +3763,9 @@ def report_cases(tmp):
     add("R7 A functional run exports as a Scenario Test report",
         j.get("kind") == "scenario_test" and j.get("title") == "Funnel Report - Scenario Test" and j.get("steps"),
         s, "r7")
+    page = read(saved("html")) if saved("html") else ""
+    add("R7h A functional run exports as an HTML Scenario test report",
+        "Scenario test report" in page and "<h2>Steps</h2>" in page and "Second by second" not in page, s, "r7")
     return results
 
 
@@ -4206,7 +4241,11 @@ def tool_cases(tmp, platform=None):
         field(kept("f1", "xlsx"), "tool_decoded_as") == 'Xlsx name="decoded.xlsx"' and saved("f1", "decoded.xlsx") == pdf
         and field(s, "tool_decoded_as") == 'Pdf name="decoded.pdf"', s, "f1")
     s = app("f2", "tool:decode,x,toolpaste:decode:%s,x,toolwait,x,toolname:Laporan Q3 ☕.pdf,x,key:cmd+S,x,x,dump" % as_pdf)
-    add("T74 The file name can be typed", saved("f2", "Laporan Q3 ☕.pdf") == pdf and "Saved to" in field(s, "toasts"), s, "f2")
+    add("T74 The file name can be typed",
+        saved("f2", "Laporan Q3 ☕.pdf") == pdf and "File saved — Laporan Q3 ☕.pdf" in field(s, "toasts"), s, "f2")
+    add("T74b The toast after saving is short (name, folder, size) and sits above the file name and Save as…, not on them",
+        "/T/funnel-e2e" not in field(s, "toasts") and "Show in" in field(s, "toast_links")
+        and (toast_height(s) or 999) < 130 and (toast_lift(s) or 0) > 140, s, "f2")
     # A folder already has the name: the write fails on every system. (A path
     # in the name no longer works: only its last part is used.)
     os.makedirs(os.path.join(out_dir, "f3", "taken.pdf"), exist_ok=True)
@@ -4316,6 +4355,7 @@ def main():
     ap.add_argument("-k", default="", help="only cases whose name contains this text")
     ap.add_argument("-j", type=int, default=3, help="parallel app instances (default 3)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary folders")
+    ap.add_argument("--mac", action="store_true", help="skip the groups that repeat with the Windows look")
     ap.add_argument("--verbose", action="store_true", help="print all of a failed case's state")
     args = ap.parse_args()
 
@@ -4343,6 +4383,8 @@ def main():
 
     def group(name, run):
         # Each group reports as soon as it ends; one that breaks doesn't lose the others.
+        if args.mac and name.endswith("(windows)"):
+            return []
         try:
             got = run()
         except Exception as e:  # noqa: BLE001 - a broken group is a failed result, not a stopped run
@@ -4443,7 +4485,15 @@ def main():
     import e2e_ne_requests
     import e2e_ne2
     import e2e_ne3
-    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3):
+    import e2e_ne4_data
+    import e2e_ne4_more
+    import e2e_ne4_requests
+    import e2e_ne5_app
+    import e2e_ne5_data
+    import e2e_ne5_more
+    import e2e_ne5_requests
+    for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3, e2e_ne4_requests, e2e_ne4_data, e2e_ne4_more,
+                   e2e_ne5_requests, e2e_ne5_data, e2e_ne5_more, e2e_ne5_app):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

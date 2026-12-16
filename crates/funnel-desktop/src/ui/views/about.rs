@@ -273,12 +273,12 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         FailReason::Network if *done > 0 => format!("Try again resumes from {}.", mb(*done)),
                         _ => "Try again starts the download again.".to_string(),
                     };
+                    // On its own line: beside two buttons it has no room in a small window.
+                    ui.label(RichText::new(hint).font(font::sans(font::SMALL)).color(c::DIM));
                     footer(
                         ui,
                         out,
-                        |ui, _| {
-                            ui.label(RichText::new(hint).font(font::sans(font::SMALL)).color(c::DIM));
-                        },
+                        |_, _| {},
                         |ui, out| {
                             if primary_button(ui, "Try again").clicked() {
                                 out.push(Action::ResumeUpdate);
@@ -515,7 +515,7 @@ fn about(ui: &mut Ui, out: &mut Vec<Action>) {
         },
     );
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         if small_link(ui, "Documentation ↗", c::ACCENT).clicked() {
             out.push(Action::OpenUrl(DOCS.into()));
@@ -578,12 +578,16 @@ fn title_row(ui: &mut Ui, check: Option<Color32>, title: &str, detail: &str, con
                     .line_segment([p + vec2(-5.0, 0.0), p + vec2(5.0, 0.0)], stroke(2.0, c::DIM));
             }
         }
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).font(font::strong(13.0)).color(c::TEXT));
-            ui.label(RichText::new(detail).font(font::sans(font::SMALL)).color(c::MUTED));
+        // The control takes its room first; the text wraps in what is left
+        // of the row, so a long detail never runs under the button.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            control(ui);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(RichText::new(title).font(font::strong(13.0)).color(c::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(detail).font(font::sans(font::SMALL)).color(c::MUTED)).wrap());
+            });
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
     });
 }
 

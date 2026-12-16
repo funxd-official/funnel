@@ -93,7 +93,9 @@ pub fn value_of(from: SaveFrom, path: &str, response: &Response) -> Option<Strin
     match from {
         SaveFrom::Body => {
             let json = response.json()?;
-            lookup(&json, path).map(value_text)
+            // A `null` is nothing to save: `"token": null` after a logout
+            // would turn a good token into the word "null".
+            lookup(&json, path).filter(|v| !v.is_null()).map(value_text)
         }
         SaveFrom::Header => {
             let name = path.trim();
@@ -141,6 +143,7 @@ pub fn valid_variable(name: &str) -> bool {
 /// `access_token`, `items[0].id` → `id`).
 pub fn suggested_name(path: &str) -> String {
     let last = path
+        .trim_end_matches("\"]")
         .rsplit('.')
         .map(|p| p.split('[').next().unwrap_or(""))
         .find(|p| !p.is_empty() && p.parse::<usize>().is_err())
@@ -170,6 +173,10 @@ pub fn path_at_line(body: &str, line: usize) -> Option<String> {
         let mut out = String::new();
         for frame in stack {
             match frame {
+                // A key `lookup` would take apart (`a.b`, `list[0]`): as JSON, in brackets.
+                Frame::Object { key: Some(k), .. } if k.is_empty() || k.contains(['.', '[', '$']) || k.trim() != k => {
+                    out.push_str(&format!("[{}]", Value::String(k.clone())));
+                }
                 Frame::Object { key: Some(k), .. } => {
                     if !out.is_empty() {
                         out.push('.');
@@ -277,6 +284,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_null_and_a_path_with_an_empty_part_save_nothing() {
+        let r = response(
+            200,
+            r#"{"data": {"token": "t-1", "nil": null, "items": [{"id": 7}], "zero": 0, "no": false}}"#,
+        );
+        let body = |path: &str| value_of(SaveFrom::Body, path, &r);
+        assert_eq!(body("data.token").as_deref(), Some("t-1"));
+        assert_eq!(body("$.data.items[0].id").as_deref(), Some("7"));
+        // What looks empty but isn't is saved as it is.
+        assert_eq!(body("data.zero").as_deref(), Some("0"));
+        assert_eq!(body("data.no").as_deref(), Some("false"));
+        // `null`: nothing there, the variable keeps its value.
+        assert_eq!(body("data.nil"), None);
+        // Dots alone, two in a row, one at the end: a slip, not the whole body.
+        for slip in ["..", "...", "data..token", "data.", "$..", "data.items[0]."] {
+            assert_eq!(body(slip), None, "{slip:?}");
+        }
+        // `$` and `.` still are the whole body.
+        assert!(body("$").is_some_and(|v| v.starts_with('{')));
+        assert!(body(".").is_some_and(|v| v.starts_with('{')));
+    }
+
     const LOGIN: &str = r#"{
   "data": {
     "access_token": "eyJ.one",
@@ -364,6 +394,17 @@ mod tests {
             if let Some(p) = path_at_line(LOGIN, line) {
                 assert!(lookup(&json, &p).is_some(), "{p}");
             }
+        }
+        // Keys a path would take apart are written as JSON, in brackets.
+        let odd = "{\n  \"a.b\": 1,\n  \"list[0]\": {\n    \"in \\\"it\\\".\": [\n      2\n    ]\n  },\n  \"a\": {\n    \"b\": 3\n  }\n}";
+        let json: Value = serde_json::from_str(odd).unwrap();
+        let found = |line| path_at_line(odd, line).and_then(|p| lookup(&json, &p).map(|v| (p, v.to_string())));
+        assert_eq!(found(1), Some((r#"["a.b"]"#.into(), "1".into())));
+        assert_eq!(found(4), Some((r#"["list[0]"]["in \"it\"."][0]"#.into(), "2".into())));
+        assert_eq!(found(8), Some(("a.b".into(), "3".into())));
+        assert_eq!(suggested_name(r#"data["a.b"]"#), "b");
+        for broken in [r#"["a.b"#, r#"["a.b"]x"#, r#"["nope"]"#, "a[0", "a[x]"] {
+            assert_eq!(lookup(&json, broken), None, "{broken}");
         }
     }
 

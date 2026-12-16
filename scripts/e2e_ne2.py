@@ -397,7 +397,9 @@ def collection_cases(tmp):
          seeded("bom.yaml", "\ufeff" + collection_yaml("Bom", request_yaml("b1"))), lambda h, s: '"b1"' in line(s, "Bom")),
         ("CE16 Edge: fields from a newer version are kept when the request is saved",
          seeded("future.yaml", future, "x,tab:0,renamereq:keepme2,x,x,x,x,dump"),
-         lambda h, s: "x_future" in C.read_all(files(h)) and "keepme2" in C.read_all(files(h))),
+         # In one file: a copy left behind would hold the old fields too.
+         lambda h, s: len(files(h)) == 1 and "x_future: 42" in C.read_all(files(h))
+         and "x_collection_future" in C.read_all(files(h)) and "keepme2" in C.read_all(files(h))),
         ("CE17 Edge: a .yml file from a teammate loads", seeded("short.yml", collection_yaml("Yml", request_yaml("y1"))),
          lambda h, s: '"y1"' in line(s, "Yml") or "Yml" not in field(s, "collection_ids")),
         ("CE18 Edge: a 2000-character request name doesn't break the tree",

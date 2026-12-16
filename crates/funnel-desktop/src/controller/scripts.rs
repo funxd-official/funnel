@@ -38,8 +38,13 @@ impl Controller {
             &input(state, &request, None, Phase::Before, state.envs.active),
         );
         let mut lines = apply(state, Phase::Before, &out, &request.name, state.envs.active);
+        // The message as the Console has it: secrets hidden.
+        let shown = lines
+            .iter()
+            .rfind(|l| l.kind == ConsoleKind::Error)
+            .map(|l| l.text.clone());
         let failed = out.error.as_ref().map(|e| ScriptFailure {
-            message: e.message.clone(),
+            message: shown.unwrap_or_else(|| e.message.clone()),
             line: e.line,
             fill: out.empty_reads.first().cloned(),
             env: state.envs.active_env().map_or("Globals".into(), |e| e.name.clone()),
@@ -195,6 +200,9 @@ fn apply(
     from: &str,
     env: Option<EnvironmentId>,
 ) -> Vec<ConsoleLine> {
+    // Secrets as they were when the script read them, and (below) as it left
+    // them: one it replaced and then logged is still a secret.
+    let before = state.envs.scope();
     let env = save_sets(state, out, from, env);
     let label = phase.label();
     let line = |kind, text: String, detail: String| ConsoleLine {
@@ -205,11 +213,12 @@ fn apply(
     };
     let mut lines = Vec::new();
     let scope = state.envs.scope();
+    let mask = |text: &str| scope.mask(&before.mask(text));
     let shown = |state: &AppState, name: &str, value: &str| {
         if state.envs.variables.iter().any(|v| v.name == name && v.secret) {
             "••••".to_string()
         } else {
-            scope.mask(value)
+            mask(value)
         }
     };
     let env = env
@@ -232,23 +241,23 @@ fn apply(
     if let Some(r) = &out.request {
         lines.push(line(
             ConsoleKind::Change,
-            format!("{} {}", r.method, scope.mask(&r.url)),
+            format!("{} {}", r.method, mask(&r.url)),
             format!("{} headers · this send only", r.headers.len()),
         ));
     }
     for log in &out.logs {
-        lines.push(line(ConsoleKind::Log, scope.mask(log), String::new()));
+        lines.push(line(ConsoleKind::Log, mask(log), String::new()));
     }
     for t in &out.tests {
         match (t.passed, t.message.as_str()) {
             (true, "skipped") => lines.push(line(ConsoleKind::Skip, t.name.clone(), "skipped".into())),
             (true, _) => lines.push(line(ConsoleKind::Pass, t.name.clone(), String::new())),
-            (false, _) => lines.push(line(ConsoleKind::Fail, t.name.clone(), scope.mask(&t.message))),
+            (false, _) => lines.push(line(ConsoleKind::Fail, t.name.clone(), mask(&t.message))),
         }
     }
     if let Some(e) = &out.error {
         let at = e.line.map(|n| format!("{label}.js:{n}")).unwrap_or_default();
-        lines.push(line(ConsoleKind::Error, scope.mask(&e.message), at));
+        lines.push(line(ConsoleKind::Error, mask(&e.message), at));
     }
     lines
 }
@@ -269,6 +278,26 @@ mod tests {
         let secret = |n: &str| state.envs.variables.iter().find(|v| v.name == n).unwrap().secret;
         assert!(secret("access_token"));
         assert!(!secret("region"));
+    }
+
+    #[test]
+    fn a_secret_the_script_replaced_is_still_hidden_in_what_it_says() {
+        let mut state = AppState::new(Vec::new(), Default::default(), Default::default(), String::new());
+        let env = state.envs.add_environment("Staging");
+        state.envs.set_value(env, "token", "old-secret-value");
+        let out = ScriptOutput {
+            sets: vec![("token".into(), "new-secret-value".into())],
+            logs: vec!["old=old-secret-value new=new-secret-value".into()],
+            error: Some(funnel_domain::script::ScriptError {
+                message: "token was old-secret-value".into(),
+                line: None,
+            }),
+            ..Default::default()
+        };
+        let lines = apply(&mut state, Phase::Before, &out, "Login", Some(env));
+        let shown: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(shown.iter().all(|t| !t.contains("secret-value")), "{shown:?}");
+        assert!(shown.iter().any(|t| t.starts_with("token was ")), "{shown:?}");
     }
 
     #[test]

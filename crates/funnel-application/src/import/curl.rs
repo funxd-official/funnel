@@ -78,13 +78,38 @@ const IGNORED_WITH_VALUE: [&str; 19] = [
 ];
 
 pub fn looks_like_curl(text: &str) -> bool {
+    let text = without_prompt(text);
+    // `curl.exe`: in PowerShell `curl` is another command. Any white space
+    // may follow: a command written one option a line starts with `curl` and
+    // a line break.
+    ["curl.exe", "curl"].iter().any(|p| {
+        text.strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('\\'))
+    })
+}
+
+/// The command without the prompt it was copied with from a README or a
+/// terminal (`$ curl …`).
+fn without_prompt(text: &str) -> &str {
     let text = text.trim_start();
-    // `curl.exe`: in PowerShell `curl` is another command.
-    ["curl ", "curl.exe "].iter().any(|p| text.starts_with(p))
+    text.strip_prefix("$ ").map_or(text, str::trim_start)
+}
+
+/// What the shell does next or with the answer (`| jq .`, `> out.json`,
+/// `&& echo done`), when it isn't inside quotes: not part of the request.
+fn ends_the_command(word: &str) -> bool {
+    matches!(word, "&&" | "&" | ";")
+        || word.starts_with(['|', '>', '<'])
+        || word.starts_with("2>")
+        || word.starts_with("&>")
 }
 
 pub fn parse(command: &str) -> Result<HttpRequest, String> {
-    let words = shell_words(&from_cmd(&from_powershell(command)))?;
+    let words: Vec<String> = quoted_words(&from_cmd(&from_powershell(without_prompt(command))))?
+        .into_iter()
+        .take_while(|(word, quoted)| *quoted || !ends_the_command(word))
+        .map(|(word, _)| word)
+        .collect();
     let mut it = words.into_iter().peekable();
     if !matches!(it.next().as_deref(), Some("curl" | "curl.exe")) {
         return Err("Not a curl command.".into());
@@ -95,6 +120,8 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
     let mut data: Vec<String> = Vec::new();
     let mut form: Vec<MultipartField> = Vec::new();
     let mut target: Option<String> = None;
+    // Words that are neither an option nor its value, after the URL.
+    let mut more: Vec<String> = Vec::new();
     let (mut data_in_url, mut json) = (false, false);
 
     while let Some(word) = it.next() {
@@ -121,6 +148,9 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 }
                 "-H" | "--header" => {
                     let h = value(&flag)?;
+                    if h.starts_with('@') {
+                        return Err(format!("The headers are in a file ({h}). Paste them instead."));
+                    }
                     if let Some((k, v)) = h.split_once(':') {
                         // `Name:` leaves out a header curl would set itself.
                         if !v.trim().is_empty() {
@@ -143,6 +173,10 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                     data.push(match v.split_once('=') {
                         Some(("", text)) => url::encode(text),
                         Some((name, text)) => format!("{name}={}", url::encode(text)),
+                        // `name@file`, for curl.
+                        None if v.contains('@') => {
+                            return Err(format!("The text is in a file ({v}). Paste its text instead."));
+                        }
                         None => url::encode(&v),
                     });
                 }
@@ -179,7 +213,11 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 "-L" | "--location" | "--location-trusted" => req.options.follow_redirects = true,
                 "-I" | "--head" => method = Some(HttpMethod::Head),
                 "-m" | "--max-time" => {
-                    req.options.timeout_secs = value(&flag)?.parse::<f64>().ok().map(|s| s.ceil() as u32)
+                    req.options.timeout_secs = value(&flag)?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|s| *s >= 0.0)
+                        .map(|s| s.ceil() as u32)
                 }
                 "-A" | "--user-agent" => req.headers.push(KeyValue::new("User-Agent", value(&flag)?)),
                 "-e" | "--referer" => req.headers.push(KeyValue::new("Referer", value(&flag)?)),
@@ -198,11 +236,10 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
                 }
                 f if IGNORED.contains(&f) => {}
                 f if f.starts_with('-') => return Err(format!("{f} isn't supported here. Remove it and try again.")),
-                _ => {
-                    if target.is_none() {
-                        target = Some(flag.clone())
-                    }
-                }
+                _ => match target {
+                    None => target = Some(flag.clone()),
+                    Some(_) => more.push(flag.clone()),
+                },
             }
             if letters.is_empty() {
                 break;
@@ -211,6 +248,16 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
     }
 
     req.url = target.ok_or("The command has no URL.")?;
+    // One request a command. A sentence that starts with "curl" used to be
+    // imported as a request to its second word, the rest dropped unsaid.
+    if !more.is_empty() {
+        return Err(format!(
+            "The command names {} URLs ({}, {}…). Paste one request at a time.",
+            more.len() + 1,
+            req.url,
+            more[0]
+        ));
+    }
     if data_in_url && !data.is_empty() {
         let (base, fragment) = match req.url.split_once('#') {
             Some((base, f)) => (base, format!("#{f}")),
@@ -528,20 +575,30 @@ fn ansi_c(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String, St
 }
 
 /// Split a shell command into words, honouring quotes and `\` line breaks.
+#[cfg(test)]
 fn shell_words(input: &str) -> Result<Vec<String>, String> {
+    Ok(quoted_words(input)?.into_iter().map(|(word, _)| word).collect())
+}
+
+/// The words of a shell command, each with whether any of it was quoted or
+/// escaped: `'|'` is text, `|` is a pipe.
+fn quoted_words(input: &str) -> Result<Vec<(String, bool)>, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
+    let mut quoted = false;
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '$' if chars.peek() == Some(&'\'') => {
                 in_word = true;
+                quoted = true;
                 chars.next();
                 cur.push_str(&ansi_c(&mut chars)?);
             }
             '\'' => {
                 in_word = true;
+                quoted = true;
                 loop {
                     match chars.next() {
                         Some('\'') => break,
@@ -552,6 +609,7 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
             }
             '"' => {
                 in_word = true;
+                quoted = true;
                 loop {
                     match chars.next() {
                         Some('"') => break,
@@ -572,14 +630,16 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
                 Some('\n') | Some('\r') => {}
                 Some(ch) => {
                     in_word = true;
+                    quoted = true;
                     cur.push(ch);
                 }
                 None => {}
             },
             c if c.is_whitespace() => {
                 if in_word {
-                    words.push(std::mem::take(&mut cur));
+                    words.push((std::mem::take(&mut cur), quoted));
                     in_word = false;
+                    quoted = false;
                 }
             }
             c => {
@@ -589,7 +649,7 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
         }
     }
     if in_word {
-        words.push(cur);
+        words.push((cur, quoted));
     }
     Ok(words)
 }
@@ -597,6 +657,28 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_a_pipe_and_a_line_break_after_curl_are_read_and_prose_is_not() {
+        // Copied with its prompt, one option a line, piped into jq.
+        assert!(looks_like_curl("$ curl 'https://x.test/a'"));
+        assert!(looks_like_curl("curl\n  -X POST\n  'https://x.test/a'\n"));
+        assert!(looks_like_curl("curl\\\n  'https://x.test/a'"));
+        assert!(!looks_like_curl("curlew"));
+        assert!(!looks_like_curl("$ wget https://x.test"));
+        let req =
+            parse("$ curl\n  -X POST\n  'https://x.test/a' | jq '.items | length' > out.json && echo done").unwrap();
+        assert_eq!((req.method, req.url.as_str()), (HttpMethod::Post, "https://x.test/a"));
+        // A quoted pipe is text, an unquoted & inside a URL stays in it.
+        let req = parse("curl https://x.test/a?b=1&c=2 -d 'a|b' -H 'X-A: >1'").unwrap();
+        assert_eq!(req.url, "https://x.test/a?b=1&c=2");
+        assert_eq!(req.headers[0].value, ">1");
+        // A sentence isn't a request to its second word.
+        let e = parse("curl is a tool to transfer data").unwrap_err();
+        assert!(e.contains("6 URLs") && e.contains("one request at a time"), "{e}");
+        assert!(parse("curl https://a.test https://b.test").is_err());
+        assert_eq!(parse("curl is").unwrap().url, "is", "one word is still curl's host");
+    }
 
     #[test]
     fn parses_json_post_with_bearer() {
@@ -738,6 +820,8 @@ mod tests {
 
         for (command, says) in [
             ("curl https://x.dev -d @body.json", "@body.json"),
+            ("curl https://x.dev -H @headers.txt", "@headers.txt"),
+            ("curl https://x.dev --data-urlencode q@body.txt", "q@body.txt"),
             ("curl --cert me.pem https://x.dev", "--cert"),
             ("curl https://x.dev -T up.bin", "-T"),
             ("curl -b cookies.txt https://x.dev", "cookies.txt"),

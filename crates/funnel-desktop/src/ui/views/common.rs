@@ -173,6 +173,7 @@ pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
     let (cut, full) = (galley.elided, galley.job.text.clone());
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
     ui.painter().galley(rect.min, galley, c::TEXT);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
     if cut {
         resp.on_hover_text(full);
     }
@@ -180,7 +181,13 @@ pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
 
 /// [`elided_line`] for a title, leaving `reserve` px for what follows it.
 pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
-    let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
+    elided_text(ui, title, font::strong(size), c::TEXT, reserve);
+}
+
+/// A name or a path somebody typed, in a row with buttons after it: cut so
+/// that `reserve` px stay free for them.
+pub fn elided_text(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32, reserve: f32) {
+    let job = LayoutJob::simple_singleline(text.to_owned(), font, color);
     elided_line(ui, job, (ui.available_width() - reserve).max(0.0));
 }
 

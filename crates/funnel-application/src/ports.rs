@@ -808,5 +808,6 @@ pub trait Sealer: Send + Sync {
 
 /// Turns a test report into a PDF (screen 20.3).
 pub trait ReportPdf: Send + Sync {
-    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<Vec<u8>, String>;
+    /// The file and how many pages it has.
+    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<(Vec<u8>, usize), String>;
 }

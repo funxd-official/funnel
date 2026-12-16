@@ -1,24 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The most days the "Keep history for" field takes (ten years).
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+
 /// App-wide defaults (Settings screen). A request's Options tab can
 /// override the request-level ones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    // Network
     pub timeout_secs: u32,
     pub follow_redirects: bool,
     pub verify_tls: bool,
-    // gRPC
     pub grpc_max_message_mb: u32,
     pub grpc_transport: crate::request::GrpcTransportKind,
-    /// Servers (`host:port`) found to take only gRPC-Web: Auto goes straight
-    /// to it for them (this computer only).
     pub grpc_web_hosts: Vec<String>,
-    // WebSocket
     pub ws_keep_messages: usize,
-    // Editor
     pub schema_check: bool,
     pub format_json_on_paste: bool,
     pub confirm_production: bool,
@@ -175,12 +172,44 @@ impl Default for Settings {
 impl Settings {
     /// Response bodies above this are shown truncated (screen 42).
     pub const DISPLAY_LIMIT_BYTES: usize = 5 * 1024 * 1024;
+
+    /// The interface size to draw with: `ui_scale` held to what a screen can
+    /// show. Settings offers 90–125%, but a settings file edited by hand (or
+    /// a damaged one) can say −1, 1000 or nothing a number is, and the UI
+    /// library stops the app on a size it can't draw: Funnel would never
+    /// open again until the file was mended by hand.
+    pub fn zoom(&self) -> f32 {
+        if self.ui_scale.is_finite() && self.ui_scale > 0.0 {
+            self.ui_scale.clamp(0.5, 3.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn an_interface_size_out_of_range_is_held_to_one_a_screen_can_show() {
+        let zoom = |ui_scale: f32| {
+            Settings {
+                ui_scale,
+                ..Default::default()
+            }
+            .zoom()
+        };
+        for (typed, drawn) in [(1.0, 1.0), (0.9, 0.9), (1.25, 1.25), (0.5, 0.5), (3.0, 3.0)] {
+            assert_eq!(zoom(typed), drawn);
+        }
+        assert_eq!(zoom(1000.0), 3.0);
+        assert_eq!(zoom(1e-9), 0.5);
+        for broken in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(zoom(broken), 1.0, "{broken}");
+        }
+    }
 
     #[test]
     fn keys_from_a_newer_version_are_saved_back() {

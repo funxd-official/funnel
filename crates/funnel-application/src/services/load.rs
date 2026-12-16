@@ -5,7 +5,9 @@ use crate::ports::{
 use crate::SendContext;
 use chrono::Utc;
 use funnel_domain::loadtest::{parse_csv, LoadRun, LoadRunId, LoadStats, LoadTest, LoadTestId, StopWhen};
+use funnel_domain::report::thousands;
 use funnel_domain::url::host_of;
+use funnel_domain::variables::{is_dynamic, segments, Segment};
 use funnel_domain::{Request, RequestError, RequestKind, VariableScope};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -179,8 +181,15 @@ impl LoadService {
         let done = Arc::new(AtomicBool::new(false));
         let test = Arc::new(test);
 
+        // No more workers than calls to make, or than one computer has ports
+        // for: `-c 4000000000` from a slip of the hand would start that many
+        // tasks before the first call.
+        let most = match test.stop {
+            StopWhen::Requests(n) => n.clamp(1, MAX_WORKERS as u64) as u32,
+            StopWhen::Seconds(_) => MAX_WORKERS,
+        };
         let mut workers = Vec::new();
-        for k in 0..test.concurrency.max(1) {
+        for k in 0..test.concurrency.clamp(1, most) {
             let (target, stats, sent, slots, cancel, done, test) = (
                 target.clone(),
                 stats.clone(),
@@ -222,7 +231,8 @@ impl LoadService {
                     // Stop and the end of a timed run cut a wait or a slow call
                     // short instead of waiting for its timeout.
                     let end = match test.stop {
-                        StopWhen::Seconds(s) => Some(started + Duration::from_secs(s)),
+                        // A time too far away to be a moment has no end to wait for.
+                        StopWhen::Seconds(s) => started.checked_add(Duration::from_secs(s)),
                         StopWhen::Requests(_) => None,
                     };
                     // Rate limit: call number N may start at N / rps seconds.
@@ -308,7 +318,7 @@ impl LoadService {
         request: &Request,
         ctx: &SendContext,
     ) -> Result<(Arc<dyn LoadTarget>, String), String> {
-        let scopes = self.scopes(test, &ctx.scope)?;
+        let scopes = fresh_copies(self.scopes(test, &ctx.scope)?, request);
         // No timeout is the longest wait a u32 of seconds can say (136 years).
         let timeout = Duration::from_secs(match test.timeout_secs {
             0 => u32::MAX,
@@ -364,9 +374,15 @@ impl LoadService {
             reason => format!("Can't read the data file {file}: {reason}."),
         })?;
         let rows = parse_csv(&text).map_err(|e| format!("{file}: {e}"))?;
+        if rows.len() > MAX_ROWS {
+            return Err(format!(
+                "Data file {file} has {} rows. A load test reads up to {}: take rows out or split the file.",
+                thousands(rows.len() as u64),
+                thousands(MAX_ROWS as u64)
+            ));
+        }
         Ok(rows
             .into_iter()
-            .take(MAX_ROWS)
             .map(|row| {
                 let mut scope = base.clone();
                 for (k, v) in row {
@@ -376,6 +392,31 @@ impl LoadService {
             })
             .collect())
     }
+}
+
+/// Calls prepared for a request that makes up values (`{{$randomInt 2 99}}`):
+/// every copy draws its own, and the calls go round them.
+/// shortcut: values repeat after `POOL` calls rather than being new on every
+/// call; resolve per call if a test ever needs every value to be unique.
+const POOL: usize = 1000;
+/// The most workers a run starts, whatever Concurrency says.
+const MAX_WORKERS: u32 = 65_535;
+/// The copies together stay under this, for a request with a big body.
+const POOL_BYTES: usize = 64 << 20;
+
+/// The data rows (or the one environment scope) repeated so that each
+/// prepared call draws its own made-up values; rows keep their order.
+fn fresh_copies(scopes: Vec<VariableScope>, request: &Request) -> Vec<VariableScope> {
+    let text = serde_json::to_string(&request.kind).unwrap_or_default();
+    let makes_up = segments(&text)
+        .iter()
+        .any(|s| matches!(s, Segment::Var { name, .. } if is_dynamic(name)));
+    if !makes_up || scopes.is_empty() {
+        return scopes;
+    }
+    let rows = scopes.len();
+    let copies = (POOL / rows).min(POOL_BYTES / text.len().max(1)).max(1);
+    scopes.into_iter().cycle().take(rows * copies).collect()
 }
 
 /// Resolves once Stop is pressed or a timed run reaches its end.
@@ -471,9 +512,23 @@ mod load_tests {
         fn append_run(&self, _: &LoadRun, _: usize) -> StorageResult<()> {
             Ok(())
         }
-        fn read_data_file(&self, _: &str) -> StorageResult<String> {
-            Ok("user\nana\nbo\n".into())
+        fn read_data_file(&self, file: &str) -> StorageResult<String> {
+            Ok(match file {
+                "big.csv" => format!("user\n{}", "x\n".repeat(MAX_ROWS + 1)),
+                _ => "user\nana\nbo\n".into(),
+            })
         }
+    }
+
+    #[test]
+    fn a_data_file_past_the_row_limit_is_refused_not_cut_off() {
+        let service = LoadService::new(Arc::new(FakeTransport), Arc::new(NoProtos), Arc::new(Repo));
+        let mut test = LoadTest::new("x", Default::default(), funnel_domain::RequestId::new());
+        test.data_file = Some("big.csv".into());
+        let said = service.scopes(&test, &VariableScope::new()).err().unwrap();
+        assert!(said.contains("10,001 rows") && said.contains("up to 10,000"), "{said}");
+        test.data_file = Some("users.csv".into());
+        assert_eq!(service.scopes(&test, &VariableScope::new()).unwrap().len(), 2);
     }
 
     /// Every write fails, as on a full disk.
@@ -544,6 +599,41 @@ mod load_tests {
         fn descriptor_set(&self, _: &[std::path::PathBuf]) -> Result<Vec<u8>, String> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn made_up_values_get_a_pool_of_calls_and_rows_keep_their_order() {
+        let http = HttpRequest {
+            url: "https://api.test/b/{{$randomInt 1 1000000}}/{{user}}".into(),
+            ..Default::default()
+        };
+        let request = Request::new("Batch", RequestKind::Http(http.clone()));
+        let rows: Vec<VariableScope> = ["ana", "bo"]
+            .iter()
+            .map(|u| {
+                let mut s = VariableScope::new();
+                s.insert("user", *u, false);
+                s
+            })
+            .collect();
+        let pool = fresh_copies(rows.clone(), &request);
+        assert_eq!(pool.len(), POOL);
+        let urls: Vec<String> = pool
+            .iter()
+            .map(|s| prepare_http(&http, s, &Settings::default()).unwrap().url)
+            .collect();
+        assert!(urls[0].ends_with("/ana") && urls[1].ends_with("/bo") && urls[2].ends_with("/ana"));
+        let different: std::collections::HashSet<_> = urls.iter().collect();
+        assert!(different.len() > 900, "every call draws its own value");
+        // Without a made-up value a test keeps one call per row.
+        let plain = Request::new(
+            "User",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/{{user}}".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(fresh_copies(rows, &plain).len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

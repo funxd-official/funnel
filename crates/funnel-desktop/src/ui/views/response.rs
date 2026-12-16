@@ -157,6 +157,7 @@ fn footer(ui: &mut Ui, rect: Rect, footer_h: f32, tab: &Tab, has_body: bool, sav
     let (tab_id, grpc) = (tab.id, matches!(tab.draft.kind, RequestKind::Grpc(_)));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - footer_h), rect.max);
     ui.painter().hline(footer.x_range(), footer.min.y, stroke(1.0, c::LINE));
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), footer);
     let mut f = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(footer.shrink2(vec2(PAD as f32, 0.0)))
@@ -209,6 +210,8 @@ pub fn example(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 
 /// A status banner folds away by itself, 3 s after a success and 8 s after an
 /// error, but not while the pointer is on it; the header keeps a short label.
+/// Nor while a mouse button is held: the text under a selection being
+/// dragged would jump up, and the selection with it.
 fn folding(
     ui: &mut Ui,
     closed: &mut bool,
@@ -219,13 +222,15 @@ fn folding(
     let shown = ui.scope(show);
     if let Some(at) = *since {
         let stay = Duration::from_secs(if error { 8 } else { 3 });
+        let held = ui.input(|i| i.pointer.any_down());
         if ui.rect_contains_pointer(shown.response.rect) {
             *since = Some(Instant::now());
-        } else if at.elapsed() >= stay {
+        } else if at.elapsed() >= stay && !held {
             *closed = true;
             *since = None;
         } else {
-            ui.ctx().request_repaint_after(stay - at.elapsed());
+            // The time is read again here: it can have passed `stay` since.
+            ui.ctx().request_repaint_after(stay.saturating_sub(at.elapsed()));
         }
     }
     shown.inner
@@ -493,7 +498,8 @@ fn sending(
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0).color(c::MUTED));
                 ui.label(RichText::new("Waiting for").font(font::sans(font::BODY)).color(c::TEXT));
-                ui.label(RichText::new(host).font(font::mono(12.0)).color(c::TEXT));
+                // Room for the time and Cancel on the right.
+                super::common::elided_text(ui, host, font::mono(12.0), c::TEXT, 105.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if link(ui, "Cancel", c::ACCENT).clicked() {
                         out.push(Action::Cancel(tab_id));

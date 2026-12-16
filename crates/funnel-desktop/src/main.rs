@@ -10,6 +10,8 @@ mod controller;
 #[cfg(feature = "screenshot")]
 mod debug;
 mod examples;
+#[cfg(feature = "screenshot")]
+mod overlap;
 mod platform;
 mod runtime;
 mod services;

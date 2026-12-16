@@ -104,7 +104,8 @@ fn header(ui: &mut Ui, state: &AppState, view: EnvView, out: &mut Vec<Action>) {
                             None => icons::paint(ui.painter(), Icon::Globe, slot.center(), c::SOFT),
                         }
                         let title = env.as_ref().map_or("Globals", |e| e.name.as_str());
-                        ui.label(RichText::new(title).font(font::strong(18.0)).color(c::TEXT));
+                        // Room is kept for "active" and the buttons on the right of this row.
+                        super::common::elided_title(ui, title, 18.0, 340.0);
                         if is_active {
                             ui.label(RichText::new("active").font(font::sans(12.0)).color(c::ACCENT));
                         } else if env.as_ref().is_some_and(|e| e.protected) {
@@ -328,13 +329,16 @@ fn table(ui: &mut Ui, state: &mut AppState, view: EnvView, rows: &[Row], out: &m
     let gw = g.size().x;
     p.galley(pos2(vx + 26.0, head.center().y - g.size().y / 2.0), g, c::TEXT);
     let scope = env.as_ref().map_or("all environments".to_string(), |e| e.name.clone());
-    p.text(
-        pos2(vx + 32.0 + gw, head.center().y),
-        Align2::LEFT_CENTER,
-        format!("· {scope}"),
+    // The environment's name stays inside the table, however long it is.
+    let scope_x = vx + 32.0 + gw;
+    let scope = crate::ui::kit::elided(
+        ui,
+        &format!("· {scope}"),
         font::sans(12.0),
         c::MUTED,
+        outer.max.x - 14.0 - scope_x,
     );
+    p.galley(pos2(scope_x, head.center().y - scope.size().y / 2.0), scope, c::MUTED);
     p.hline(outer.x_range(), head.max.y, stroke(1.0, c::LINE));
 
     if rows.is_empty() {
@@ -394,8 +398,14 @@ fn name_cell(ui: &mut Ui, state: &mut AppState, row: &Row, cell: Rect) {
     if resp.clicked() {
         state.env_view.selected = Some(row.name.clone());
     }
+    // A long name is cut inside its own column (the badges keep their room).
+    let badges = usize::from(row.secret) + usize::from(row.auto.is_some());
+    let room = cell.width() - 28.0 - badges as f32 * 62.0;
+    let g = crate::ui::kit::elided(ui, &row.name, font::mono(13.0), c::ACCENT, room);
+    if g.elided {
+        resp.on_hover_text(&row.name);
+    }
     let p = ui.painter();
-    let g = p.layout_no_wrap(row.name.clone(), font::mono(13.0), c::ACCENT);
     let mut x = cell.min.x + 14.0 + g.size().x + 8.0;
     p.galley(pos2(cell.min.x + 14.0, cell.min.y + 8.0), g, c::ACCENT);
     for (badge, color) in [
@@ -718,7 +728,8 @@ fn used_in(ui: &mut Ui, state: &AppState, name: &str, out: &mut Vec<Action>) {
     let uses = variable_uses(state, name);
     let popup = ui.id().with(("used_in", name));
     ui.horizontal(|ui| {
-        pill(ui, name, c::ACCENT, true);
+        let short: String = name.chars().take(20).collect();
+        pill(ui, &if short == name { short } else { short + "…" }, c::ACCENT, true);
         ui.label(RichText::new("used in").font(font::sans(12.5)).color(c::MUTED));
         let count = plural(uses.len(), "request");
         if uses.is_empty() {
@@ -761,7 +772,7 @@ fn protection(ui: &mut Ui, state: &mut AppState, id: EnvironmentId, half: f32) {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").font(font::sans(9.0)).color(if env.protected { c::ERR } else { c::DIM }));
-                    ui.label(RichText::new(format!("{} protection", env.name)).font(font::strong(12.5)).color(c::TEXT));
+                    super::common::elided_title(ui, &format!("{} protection", env.name), 12.5, 45.0);
                     ui.add_space((ui.available_width() - 30.0).max(0.0));
                     let r = toggle(ui, &mut env.protected);
                     let on = env.protected;

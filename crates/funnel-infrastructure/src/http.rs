@@ -188,13 +188,16 @@ pub(crate) fn map_error(e: reqwest::Error, host: &str, timeout_secs: u32) -> Req
     if lower.contains("network is unreachable") || lower.contains("no route to host") {
         return RequestError::Offline { host: host.to_string() };
     }
-    // hyper reads at most 100 header lines (not configurable through reqwest).
-    // The server did answer: "Can't connect" would send the user looking
-    // in the wrong place.
     if lower.contains("message head is too large") || lower.contains("too many headers") {
         return RequestError::Other(format!(
             "{host} answered, but with more headers than Funnel can read (100 at most), \
              or headers too large to read."
+        ));
+    }
+    if lower.contains(" parsed") {
+        return RequestError::Other(format!(
+            "{host} answered, but not with HTTP that Funnel can read ({}).",
+            detail.rsplit(": ").next().unwrap_or(&detail)
         ));
     }
     if e.is_connect() || e.is_request() {
@@ -252,6 +255,27 @@ mod tests {
             "{mapped:?} / {}",
             mapped.sentence()
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_http_is_not_a_failed_connection() {
+        for answer in [
+            "NOT HTTP AT ALL\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\nhi",
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                s.write_all(answer.as_bytes()).unwrap();
+            });
+            let mapped = map_error(reqwest::get(url).await.unwrap_err(), "h", 1);
+            assert!(
+                matches!(&mapped, RequestError::Other(m) if m.contains("not with HTTP")),
+                "{answer}: {mapped:?}"
+            );
+        }
     }
 
     /// What the server sent is kept byte for byte, whatever is shown.

@@ -312,12 +312,13 @@ impl Screenshot {
             s if s.starts_with("autodownload:") => out.push(Action::SetUpdateAutoDownload(&s[13..] == "on")),
             s if s.starts_with("autocheck:") => out.push(Action::SetUpdateAutoCheck(&s[10..] == "on")),
             s if s.starts_with("terminal:") => out.push(Action::ShowTerminal(&s[9..] == "open")),
-            // exportreport:pdf|json|csv|summary|terminal — the open report.
+            // exportreport:pdf|html|json|csv|summary|terminal — the open report.
             s if s.starts_with("exportreport:") => {
                 use crate::actions::ReportFormat;
                 // A format the menu doesn't offer exports nothing.
                 let format = match &s[13..] {
                     "pdf" => Some(ReportFormat::Pdf),
+                    "html" => Some(ReportFormat::Html),
                     "json" => Some(ReportFormat::Json),
                     "csv" => Some(ReportFormat::Csv),
                     "summary" => Some(ReportFormat::Summary),
@@ -1450,6 +1451,7 @@ impl Screenshot {
 /// written to `$FUNNEL_HOME/state.txt`.
 fn dump(state: &AppState, ctx: &egui::Context) {
     let toast_area = ctx.memory(|m| m.area_rect(egui::Id::new("toasts")));
+    let toast_bottom = ctx.data(|d| d.get_temp::<f32>(crate::ui::dialogs::toasts::bottom_id()));
     use crate::state::Dialog;
     let dialog = match &state.dialog {
         None => "none".to_string(),
@@ -1862,6 +1864,11 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "toast_bottom={:?} screen_bottom={}",
+        toast_bottom,
+        ctx.screen_rect().bottom()
+    ));
     lines.push(format!(
         "view_selected={:?}",
         ctx.data(|d| d.get_temp::<String>(egui::Id::new("view_selected")))

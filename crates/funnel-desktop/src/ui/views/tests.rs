@@ -5,7 +5,7 @@
 use crate::actions::Action;
 use crate::state::{AppState, CaseFilter, DeleteTarget, RenameTarget};
 use crate::ui::kit::{
-    badge, caption, checkbox, elided, empty_state, icons::Icon, input, link, muted, plural, secondary_button,
+    badge, caption, checkbox, elided, empty_state, icons::Icon, input, link_within, muted, plural, secondary_button,
     segmented, small_link, unit_input,
 };
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
@@ -139,7 +139,9 @@ fn editor(ui: &mut Ui, state: &mut AppState, id: SuiteId, out: &mut Vec<Action>)
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&suite.name).font(font::strong(18.0)).color(c::TEXT));
+                        // Rename, then on the right: the last run, how many times, Run.
+                        let reserve = if last.is_some() { 520.0 } else { 340.0 };
+                        super::common::elided_title(ui, &suite.name, 18.0, reserve);
                         if small_link(ui, "Rename", c::MUTED).clicked() {
                             out.push(Action::AskRename(RenameTarget::TestSuite(id)));
                         }
@@ -274,14 +276,20 @@ fn step_card(
                 match info {
                     Some(info) => {
                         badge(ui, &info.badge);
-                        if link(ui, &info.name, c::TEXT).on_hover_text("Open request").clicked() {
+                        // Room for the step's own actions, and the WebSocket note.
+                        let after = if info.websocket { 350.0 } else { 115.0 };
+                        let w = (ui.available_width() - after).max(0.0) * 0.6;
+                        if link_within(ui, &info.name, c::TEXT, font::sans(font::BODY), w)
+                            .on_hover_text("Open request")
+                            .clicked()
+                        {
                             out.push(Action::OpenRequest {
                                 collection: info.collection,
                                 request: info.id,
                                 preview: false,
                             });
                         }
-                        muted(ui, &info.place);
+                        super::common::elided_text(ui, &info.place, font::sans(font::SMALL + 0.5), c::MUTED, after);
                         if info.websocket {
                             ui.label(
                                 RichText::new("WebSocket steps aren't supported yet")

@@ -62,8 +62,9 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 ui.painter()
                     .vline(x, r.center().y - 9.0..=r.center().y + 9.0, stroke(1.0, c::LINE));
                 ui.add_space(12.0);
-                breadcrumb(ui, state);
 
+                // The right side takes its room first: a long name in the trail
+                // is cut short instead of running over the environment.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if own_controls {
                         super::window_frame::caption_buttons(ui);
@@ -73,6 +74,10 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                     quick_look_button(ui, state, out);
                     env_chip(ui, state, out);
                     ui.label(RichText::new("Environment").font(font::sans(font::BODY)).color(c::DIM));
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        breadcrumb(ui, state)
+                    });
                 });
             });
         });
@@ -146,13 +151,41 @@ fn breadcrumb(ui: &mut Ui, state: &AppState) {
         Section::Settings => vec!["Settings".into(), state.settings_page.title().into()],
     };
     let last = parts.len().saturating_sub(1);
-    for (i, p) in parts.iter().enumerate() {
+    let gap = ui.spacing().item_spacing.x;
+    let mark = ui.painter().layout_no_wrap("›".into(), font::sans(font::BODY), c::DIM);
+    let room = ui.available_width() - last as f32 * (mark.size().x + 2.0 * gap);
+    let widths: Vec<f32> = parts
+        .iter()
+        .map(|p| {
+            let g = ui.painter().layout_no_wrap(p.clone(), font::sans(font::BODY), c::TEXT);
+            g.size().x
+        })
+        .collect();
+    let caps = crumb_widths(&widths, room);
+    for (i, (p, cap)) in parts.iter().zip(caps).enumerate() {
         if i > 0 {
-            ui.label(RichText::new("›").font(font::sans(font::BODY)).color(c::DIM));
+            ui.label(mark.clone());
         }
         let color = if i == last { c::TEXT } else { c::SOFT };
-        ui.label(RichText::new(p).font(font::sans(font::BODY)).color(color));
+        let job = egui::text::LayoutJob::simple_singleline(p.clone(), font::sans(font::BODY), color);
+        crate::ui::views::common::elided_line(ui, job, cap);
     }
+}
+
+/// The width each part of the trail gets in `room`: its own when all fit,
+/// otherwise the long ones share what the short ones leave.
+fn crumb_widths(widths: &[f32], room: f32) -> Vec<f32> {
+    let mut caps = widths.to_vec();
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by(|a, b| widths[*a].total_cmp(&widths[*b]));
+    let mut left = room.max(0.0);
+    for (done, i) in order.iter().enumerate() {
+        // Shortest first: what it doesn't use goes to the longer ones.
+        let share = left / (widths.len() - done) as f32;
+        caps[*i] = widths[*i].min(share);
+        left -= caps[*i];
+    }
+    caps
 }
 
 /// 👁: Quick look at the active environment's values (E3). Its rect is kept
@@ -190,10 +223,14 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         Some(e) => (e.name.clone(), crate::ui::theme::env_color(&e.color)),
         None => ("No environment".to_string(), c::MUTED),
     };
-    let galley = ui.painter().layout_no_wrap(label, font::strong(font::BODY), c::TEXT);
+    // A very long name would take the whole bar, menus included.
+    let galley = crate::ui::kit::elided(ui, &label, font::strong(font::BODY), c::TEXT, 240.0);
     let size = vec2(galley.size().x + 52.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if galley.elided {
+        resp = resp.on_hover_text(&label);
+    }
     if active.is_some() {
         ui.painter().rect(
             rect,
@@ -274,4 +311,17 @@ fn env_chip(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
         });
         ui.add_space(6.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crumb_widths;
+
+    #[test]
+    fn a_long_name_in_the_trail_takes_what_the_short_ones_leave() {
+        assert_eq!(crumb_widths(&[40.0, 60.0], 300.0), [40.0, 60.0]);
+        assert_eq!(crumb_widths(&[40.0, 900.0, 50.0], 300.0), [40.0, 210.0, 50.0]);
+        assert_eq!(crumb_widths(&[500.0, 900.0], 300.0), [150.0, 150.0]);
+        assert_eq!(crumb_widths(&[40.0, 900.0], -5.0), [0.0, 0.0]);
+    }
 }

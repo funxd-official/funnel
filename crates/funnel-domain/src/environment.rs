@@ -148,6 +148,15 @@ impl TemplateVars {
 impl Serialize for TemplateVars {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        // A description that ends in "(secret)" on a variable that isn't one
+        // would be read back as a secret: the older form says it in full.
+        if self
+            .0
+            .iter()
+            .any(|v| !v.secret && v.description.trim().ends_with(SECRET_SUFFIX))
+        {
+            return self.0.serialize(s);
+        }
         let mut map = s.serialize_map(Some(self.0.len()))?;
         for v in &self.0 {
             let text = match (v.description.trim(), v.secret) {
@@ -360,6 +369,33 @@ impl TemplateMerge {
 }
 
 impl EnvironmentSet {
+    /// One variable per name. A values file changed by hand can list one
+    /// twice: the page then edits the first while requests send the last.
+    /// The first stays, and takes from the others what it has no value for.
+    pub fn merge_duplicates(&mut self) {
+        let mut first: std::collections::HashMap<String, usize> = Default::default();
+        let mut out: Vec<Variable> = Vec::with_capacity(self.variables.len());
+        for v in std::mem::take(&mut self.variables) {
+            let Some(&i) = first.get(&v.name) else {
+                first.insert(v.name.clone(), out.len());
+                out.push(v);
+                continue;
+            };
+            let kept = &mut out[i];
+            kept.secret |= v.secret;
+            for (env, value) in v.values {
+                let own = kept.values.entry(env).or_default();
+                if own.is_empty() {
+                    *own = value;
+                }
+            }
+            if kept.global.is_empty() {
+                kept.global = v.global;
+            }
+        }
+        self.variables = out;
+    }
+
     pub fn active_env(&self) -> Option<&Environment> {
         let id = self.active?;
         self.environments.iter().find(|e| e.id == id)
@@ -464,7 +500,9 @@ impl EnvironmentSet {
     /// team marks secret or an environment it protects stays that way here.
     pub fn merge_template(&mut self, template: &EnvironmentTemplate) -> TemplateMerge {
         let mut added = TemplateMerge::default();
-        for t in &template.environments {
+        // A name written by hand that is none (blank, or with a space in a
+        // variable's) is left in the file and not brought in.
+        for t in template.environments.iter().filter(|t| !t.name.trim().is_empty()) {
             // As `add_environment` tells names apart: a match it doesn't see
             // would add "staging 2" on every load.
             let same = |e: &&mut Environment| e.name.eq_ignore_ascii_case(&t.name);
@@ -485,7 +523,11 @@ impl EnvironmentSet {
                 }
             }
         }
-        for t in &template.variables {
+        for t in template
+            .variables
+            .iter()
+            .filter(|t| crate::env_save::valid_variable(&t.name))
+        {
             match self.variables.iter_mut().find(|v| v.name == t.name) {
                 Some(v) => {
                     v.secret |= t.secret;
@@ -583,7 +625,12 @@ impl EnvironmentSet {
     pub fn set_value(&mut self, env: EnvironmentId, name: &str, value: &str) -> bool {
         let name = name.trim();
         if let Some(var) = self.variables.iter_mut().find(|v| v.name == name) {
-            var.values.insert(env, value.to_string());
+            if var.in_globals {
+                // One value for every environment, the one its page shows.
+                var.global = value.to_string();
+            } else {
+                var.values.insert(env, value.to_string());
+            }
             return false;
         }
         let mut var = Variable::new(name);
@@ -621,7 +668,7 @@ impl EnvironmentSet {
             if !dotenv_key(key) {
                 continue;
             }
-            let value = dotenv_value(value.trim());
+            let value = dotenv_value(value);
             let value = value.as_str();
             let var = match self.variables.iter_mut().find(|v| v.name == key) {
                 Some(v) => v,
@@ -633,16 +680,24 @@ impl EnvironmentSet {
             // A .env has no secret flag; names like TOKEN or DB_PASSWORD are
             // treated as secrets so they go to the keychain, not to disk.
             var.secret |= looks_secret(key);
-            var.values.insert(env, value.to_string());
+            // An export without secrets leaves them empty ("fill them in"):
+            // that isn't a reason to empty the one that is here.
+            if !(value.is_empty() && var.secret && !var.value_in(env).is_empty()) {
+                var.values.insert(env, value.to_string());
+            }
             count += 1;
         }
         count
     }
 }
 
-/// A `.env` (or any text) holding values locked with a password.
+/// A `.env` holding values locked with a password (a value that only
+/// mentions `ENC[v1:` isn't one).
 pub fn is_locked(text: &str) -> bool {
-    text.contains(LOCKED_PREFIX)
+    text.lines().any(|l| {
+        l.split_once('=')
+            .is_some_and(|(_, v)| v.trim().starts_with(LOCKED_PREFIX))
+    })
 }
 
 const LOCKED_PREFIX: &str = "ENC[v1:";
@@ -704,7 +759,8 @@ fn quoted_end(text: &str) -> Option<usize> {
 /// A `.env` value: `"double quoted" (with `\"`, `\\`, `\n`, `\r`, `\t`),
 /// `'single quoted'` as written, or unquoted up to an inline ` # comment`.
 fn dotenv_value(raw: &str) -> String {
-    if let Some(body) = raw.strip_prefix('"') {
+    let text = raw.trim();
+    if let Some(body) = text.strip_prefix('"') {
         let mut out = String::new();
         let mut chars = body.chars();
         while let Some(c) = chars.next() {
@@ -727,15 +783,16 @@ fn dotenv_value(raw: &str) -> String {
         }
         return out;
     }
-    if let Some(body) = raw.strip_prefix('\'') {
+    if let Some(body) = text.strip_prefix('\'') {
         return match body.find('\'') {
             Some(end) => body[..end].to_string(),
             None => body.to_string(),
         };
     }
+    // In `raw`, spaces in front included: `KEY= # note` is an empty value.
     match raw.find(" #") {
-        Some(i) => raw[..i].trim_end().to_string(),
-        None => raw.to_string(),
+        Some(i) => raw[..i].trim().to_string(),
+        None => text.to_string(),
     }
 }
 
@@ -743,6 +800,7 @@ fn dotenv_value(raw: &str) -> String {
 /// otherwise double-quoted with escapes.
 fn dotenv_quote(value: &str) -> String {
     let plain = !value.is_empty()
+        && !value.starts_with(LOCKED_PREFIX)
         && value
             .chars()
             .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '#' | '`' | '$'));
@@ -897,11 +955,17 @@ pub fn looks_secret(name: &str) -> bool {
         "pwd",
         "apikey",
         "privatekey",
-        "auth",
         "credential",
     ]
     .iter()
     .any(|w| n.contains(w))
+        // `auth` too, but `author`, `authority` and the `WWW-Authenticate`
+        // challenge aren't about a secret; `authorization` is.
+        || n.match_indices("auth").any(|(i, _)| {
+            let rest = &n[i + 4..];
+            let author = rest.starts_with("or") && !rest.starts_with("oriz") && !rest.starts_with("oris");
+            !author && !rest.starts_with("enticate")
+        })
 }
 
 #[cfg(test)]
@@ -1277,6 +1341,72 @@ mod tests {
             .iter()
             .all(|v| !v.name.is_empty() && !v.name.contains(' ')));
         assert!(set.variables.iter().find(|v| v.name == "DB_PASSWORD").unwrap().secret);
+    }
+
+    #[test]
+    fn an_import_keeps_a_secret_the_file_left_empty() {
+        let mut set = EnvironmentSet::default();
+        let env = set.add_environment("Local");
+        set.import_dotenv(env, "DB_PASSWORD=p\nAPI_URL=https://x\n");
+        // An empty value with a comment; an export without secrets.
+        assert_eq!(
+            set.import_dotenv(env, "EMPTY= # fill me in\nDB_PASSWORD=\nAPI_URL=\n"),
+            3
+        );
+        let value = |n: &str| set.variables.iter().find(|v| v.name == n).unwrap().value_in(env);
+        assert_eq!((value("EMPTY"), value("DB_PASSWORD")), ("", "p"));
+        assert_eq!(value("API_URL"), "", "one that isn't a secret is emptied");
+        // A value that only mentions a lock isn't locked; one that looks locked is quoted.
+        assert!(!is_locked("NOTE=\"see ENC[v1:abc] in the docs\"\n") && is_locked("A = ENC[v1:abc]\n"));
+        assert_eq!(dotenv_quote("ENC[v1:abc]"), "\"ENC[v1:abc]\"");
+    }
+
+    #[test]
+    fn names_written_by_hand_that_are_none_arent_brought_in() {
+        let text = "environments:\n- name: ''\n- name: '  '\n- name: Dev\n  variables:\n    '': x\n    my var: y\n    good: z\n";
+        let template: EnvironmentTemplate = serde_yaml::from_str(text).unwrap();
+        let mut set = EnvironmentSet::default();
+        let added = set.merge_template(&template);
+        assert_eq!(
+            (added.environments, added.variables),
+            (vec!["Dev".to_string()], vec!["good".to_string()])
+        );
+
+        // "(secret)" at the end of a description is the file's mark of a
+        // secret: one that isn't a secret is written in full, and stays none.
+        set.variables[0].description = "ask ops (secret)".into();
+        let yaml = serde_yaml::to_string(&set.template()).unwrap();
+        let read: EnvironmentTemplate = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(read, set.template(), "{yaml}");
+        assert!(!read.variables[0].secret);
+    }
+
+    #[test]
+    fn a_variable_listed_twice_is_one_and_a_globals_one_has_one_value() {
+        let mut set = EnvironmentSet::default();
+        let (a, b) = (set.add_environment("A"), set.add_environment("B"));
+        let mut first = Variable::new("api");
+        first.values.insert(a, "first".into());
+        let mut second = Variable::new("api");
+        second.values.insert(a, "second".into());
+        second.values.insert(b, "only here".into());
+        set.variables = vec![first, second, Variable::new("other")];
+        set.merge_duplicates();
+        assert_eq!(set.variables.len(), 2);
+        assert_eq!(
+            (set.variables[0].value_in(a), set.variables[0].value_in(b)),
+            ("first", "only here")
+        );
+        set.type_value(Some(a), "api", "typed");
+        assert_eq!(set.scope().get("api"), Some("typed"), "what is typed is what is sent");
+
+        // Capture into a variable made in Globals: the value its page shows.
+        set.variables[1].in_globals = true;
+        assert!(!set.set_value(a, "other", "captured"));
+        assert_eq!(
+            (set.variables[1].global.as_str(), set.variables[1].value_in(a)),
+            ("captured", "")
+        );
     }
 }
 

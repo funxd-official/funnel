@@ -250,7 +250,8 @@ impl LoadTest {
     pub fn estimate(&self) -> (Option<u64>, Option<u64>) {
         match self.stop {
             StopWhen::Requests(n) => (Some(n), self.rate.filter(|r| *r > 0).map(|r| n.div_ceil(r as u64))),
-            StopWhen::Seconds(s) => (self.rate.map(|r| r as u64 * s), Some(s)),
+            // A rate and a time from a pasted command can be any size.
+            StopWhen::Seconds(s) => (self.rate.map(|r| (r as u64).saturating_mul(s)), Some(s)),
         }
     }
 
@@ -308,7 +309,8 @@ pub fn command_for(test: &LoadTest, request: &Request, target: &str, headers: &[
             if let Some(f) = &test.data_file {
                 lines.push(format!("--data-file {}", shell_arg(f)));
             } else if !g.message.trim().is_empty() {
-                lines.push(format!("-d {}", shell_quote(&compact_json(&g.message))));
+                let data = crate::variables::for_ghz(&compact_json(&g.message));
+                lines.push(format!("-d {}", shell_quote(&data)));
             }
             if !headers.is_empty() {
                 let meta: BTreeMap<_, _> = headers.iter().cloned().collect();
@@ -397,21 +399,17 @@ fn compact_json(text: &str) -> String {
 }
 
 /// Read the load settings from a pasted `ghz`, `oha` or `hey` command.
-/// Returns how many settings it found; unknown flags are ignored.
-pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
+/// Returns how many settings it found, and the ones it knows but can't
+/// read (`-z 2weeks`), left as they were; unknown flags are ignored.
+pub fn apply_command(test: &mut LoadTest, command: &str) -> (usize, Vec<String>) {
     // Comment lines (the note on a gRPC-Web test's command) are a shell's to skip too.
     let command: Vec<&str> = command.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
     let words = split_words(&command.join("\n"));
     let mut found = 0;
+    let mut unread = Vec::new();
+    let mut rate = None;
     let mut timed = false;
-    let secs = |v: &str| -> Option<u64> {
-        let v = v.trim();
-        if let Some(m) = v.strip_suffix('m') {
-            m.parse::<u64>().ok().map(|m| m * 60)
-        } else {
-            v.trim_end_matches('s').parse().ok()
-        }
-    };
+    let secs = duration_secs;
     let mut i = 0;
     while i < words.len() {
         let (flag, inline) = match words[i].split_once('=') {
@@ -420,7 +418,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
         };
         let value = inline.or_else(|| words.get(i + 1).cloned());
         let took = |v: &Option<String>| v.is_some();
-        let mut used = false;
+        let (mut used, mut known) = (false, true);
         match flag.as_str() {
             "-n" | "--total" => {
                 if let Some(n) = value.as_deref().and_then(|v| v.parse().ok()) {
@@ -442,13 +440,15 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "-q" | "--rps" | "--qps" => {
                 if let Some(n) = value.as_deref().and_then(|v| v.parse::<f64>().ok()) {
-                    test.rate = (n > 0.0).then_some(n.round().max(1.0) as u32);
+                    rate = Some(n);
                     used = true;
                 }
             }
             "-t" | "--timeout" => {
                 if let Some(s) = value.as_deref().and_then(secs) {
-                    test.timeout_secs = s as u32;
+                    // Longer than the form can hold is the longest it can
+                    // hold: cut to 32 bits, 4294967296 s read as 0, no timeout.
+                    test.timeout_secs = u32::try_from(s).unwrap_or(u32::MAX);
                     timed = true;
                     used = true;
                 }
@@ -473,7 +473,7 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
             }
             "--concurrency-step-duration" => {
                 if let Some(s) = value.as_deref().and_then(secs) {
-                    test.ramp_secs = s as u32;
+                    test.ramp_secs = u32::try_from(s).unwrap_or(u32::MAX);
                     used = true;
                 }
             }
@@ -483,21 +483,71 @@ pub fn apply_command(test: &mut LoadTest, command: &str) -> usize {
                     used = true;
                 }
             }
-            _ => {}
+            _ => known = false,
         }
         if used {
             found += 1;
             if !words[i].contains('=') && took(&value) {
                 i += 1;
             }
+        } else if known {
+            unread.push(match (&value, words[i].contains('=')) {
+                (Some(v), false) => format!("{flag} {v}"),
+                _ => words[i].clone(),
+            });
         }
         i += 1;
+    }
+    if let Some(n) = rate {
+        // hey's -q is for each worker; the rate here is for all of them.
+        let all = match words.first() {
+            Some(w) if w == "hey" => n * test.concurrency.max(1) as f64,
+            _ => n,
+        };
+        test.rate = (all > 0.0).then_some(all.round().max(1.0) as u32);
     }
     // oha waits for ever unless told a timeout; ghz and hey have their own.
     if found > 0 && !timed && words.first().is_some_and(|w| w == "oha") {
         test.timeout_secs = 0;
     }
-    found
+    (found, unread)
+}
+
+/// A time as ghz and hey write it (Go's durations): `90s`, `2m`, `1h`,
+/// `1m30s`, `1.5m`, `500ms` (part of a second counts as a whole one), as
+/// oha also takes it (`2min`, `30sec`), and `90` for seconds. `None` for
+/// anything else (`2weeks`), and for a time
+/// longer than a number of seconds can say: `-z 1h` used to be left out
+/// without a word, the test then ran its 1000 calls.
+fn duration_secs(text: &str) -> Option<u64> {
+    let mut rest = text.trim();
+    if let Ok(secs) = rest.parse() {
+        return Some(secs);
+    }
+    let mut ms = 0.0;
+    let mut parts = 0;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter(|i| *i > 0)?;
+        let n: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let unit = match &rest[..len] {
+            "ms" | "msec" => 1.0,
+            "s" | "sec" | "secs" => 1000.0,
+            "m" | "min" | "mins" => 60_000.0,
+            "h" | "hr" | "hrs" => 3_600_000.0,
+            _ => return None,
+        };
+        ms += n * unit;
+        rest = &rest[len..];
+        parts += 1;
+    }
+    // Past what u64 holds, the cast stops at u128's end and the try fails.
+    (parts > 0)
+        .then(|| u64::try_from((ms / 1000.0).ceil() as u128).ok())
+        .flatten()
 }
 
 /// Shell-like split: quotes group words, `\` + newline joins lines.
@@ -1358,7 +1408,7 @@ mod tests {
     fn commands_round_trip() {
         let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
         let pasted = "ghz --insecure \\\n --call orders.v1.OrderService.CreateOrder \\\n -n 10000 -c 50 --rps 500 \\\n --connections 5 -t 20s --concurrency-start 10 --concurrency-end 50 --concurrency-step-duration=30s localhost:50051";
-        assert_eq!(apply_command(&mut t, pasted), 8);
+        assert_eq!(apply_command(&mut t, pasted).0, 8);
         assert_eq!(t.stop, StopWhen::Requests(10_000));
         assert_eq!(
             (t.concurrency, t.rate, t.connections, t.timeout_secs),
@@ -1385,9 +1435,9 @@ mod tests {
         assert_eq!((back.stop, back.concurrency, back.rate), (t.stop, 50, Some(500)));
 
         let mut oha = LoadTest::new("z", CollectionId::new(), RequestId::new());
-        assert_eq!(apply_command(&mut oha, "oha -z 2m -c 20 -q 100 'https://x'"), 3);
+        assert_eq!(apply_command(&mut oha, "oha -z 2m -c 20 -q 100 'https://x'").0, 3);
         assert_eq!(oha.timeout_secs, 0, "oha without -t waits for ever");
-        assert_eq!(apply_command(&mut oha, "oha -t 20s"), 1);
+        assert_eq!(apply_command(&mut oha, "oha -t 20s").0, 1);
         assert_eq!(oha.stop, StopWhen::Seconds(120));
         let http = Request::new(
             "Get user",
@@ -1463,7 +1513,89 @@ mod tests {
     fn a_comment_line_in_a_pasted_command_is_skipped() {
         let mut t = LoadTest::new("t", CollectionId::new(), RequestId::new());
         // Its apostrophe would otherwise open a quote and swallow the rest.
-        assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1"), 2);
+        assert_eq!(apply_command(&mut t, "# don't run in prod\nghz -c 7 -n 100 x:1").0, 2);
         assert_eq!((t.concurrency, t.stop), (7, StopWhen::Requests(100)));
+    }
+
+    #[test]
+    fn a_pasted_time_is_read_in_hours_minutes_and_seconds_or_not_at_all() {
+        for (text, secs) in [
+            ("90", 90),
+            ("90s", 90),
+            ("2m", 120),
+            ("1h", 3600),
+            ("1m30s", 90),
+            ("1h30m", 5400),
+            ("500ms", 1),
+            ("1500ms", 2),
+            ("0s", 0),
+            (" 20s ", 20),
+            ("1.5m", 90),
+            ("1.5s", 2),
+            (".5h", 1800),
+            ("2min", 120),
+            ("1hr30sec", 3630),
+        ] {
+            assert_eq!(duration_secs(text), Some(secs), "{text}");
+        }
+        // Not a time, or too long to count: no overflow, no half reading.
+        for text in [
+            "",
+            "s",
+            "abc",
+            "1x",
+            "2weeks",
+            "2minn",
+            "1.2.3s",
+            "-5s",
+            "5 s",
+            "400000000000000000m",
+            "99999999999999999999999999999999999999999s",
+        ] {
+            assert_eq!(duration_secs(text), None, "{text}");
+        }
+        let mut t = LoadTest::new("x", CollectionId::new(), RequestId::new());
+        assert_eq!(apply_command(&mut t, "oha -z 1h -c 2").0, 2);
+        assert_eq!(t.stop, StopWhen::Seconds(3600));
+        assert_eq!(apply_command(&mut t, "oha -z 1m30s").0, 1);
+        assert_eq!(t.stop, StopWhen::Seconds(90));
+        // A time too long to count, or not a time, changes nothing, stops nothing, and is told.
+        assert_eq!(
+            apply_command(&mut t, "oha -z 400000000000000000m -c 3"),
+            (1, vec!["-z 400000000000000000m".to_string()])
+        );
+        assert_eq!((t.stop, t.concurrency), (StopWhen::Seconds(90), 3));
+        assert_eq!(
+            apply_command(&mut t, "oha --duration=2weeks -c 3 -n"),
+            (1, vec!["--duration=2weeks".to_string(), "-n".to_string()])
+        );
+        // hey's -q is for each worker, wherever -c is written.
+        apply_command(&mut t, "hey -q 5 -c 4 -z 10s http://x");
+        assert_eq!(t.rate, Some(20));
+        apply_command(&mut t, "oha -q 5 -c 4");
+        assert_eq!(t.rate, Some(5));
+        // A timeout past 32 bits is the longest one, not "no timeout".
+        assert_eq!(apply_command(&mut t, "oha -n 2 -t 4294967296s").0, 2);
+        assert_eq!(t.timeout_secs, u32::MAX);
+        // The estimate of a huge rate for a huge time is a huge number.
+        apply_command(&mut t, "oha -z 9999999999999s -q 4000000000");
+        assert_eq!(t.estimate(), (Some(u64::MAX), Some(9999999999999)));
+    }
+
+    #[test]
+    fn a_random_int_goes_to_ghz_as_its_own_template() {
+        let request = Request::new(
+            "Inquiry",
+            RequestKind::Grpc(crate::GrpcRequest {
+                address: "localhost:8081".into(),
+                service: "s.S".into(),
+                method: "M".into(),
+                message: "{\"batchNo\": \"{{$randomInt 2 99}}\"}".into(),
+                ..Default::default()
+            }),
+        );
+        let test = LoadTest::new("Load", Default::default(), request.id);
+        let cmd = command_for(&test, &request, "localhost:8081", &[]);
+        assert!(cmd.contains(r#"-d '{"batchNo":"{{randomInt 2 100}}"}'"#), "{cmd}");
     }
 }

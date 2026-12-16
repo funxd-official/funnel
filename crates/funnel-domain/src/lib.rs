@@ -17,6 +17,7 @@ pub mod loadtest;
 pub mod masking;
 pub mod merge;
 pub mod report;
+pub mod report_html;
 pub mod request;
 pub mod response;
 pub mod script;

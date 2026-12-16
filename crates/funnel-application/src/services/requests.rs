@@ -121,7 +121,7 @@ impl RequestService {
             RequestKind::WebSocket(_) => return Err(RequestError::Other("Use Connect for WebSocket requests.".into())),
         };
 
-        // Validation problems never reached the server; keep them out of History.
+        let result = result.map_err(|e| masked(e, &ctx.scope));
         let reached_wire = !matches!(
             result,
             Err(RequestError::UnresolvedVariables(_)
@@ -141,7 +141,11 @@ impl RequestService {
                 environment: ctx.environment.clone(),
                 sent,
                 outcome: match &result {
-                    Ok(r) => HistoryOutcome::Response(r.clone()),
+                    Ok(r) => {
+                        let mut kept = r.clone();
+                        funnel_domain::masking::mask_response(&mut kept, &ctx.scope);
+                        HistoryOutcome::Response(kept)
+                    }
                     Err(e) => HistoryOutcome::Failed(e.clone()),
                 },
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -173,7 +177,17 @@ impl RequestService {
         if url.is_empty() {
             return Err(RequestError::InvalidTarget("Enter a ws:// or wss:// URL.".into()));
         }
-        self.ws.connect(url, headers, events).await
+        self.ws
+            .connect(url, headers, events)
+            .await
+            .map_err(|e| masked(e, scope))
+    }
+}
+
+fn masked(e: RequestError, scope: &VariableScope) -> RequestError {
+    match e {
+        RequestError::InvalidTarget(text) => RequestError::InvalidTarget(scope.mask(&text)),
+        e => e,
     }
 }
 
@@ -181,8 +195,6 @@ fn sent_http(p: &PreparedHttp, scope: &VariableScope, auth: &funnel_domain::Auth
     let key = api_key(auth, scope);
     let body = match &p.body {
         PreparedBody::None => String::new(),
-        // Fields named password, secret, token… hidden, as in reports, also
-        // when typed in literally rather than as a {{secret}}.
         PreparedBody::Bytes(b) => funnel_domain::masking::mask_json(&String::from_utf8_lossy(b)),
         PreparedBody::Form(pairs) => pairs
             .iter()
@@ -239,6 +251,22 @@ mod tests {
     use super::{mask_pairs, sent_http};
     use crate::ports::{PreparedBody, PreparedHttp};
     use funnel_domain::{Auth, VariableScope};
+
+    #[test]
+    fn an_invalid_url_is_quoted_without_the_secret_that_filled_it() {
+        use funnel_domain::RequestError::{InvalidTarget, Other};
+        let mut scope = VariableScope::new();
+        scope.insert("token", "s3cret-value", true);
+        let e = super::masked(
+            InvalidTarget("http://x:99999/?k=s3cret-value is not a valid URL.".into()),
+            &scope,
+        );
+        assert!(matches!(&e, InvalidTarget(t) if !t.contains("s3cret-value") && t.contains("http://x:99999")));
+        assert_eq!(
+            super::masked(Other("as it was".into()), &scope),
+            Other("as it was".into())
+        );
+    }
 
     #[test]
     fn history_hides_a_typed_in_password_in_the_body() {

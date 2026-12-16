@@ -13,6 +13,7 @@ use crate::ui::kit::{
 };
 use crate::ui::theme::{c, font, stroke, tint};
 use crate::ui::views::accounts::{avatar, status_chip};
+use crate::ui::views::common::elided_text;
 use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense, StrokeKind, Ui};
 use funnel_application::services::git::{Change, SwitchMode};
 use funnel_domain::accounts::{Account, AccountStatus, Provider, SignInMethod};
@@ -62,7 +63,7 @@ fn option_card(
 ) -> bool {
     let w = ui.available_width();
     let desc_g = ui.painter().layout(desc.into(), font::sans(11.5), c::MUTED, w - 54.0);
-    let h = 30.0 + desc_g.size().y;
+    let h = 38.0 + desc_g.size().y;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let (fill, border) = if selected {
         (tint(c::ACCENT, 16), c::ACCENT)
@@ -80,9 +81,14 @@ fn option_card(
         ui.painter().circle_filled(dot, 3.5, c::ACCENT);
     }
     let alpha = if enabled { 1.0 } else { 0.5 };
-    let t = ui
-        .painter()
-        .layout_no_wrap(title.into(), font::strong(12.5), title_color.gamma_multiply(alpha));
+    let title_w = w - 52.0 - if tag.is_some() { 110.0 } else { 0.0 };
+    let t = elided(
+        ui,
+        title,
+        font::strong(12.5),
+        title_color.gamma_multiply(alpha),
+        title_w,
+    );
     let tw = t.size().x;
     ui.painter()
         .galley(pos2(rect.left() + 38.0, rect.top() + 10.0), t, c::TEXT);
@@ -643,8 +649,10 @@ fn account_card(ui: &mut Ui, a: &Account, sub: &str, chip: bool) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let name = if a.name.is_empty() { &a.user } else { &a.name };
-                    ui.label(RichText::new(name).font(font::strong(13.0)).color(c::TEXT));
-                    ui.label(RichText::new(sub).font(font::mono(11.5)).color(c::MUTED));
+                    // A long name is cut before the chip on the right.
+                    let chip_w = if chip { 130.0 } else { 0.0 };
+                    elided_text(ui, name, font::strong(13.0), c::TEXT, chip_w);
+                    elided_text(ui, sub, font::mono(11.5), c::MUTED, chip_w);
                 });
                 if chip {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -710,7 +718,7 @@ pub fn account_confirm(ctx: &egui::Context, account: Option<&Account>, remove: b
                             Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).font(font::sans(12.5)).color(c::TEXT));
+                                    elided_text(ui, name, font::sans(12.5), c::TEXT, 280.0);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let g = elided(ui, remote, font::mono(11.5), c::MUTED, 260.0);
                                         ui.label(g);
@@ -951,14 +959,18 @@ pub fn discard(ctx: &egui::Context, git: &GitState, key: &ItemKey, out: &mut Vec
                                 Frame::new().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(vec2(64.0, 16.0), Sense::hover());
-                                        ui.painter().text(
-                                            r.left_center(),
-                                            Align2::LEFT_CENTER,
-                                            section.to_uppercase(),
+                                        let half = ui.available_width() * 0.5;
+                                        let g = elided(
+                                            ui,
+                                            &section.to_uppercase(),
                                             font::strong(font::CAPTION),
                                             c::DIM,
+                                            half,
                                         );
+                                        let (r, _) =
+                                            ui.allocate_exact_size(vec2(g.size().x.max(64.0), 16.0), Sense::hover());
+                                        ui.painter()
+                                            .galley(r.left_center() - vec2(0.0, g.size().y / 2.0), g, c::DIM);
                                         let g = elided(ui, text, font::mono(12.0), c::TEXT, ui.available_width());
                                         ui.label(g);
                                     });
@@ -1066,6 +1078,7 @@ pub fn new_branch(ctx: &egui::Context, d: &mut NewBranchDialog, git: &GitState, 
                 let label = d.starts.get(d.start).map(|(l, _)| l.clone()).unwrap_or_default();
                 egui::ComboBox::from_id_salt("branch_start")
                     .width(w)
+                    .truncate()
                     .selected_text(RichText::new(label).font(font::mono(12.0)))
                     .show_ui(ui, |ui| {
                         for (i, (l, _)) in d.starts.iter().enumerate() {

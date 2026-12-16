@@ -113,12 +113,29 @@ fn card(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// The size, `size` or smaller, at which each of these numbers fits in
+/// `width` on one line (`211 ms` in a small window).
+fn fitting<'a>(ui: &Ui, values: impl Iterator<Item = &'a String>, size: f32, width: f32) -> f32 {
+    let widest = values.fold(1.0_f32, |w, v| {
+        let g = ui.painter().layout_no_wrap(v.clone(), font::mono_strong(size), c::TEXT);
+        w.max(g.size().x)
+    });
+    (size * width / widest).clamp(8.0, size)
+}
+
 /// A number with its label (and an optional line under it).
-fn metric(ui: &mut Ui, width: f32, label: &str, value: &str, sub: Option<(&str, Color32)>, color: Color32) {
+fn metric(
+    ui: &mut Ui,
+    (width, size): (f32, f32),
+    label: &str,
+    value: &str,
+    sub: Option<(&str, Color32)>,
+    color: Color32,
+) {
     card(ui, width, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(RichText::new(label).font(font::sans(11.5)).color(c::MUTED));
-        ui.label(RichText::new(value).font(font::mono_strong(19.0)).color(color));
+        ui.label(RichText::new(value).font(font::mono_strong(size)).color(color));
         if let Some((s, col)) = sub {
             ui.label(RichText::new(s).font(font::sans(11.0)).color(col));
         }
@@ -134,12 +151,13 @@ fn metric_row(ui: &mut Ui, items: Vec<Metric>) {
     let gap = 10.0;
     // Frames add their 1 px stroke outside the width; keep it inside the row.
     let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor() - 2.0;
+    let size = fitting(ui, items.iter().map(|i| &i.1), 19.0, w - 30.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (label, value, sub, color) in items {
             metric(
                 ui,
-                w,
+                (w, size),
                 &label,
                 &value,
                 sub.as_ref().map(|(s, c)| (s.as_str(), *c)),
@@ -484,6 +502,7 @@ fn form_body(
         let search_id = egui::Id::new("load_request_search");
         let combo = egui::ComboBox::from_id_salt("load_request")
             .width(340.0)
+            .truncate()
             .height(420.0)
             // Typing in the search box mustn't close it; a pick closes it below.
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -719,6 +738,7 @@ fn start_row(
     rect: Rect,
     out: &mut Vec<Action>,
 ) {
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), rect);
     let inner = rect.shrink2(vec2(PAD as f32, 0.0));
     let mut ui = ui.new_child(
         egui::UiBuilder::new()
@@ -1247,7 +1267,7 @@ fn status_codes(ui: &mut Ui, summary: &LoadSummary, test: &LoadTest, width: f32)
                 };
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 3.0, color);
-                ui.label(RichText::new(&s.label).font(font::mono(12.0)).color(c::TEXT));
+                super::common::elided_text(ui, &s.label, font::mono(12.0), c::TEXT, 80.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(count(s.count)).font(font::mono(12.0)).color(c::SOFT));
                 });
@@ -1483,26 +1503,36 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
             .into_iter()
             .filter_map(|(p, l)| l.map(|l| (p, l, latency_within(s.percentile(p), l))))
             .collect();
+        let limit = |ui: &mut Ui, &(p, l, ok): &(u8, u32, bool)| {
+            ui.label(
+                RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
+                    .font(font::sans(11.0))
+                    .color(if ok { c::OK } else { c::ERR }),
+            );
+        };
+        // Two limits don't fit beside the title in a small window: a row of their own.
+        let beside = ui.available_width() > 140.0 + 130.0 * checked.len() as f32;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Latency distribution")
                     .font(font::strong(12.5))
                     .color(c::TEXT),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for &(p, l, ok) in checked.iter().rev() {
-                    ui.label(
-                        RichText::new(format!("p{p} limit {l} ms {}", if ok { "✓" } else { "✗" }))
-                            .font(font::sans(11.0))
-                            .color(if ok { c::OK } else { c::ERR }),
-                    );
-                }
-            });
+            if beside {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    checked.iter().rev().for_each(|c| limit(ui, c));
+                });
+            }
         });
+        if !beside {
+            ui.horizontal(|ui| checked.iter().for_each(|c| limit(ui, c)));
+        }
         let n = s.percentiles.len().max(1) as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
         let slot = rect.width() / n;
-        for (i, (p, v)) in s.percentiles.iter().enumerate() {
+        let values: Vec<String> = s.percentiles.iter().map(|(_, v)| format_ms(*v)).collect();
+        let size = fitting(ui, values.iter(), 12.0, slot - 4.0);
+        for (i, (p, _)) in s.percentiles.iter().enumerate() {
             let r = Rect::from_min_size(
                 pos2(rect.left() + slot * i as f32, rect.top()),
                 vec2(slot, rect.height()),
@@ -1526,8 +1556,8 @@ fn percentiles(ui: &mut Ui, s: &LoadSummary, limits: &Limits, width: f32) {
             ui.painter().text(
                 pos2(r.center().x, r.top() + 27.0),
                 Align2::CENTER_CENTER,
-                format_ms(*v),
-                font::mono_strong(12.0),
+                &values[i],
+                font::mono_strong(size),
                 color,
             );
         }

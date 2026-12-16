@@ -1292,7 +1292,7 @@ impl Controller {
             .git
             .repo()
             .and_then(|r| r.remote.as_ref())
-            .map(|r| r.url.clone())
+            .map(|r| funnel_domain::accounts::without_sign_in(&r.url))
             .unwrap_or_default();
         state.settings.git_disconnected.retain(|d| d.workspace != workspace);
         state

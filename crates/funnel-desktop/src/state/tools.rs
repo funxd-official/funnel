@@ -405,9 +405,12 @@ impl DecodeTool {
     /// The name a save uses: only the part after the last `/` or `\` (a typed
     /// `..\..\x.pdf` would otherwise save outside the chosen folder), spaces and
     /// dots around it dropped (Windows refuses a name ending in them),
-    /// "decoded.<ext>" when nothing is left.
+    /// "decoded.<ext>" when nothing is left. Tabs, line breaks and other
+    /// control characters are dropped: a name pasted from a spreadsheet cell
+    /// ends in one, and Windows refuses the file ("os error 123").
     pub fn save_name(&self) -> String {
-        let name = self.name.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name: String = self.name.chars().filter(|c| !c.is_control()).collect();
+        let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
         match name.trim().trim_end_matches(['.', ' ']) {
             n if n.trim_matches(['.', ' ']).is_empty() => format!("decoded.{}", self.kind().extension()),
             n => n.to_string(),
@@ -571,6 +574,9 @@ mod tests {
             ("sub/escape2.pdf", "escape2.pdf"),
             ("../", "decoded.pdf"),
             ("..", "decoded.pdf"),
+            // Pasted from a spreadsheet cell: a tab inside, a line break after.
+            ("a\tb.pdf\r\n", "ab.pdf"),
+            ("\t\n", "decoded.pdf"),
         ] {
             d.name = typed.into();
             assert_eq!(d.save_name(), saved, "{typed:?}");

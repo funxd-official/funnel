@@ -168,18 +168,23 @@ impl Controller {
         let Some(test) = state.tests.load.test_mut(id) else {
             return;
         };
-        match funnel_domain::loadtest::apply_command(test, &command) {
-            0 => {
-                state.tests.load.paste = command;
-                state.toast_error("No ghz, oha or hey settings found in that command (-n, -c, -z, --rps…).");
-            }
-            n => {
-                state.mark_load_dirty(id);
-                state.toast(format!(
-                    "Filled {} from the command",
-                    crate::ui::kit::plural(n, "setting")
-                ));
-            }
+        let (found, unread) = funnel_domain::loadtest::apply_command(test, &command);
+        let unread = match unread.as_slice() {
+            [] => None,
+            list => Some(format!("Couldn't read {}: left as it was.", list.join(", "))),
+        };
+        if found == 0 {
+            state.tests.load.paste = command;
+            state.toast_error(
+                unread.unwrap_or("No ghz, oha or hey settings found in that command (-n, -c, -z, --rps…).".into()),
+            );
+            return;
+        }
+        state.mark_load_dirty(id);
+        let filled = format!("Filled {} from the command", crate::ui::kit::plural(found, "setting"));
+        match unread {
+            Some(unread) => state.toast_error(format!("{filled}. {unread}")),
+            None => state.toast(filled),
         }
     }
 

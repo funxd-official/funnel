@@ -145,7 +145,46 @@ impl GitCli {
     }
 
     fn remote_url(root: &Path, remote: &str) -> Option<String> {
-        run(root, &["remote", "get-url", remote]).ok()
+        run(root, &["remote", "get-url", "--", remote]).ok()
+    }
+
+    /// `clone_repo` after the folder is there: init, fetch, check out.
+    fn fetch_into(&self, url: &str, dir: &Path, wanted: Option<&str>) -> GitResult<()> {
+        run(dir, &["init", "--quiet"])?;
+        self.set_remote(dir, url)?;
+        self.run_remote(dir, Some(url), &["fetch", "--quiet", "origin"])?;
+        let _ = run(dir, &["remote", "set-head", "origin", "--auto"]);
+        let branch = match wanted {
+            Some(b) if run(dir, &["rev-parse", "--verify", "--quiet", &format!("origin/{b}")]).is_ok() => {
+                Some(b.to_string())
+            }
+            Some(b) => return Err(GitError(format!("The repository has no branch named {b}."))),
+            None => run(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                .ok()
+                .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+                // The remote's HEAD can name a branch nobody pushed (a bare
+                // repo made by an older Git points at `master`): pick from
+                // the branches it does have.
+                .or_else(|| fetched_default_branch(dir)),
+        };
+        match branch {
+            // The team's files win over the ones Funnel created here.
+            Some(b) => run(
+                dir,
+                &[
+                    "checkout",
+                    "--quiet",
+                    "--force",
+                    "-B",
+                    &b,
+                    "--track",
+                    &format!("origin/{b}"),
+                ],
+            )?,
+            // An empty repository: start `main`, the first push fills it.
+            None => run(dir, &["symbolic-ref", "HEAD", "refs/heads/main"])?,
+        };
+        Ok(())
     }
 }
 
@@ -325,7 +364,8 @@ const GIT_ATTRIBUTES: &str = "# Written by Funnel: the workspace files use LF on
 /// Fields and records in `--format` output.
 const FS: char = '\u{1f}';
 const RS: char = '\u{1e}';
-const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at%x1e";
+/// The subject comes last: it may hold a field separator of its own.
+const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s%x1e";
 
 fn command(dir: &Path) -> Command {
     let mut c = Command::new("git");
@@ -473,16 +513,16 @@ fn explain(stderr: &str, stdout: &str) -> GitError {
 }
 
 fn parse_commit(record: &str, unpushed: &HashSet<String>) -> Option<CommitInfo> {
-    let mut f = record.trim_matches(['\n', '\r']).split(FS);
+    let mut f = record.trim_matches(['\n', '\r']).splitn(5, FS);
     let hash = f.next()?.to_string();
     if hash.is_empty() {
         return None;
     }
     Some(CommitInfo {
         short: f.next()?.to_string(),
-        subject: f.next()?.to_string(),
         author: f.next()?.to_string(),
         when: unix(f.next()?),
+        subject: f.next()?.to_string(),
         pushed: !unpushed.contains(&hash),
         hash,
     })
@@ -496,7 +536,8 @@ fn unix(s: &str) -> DateTime<Utc> {
 
 fn remotes(root: &Path) -> Vec<String> {
     run(root, &["remote"])
-        .map(|s| s.lines().map(str::to_string).collect())
+        // Not one Git would read as an option where `--` can't go (`-x/main`).
+        .map(|s| s.lines().filter(|r| !r.starts_with('-')).map(str::to_string).collect())
         .unwrap_or_default()
 }
 
@@ -666,7 +707,8 @@ impl GitPort for GitCli {
         let out = self.run_remote(
             &std::env::temp_dir(),
             Some(url),
-            &["ls-remote", "--symref", url, "HEAD", "refs/heads/*"],
+            // `--`: an address like `--upload-pack=…` is never an option.
+            &["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"],
         )?;
         Ok(funnel_application::ports::RemoteBranches::parse(&out))
     }
@@ -675,48 +717,23 @@ impl GitPort for GitCli {
         // Not `git clone`: the folder may already hold Funnel's own files
         // (e.g. environments.yaml), which clone refuses. Same result.
         std::fs::create_dir_all(dir).map_err(|e| GitError(format!("Can't create the folder: {e}")))?;
-        run(dir, &["init", "--quiet"])?;
-        self.set_remote(dir, url)?;
-        self.run_remote(dir, Some(url), &["fetch", "--quiet", "origin"])?;
-        let _ = run(dir, &["remote", "set-head", "origin", "--auto"]);
-        let branch = match wanted {
-            Some(b) if run(dir, &["rev-parse", "--verify", "--quiet", &format!("origin/{b}")]).is_ok() => {
-                Some(b.to_string())
-            }
-            Some(b) => return Err(GitError(format!("The repository has no branch named {b}."))),
-            None => run(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-                .ok()
-                .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-                // The remote's HEAD can name a branch nobody pushed (a bare
-                // repo made by an older Git points at `master`): pick from
-                // the branches it does have.
-                .or_else(|| fetched_default_branch(dir)),
-        };
-        match branch {
-            // The team's files win over the ones Funnel created here.
-            Some(b) => run(
-                dir,
-                &[
-                    "checkout",
-                    "--quiet",
-                    "--force",
-                    "-B",
-                    &b,
-                    "--track",
-                    &format!("origin/{b}"),
-                ],
-            )?,
-            // An empty repository: start `main`, the first push fills it.
-            None => run(dir, &["symbolic-ref", "HEAD", "refs/heads/main"])?,
-        };
-        Ok(())
+        // Anything already there (a folder, a file, a broken link) isn't this attempt's.
+        let git_dir = dir.join(".git");
+        let made_here = git_dir.symlink_metadata().is_err();
+        let result = self.fetch_into(url, dir, wanted);
+        if result.is_err() && made_here {
+            // Half a repository would pass for a connected one: the next
+            // Connect would only set the address, and Pull has nothing to join.
+            let _ = std::fs::remove_dir_all(&git_dir);
+        }
+        result
     }
 
     fn set_remote(&self, root: &Path, url: &str) -> GitResult<()> {
         match run(root, &["remote", "get-url", "origin"]) {
             Ok(current) if current == url => Ok(()),
-            Ok(_) => run(root, &["remote", "set-url", "origin", url]).map(drop),
-            Err(_) => run(root, &["remote", "add", "origin", url]).map(drop),
+            Ok(_) => run(root, &["remote", "set-url", "--", "origin", url]).map(drop),
+            Err(_) => run(root, &["remote", "add", "--", "origin", url]).map(drop),
         }
     }
 
@@ -730,7 +747,7 @@ impl GitPort for GitCli {
             None
         };
         let remote = main_remote(root).map(|name| Remote {
-            url: run(root, &["remote", "get-url", &name]).unwrap_or_default(),
+            url: run(root, &["remote", "get-url", "--", &name]).unwrap_or_default(),
             name,
         });
         let upstream = upstream(root);
@@ -884,6 +901,8 @@ impl GitPort for GitCli {
             return Ok(Vec::new());
         }
         // One `git cat-file --batch` for all files instead of one process each.
+        // A name with a line break would read as two requests there (and
+        // `-z` needs Git 2.38): those few are asked for one by one below.
         let mut child = command(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
@@ -891,7 +910,8 @@ impl GitPort for GitCli {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| GitError(format!("Can't run git: {e}")))?;
-        let input: String = paths.iter().map(|p| format!("{rev}:{p}\n")).collect();
+        let batched = |p: &&String| !p.contains('\n');
+        let input: String = paths.iter().filter(batched).map(|p| format!("{rev}:{p}\n")).collect();
         let mut stdin = child.stdin.take().expect("piped stdin");
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
@@ -908,7 +928,12 @@ impl GitPort for GitCli {
 
         let mut out = Vec::with_capacity(paths.len());
         let mut at = 0;
-        for _ in paths {
+        for path in paths {
+            if !batched(&path) {
+                let one = output(root, &["cat-file", "blob", &format!("{rev}:{path}")]);
+                out.push(one.ok().filter(|o| o.status.success()).map(|o| o.stdout));
+                continue;
+            }
             // Short output (git stopped early) leaves the rest unknown, not a crash.
             let Some(end) = bytes.get(at..).and_then(|rest| rest.iter().position(|b| *b == b'\n')) else {
                 out.push(None);
@@ -991,7 +1016,7 @@ impl GitPort for GitCli {
             // The branch's own remote, not `remote.pushDefault`.
             let remote = run(root, &["config", "--get", &format!("branch.{branch}.remote")]).unwrap_or(remote);
             let url = Self::remote_url(root, &remote);
-            self.run_remote(root, url.as_deref(), &["push", "--quiet", &remote])?;
+            self.run_remote(root, url.as_deref(), &["push", "--quiet", "--", &remote])?;
         } else {
             let url = Self::remote_url(root, &remote);
             self.run_remote(
@@ -1001,6 +1026,7 @@ impl GitPort for GitCli {
                     "push",
                     "--quiet",
                     "--set-upstream",
+                    "--",
                     &remote,
                     &format!("refs/heads/{branch}"),
                 ],
@@ -1014,7 +1040,7 @@ impl GitPort for GitCli {
         let branch = current_branch(root)
             .ok_or_else(|| GitError("You're not on a branch. Switch to one before pulling.".into()))?;
         let url = Self::remote_url(root, &remote);
-        self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", &remote])?;
+        self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", "--", &remote])?;
         if upstream(root).is_none() {
             let tracking = format!("{remote}/{branch}");
             if run(root, &["rev-parse", "--verify", "--quiet", &tracking]).is_err() {
@@ -1081,7 +1107,7 @@ impl GitPort for GitCli {
         match main_remote(root) {
             Some(remote) => {
                 let url = Self::remote_url(root, &remote);
-                self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", &remote])
+                self.run_remote(root, url.as_deref(), &["fetch", "--quiet", "--prune", "--", &remote])
                     .map(drop)
             }
             None => Ok(()),
@@ -1190,8 +1216,8 @@ impl GitPort for GitCli {
     }
 
     fn set_identity(&self, root: &Path, name: &str, email: &str) -> GitResult<()> {
-        run(root, &["config", "user.name", name])?;
-        run(root, &["config", "user.email", email])?;
+        run(root, &["config", "--", "user.name", name])?;
+        run(root, &["config", "--", "user.email", email])?;
         Ok(())
     }
 
@@ -1451,6 +1477,12 @@ mod tests {
                       Total 3 (delta 0), reused 0 (delta 0)\nfatal: the remote end hung up unexpectedly\n";
         let left = String::from_utf8(without_progress(stderr.as_bytes())).unwrap();
         assert_eq!(left, "fatal: the remote end hung up unexpectedly");
+    }
+
+    #[test]
+    fn a_subject_with_a_separator_in_it_is_read_whole() {
+        let c = parse_commit("abc\u{1f}ab\u{1f}Imam\u{1f}0\u{1f}left\u{1f}right\n", &HashSet::new()).unwrap();
+        assert_eq!((c.subject.as_str(), c.author.as_str()), ("left\u{1f}right", "Imam"));
     }
 
     #[test]

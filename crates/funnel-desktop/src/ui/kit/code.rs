@@ -343,6 +343,9 @@ pub struct Place {
     pub go_to: Option<usize>,
     /// Mark the character that is wrong.
     pub wrong: Option<usize>,
+    /// Scroll `wrong` into view, unless the editor has the keyboard: the
+    /// view never jumps while someone types.
+    pub reveal: bool,
 }
 
 impl Place {
@@ -373,6 +376,9 @@ impl Place {
         }
         if let Some(at) = self.wrong {
             let rect = rect_at(at);
+            if self.reveal && !out.response.has_focus() {
+                ui.scroll_to_rect(rect.expand(30.0), None);
+            }
             let line = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
             ui.painter().rect_filled(line, 0, crate::ui::theme::tint(c::ERR, 30));
             ui.painter().rect_filled(rect, 2, crate::ui::theme::tint(c::ERR, 120));
@@ -484,6 +490,19 @@ pub fn numbered_editor(
             .inner
         })
         .inner
+}
+
+/// The char index of line `line`'s first non-blank character (1-based
+/// lines), or the end of the text when it has fewer lines.
+pub fn line_start(text: &str, line: usize) -> usize {
+    let mut at = 0;
+    for (i, l) in text.split('\n').enumerate() {
+        if i + 1 == line {
+            return at + l.chars().take_while(|c| c.is_whitespace()).count();
+        }
+        at += l.chars().count() + 1;
+    }
+    text.chars().count()
 }
 
 /// Read-only viewer for responses and history; renders only visible lines.
@@ -643,4 +662,21 @@ fn selectable_view(ui: &mut Ui, id: Id, text: &str, lang: Lang, mut menu: Option
                 menu(ui, line);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_start;
+
+    #[test]
+    fn line_start_finds_the_first_character_of_a_line() {
+        let text = "{\n  ProductCode: \"é\",\n\t\"b\": 1\n}";
+        assert_eq!(line_start(text, 1), 0);
+        // After the indent of line 2.
+        assert_eq!(text.chars().nth(line_start(text, 2)), Some('P'));
+        // Counted in chars, past the "é" of line 2.
+        assert_eq!(text.chars().nth(line_start(text, 3)), Some('"'));
+        // A line past the end points at the end.
+        assert_eq!(line_start(text, 9), text.chars().count());
+    }
 }

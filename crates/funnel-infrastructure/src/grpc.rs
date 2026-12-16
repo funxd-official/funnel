@@ -121,7 +121,7 @@ impl TonicGrpcTransport {
                 let broke = std::error::Error::source(&status).is_some();
                 let foreign = not_grpc(&status) || broke && !speaks_grpc(call, method).await;
                 (
-                    status_to_result(status, method.parent_pool(), &host, timing, timeout_secs),
+                    status_to_result(status, method.parent_pool(), &host, timing, deadline_secs(call)),
                     foreign,
                 )
             }
@@ -177,7 +177,6 @@ impl TonicGrpcTransport {
         phases.push(("gRPC-Web".to_string(), took));
         // The server's own time: a test's time check must not count the refused try.
         let timing = Timing { total_ms: took, phases };
-        let secs = call.timeout.as_secs() as u32;
         let result = match reply.result {
             Ok((bytes, trailers)) => match DynamicMessage::decode(method.output(), bytes.as_slice()) {
                 Ok(msg) => Ok(answer(&msg, metadata_pairs(&trailers), timing)),
@@ -186,7 +185,7 @@ impl TonicGrpcTransport {
                     method.output().name()
                 ))),
             },
-            Err(status) => status_to_result(status, method.parent_pool(), &call.address, timing, secs),
+            Err(status) => status_to_result(status, method.parent_pool(), &call.address, timing, deadline_secs(call)),
         };
         // The HTTP headers are what says it came over gRPC-Web.
         (
@@ -265,6 +264,13 @@ impl GrpcTransport for TonicGrpcTransport {
             line: i.line,
             message: i.message,
         })?;
+        // tonic refuses it too, as an "h2 protocol error".
+        if message.encoded_len() > call.max_message_bytes {
+            return Err(RequestError::Other(format!(
+                "The message is {} bytes, more than the limit in Settings.",
+                message.encoded_len()
+            )));
+        }
         match call.transport {
             GrpcTransportKind::Grpc => self.native(&call, &method, message, &progress).await.0,
             GrpcTransportKind::GrpcWeb => self.web(&call, &method, &message, &progress, None).await.0,
@@ -301,7 +307,7 @@ pub(crate) fn metadata(pairs: &[(String, String)]) -> Result<MetadataMap, Reques
             let key = MetadataKey::<Binary>::from_str(k).map_err(|_| name(k))?;
             let bytes = funnel_domain::tools::decode(v)
                 .map_err(|_| invalid(format!("The value of metadata \"{k}\" has to be base64.")))?;
-            map.insert_bin(key, MetadataValue::from_bytes(&bytes));
+            map.append_bin(key, MetadataValue::from_bytes(&bytes));
             continue;
         }
         let key = MetadataKey::<Ascii>::from_str(k).map_err(|_| name(k))?;
@@ -310,7 +316,8 @@ pub(crate) fn metadata(pairs: &[(String, String)]) -> Result<MetadataMap, Reques
                 "The value of metadata \"{k}\" has characters that can't be sent."
             ))
         })?;
-        map.insert(key, value);
+        // A name on two rows is sent twice.
+        map.append(key, value);
     }
     Ok(map)
 }
@@ -337,6 +344,8 @@ pub(crate) fn timed_out(status: &Status) -> bool {
 
 /// Open a channel to `address` (host:port), mapping failures to plain errors.
 pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Result<Channel, RequestError> {
+    // Also for the calls that don't come from a prepared request (reflection, a reload).
+    let address = funnel_domain::url::grpc_authority(address);
     let host = address.to_string();
     let scheme = if tls { "https" } else { "http" };
     let mut endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))
@@ -358,17 +367,22 @@ pub(crate) async fn connect(address: &str, tls: bool, timeout: Duration) -> Resu
     connected.map_err(|e| crate::tls::connect_error(host, error_chain(&e)))
 }
 
+/// The deadline Funnel gave the call; none when its metadata has a `grpc-timeout` of its own.
+fn deadline_secs(call: &PreparedGrpc) -> Option<u32> {
+    (!call.metadata.iter().any(|(k, _)| k == "grpc-timeout")).then_some(call.timeout.as_secs() as u32)
+}
+
 fn status_to_result(
     status: Status,
     pool: &DescriptorPool,
     host: &str,
     timing: Timing,
-    timeout_secs: u32,
+    deadline_secs: Option<u32>,
 ) -> Result<Response, RequestError> {
+    if let (true, Some(after_secs)) = (timed_out(&status), deadline_secs) {
+        return Err(RequestError::Timeout { after_secs });
+    }
     match status.code() {
-        _ if timed_out(&status) => Err(RequestError::Timeout {
-            after_secs: timeout_secs,
-        }),
         Code::Unavailable if status.message().contains("connect") || status.message().contains("transport") => {
             Err(RequestError::Unreachable {
                 host: host.to_string(),
@@ -546,6 +560,8 @@ mod tests {
         let map = pairs("x-bin", "AAE=").unwrap();
         assert_eq!(map.get_bin("x-bin").unwrap().to_bytes().unwrap().as_ref(), [0, 1]);
         assert_eq!(pairs("x", "1").unwrap().get("x").unwrap(), "1");
+        let twice = metadata(&[("x".into(), "a".into()), ("x".into(), "b".into())]).unwrap();
+        assert_eq!(twice.get_all("x").iter().count(), 2, "a name on two rows");
         for (k, v, said) in [
             ("x y", "1", "can't be"),
             ("x-bin", "%", "base64"),

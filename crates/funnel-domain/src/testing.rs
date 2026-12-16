@@ -226,12 +226,17 @@ impl Assertion {
             // A body that isn't JSON says nothing about its fields.
             (None, Op::NotEquals) => !matches!(self.target, Target::Body(_)) || response.json().is_some(),
             (None, _) => false,
-            (Some(a), op) => compare(&self.target, &response.status, a, op, self.expected.trim()),
+            // A list contains its items: as text, [10,20,30] would contain 2.
+            (Some(Value::Array(items)), Op::Contains) => items.iter().any(|item| {
+                let item = value_text(item);
+                compare(&self.target, &response.status, &item, Op::Equals, self.expected.trim())
+            }),
+            (Some(a), op) => compare(&self.target, &response.status, &value_text(a), op, self.expected.trim()),
         };
         AssertionResult {
             description: self.describe(),
             passed,
-            actual: match (&self.target, found) {
+            actual: match (&self.target, found.as_ref().map(value_text)) {
                 (_, None) => "not present".into(),
                 (Target::ResponseTime, Some(ms)) => format!("{ms} ms"),
                 (Target::Status, Some(_)) => response.status.label(),
@@ -269,20 +274,20 @@ pub fn found_text(text: String) -> String {
     }
 }
 
-fn actual(target: &Target, response: &Response) -> Option<String> {
+fn actual(target: &Target, response: &Response) -> Option<Value> {
     match target {
-        Target::Status => Some(response.status.short()),
-        Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64)),
-        Target::Body(path) => {
-            let json = response.json()?;
-            lookup(&json, path).map(value_text)
-        }
-        Target::Header(name) => response
-            .headers
-            .iter()
-            .chain(response.trailers.iter())
-            .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
-            .map(|(_, v)| v.clone()),
+        Target::Status => Some(response.status.short().into()),
+        Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64).into()),
+        Target::Body(path) => lookup(&response.json()?, path).cloned(),
+        // A header sent twice is one header with both values (RFC 9110, 5.3).
+        Target::Header(name) => [&response.headers, &response.trailers].into_iter().find_map(|list| {
+            let values: Vec<&str> = list
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            (!values.is_empty()).then(|| values.join(", ").into())
+        }),
     }
 }
 
@@ -314,19 +319,26 @@ fn plain_number(s: &str) -> Option<f64> {
     (!id_like).then(|| s.parse().ok()).flatten()
 }
 
-/// `data.items[0].id`, `$.user.name`, `items.0.id`. Keys may contain any
-/// character except `.` and `[`.
+/// `data.items[0].id`, `$.user.name`, `items.0.id`. A key with a `.` or a
+/// `[` in it is written as JSON in brackets: `data["a.b"]`. Nothing, `$` and
+/// `.` are the whole body; a part with nothing in it (`...`, `data..token`,
+/// `data.`) is a slip of the hand and finds nothing — read as the whole
+/// body, `...` saved every answer whole into the variable.
 pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
-    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let path = path.trim();
+    let path = path.strip_prefix('$').unwrap_or(path);
+    let mut rest = path.strip_prefix('.').unwrap_or(path);
     let mut current = json;
-    if path.is_empty() {
+    if rest.is_empty() {
         return Some(current);
     }
-    for part in path.split('.') {
-        let (key, indexes) = match part.find('[') {
-            Some(i) => (&part[..i], &part[i..]),
-            None => (part, ""),
-        };
+    loop {
+        // One part: a key, then any `[0]` and `["a.b"]` behind it.
+        let key = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+        rest = &rest[key.len()..];
+        if key.is_empty() && !rest.starts_with('[') {
+            return None;
+        }
         if !key.is_empty() {
             current = match current {
                 Value::Object(map) => map.get(key)?,
@@ -334,12 +346,24 @@ pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
                 _ => return None,
             };
         }
-        for index in indexes.split('[').filter(|s| !s.is_empty()) {
-            let i: usize = index.trim_end_matches(']').trim().parse().ok()?;
-            current = current.as_array()?.get(i)?;
+        while let Some(inner) = rest.strip_prefix('[') {
+            if inner.starts_with('"') {
+                let mut read = serde_json::Deserializer::from_str(inner).into_iter::<String>();
+                let key = read.next()?.ok()?;
+                current = current.as_object()?.get(&key)?;
+                rest = inner[read.byte_offset()..].strip_prefix(']')?;
+            } else {
+                let (index, after) = inner.split_once(']')?;
+                current = current.as_array()?.get(index.trim().parse::<usize>().ok()?)?;
+                rest = after;
+            }
+        }
+        match rest.strip_prefix('.') {
+            Some(next) => rest = next,
+            None if rest.is_empty() => return Some(current),
+            None => return None, // `items[1]x`
         }
     }
-    Some(current)
 }
 
 /// Strings without quotes, everything else as compact JSON.
@@ -359,9 +383,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// `None` for a `null` too: there is nothing there to save, and the
+    /// word "null" in the next step's URL or token helps nobody.
     pub fn value(&self, response: &Response) -> Option<String> {
         let json = response.json()?;
-        lookup(&json, &self.path).map(value_text)
+        lookup(&json, &self.path).filter(|v| !v.is_null()).map(value_text)
     }
 }
 
@@ -681,6 +707,25 @@ mod tests {
         assert!(!missing.passed);
         assert_eq!(missing.actual, "not present");
         assert_eq!(missing.description, "body.data.nope exists");
+    }
+
+    #[test]
+    fn contains_is_an_item_of_a_list_and_a_header_is_all_its_values() {
+        let mut r = http(
+            200,
+            r#"{"arr":[10,20,30],"tags":["admin"],"text":"[10,20,30]","big":123456789012345678901234567890}"#,
+        );
+        r.headers.push(("Set-Cookie".into(), "a=1".into()));
+        r.headers.push(("set-cookie".into(), "session=s".into()));
+        let body = |path: &str, op, expected| check(Target::Body(path.into()), op, expected, &r).passed;
+        assert!(body("arr", Op::Contains, "20") && body("arr", Op::Contains, "20.0"));
+        assert!(!body("arr", Op::Contains, "2") && !body("tags", Op::Contains, "adm"));
+        assert!(body("tags", Op::Contains, "\"admin\"") && body("text", Op::Contains, "2"));
+        assert!(body("big", Op::Equals, "123456789012345678901234567890"));
+        assert!(!body("big", Op::Equals, "123456789012345678901234567891"));
+        let cookie = check(Target::Header("Set-Cookie".into()), Op::Contains, "session=", &r);
+        assert!(cookie.passed);
+        assert_eq!(cookie.actual, "a=1, session=s");
     }
 
     #[test]

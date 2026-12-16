@@ -63,7 +63,7 @@ fn body(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 Some(e) => {
                     let (slot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
                     ui.painter().circle_filled(slot.center(), 3.5, env_dot(e, true));
-                    ui.label(RichText::new(&e.name).font(font::strong(13.0)).color(c::TEXT));
+                    crate::ui::views::common::elided_title(ui, &e.name, 13.0, 100.0);
                     ui.label(RichText::new("active").font(font::sans(12.0)).color(c::ACCENT));
                 }
                 None => {

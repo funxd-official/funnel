@@ -27,6 +27,7 @@ impl EnvironmentService {
             Ok(set) => (set, None),
             Err(e) => (EnvironmentSet::default(), Some(e)),
         };
+        set.merge_duplicates();
         let env_ids: Vec<EnvironmentId> = set.environments.iter().map(|e| e.id).collect();
         for var in set.variables.iter_mut().filter(|v| v.secret) {
             for env in &env_ids {

@@ -22,9 +22,11 @@ const PRELUDE: &str = r#"
 (function () {
   const input = JSON.parse(__input);
   const before = input.phase === "before";
-  const vars = Object.fromEntries(input.vars);
-  const globals = Object.fromEntries(input.globals);
-  const local = {};
+  // No prototype: `constructor` and `toString` aren't variables.
+  const bare = function funnel_bare(pairs) { return Object.assign(Object.create(null), Object.fromEntries(pairs)); };
+  const vars = bare(input.vars);
+  const globals = bare(input.globals);
+  const local = bare([]);
   const out = { sets: [], globalSets: [], localSets: [], logs: [], tests: [], empty: [], skip: false, request: null };
   globalThis.__out = out;
   const own = Object.prototype.hasOwnProperty;
@@ -34,7 +36,10 @@ const PRELUDE: &str = r#"
   const show = function funnel_show(v) {
     try { const s = JSON.stringify(v); return s === undefined ? String(v) : s; } catch (e) { return String(v); }
   };
-  const log = function funnel_log(...a) { out.logs.push(a.map(text).join(" ")); };
+  // `show`: an object that holds itself is logged too, not thrown at the script.
+  const log = function funnel_log(...a) {
+    out.logs.push(a.map(function funnel_logged(v) { return typeof v === "string" ? v : show(v); }).join(" "));
+  };
   globalThis.console = { log, info: log, warn: log, error: log, debug: log };
 
   // Variables: this send's own (variables.set), then the environment, then Globals.
@@ -48,11 +53,36 @@ const PRELUDE: &str = r#"
     }
     return v;
   };
+  // As a send fills them in: a variable, or a value Funnel makes up
+  // ({{$randomInt 2 99}}). A made-up one is no variable: reading it by
+  // name isn't "empty".
   const replaceIn = function funnel_replace_in(s) {
     return String(s).replace(/\{\{\s*([^{}]+?)\s*\}\}/g, function funnel_sub(m, n) {
+      const made = __dynamic(n);
+      if (made != null && !own.call(local, n) && vars[n] === undefined) return made;
       const v = read(n);
       return v === undefined ? m : v;
     });
+  };
+  // A name `{{name}}` can stand for. An empty one made a variable nobody
+  // could use or see a name of on the Environments page.
+  const named = function funnel_named(name) {
+    name = String(name);
+    if (name.trim() === "" || name.includes("{{") || name.includes("}}")) {
+      throw new Error("a variable needs a name (got " + JSON.stringify(name) + ")");
+    }
+    if (!__valid_name(name)) {
+      throw new Error("a variable's name takes letters, digits, _ - and . only (got " + JSON.stringify(name) + ")");
+    }
+    return name;
+  };
+  // A value a variable can hold. A function or `undefined` has no text, and
+  // an object is rarely meant: saved, it was "[object Object]" in a URL.
+  const valued = function funnel_valued(name, v) {
+    if (typeof v === "string") return v;
+    if (typeof v === "number" || typeof v === "boolean") return String(v);
+    const got = v === null ? "null" : Array.isArray(v) ? "a list" : typeof v === "object" ? "an object" : typeof v === "function" ? "a function" : typeof v;
+    throw new Error("the value of " + name + " must be a text, a number or true/false (got " + got + "). Use JSON.stringify() to keep an object as text.");
   };
 
   const headerList = function funnel_header_list(pairs, writable) {
@@ -360,8 +390,9 @@ const PRELUDE: &str = r#"
     out.tests.push(result);
     const pass = function funnel_pass() { result[1] = "pass"; result[2] = ""; };
     const fail = function funnel_fail(e) {
-      result[2] = e && e.message ? e.message : String(e);
-      result[3] = (e && e.stack) || "";
+      // Text whatever was thrown: `throw {message: 404}`.
+      result[2] = String(e && e.message ? e.message : e);
+      result[3] = String((e && e.stack) || "");
     };
     try {
       const r = fn();
@@ -377,8 +408,8 @@ const PRELUDE: &str = r#"
       get: read,
       has: function funnel_env_has(n) { return read(n) !== undefined; },
       set: function funnel_set(name, value) {
-        name = String(name);
-        value = text(value);
+        name = named(name);
+        value = valued(name, value);
         vars[name] = value;
         out.sets.push([name, value]);
       },
@@ -388,8 +419,8 @@ const PRELUDE: &str = r#"
       get: function funnel_gget(n) { const v = globals[String(n)]; return v === "" ? undefined : v; },
       has: function funnel_ghas(n) { return own.call(globals, String(n)) && globals[String(n)] !== ""; },
       set: function funnel_gset(name, value) {
-        name = String(name);
-        value = text(value);
+        name = named(name);
+        value = valued(name, value);
         globals[name] = value;
         if (!own.call(vars, name) || vars[name] === "") vars[name] = value;
         out.globalSets.push([name, value]);
@@ -399,8 +430,8 @@ const PRELUDE: &str = r#"
       get: read,
       has: function funnel_vhas(n) { return read(n) !== undefined; },
       set: function funnel_vset(name, value) {
-        name = String(name);
-        local[name] = text(value);
+        name = named(name);
+        local[name] = valued(name, value);
         out.localSets.push([name, local[name]]);
       },
       replaceIn,
@@ -499,6 +530,21 @@ fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
         globals
             .set("__uuid", Function::new(ctx.clone(), uuid_v4).map_err(js)?)
             .map_err(js)?;
+        globals
+            .set(
+                "__valid_name",
+                Function::new(ctx.clone(), |name: String| {
+                    funnel_domain::env_save::valid_variable(&name)
+                })
+                .map_err(js)?,
+            )
+            .map_err(js)?;
+        globals
+            .set(
+                "__dynamic",
+                Function::new(ctx.clone(), |name: String| funnel_domain::variables::dynamic(&name)).map_err(js)?,
+            )
+            .map_err(js)?;
         ctx.eval::<(), _>(PRELUDE).map_err(js)?;
         let error = ctx
             .eval::<(), _>(input.code.as_str())
@@ -522,7 +568,20 @@ fn run(phase: Phase, input: &ScriptInput) -> Result<ScriptOutput, String> {
             .eval("JSON.stringify(__out, (k, v) => typeof v === 'string' ? v.toWellFormed() : v)")
             .map_err(js)?;
         let mut out = parse_out(&raw, &input.request)?;
-        out.error = error;
+        // A method Funnel can't send would go out as the old one, unsaid.
+        let made_up = out
+            .request
+            .as_ref()
+            .map(|r| &r.method)
+            .filter(|m| **m != input.request.method && funnel_domain::HttpMethod::parse(m).is_none());
+        out.error = error.or_else(|| {
+            made_up.map(|m| ScriptError {
+                message: format!(
+                    "Error: {m} isn't a method Funnel sends. Use GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS."
+                ),
+                line: None,
+            })
+        });
         Ok(out)
     })
 }
@@ -784,6 +843,42 @@ mod tests {
     }
 
     #[test]
+    fn what_a_variable_or_a_request_cant_hold_is_an_error_in_plain_words() {
+        for (code, says) in [
+            ("funnel.env.set('f', function () {})", "got a function"),
+            ("funnel.env.set('u', undefined)", "got undefined"),
+            ("funnel.globals.set('o', {a: 1})", "got an object"),
+            ("funnel.variables.set('n', null)", "got null"),
+            ("funnel.env.set('a b', 'x')", "letters, digits"),
+            ("funnel.request.method = 'PURGE'", "PURGE isn't a method"),
+        ] {
+            let out = QuickJsRunner.run(Phase::Before, &input(code));
+            let error = out.error.unwrap_or_else(|| panic!("{code}: no error"));
+            assert!(error.message.contains(says), "{code}: {}", error.message);
+            assert!(out.sets.is_empty() && out.global_sets.is_empty() && out.local_sets.is_empty());
+        }
+        // Numbers and true/false are kept as their text; a method in small letters is one.
+        let out = QuickJsRunner.run(
+            Phase::Before,
+            &input("funnel.env.set('n', 1.5); funnel.env.set('b', false); funnel.request.method = 'delete';"),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.sets, [("n".into(), "1.5".into()), ("b".into(), "false".into())]);
+    }
+
+    #[test]
+    fn odd_values_dont_lose_the_rest_of_the_output() {
+        let code = "const o = {}; o.self = o; console.log(o, 'after');
+                    console.log(typeof funnel.env.get('constructor'), funnel.env.has('toString'), funnel.globals.get('valueOf'));
+                    funnel.test('thrown', () => { throw {message: 404}; }); funnel.test('ok', () => {});";
+        let out = QuickJsRunner.run(Phase::After, &input(code));
+        assert_eq!(out.error, None);
+        assert_eq!(out.logs, ["[object Object] after", "undefined false undefined"]);
+        assert_eq!(out.tests[0].message, "404");
+        assert!(!out.tests[0].passed && out.tests[1].passed);
+    }
+
+    #[test]
     fn after_response_tests_with_expect_and_response_assertions() {
         let code = "const b = funnel.response.json();\n\
                     funnel.env.set('token', b.data.access_token);\n\
@@ -812,6 +907,32 @@ mod tests {
         assert_eq!(out.tests[3].message, "expected 200 to equal 201 (line 7)");
         assert_eq!(out.tests[5].message, "skipped");
         assert_eq!(out.logs, ["application/json 42 Testing"]);
+    }
+
+    #[test]
+    fn replace_in_makes_up_values_as_a_send_does_and_a_variable_needs_a_name() {
+        let out = QuickJsRunner.run(
+            Phase::Before,
+            &input(
+                "console.log(funnel.variables.replaceIn('{{$randomInt 5 5}}/{{ $randomInt 7 7 }}/{{client_id}}/{{$randomInt x}}/{{nope}}'));\
+                 const n = Number(funnel.env.replaceIn('{{$randomInt 10 20}}')); console.log(n >= 10 && n <= 20);",
+            ),
+        );
+        assert_eq!(out.logs, ["5/7/abc/{{$randomInt x}}/{{nope}}", "true"]);
+        assert_eq!(out.error, None);
+        for code in [
+            "funnel.env.set('', 'x')",
+            "funnel.globals.set('  ', 'x')",
+            "funnel.variables.set('a{{b}}', 'x')",
+        ] {
+            let out = QuickJsRunner.run(Phase::Before, &input(code));
+            assert!(
+                out.error.as_ref().is_some_and(|e| e.message.contains("needs a name")),
+                "{code}: {:?}",
+                out.error
+            );
+            assert!(out.sets.is_empty() && out.global_sets.is_empty() && out.local_sets.is_empty());
+        }
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        // Room for the button on the right: in a small window the text wraps.
+                        ui.set_max_width(ui.available_width() - 140.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(RichText::new(page.title()).font(font::strong(18.0)).color(c::TEXT));
                         let subtitle = match page {
@@ -182,9 +184,14 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
             caption(ui, "WebSocket");
             ui.add_space(4.0);
             setting_row(ui, "Keep messages", "Older messages are dropped from the log", |ui| {
-                let mut v = s.ws_keep_messages as u32;
+                // A count past what the field holds shows as its most, and
+                // stays as saved until it is typed over (`as u32` made it 0).
+                let shown = u32::try_from(s.ws_keep_messages).unwrap_or(u32::MAX);
+                let mut v = shown;
                 number(ui, &mut v, "msgs");
-                s.ws_keep_messages = v as usize;
+                if v != shown {
+                    s.ws_keep_messages = v as usize;
+                }
             });
         },
         |ui| {
@@ -193,16 +200,11 @@ fn requests(ui: &mut Ui, s: &mut Settings) {
             setting_row(ui, "Max message size", "Larger responses are rejected", |ui| {
                 number(ui, &mut s.grpc_max_message_mb, "MB")
             });
-            setting_row(
-                ui,
-                "Transport",
-                "Auto tries normal gRPC first, and gRPC-Web when a server doesn't take it",
-                |ui| {
-                    use funnel_domain::request::GrpcTransportKind::{Auto, Grpc, GrpcWeb};
-                    let options = [Auto, Grpc, GrpcWeb].map(|kind| (kind, kind.label()));
-                    segmented(ui, &mut s.grpc_transport, &options);
-                },
-            );
+            setting_row(ui, "Transport", "Auto tries gRPC, then gRPC-Web", |ui| {
+                use funnel_domain::request::GrpcTransportKind::{Auto, Grpc, GrpcWeb};
+                let options = [Auto, Grpc, GrpcWeb].map(|kind| (kind, kind.label()));
+                segmented(ui, &mut s.grpc_transport, &options);
+            });
             remembered_servers(ui, &mut s.grpc_web_hosts);
             ui.add_space(18.0);
             caption(ui, "Editor");
@@ -376,7 +378,11 @@ fn appearance(ui: &mut Ui, s: &mut Settings) {
 
 fn data(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     setting_row(ui, "Keep history for", "Older entries are removed on start", |ui| {
-        number(ui, &mut state.settings.history_days, "days")
+        number(ui, &mut state.settings.history_days, "days");
+        state.settings.history_days = state
+            .settings
+            .history_days
+            .min(funnel_domain::settings::MAX_HISTORY_DAYS);
     });
     setting_row(
         ui,

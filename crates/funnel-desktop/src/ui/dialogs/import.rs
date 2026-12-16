@@ -159,7 +159,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                         })
                                         .show(ui, |ui| {
                                             let label = format!("Choose the folder that has {top}/…");
-                                            if crate::ui::kit::small_link(ui, &label, c::ACCENT)
+                                            let font = font::sans(font::SMALL + 0.5);
+                                            let w = ui.available_width();
+                                            if crate::ui::kit::link_within(ui, &label, c::ACCENT, font, w)
                                                 .on_hover_text(format!(
                                                     "The folder that {import} is inside, like protoc -I"
                                                 ))
@@ -186,6 +188,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     .icon(crate::ui::kit::caret)
                     .selected_text(selected)
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for (id, name) in &collections {
                             ui.selectable_value(&mut dialog.target, ImportTarget::Existing(*id), name);

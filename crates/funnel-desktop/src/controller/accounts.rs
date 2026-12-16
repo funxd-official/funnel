@@ -283,6 +283,9 @@ impl Controller {
     }
 
     pub(super) fn on_signed_in(&mut self, state: &mut AppState, job: u64, result: Result<Account, HostError>) {
+        if result.is_ok() {
+            self.refresh_accounts(state);
+        }
         let Some(Dialog::SignIn(d)) = &mut state.dialog else {
             return;
         };
@@ -294,7 +297,6 @@ impl Controller {
                 d.token.clear();
                 d.stage = SignInStage::Done(account.clone());
                 let push = matches!(d.then, AfterSignIn::Push);
-                self.refresh_accounts(state);
                 // 22.2: the queued commits go out right after signing in.
                 let same_host = state.git.remote_repo().is_some_and(|r| r.host == account.host());
                 if (push || state.git.push_queued) && same_host {

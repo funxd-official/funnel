@@ -191,6 +191,10 @@ impl Tab {
         }
     }
 
+    pub fn of_request(&self) -> RequestId {
+        self.example.as_ref().map_or(self.request_id, |e| e.request)
+    }
+
     pub fn is_dirty(&self) -> bool {
         // An example is only read.
         self.example.is_none() && self.draft != self.saved

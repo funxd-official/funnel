@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -606,7 +607,8 @@ def update_cases(tmp):
     mbase, _ = more_server()
     zip_path = os.path.join(served, "f.zip")
     with zipfile.ZipFile(zip_path, "w") as z:
-        z.writestr("Funnel/funnel" + C.H.EXE, "new")
+        # What the app looks for after unpacking: Funnel.app on macOS, the executable elsewhere.
+        z.writestr("Funnel/Funnel.app/Contents/marker.txt" if sys.platform == "darwin" else "Funnel/funnel" + C.H.EXE, "new")
     data = open(zip_path, "rb").read()
     digest = hashlib.sha256(data).hexdigest()
     plat = "windows-x64" if os.name == "nt" else ("macos-arm64" if os.uname().machine == "arm64" else "linux-x64")

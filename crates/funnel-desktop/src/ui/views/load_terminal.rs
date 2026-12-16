@@ -69,6 +69,7 @@ pub fn show(ui: &mut Ui, state: &AppState, source: Source, out: &mut Vec<Action>
         stroke(1.0, if open { c::LINE_STRONG } else { c::LINE }),
     );
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), BAR_H));
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), bar);
     let body = Rect::from_min_max(pos2(panel.left(), bar.bottom()), panel.max);
     let last = match &source {
         Source::Report(run) => finished(run),

@@ -87,13 +87,47 @@ impl Response {
     }
 
     /// The body as JSON, from the received bytes when the shown text is cut.
+    /// A number of more than 15 digits comes as text, digit for digit: as a
+    /// number, a 30-digit id is checked and captured as `1.2345678901234568e29`.
     pub fn json(&self) -> Option<serde_json::Value> {
-        if self.truncated && !self.raw.is_empty() {
-            serde_json::from_slice(&self.raw).ok()
+        let text = if self.truncated && !self.raw.is_empty() {
+            std::str::from_utf8(&self.raw).ok()?
         } else {
-            serde_json::from_str(&self.body).ok()
+            &self.body
+        };
+        let json = serde_json::from_str(text).ok()?;
+        match long_numbers_as_text(text) {
+            Some(exact) => serde_json::from_str(&exact).ok(),
+            None => Some(json),
         }
     }
+}
+
+/// Valid JSON with every number of more than 15 digits in quotes; `None`
+/// when it has none.
+fn long_numbers_as_text(json: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut rest, mut seen) = (json, 0);
+    while let Some(at) = rest[seen..].find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        let at = seen + at;
+        if rest[at..].starts_with('"') {
+            seen = at + crate::masking::string_len(&rest[at..]);
+            continue;
+        }
+        let end = rest[at..]
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+            .map_or(rest.len(), |len| at + len);
+        if rest[at..end].bytes().filter(u8::is_ascii_digit).count() > 15 {
+            out.push_str(&rest[..at]);
+            out.push('"');
+            out.push_str(&rest[at..end]);
+            out.push('"');
+            (rest, seen) = (&rest[end..], 0);
+        } else {
+            seen = end;
+        }
+    }
+    (!out.is_empty()).then(|| out + rest)
 }
 
 /// Why a request produced no response. Each variant maps to one status banner.
@@ -194,6 +228,36 @@ pub fn format_ms(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_too_long_for_f64_is_kept_digit_for_digit() {
+        let body = r#"{"big":123456789012345678901234567890,"n":5,"s":"12345678901234567890 \" 1234567890123456","f":-0.12345678901234567e3}"#;
+        assert_eq!(
+            long_numbers_as_text(body).unwrap(),
+            r#"{"big":"123456789012345678901234567890","n":5,"s":"12345678901234567890 \" 1234567890123456","f":"-0.12345678901234567e3"}"#
+        );
+        assert_eq!(
+            long_numbers_as_text(r#"{"n":123456789012345,"s":"1234567890123456"}"#),
+            None
+        );
+        let mut r = Response {
+            status: ResponseStatus::Http {
+                code: 200,
+                reason: String::new(),
+            },
+            headers: Vec::new(),
+            trailers: Vec::new(),
+            body: body.into(),
+            raw: Default::default(),
+            size_bytes: 0,
+            truncated: false,
+            timing: Default::default(),
+        };
+        assert_eq!(r.json().unwrap()["big"], "123456789012345678901234567890");
+        // Not JSON stays not JSON, whatever the quotes would make of it.
+        r.body = "01234567890123456789".into();
+        assert_eq!(r.json(), None);
+    }
 
     #[test]
     fn a_failed_connection_says_what_happened() {

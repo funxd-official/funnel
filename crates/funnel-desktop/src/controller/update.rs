@@ -496,6 +496,9 @@ impl Controller {
         };
         let mut left_out = Vec::new();
         for t in session.tabs {
+            if state.tabs.iter().any(|open| open.request_id == t.draft.id) {
+                continue;
+            }
             let saved = state
                 .collections
                 .iter()

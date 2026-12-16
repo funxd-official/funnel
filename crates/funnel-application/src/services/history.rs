@@ -34,9 +34,9 @@ pub struct HistoryService {
 
 impl HistoryService {
     pub fn new(repo: Arc<dyn HistoryRepository>, keep_days: u32) -> Self {
-        let cutoff = Utc::now() - Duration::days(keep_days as i64);
-        // The file holds no more than the list shows, so a busy month
-        // doesn't make every start read thousands of entries.
+        let cutoff = Utc::now()
+            .checked_sub_signed(Duration::days(keep_days as i64))
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
         let _ = repo.prune(cutoff, MAX_ENTRIES);
         let mut entries = repo.load().unwrap_or_default();
         entries.retain(|e| e.at >= cutoff);
@@ -204,8 +204,8 @@ mod tests {
         let bodies = |list: Vec<Arc<HistoryEntry>>| list.iter().map(|e| e.sent.body.clone()).collect::<Vec<_>>();
         assert_eq!(bodies(history.list()), ["after", "three", "two", "one"], "newest first");
         assert_eq!(repo.load().unwrap().len(), 4, "and on disk again");
-        // Nothing to clear is nothing to put back.
-        assert!(HistoryService::new(Arc::new(Kept::default()), 30)
+        // Nothing to clear is nothing to put back; no number of days stops the start.
+        assert!(HistoryService::new(Arc::new(Kept::default()), u32::MAX)
             .clear()
             .unwrap()
             .is_empty());

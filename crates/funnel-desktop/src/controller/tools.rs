@@ -536,22 +536,7 @@ impl Controller {
         state.tools.reading.push((slot, busy));
         let emit = self.runtime.emitter();
         self.runtime.spawn_blocking(move || {
-            let read = || {
-                let failed = |e: std::io::Error| ReadError::Failed(e.to_string());
-                let size = std::fs::metadata(&path).map_err(failed)?.len();
-                if size > limit {
-                    return Err(ReadError::TooLarge(size));
-                }
-                // Never more than the limit, whatever the size said.
-                let mut bytes = Vec::new();
-                let file = std::fs::File::open(&path).map_err(failed)?;
-                std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).map_err(failed)?;
-                if bytes.len() as u64 > limit {
-                    return Err(ReadError::TooLarge(bytes.len() as u64));
-                }
-                Ok(bytes)
-            };
-            emit.emit(AppEvent::Tool(match (slot, read()) {
+            emit.emit(AppEvent::Tool(match (slot, read_file(&path, limit)) {
                 (Slot::Encode, Ok(bytes)) => ToolEvent::Encoded(job, file_name(&path), Box::new(Opened::new(bytes))),
                 (_, result) => ToolEvent::Read(job, slot, path, result),
             }));
@@ -578,17 +563,10 @@ impl Controller {
             }
         };
         match std::fs::write(&path, loaded.bytes.as_slice()) {
-            Ok(()) => state.toasts.push(Toast {
-                title: format!("Saved to {}", path.display()),
-                detail: None,
-                undo: None,
-                action: Some((crate::platform::show_file_label().into(), Action::RevealPath(path))),
-                created: Instant::now(),
-                ttl: Duration::from_secs(8),
-                error: false,
-                links: Vec::new(),
-                note: None,
-            }),
+            Ok(()) => {
+                let toast = super::report::saved_toast("File saved", path, 0, loaded.bytes.len() as u64);
+                state.toasts.push(toast);
+            }
             Err(e) => state.toast_error(format!("Couldn't save: {e}")),
         }
     }
@@ -764,9 +742,44 @@ fn copied(state: &AppState) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// A file's bytes, `limit` at most.
+fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
+    let failed = |e: std::io::Error| ReadError::Failed(e.to_string());
+    let about = std::fs::metadata(path).map_err(failed)?;
+    // Opening a pipe nobody writes to never returns, and then Funnel can't quit.
+    if !about.is_file() {
+        return Err(ReadError::Failed(format!(
+            "{} is a folder, a device or a pipe, not a file.",
+            file_name(path)
+        )));
+    }
+    if about.len() > limit {
+        return Err(ReadError::TooLarge(about.len()));
+    }
+    // Never more than the limit, whatever the size said.
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).map_err(failed)?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).map_err(failed)?;
+    if bytes.len() as u64 > limit {
+        return Err(ReadError::TooLarge(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_regular_file_is_opened() {
+        let dir = std::env::temp_dir();
+        assert!(matches!(read_file(&dir, 10), Err(ReadError::Failed(e)) if e.ends_with("not a file.")));
+        let file = dir.join(format!("funnel-tool-{}.txt", std::process::id()));
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(read_file(&file, 3).ok(), Some(b"abc".to_vec()));
+        assert!(matches!(read_file(&file, 2), Err(ReadError::TooLarge(3))));
+        let _ = std::fs::remove_file(file);
+    }
 
     fn done(c: Compared) -> (tools::Comparison, Option<(&'static str, bool)>) {
         match c {

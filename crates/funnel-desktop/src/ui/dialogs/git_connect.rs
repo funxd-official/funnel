@@ -9,6 +9,7 @@ use crate::ui::kit::{
     ago, banner, elided, field_label, input, muted, primary_button_enabled, secondary_button, segmented, BannerKind,
 };
 use crate::ui::theme::{c, font, stroke, tint, CONTROL_H};
+use crate::ui::views::common::elided_text;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, StrokeKind, Ui};
 use funnel_domain::accounts::{Account, Provider};
 
@@ -55,6 +56,8 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
+                                    // A long address wraps beside the button.
+                                    ui.set_max_width(ui.available_width() - 110.0);
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.label(
                                         RichText::new(format!("Reconnect to {name}?"))
@@ -89,7 +92,8 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add(egui::Spinner::new().size(13.0).color(c::ACCENT));
                     let label = git.busy.as_ref().map(|op| op.busy_label()).unwrap_or_default();
-                    ui.label(RichText::new(label).font(font::sans(font::BODY)).color(c::TEXT));
+                    // Room for the seconds and the two buttons.
+                    elided_text(ui, &label, font::sans(font::BODY), c::TEXT, 260.0);
                     if let Some(since) = git.busy_since {
                         let secs = since.elapsed().as_secs();
                         if secs >= 2 {
@@ -109,11 +113,7 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     if let Some(a) = d.clone_from.and_then(account) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         muted(ui, format!("Uses your {} account", a.provider.name()));
-                        ui.label(
-                            RichText::new(format!("@{}", a.user))
-                                .font(font::mono(11.5))
-                                .color(c::SOFT),
-                        );
+                        elided_text(ui, &format!("@{}", a.user), font::mono(11.5), c::SOFT, 230.0);
                     }
                 }
             },
@@ -744,6 +744,7 @@ fn branch_field(ui: &mut Ui, d: &mut GitConnectDialog, width: f32) {
             egui::ComboBox::from_id_salt("clone_branch")
                 .icon(crate::ui::kit::caret)
                 .width(width)
+                .truncate()
                 .selected_text(RichText::new(label(&selected)).font(font::mono(font::BODY)))
                 .show_ui(ui, |ui| {
                     ui.set_min_width(width);

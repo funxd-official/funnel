@@ -66,13 +66,13 @@ fn header(ui: &mut Ui, e: &HistoryEntry, sibling: Option<&HistoryEntry>, closed:
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
                 badge(ui, &e.badge);
-                ui.label(RichText::new(&e.name).font(font::strong(16.0)).color(c::TEXT));
+                super::common::elided_title(ui, &e.name, 16.0, 260.0);
                 let target = e.sent.target.split_once(' ').map_or(e.sent.target.as_str(), |(_, t)| t);
                 let path = funnel_domain::url::split_query(target).0;
                 let path = path
                     .split_once("://")
                     .map_or(path, |(_, r)| r.find('/').map_or(r, |i| &r[i..]));
-                ui.label(RichText::new(path).font(font::mono(12.0)).color(c::DIM));
+                super::common::elided_text(ui, path, font::mono(12.0), c::DIM, 210.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "↻ Resend").clicked() {
                         out.push(Action::Resend(e.id));

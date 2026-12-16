@@ -1,24 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The most days the "Keep history for" field takes (ten years).
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+
 /// App-wide defaults (Settings screen). A request's Options tab can
 /// override the request-level ones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    // Network
     pub timeout_secs: u32,
     pub follow_redirects: bool,
     pub verify_tls: bool,
-    // gRPC
     pub grpc_max_message_mb: u32,
     pub grpc_transport: crate::request::GrpcTransportKind,
-    /// Servers (`host:port`) found to take only gRPC-Web: Auto goes straight
-    /// to it for them (this computer only).
     pub grpc_web_hosts: Vec<String>,
-    // WebSocket
     pub ws_keep_messages: usize,
-    // Editor
     pub schema_check: bool,
     pub format_json_on_paste: bool,
     pub confirm_production: bool,

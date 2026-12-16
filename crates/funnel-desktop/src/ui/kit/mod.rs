@@ -12,8 +12,8 @@ mod text;
 
 pub use banner::{banner, BannerKind, BannerOutcome};
 pub use buttons::{
-    danger_button, danger_outline_button, link, primary_button, primary_button_enabled, secondary_button, sized_button,
-    small_link,
+    danger_button, danger_outline_button, link, link_within, primary_button, primary_button_enabled, secondary_button,
+    sized_button, small_link,
 };
 pub use code::{
     code_editor, code_view, code_view_menu, highlight, highlight_inline, line_start, message_editor, numbered_editor,

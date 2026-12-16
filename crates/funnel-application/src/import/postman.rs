@@ -41,6 +41,7 @@ pub fn is_environment(v: &Value) -> bool {
 pub fn parse_collection(v: &Value) -> PostmanCollection {
     let mut out = PostmanCollection {
         name: str_at(v, &["info", "name"])
+            .filter(|n| !n.trim().is_empty())
             .unwrap_or("Imported collection")
             .to_string(),
         nodes: Vec::new(),
@@ -61,7 +62,12 @@ pub fn parse_collection(v: &Value) -> PostmanCollection {
 
 pub fn parse_environment(v: &Value) -> PostmanEnvironment {
     PostmanEnvironment {
-        name: v.get("name").and_then(Value::as_str).unwrap_or("Imported").to_string(),
+        name: v
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("Imported")
+            .to_string(),
         values: parse_variables(v.get("values")),
     }
 }
@@ -74,7 +80,7 @@ fn parse_variables(list: Option<&Value>) -> Vec<(String, String, bool)> {
         .filter(|e| e.get("enabled").and_then(Value::as_bool).unwrap_or(true))
         .filter(|e| !e.get("disabled").and_then(Value::as_bool).unwrap_or(false))
         .filter_map(|e| {
-            let key = e.get("key")?.as_str()?.to_string();
+            let key = e.get("key")?.as_str().filter(|k| !k.trim().is_empty())?.to_string();
             let value = value_to_string(e.get("value"));
             let secret = e.get("type").and_then(Value::as_str) == Some("secret")
                 || funnel_domain::environment::looks_secret(&key);
@@ -90,6 +96,7 @@ fn parse_items(items: &[Value], inherited: Option<&Auth>, out: &mut PostmanColle
             let name = item
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|n| !n.trim().is_empty())
                 .unwrap_or("Untitled")
                 .to_string();
             if let Some(children) = item.get("item").and_then(Value::as_array) {
@@ -476,6 +483,23 @@ mod tests {
         let mut skipped = c.skipped.clone();
         skipped.sort();
         assert_eq!(skipped, ["file body (odd)", "method PURGE (odd)", "oauth2 auth (odd)"]);
+    }
+
+    #[test]
+    fn blank_names_get_the_fallback_and_a_blank_variable_is_skipped() {
+        let v = serde_json::json!({
+            "info": {"name": " "},
+            "variable": [{"key": "", "value": "x"}, {"key": "ok", "value": "1"}],
+            "item": [{"name": "", "request": {"method": "GET", "url": "https://x.dev"}}],
+        });
+        let c = parse_collection(&v);
+        assert_eq!(c.name, "Imported collection");
+        assert_eq!(c.variables.len(), 1);
+        assert!(matches!(&c.nodes[0], Node::Request(r) if r.name == "Untitled"));
+        assert_eq!(
+            parse_environment(&serde_json::json!({"name": "", "values": []})).name,
+            "Imported"
+        );
     }
 
     #[test]

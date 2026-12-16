@@ -143,6 +143,7 @@ pub fn valid_variable(name: &str) -> bool {
 /// `access_token`, `items[0].id` → `id`).
 pub fn suggested_name(path: &str) -> String {
     let last = path
+        .trim_end_matches("\"]")
         .rsplit('.')
         .map(|p| p.split('[').next().unwrap_or(""))
         .find(|p| !p.is_empty() && p.parse::<usize>().is_err())
@@ -172,6 +173,10 @@ pub fn path_at_line(body: &str, line: usize) -> Option<String> {
         let mut out = String::new();
         for frame in stack {
             match frame {
+                // A key `lookup` would take apart (`a.b`, `list[0]`): as JSON, in brackets.
+                Frame::Object { key: Some(k), .. } if k.is_empty() || k.contains(['.', '[', '$']) || k.trim() != k => {
+                    out.push_str(&format!("[{}]", Value::String(k.clone())));
+                }
                 Frame::Object { key: Some(k), .. } => {
                     if !out.is_empty() {
                         out.push('.');
@@ -389,6 +394,17 @@ mod tests {
             if let Some(p) = path_at_line(LOGIN, line) {
                 assert!(lookup(&json, &p).is_some(), "{p}");
             }
+        }
+        // Keys a path would take apart are written as JSON, in brackets.
+        let odd = "{\n  \"a.b\": 1,\n  \"list[0]\": {\n    \"in \\\"it\\\".\": [\n      2\n    ]\n  },\n  \"a\": {\n    \"b\": 3\n  }\n}";
+        let json: Value = serde_json::from_str(odd).unwrap();
+        let found = |line| path_at_line(odd, line).and_then(|p| lookup(&json, &p).map(|v| (p, v.to_string())));
+        assert_eq!(found(1), Some((r#"["a.b"]"#.into(), "1".into())));
+        assert_eq!(found(4), Some((r#"["list[0]"]["in \"it\"."][0]"#.into(), "2".into())));
+        assert_eq!(found(8), Some(("a.b".into(), "3".into())));
+        assert_eq!(suggested_name(r#"data["a.b"]"#), "b");
+        for broken in [r#"["a.b"#, r#"["a.b"]x"#, r#"["nope"]"#, "a[0", "a[x]"] {
+            assert_eq!(lookup(&json, broken), None, "{broken}");
         }
     }
 

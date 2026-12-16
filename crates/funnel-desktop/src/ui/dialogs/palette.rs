@@ -124,7 +124,12 @@ fn entries(state: &AppState) -> Vec<Entry> {
         if state.section == Section::Collections {
             list.insert(0, cmd("Send request", Action::Send(tab.id)));
         }
-        list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id)));
+        // Each kind of request has its own; a WebSocket has none.
+        match tab.draft.kind {
+            funnel_domain::RequestKind::Http(_) => list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id))),
+            funnel_domain::RequestKind::Grpc(_) => list.push(cmd("Copy as grpcurl", Action::CopyAsGrpcurl(tab.id))),
+            _ => {}
+        }
         list.push(cmd(
             "Duplicate request",
             Action::Duplicate {

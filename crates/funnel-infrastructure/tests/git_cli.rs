@@ -766,6 +766,9 @@ fn a_conflict_in_a_binary_file_keeps_the_chosen_one() {
     commit(&a, b"\x00\xff3");
 
     assert!(matches!(git.pull(&a).unwrap(), PullOutcome::Conflicts(_)));
+    // Restore this version would write over the file in conflict.
+    let head = git.log(&a, 1).unwrap().remove(0).hash;
+    assert!(git.restore_version(&a, &a, &head).unwrap_err().0.contains("merge"));
     let merging = git.snapshot(&a, &[]).unwrap().unwrap().state.merging.unwrap();
     let mut merge = git.merge_files(&a, &merging).unwrap();
     assert_eq!(merge[0].summary(), "Changed on both sides");
@@ -830,5 +833,131 @@ fn a_file_chosen_deleted_that_cant_be_removed_stops_the_merge() {
 
     git.finish_merge(&a, &merge).unwrap();
     assert!(!a.join(file).exists(), "deleted, as chosen");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An address or a branch that Git would read as an option: `--upload-pack=…`
+/// runs a command on this computer, `-f` forces a switch over uncommitted work.
+#[cfg(unix)]
+#[test]
+fn nothing_typed_or_sent_by_a_server_reaches_git_as_an_option() {
+    use funnel_application::ports::GitPort;
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    std::fs::create_dir_all(&base).unwrap();
+    let pwned = base.join("pwned");
+    // `exit`: Git adds the repository's name after it, which the shell would run too.
+    let url = format!("--upload-pack=touch '{}'; exit;", pwned.display());
+    // The service refuses in plain words; Git itself, asked directly, takes it for an address.
+    assert!(git.remote_branches(&url).unwrap_err().0.contains("can't start with"));
+    assert!(git.clone_repository(&url, &base.join("clone"), None).is_err());
+    assert!(git.connect(&base.join("connect"), &url, "main", true).is_err());
+    assert!(GitCli::default().remote_branches(&url).is_err());
+    assert!(GitCli::default().clone_repo(&url, &base.join("direct"), None).is_err());
+    assert!(!pwned.exists(), "the address ran as a command");
+
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&base).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "--quiet"]);
+    git.set_identity(&base, "-Imam", "imam@example.com").unwrap();
+    std::fs::write(base.join("a.yaml"), "base").unwrap();
+    git.commit(&base, &base, "base").unwrap();
+    assert_eq!(git.log(&base, 1).unwrap()[0].author, "-Imam");
+    run(&["update-ref", "refs/heads/-f", "HEAD~0"]);
+    std::fs::write(base.join("a.yaml"), "edited").unwrap();
+    for mode in [SwitchMode::Bring, SwitchMode::Stash] {
+        assert!(git.switch_with(&base, &base, "-f", None, mode).is_err());
+    }
+    assert!(git.switch(&base, "-f", None).is_err());
+    assert_eq!(std::fs::read_to_string(base.join("a.yaml")).unwrap(), "edited");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The remote wasn't there (a typo, the VPN): the half-made repository goes,
+/// so the next Connect fetches the team's files instead of only setting the address.
+#[test]
+fn a_connect_that_failed_can_be_tried_again() {
+    use funnel_application::ports::GitPort;
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    let remote = base.join("remote.git");
+    let url = remote.to_string_lossy().to_string();
+    let ws = base.join("late/api");
+    assert!(git.connect(&ws, &url, "main", true).is_err());
+    assert!(!ws.join(".git").exists());
+
+    std::fs::create_dir_all(&remote).unwrap();
+    let init = |dir: &Path, bare: &str| {
+        let out = Command::new("git")
+            .args(["init", "--quiet", bare])
+            .current_dir(dir)
+            .output();
+        assert!(out.unwrap().status.success());
+    };
+    init(&remote, "--bare");
+    let team = git.connect(&base.join("team/api"), &url, "main", true).unwrap();
+    git.set_identity(&team, "Rina", "rina@example.com").unwrap();
+    std::fs::write(team.join("notes.md"), "team").unwrap();
+    git.commit(&team, &team, "notes").unwrap();
+    git.push(&team).unwrap();
+    git.connect(&ws, &url, "main", true).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("notes.md")).unwrap(), "team");
+
+    // A repository that was there before the attempt is never taken away.
+    let own = base.join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    init(&own, "--quiet");
+    let gone = base.join("gone.git").to_string_lossy().to_string();
+    assert!(GitCli::default().clone_repo(&gone, &own, None).is_err());
+    assert!(own.join(".git").exists());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A file name with a line break doesn't shift the other files' contents.
+#[cfg(unix)]
+#[test]
+fn a_line_break_in_a_file_name_keeps_each_files_own_text() {
+    let git = service();
+    if git.version().is_none() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let base: PathBuf = std::env::temp_dir().join(format!("funnel-git-{}", uuid()));
+    std::fs::create_dir_all(&base).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&base)
+        .status()
+        .unwrap()
+        .success());
+    git.set_identity(&base, "Imam", "imam@example.com").unwrap();
+    let names = ["a\nb.txt", "m.txt", "z.txt"];
+    for name in names {
+        std::fs::write(base.join(name), format!("{name} one")).unwrap();
+    }
+    git.commit(&base, &base, "one").unwrap();
+    let one = git.log(&base, 1).unwrap().remove(0).hash;
+    for name in names {
+        std::fs::write(base.join(name), "two").unwrap();
+    }
+    git.commit(&base, &base, "two").unwrap();
+    git.restore_version(&base, &base, &one).unwrap();
+    for name in names {
+        assert_eq!(std::fs::read_to_string(base.join(name)).unwrap(), format!("{name} one"));
+    }
     let _ = std::fs::remove_dir_all(base);
 }

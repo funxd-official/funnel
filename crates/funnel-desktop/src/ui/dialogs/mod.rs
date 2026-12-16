@@ -51,7 +51,7 @@ pub fn modal(
                 .show(ui, |ui| {
                     ui.set_width(width - 36.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).font(font::strong(15.0)).color(c::TEXT));
+                        crate::ui::views::common::elided_title(ui, title, 15.0, 30.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             if link(ui, "×", c::MUTED).clicked() {
                                 close = true;

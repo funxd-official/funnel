@@ -106,7 +106,7 @@ impl Controller {
         let version = crate::build_info::version().to_string();
         self.runtime.spawn_blocking(move || {
             let bytes: Result<(Vec<u8>, usize), String> = match format {
-                ReportFormat::Pdf => pdf.pdf(&report).map(|b| (b, 2)),
+                ReportFormat::Pdf => pdf.pdf(&report),
                 ReportFormat::Html => Ok((funnel_domain::report_html::render(&report, &version).into_bytes(), 0)),
                 ReportFormat::Json => serde_json::to_vec_pretty(&report.to_json(&version))
                     .map(|b| (b, 0))
@@ -135,11 +135,6 @@ impl Controller {
 
     pub(super) fn on_report_saved(&mut self, state: &mut AppState, saved: ReportSaved) {
         self.reports_saving.remove(&saved.path);
-        let file = saved
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         match saved.result {
             Ok((pages, bytes)) => {
                 // Another export still running keeps "Generating report…".
@@ -147,25 +142,7 @@ impl Controller {
                     state.set_status("Report saved", StatusKind::Normal);
                 }
 
-                let mut facts = vec![short_folder(&saved.path)];
-                if pages > 0 {
-                    facts.push(format!("{pages} pages"));
-                }
-                facts.push(size_label(bytes));
-                state.toasts.push(Toast {
-                    title: "Report saved".into(),
-                    detail: Some(format!("{file}\n{}", facts.join(" · "))),
-                    undo: None,
-                    action: None,
-                    created: Instant::now(),
-                    ttl: Duration::from_secs(8),
-                    error: false,
-                    links: vec![
-                        ("Open".into(), Action::OpenPath(saved.path.clone())),
-                        (show_label().into(), Action::RevealPath(saved.path)),
-                    ],
-                    note: None,
-                });
+                state.toasts.push(saved_toast("Report saved", saved.path, pages, bytes));
             }
             Err(reason) => {
                 if self.reports_saving.is_empty() {
@@ -247,6 +224,35 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or_else(|| dir.join(name))
 }
 
+/// The toast after a file was written: its name, then folder · pages · size
+/// on a line of their own (never the whole path as one long title), and
+/// Open · Show in Finder.
+pub(super) fn saved_toast(title: &str, path: PathBuf, pages: usize, bytes: u64) -> Toast {
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut facts = vec![short_folder(&path)];
+    if pages > 0 {
+        facts.push(format!("{pages} pages"));
+    }
+    facts.push(size_label(bytes));
+    Toast {
+        title: title.into(),
+        detail: Some(format!("{file}\n{}", facts.join(" · "))),
+        undo: None,
+        action: None,
+        created: Instant::now(),
+        ttl: Duration::from_secs(8),
+        error: false,
+        links: vec![
+            ("Open".into(), Action::OpenPath(path.clone())),
+            (show_label().into(), Action::RevealPath(path)),
+        ],
+        note: None,
+    }
+}
+
 /// `Show in Finder`, `Show in folder` (Windows).
 fn show_label() -> &'static str {
     if crate::platform::is_windows() {
@@ -257,16 +263,27 @@ fn show_label() -> &'static str {
 }
 
 /// `~/Downloads` for a file in the home folder, otherwise the full folder.
+/// A long one keeps its start and its end, so it stays on one line.
 fn short_folder(path: &Path) -> String {
     let folder = path.parent().unwrap_or(path);
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
-    match home.and_then(|h| folder.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+    let text = match home.and_then(|h| folder.strip_prefix(&h).ok().map(Path::to_path_buf)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => folder.display().to_string(),
+    };
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 44 {
+        return text;
     }
+    let (head, tail) = (&chars[..14], &chars[chars.len() - 28..]);
+    format!(
+        "{}…{}",
+        head.iter().collect::<String>(),
+        tail.iter().collect::<String>()
+    )
 }
 
 /// `184 KB`, `1.2 MB`: whole KB for a saved file (never `0 KB` or bytes).
@@ -299,5 +316,14 @@ mod tests {
             let p = PathBuf::from(home).join("Downloads").join("r.pdf");
             assert_eq!(short_folder(&p), "~/Downloads");
         }
+        // A temp folder: its start and its end, on one line.
+        let long = Path::new("/var/folders/tv/wj2hhmvj0pj7kb_ls3dkbcvc0000gn/T/funnel/tools/saved/f-xlsx/decoded.xlsx");
+        assert_eq!(short_folder(long), "/var/folders/t…/T/funnel/tools/saved/f-xlsx");
+        let toast = saved_toast("File saved", long.to_path_buf(), 0, 257);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("decoded.xlsx\n/var/folders/t…/T/funnel/tools/saved/f-xlsx · 1 KB")
+        );
+        assert_eq!(toast.links.len(), 2);
     }
 }

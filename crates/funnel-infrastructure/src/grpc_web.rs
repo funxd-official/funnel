@@ -3,6 +3,7 @@
 //! framed as in gRPC; the status comes in a last frame instead of trailers.
 
 use crate::http::map_error;
+use base64::Engine;
 use funnel_domain::RequestError;
 use std::time::Duration;
 use tonic::metadata::MetadataMap;
@@ -129,6 +130,12 @@ pub(crate) async fn call(
     })
 }
 
+const DETAILS: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
 /// Room for the frame headers and the status frame after the message.
 const STATUS_ROOM: usize = 64 * 1024;
 
@@ -172,12 +179,19 @@ fn read(head: &http::HeaderMap, body: &[u8], max_bytes: usize) -> Result<(Vec<u8
         }
         rest = &rest[5 + len..];
     }
-    let said = if trailers.contains_key("grpc-status") {
-        &trailers
+    let mut said = if trailers.contains_key("grpc-status") {
+        trailers.clone()
     } else {
-        head
+        head.clone()
     };
-    match (Status::from_header_map(said), message) {
+    // tonic panics on details that aren't base64.
+    if said
+        .get(Status::GRPC_STATUS_DETAILS)
+        .is_some_and(|v| DETAILS.decode(v.as_bytes()).is_err())
+    {
+        said.remove(Status::GRPC_STATUS_DETAILS);
+    }
+    match (Status::from_header_map(&said), message) {
         (Some(status), _) if status.code() != Code::Ok => Err(status),
         (_, Some(m)) if m.len() > max_bytes => Err(Status::resource_exhausted(format!(
             "The answer is {} bytes, more than the limit in Settings.",
@@ -232,5 +246,10 @@ mod tests {
             Code::Unimplemented
         );
         assert_eq!(read(&none, b"", 100).unwrap_err().code(), Code::Unknown);
+
+        let bad = reply(&[(0x80, b"grpc-status:3\r\ngrpc-status-details-bin:!!!\r\n")]);
+        let status = read(&none, &bad, 100).unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "details that aren't base64");
+        assert!(status.details().is_empty());
     }
 }

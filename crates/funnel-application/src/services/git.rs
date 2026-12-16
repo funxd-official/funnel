@@ -94,6 +94,8 @@ impl GitService {
     /// Make `folder` a Git workspace. Returns the repository root.
     pub fn connect(&self, folder: &Path, url: &str, branch: &str, folder_is_empty: bool) -> GitResult<PathBuf> {
         let url = url.trim();
+        not_an_option("A repository address", url)?;
+        not_an_option("A branch name", branch.trim())?;
         let root = match self.plan_connect(folder, url, folder_is_empty) {
             ConnectPlan::Existing { root } => root,
             ConnectPlan::Clone => {
@@ -147,12 +149,14 @@ impl GitService {
         rev: &str,
         collections: &[Collection],
     ) -> GitResult<Vec<Change>> {
+        not_an_option("A commit", rev)?;
         let files = self.git.commit_changes(root, rev, workspace)?;
         let parent = format!("{rev}~1");
         self.describe(root, &files, Some(&parent), Version::Commit(rev), collections)
     }
 
     pub fn raw_diff(&self, root: &Path, rev: Option<&str>, file: &str) -> GitResult<String> {
+        not_an_option("A commit", rev.unwrap_or_default())?;
         let version = rev.map_or(Version::WorkingTree, Version::Commit);
         self.git.raw_diff(root, version, file)
     }
@@ -196,6 +200,7 @@ impl GitService {
         if url.is_empty() {
             return Err(GitError("Choose a repository first.".into()));
         }
+        not_an_option("A repository address", url)?;
         self.git.remote_branches(url)
     }
 
@@ -204,6 +209,8 @@ impl GitService {
         if url.is_empty() {
             return Err(GitError("Choose a repository first.".into()));
         }
+        not_an_option("A repository address", url)?;
+        not_an_option("A branch name", branch.unwrap_or_default().trim())?;
         self.git
             .clone_repo(url, folder, branch.filter(|b| !b.trim().is_empty()))?;
         self.git
@@ -324,7 +331,7 @@ impl GitService {
     /// there earlier: Git can't carry them over when switching.
     pub fn switch_conflicts(&self, root: &Path, workspace: &Path, branch: &str, remote: Option<&str>) -> Vec<String> {
         let target = match remote {
-            Some(r) => format!("{r}/{branch}"),
+            Some(r) => format!("refs/remotes/{r}/{branch}"),
             None => format!("refs/heads/{branch}"),
         };
         let dirty = self.git.working_changes(root, workspace).unwrap_or_default();
@@ -350,6 +357,8 @@ impl GitService {
         remote: Option<&str>,
         mode: SwitchMode,
     ) -> GitResult<bool> {
+        not_an_option("A branch name", branch)?;
+        not_an_option("A remote's name", remote.unwrap_or_default())?;
         let current = self.git.state(root)?.branch;
         let dirty = !self.git.working_changes(root, workspace)?.is_empty();
         match mode {
@@ -385,6 +394,7 @@ impl GitService {
         publish: bool,
     ) -> GitResult<()> {
         let name = self.check_branch_name(name)?;
+        not_an_option("A branch name", start.unwrap_or_default())?;
         let current = self.git.state(root)?.branch;
         let dirty = !self.git.working_changes(root, workspace)?.is_empty();
         let stashed = leave_changes && dirty;
@@ -417,6 +427,13 @@ impl GitService {
         workspace: &Path,
         rev: &str,
     ) -> GitResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
+        not_an_option("A commit", rev)?;
+        // The files in conflict would be written over, markers and all.
+        if self.git.state(root)?.merging.is_some() {
+            return Err(GitError(
+                "Finish or abort the merge first: the workspace files are in the middle of it.".into(),
+            ));
+        }
         let mut paths: Vec<String> = self
             .git
             .commit_changes(root, rev, workspace)?
@@ -449,6 +466,7 @@ impl GitService {
         rev: &str,
         collections: &[Collection],
     ) -> GitResult<Vec<Change>> {
+        not_an_option("A commit", rev)?;
         let files = self.git.changed_since(root, rev, workspace)?;
         self.describe(root, &files, Some(rev), Version::WorkingTree, collections)
     }
@@ -466,6 +484,8 @@ impl GitService {
     }
 
     pub fn switch(&self, root: &Path, branch: &str, remote: Option<&str>) -> GitResult<()> {
+        not_an_option("A branch name", branch)?;
+        not_an_option("A remote's name", remote.unwrap_or_default())?;
         self.git.switch(root, branch, remote)
     }
 
@@ -648,6 +668,15 @@ impl GitService {
         }
         Ok(out)
     }
+}
+
+/// Git would read it as an option, not as the address, branch or commit it
+/// is: `--upload-pack=…` runs a command, a branch named `-f` forces a switch.
+fn not_an_option(what: &str, value: &str) -> GitResult<()> {
+    if value.starts_with('-') {
+        return Err(GitError(format!("{what} can't start with \"-\".")));
+    }
+    Ok(())
 }
 
 /// Git's rules, simplified: no spaces, no `..`, no leading `-` or `/`.

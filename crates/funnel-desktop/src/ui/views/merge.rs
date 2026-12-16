@@ -47,7 +47,7 @@ pub fn show(ui: &mut Ui, who: &Sides, m: &mut MergeView, out: &mut Vec<Action>) 
     let fi = m.selected;
     let name = m.labels.get(fi).map(|(_, n)| n.clone()).unwrap_or_default();
 
-    egui::TopBottomPanel::bottom("merge_bar")
+    let bar = egui::TopBottomPanel::bottom("merge_bar")
         .frame(
             Frame::new()
                 .fill(c::MAIN)
@@ -57,6 +57,7 @@ pub fn show(ui: &mut Ui, who: &Sides, m: &mut MergeView, out: &mut Vec<Action>) 
         .show_separator_line(false)
         .resizable(false)
         .show_inside(ui, |ui| bottom_bar(ui, m, out));
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), bar.response.rect);
 
     Frame::new()
         .inner_margin(Margin {
@@ -143,10 +144,13 @@ fn bottom_bar(ui: &mut Ui, m: &MergeView, out: &mut Vec<Action>) {
     let (total, left) = (m.total(), m.unresolved());
     ui.horizontal(|ui| {
         if m.editor {
-            ui.label(
-                RichText::new("Accept a block from either side, or edit Result directly. Both panes stay read-only.")
-                    .font(font::sans(12.0))
-                    .color(c::MUTED),
+            // Room for the two buttons.
+            super::common::elided_text(
+                ui,
+                "Accept a block from either side, or edit Result directly. Both panes stay read-only.",
+                font::sans(12.0),
+                c::MUTED,
+                235.0,
             );
         } else if left == 0 {
             ui.label(RichText::new("✓").font(font::sans(13.0)).color(c::OK));
@@ -552,11 +556,8 @@ fn editor_header(ui: &mut Ui, m: &MergeView, file: &MergeFile, out: &mut Vec<Act
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        ui.label(
-            RichText::new(format!("Merging {name}"))
-                .font(font::strong(15.0))
-                .color(c::TEXT),
-        );
+        let reserve = if m.files.len() > 1 { 430.0 } else { 300.0 };
+        super::common::elided_title(ui, &format!("Merging {name}"), 15.0, reserve);
         let left = file.unresolved();
         let text = format!("{left} of {} left", plural(file.total(), "conflict"));
         let g = ui.painter().layout_no_wrap(text, font::sans(11.0), c::ERR);
@@ -745,10 +746,12 @@ fn editor(ui: &mut Ui, who: &Sides, fi: usize, file: &MergeFile, m: &mut MergeVi
         let (r, _) = ui.allocate_exact_size(vec2(8.0, 26.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 3.5, c::OK);
         ui.label(RichText::new("Result").font(font::strong(12.5)).color(c::TEXT));
-        ui.label(
-            RichText::new(format!("{} · editable", file.path))
-                .font(font::mono(11.0))
-                .color(c::DIM),
+        super::common::elided_text(
+            ui,
+            &format!("{} · editable", file.path),
+            font::mono(11.0),
+            c::DIM,
+            350.0,
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(f32::from(PAD));
@@ -854,8 +857,10 @@ fn pane_title(ui: &mut Ui, title: &str, sub: &str, color: egui::Color32) {
         let (r, _) = ui.allocate_exact_size(vec2(8.0, 28.0), Sense::hover());
         ui.painter()
             .rect_filled(egui::Rect::from_center_size(r.center(), vec2(7.0, 7.0)), 1, color);
+        ui.add_space(6.0);
         ui.label(RichText::new(title).font(font::strong(12.5)).color(c::TEXT));
-        ui.label(RichText::new(sub).font(font::sans(11.0)).color(c::DIM));
+        ui.add_space(8.0);
+        super::common::elided_text(ui, sub, font::sans(11.0), c::DIM, 12.0);
     });
 }
 
@@ -894,6 +899,7 @@ fn result_actions(ui: &mut Ui, fi: usize, b: usize, conflict: &Conflict, m: &mut
                     .desired_rows(2)
                     .margin(Margin::symmetric(8, 4)),
             );
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if primary_button_enabled(ui, "Use this", true).clicked() {
                     out.push(choose(fi, b, Choice::Custom(draft.clone())));

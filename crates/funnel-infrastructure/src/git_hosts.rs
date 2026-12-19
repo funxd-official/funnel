@@ -431,7 +431,8 @@ impl GitHostApi for HttpGitHosts {
                 .to_string(),
             device_code: s(&v, "device_code"),
             interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5),
-            expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
+            // A day at most: a huge number would overflow the clock it is added to.
+            expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900).min(86_400),
         };
         if code.device_code.is_empty() {
             return Err(HostError::Other(match s(&v, "error_description") {

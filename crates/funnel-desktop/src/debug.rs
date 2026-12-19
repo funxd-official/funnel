@@ -1250,8 +1250,9 @@ impl Screenshot {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
             }
             s if s.starts_with("envname:") => {
-                let id = state.envs.environments.iter().find(|e| e.name == s[8..]).map(|e| e.id);
-                out.push(Action::SetActiveEnv(id));
+                // Without the "Now using" toast, which would be in every case's way.
+                state.envs.active = state.envs.environments.iter().find(|e| e.name == s[8..]).map(|e| e.id);
+                state.mark_envs_dirty();
             }
             s if s.starts_with("newin:") => {
                 let target = state.collections.first().map(|c| {
@@ -1330,12 +1331,12 @@ impl Screenshot {
                 }
             }
             // clickon:NAME — a real pointer click on a control the UI marked,
-            // wherever it is now. Nothing happens if it isn't on screen.
-            s if s.starts_with("clickon:") => {
+            s if s.starts_with("clickon:") || s.starts_with("hoveron:") => {
                 let rect = ctx.data(|d| d.get_temp::<egui::Rect>(mark_id(&s[8..])));
                 if let Some(pos) = rect.map(|r| r.center()) {
                     self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
-                    for pressed in [true, false] {
+                    let click: &[bool] = if s.starts_with("clickon:") { &[true, false] } else { &[] };
+                    for &pressed in click {
                         self.frames.push_back(vec![egui::Event::PointerButton {
                             pos,
                             button: egui::PointerButton::Primary,
@@ -1864,6 +1865,13 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ));
     }
     lines.push(format!("toast_area={:?}", toast_area));
+    lines.push(format!(
+        "tooltips={}",
+        ctx.memory(|m| {
+            let layers = m.areas().visible_layer_ids();
+            layers.iter().filter(|l| l.order == egui::Order::Tooltip).count()
+        })
+    ));
     lines.push(format!(
         "toast_bottom={:?} screen_bottom={}",
         toast_bottom,

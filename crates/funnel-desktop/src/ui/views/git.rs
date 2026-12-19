@@ -191,7 +191,7 @@ fn change_detail(ui: &mut Ui, state: &AppState, change: &Change, out: &mut Vec<A
             kind_pill(ui, item.kind);
             let openable =
                 matches!(item.key, ItemKey::Request { .. } | ItemKey::Suite(_)) && item.kind != ChangeKind::Deleted;
-            let right_w = 300.0;
+            let right_w = if openable { 400.0 } else { 300.0 };
             let max = (ui.available_width() - right_w).max(120.0);
             let name = elided(ui, &item.name, font::strong(15.0), c::TEXT, max * 0.5);
             let name_cut = name.elided;
@@ -306,7 +306,7 @@ fn env_row(ui: &mut Ui, kind: LineKind, name: &str, secret: bool, right: &str, d
         LineKind::Same => (" ", c::DIM, egui::Color32::TRANSPARENT),
     };
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
     ui.painter().rect_filled(rect, 0, fill);
     let cy = rect.center().y;
     ui.painter().text(
@@ -322,18 +322,31 @@ fn env_row(ui: &mut Ui, kind: LineKind, name: &str, secret: bool, right: &str, d
         x += 16.0;
     }
     let mono = !dot;
-    let g = ui.painter().layout_no_wrap(
-        name.to_string(),
+    let chip = secret.then(|| {
+        ui.painter()
+            .layout_no_wrap("SECRET".into(), font::mono_strong(9.5), c::MUTED)
+    });
+    // A long name gives way to the chip and the note after it.
+    let note_w = ui
+        .painter()
+        .layout_no_wrap(right.to_string(), font::sans(11.0), c::DIM)
+        .size()
+        .x;
+    let taken = note_w + 22.0 + chip.as_ref().map_or(0.0, |t| t.size().x + 20.0);
+    let g = elided(
+        ui,
+        name,
         if mono { font::mono(12.5) } else { font::sans(12.5) },
         if kind == LineKind::Removed { c::SOFT } else { c::TEXT },
+        rect.right() - x - taken,
     );
     let gw = g.size().x;
+    if g.elided {
+        resp.on_hover_text(name);
+    }
     ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, c::TEXT);
     x += gw + 10.0;
-    if secret {
-        let t = ui
-            .painter()
-            .layout_no_wrap("SECRET".into(), font::mono_strong(9.5), c::MUTED);
+    if let Some(t) = chip {
         let r = egui::Rect::from_min_size(pos2(x, cy - 8.0), t.size() + vec2(10.0, 4.0));
         ui.painter()
             .rect_stroke(r, 3, stroke(1.0, c::LINE_STRONG), egui::StrokeKind::Inside);
@@ -391,11 +404,11 @@ fn env_sections(ui: &mut Ui, sections: &[Section]) {
                         env_row(ui, l.kind, name, false, what, true);
                     } else {
                         let right = if secret {
-                            "value stays in your keychain"
+                            format!("value stays in {}", crate::platform::secret_store_short())
                         } else {
-                            "value stays on this computer"
+                            "value stays on this computer".to_string()
                         };
-                        env_row(ui, l.kind, name, secret, right, false);
+                        env_row(ui, l.kind, name, secret, &right, false);
                     }
                 }
             });

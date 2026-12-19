@@ -638,9 +638,12 @@ fn new_variable_row(ui: &mut Ui, state: &mut AppState, view: EnvView, out: &mut 
                 checkbox(ui, &mut d.secret);
                 ui.label(RichText::new("Secret").font(font::strong(12.5)).color(c::TEXT));
                 ui.label(
-                    RichText::new("hide the value and keep it in the keychain")
-                        .font(font::sans(12.0))
-                        .color(c::MUTED),
+                    RichText::new(format!(
+                        "hide the value and keep it in {}",
+                        crate::platform::secret_store_short()
+                    ))
+                    .font(font::sans(12.0))
+                    .color(c::MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "Save ↵").clicked() {

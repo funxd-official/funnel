@@ -814,6 +814,9 @@ def example_cases(tmp):
          by_hand({"good-one.yaml": good.replace("\n", "\r\n").encode()}), lambda h, s: listed(s) == ["Good one"]),
         ("XE84 Edge: an example file with a byte-order mark from a teammate is listed",
          by_hand({"good-one.yaml": b"\xef\xbb\xbf" + good.encode()}), lambda h, s: listed(s) == ["Good one"]),
+        ("XN93 Negative: Delete pressed after going to another tab asks about that tab's request, not the example left behind",
+         ex("/xn93", ",tab:2,x,seltab:0,x,key:Delete,x"),
+         lambda h, s: len(exs(h)) == 1 and listed(s) == ["200 OK"] and field(s, "dialog") != "none"),
     ]
     return C.run_cases(tmp, "examples5", cases)
 

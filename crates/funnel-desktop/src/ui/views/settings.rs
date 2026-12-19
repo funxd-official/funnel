@@ -335,12 +335,6 @@ fn general(ui: &mut Ui, s: &mut Settings) {
         "Tabs open when Funnel closed come back when it starts",
         &mut s.reopen_tabs,
     );
-    toggle_row(
-        ui,
-        "Mask secrets on screen",
-        "Secret variables show as ••••••3f1a",
-        &mut s.mask_secrets,
-    );
     ui.add_space(6.0);
     if crate::platform::is_mac() {
         muted(ui, "On macOS the menu bar lives inside the window in this version.");

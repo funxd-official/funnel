@@ -505,6 +505,12 @@ def rest_cases(tmp):
          lambda h, s: sent("/re89", "user-agent") == ["agent-re89"]),
         ("RE90 Edge: a cURL with -d twice sends both fields in one POST", curl("re90.txt", "curl '%s/re90' -d a=1 -d b=2" % base),
          lambda h, s: [g[0] for g in hit("/re90")] == ["POST"] and form("/re90") == [{"a": ["1"], "b": ["2"]}]),
+        ("RN91 Negative: Esc that closes Quick look leaves the request that is being sent alone",
+         "sample,tab:1,seturl:%s/wait/2/rn91,x,send,x,quicklook,x,key:Escape,x,x,x,x,x,x,dump" % base,
+         lambda h, s: resp(s).startswith("200") and "cancelled" not in field(s, "status")),
+        ("RN92 Negative: deleting a request while it is sent cancels it; the status doesn't stay on Sending",
+         "sample,tab:1,seturl:%s/wait/4/rn92,x,send,x,delete,x,confirm,x,x,dump" % base,
+         lambda h, s: "Sending" not in field(s, "status") and "Get user" not in field(s, "tabs")),
     ]
     return C.run_cases(tmp, "rest5", cases)
 

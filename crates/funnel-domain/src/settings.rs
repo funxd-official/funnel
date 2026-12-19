@@ -23,7 +23,6 @@ pub struct Settings {
     pub preview_tabs: bool,
     // Data & privacy
     pub history_days: u32,
-    pub mask_secrets: bool,
     // Appearance
     pub ui_scale: f32,
     // Workspace: where collections and tests live (e.g. a Git repo).
@@ -142,7 +141,6 @@ impl Default for Settings {
             confirm_production: true,
             preview_tabs: true,
             history_days: 30,
-            mask_secrets: true,
             ui_scale: 1.0,
             workspace_dir: None,
             proto_folders: Vec::new(),

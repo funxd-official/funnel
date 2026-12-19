@@ -64,7 +64,11 @@ impl UnaryService<Text> for Hello {
     type Response = Text;
     type Future = future::Ready<Result<Response<Text>, Status>>;
     fn call(&mut self, r: Request<Text>) -> Self::Future {
-        let text = format!("hello {}", r.into_inner().text);
+        let text = r.into_inner().text;
+        if let Some(why) = text.strip_prefix("refuse:") {
+            return future::ready(Err(Status::invalid_argument(why)));
+        }
+        let text = format!("hello {text}");
         future::ready(Ok(Response::new(Text { text })))
     }
 }

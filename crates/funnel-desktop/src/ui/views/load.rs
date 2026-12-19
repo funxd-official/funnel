@@ -386,7 +386,7 @@ fn row(ui: &mut Ui, label: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
     row_at(ui, LABEL_W, (label, ""), hint, control);
 }
 
-/// A row whose label has a "?" that explains it on hover.
+/// A row whose label has a "?" that explains it while the pointer is on it.
 fn row_help(ui: &mut Ui, label: &str, help: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
     row_at(ui, LABEL_W, (label, help), hint, control);
 }
@@ -409,10 +409,14 @@ fn row_at(ui: &mut Ui, label_w: f32, (label, help): (&str, &str), hint: &str, co
                 ui.painter().circle_stroke(at, 7.0, stroke(1.0, color));
                 ui.painter()
                     .text(at, Align2::CENTER_CENTER, "?", font::strong(10.0), color);
-                resp.on_hover_ui(|ui| {
-                    ui.set_max_width(320.0);
-                    ui.label(help);
-                });
+                #[cfg(feature = "screenshot")]
+                crate::debug::mark(ui.ctx(), &format!("help:{label}"), icon);
+                if resp.hovered() {
+                    resp.show_tooltip_ui(|ui| {
+                        ui.set_max_width(320.0);
+                        ui.label(help);
+                    });
+                }
             }
             control(ui);
             if !hint.is_empty() {
@@ -1285,8 +1289,12 @@ fn top_errors(ui: &mut Ui, summary: &LoadSummary, width: f32) {
         }
         for (msg, n) in &summary.errors {
             ui.horizontal(|ui| {
+                // A server's own sentence: up to three rows, the rest on hover.
                 let w = ui.available_width() - 60.0;
-                let g = elided(ui, msg, font::mono(11.5), c::TEXT, w);
+                let mut job = egui::text::LayoutJob::simple(msg.clone(), font::mono(11.5), c::TEXT, w.max(12.0));
+                job.wrap.max_rows = 3;
+                job.wrap.overflow_character = Some('…');
+                let g = ui.fonts(|f| f.layout_job(job));
                 let cut = g.elided;
                 let resp = ui.add(egui::Label::new(g).selectable(false));
                 if cut {

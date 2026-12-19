@@ -296,6 +296,9 @@ impl LoadService {
 
         run.summary = stats.lock().expect("load stats").summary(elapsed_ms);
         run.summary.samples = target.samples();
+        for (message, _) in &mut run.summary.errors {
+            *message = ctx.scope.mask(message);
+        }
         run.cancelled = cancel.load(Ordering::Relaxed);
         let csv = funnel_domain::report::to_csv(&stats.lock().expect("load stats").csv_rows(&run.name));
         let saved = self

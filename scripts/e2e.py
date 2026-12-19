@@ -3800,6 +3800,25 @@ def load_cases(tmp):
     s = run_app(h, "sample,tab:0,setaddr:{grpc},x,x,newload:0,close,loadcmd:ghz --insecure -n 40 -c 4 --connections 2,x,runload,loadwait,x,dump")
     results.append(("63 gRPC load test over shared connections",
                     "Passed count=40 failed=0" in field(s, "load_runs"), s, h))
+
+    h = os.path.join(tmp, "load-grpc-refused")
+    os.makedirs(h, exist_ok=True)
+    message = os.path.join(h, "message.json")
+    with open(message, "w") as f:
+        f.write('{"greeting":"refuse:not allowed"}')
+    s = run_app(h, "sample,tab:0,setaddr:{grpc},setmsgfile:%s,x,x,newload:0,close,loadcmd:ghz --insecure -n 20 -c 2,x,runload,loadwait,x,dump" % message)
+    saved = read(os.path.join(h, "load_runs.jsonl"))
+    results.append(("63b gRPC load test keeps each status and the server's own error text with its count",
+                    "INVALID_ARGUMENT" in field(s, "load_runs") and "count=20 failed=20" in field(s, "load_runs")
+                    and '["rpc error: code = InvalidArgument desc = not allowed",20]' in saved, s + saved[-600:], h))
+
+    for name in ("Concurrency", "Rate limit", "Ramp-up", "p95 latency", "p99 latency"):
+        # A home each, and a step more than it needs: the form must be drawn before the pointer goes to it.
+        h = os.path.join(tmp, "load-help-" + name.split()[0])
+        s = run_app(h, "sample,newload:1,close,x,x,dump:before,hoveron:help:%s,x,x,dump:hover,clickon:help:%s,x,x,dump" % (name, name))
+        seen = [field(read(os.path.join(h, "state-%s.txt" % k)), "tooltips") for k in ("before", "hover")]
+        results.append(("64 The ? next to %s explains it on hover and still after a click" % name,
+                        seen == ["0", "1"] and field(s, "tooltips") == "1", s, h))
     return results
 
 

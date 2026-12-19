@@ -339,10 +339,15 @@ impl LoadTarget for WebTarget {
 fn failed(samples: &Samples, status: &tonic::Status) -> CallResult {
     let name = code_name(status.code());
     samples.offer(false, &name, || Raw::Text(status.message().to_string()));
-    CallResult::Answered {
-        status: name,
-        ok: false,
+    if status.message().is_empty() {
+        return CallResult::Answered {
+            status: name,
+            ok: false,
+        };
     }
+    // Worded as ghz prints it, so the two lists can be compared line by line.
+    let message = format!("rpc error: code = {:?} desc = {}", status.code(), status.message());
+    CallResult::Refused { status: name, message }
 }
 
 struct GrpcTarget {

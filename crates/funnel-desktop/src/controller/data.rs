@@ -912,8 +912,10 @@ impl Controller {
         }
     }
 
-    pub(super) fn undo(&mut self, state: &mut AppState) {
-        let Some(pos) = state.toasts.iter().rposition(|t| t.undo.is_some()) else {
+    /// Undo what one toast is about, or the newest thing that can be undone (the shortcut).
+    pub(super) fn undo(&mut self, state: &mut AppState, toast: Option<Instant>) {
+        let found = (state.toasts.iter()).rposition(|t| t.undo.is_some() && toast.is_none_or(|at| t.created == at));
+        let Some(pos) = found else {
             return;
         };
         let toast = state.toasts.remove(pos);
@@ -1038,6 +1040,20 @@ impl Controller {
 
     fn drop_tabs_for(&mut self, state: &mut AppState, matches: impl Fn(&crate::state::Tab) -> bool) {
         let active = state.active_tab().map(|t| t.id);
+        // A request that is deleted is no longer sent: as when its tab is closed.
+        let mut cancelled = false;
+        for t in state.tabs.iter().filter(|t| matches(t)) {
+            if let crate::state::RunState::Sending { handle, .. } = &t.view.run {
+                handle.abort();
+                cancelled = true;
+            }
+            if let Some(c) = &t.view.ws.conn {
+                c.close();
+            }
+        }
+        if cancelled {
+            state.set_status("Request cancelled", crate::state::StatusKind::Normal);
+        }
         state.tabs.retain(|t| !matches(t));
         state.active = active
             .and_then(|id| state.tab_index(id))

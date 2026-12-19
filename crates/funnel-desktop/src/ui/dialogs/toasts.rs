@@ -90,7 +90,7 @@ fn body(ui: &mut Ui, toast: &Toast, out: &mut Vec<Action>) {
         (Some(_), _) => Some((
             ui.painter()
                 .layout_no_wrap(format!("Undo {}", shortcut("Z")), font::strong(12.0), c::ACCENT),
-            Action::Undo,
+            Action::UndoToast(toast.created),
             c::ACCENT,
         )),
         (None, Some((label, action))) => Some((
@@ -245,11 +245,14 @@ fn countdown(ui: &mut Ui, toast: &Toast) {
         font::sans(11.0),
         c::DIM,
     );
-    ui.painter().text(
-        pos2(row.right() - PAD, y),
-        Align2::RIGHT_CENTER,
-        "History is kept",
-        font::sans(11.0),
-        c::DIM,
-    );
+    // Said of a deleted request or folder: clearing History is the one that doesn't keep it.
+    if !matches!(toast.undo, Some(Undo::History(_))) {
+        ui.painter().text(
+            pos2(row.right() - PAD, y),
+            Align2::RIGHT_CENTER,
+            "History is kept",
+            font::sans(11.0),
+            c::DIM,
+        );
+    }
 }

@@ -192,9 +192,9 @@ pub enum Action {
     AskDelete(DeleteTarget),
     ConfirmDelete,
     Undo,
+    UndoToast(std::time::Instant),
     AskRename(RenameTarget),
     ConfirmRename,
-    SetActiveEnv(Option<EnvironmentId>),
     CycleEnv,
     ImportDotEnv(EnvironmentId),
     Resend(HistoryId),
@@ -380,18 +380,14 @@ pub enum Action {
     ExportReportTo(ReportRun, ReportFormat, PathBuf),
     /// Open a file with its app (a saved report).
     OpenPath(PathBuf),
-    /// Close the toast made at this moment.
     DismissToast(std::time::Instant),
-    /// List the branches of the repository Open from Git would download.
     ListCloneBranches(String),
-    // App updates (37.x)
     CheckForUpdates,
     PauseUpdate,
-    /// Resume a paused download, or Try again after a failed one.
     ResumeUpdate,
     SkipUpdate,
+    UnskipUpdate,
     RestartToUpdate,
-    /// "Restart when the test finishes".
     RestartWhenIdle,
     UpdateLater,
     SetUpdateChannel(funnel_domain::update::Channel),

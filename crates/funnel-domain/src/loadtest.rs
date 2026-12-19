@@ -964,6 +964,25 @@ pub struct LoadSummary {
 }
 
 impl LoadSummary {
+    /// The upper edge of each histogram bucket, for reading: whole
+    /// milliseconds, or with decimals when the buckets are closer together
+    /// than that (ten rows all saying "1 ms" tell nothing).
+    pub fn histogram_labels(&self) -> Vec<String> {
+        let step = match self.histogram.as_slice() {
+            [first, second, ..] => second.0 - first.0,
+            _ => 1.0,
+        };
+        let decimals = match step {
+            s if s >= 1.0 => return self.histogram.iter().map(|b| crate::response::format_ms(b.0)).collect(),
+            s if s >= 0.1 => 1,
+            _ => 2,
+        };
+        self.histogram
+            .iter()
+            .map(|b| format!("{:.decimals$} ms", b.0))
+            .collect()
+    }
+
     pub fn percentile(&self, p: u8) -> f64 {
         self.percentiles.iter().find(|(q, _)| *q == p).map_or(0.0, |(_, v)| *v)
     }
@@ -1193,6 +1212,28 @@ mod tests {
             ("503 Service Unavailable", "503 Service Unavailable")
         );
         assert!(rows.iter().all(|r| r.step == "Create session"));
+    }
+
+    #[test]
+    fn histogram_rows_of_a_fast_server_dont_all_read_the_same() {
+        let with = |edges: &[f64]| LoadSummary {
+            histogram: edges.iter().map(|e| (*e, 1)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            with(&[12.0, 24.0, 36.0]).histogram_labels(),
+            ["12 ms", "24 ms", "36 ms"]
+        );
+        assert_eq!(
+            with(&[0.4, 0.6, 0.8]).histogram_labels(),
+            ["0.4 ms", "0.6 ms", "0.8 ms"]
+        );
+        assert_eq!(
+            with(&[0.21, 0.24, 0.27]).histogram_labels(),
+            ["0.21 ms", "0.24 ms", "0.27 ms"]
+        );
+        assert_eq!(with(&[1500.0, 3000.0]).histogram_labels(), ["1.5 s", "3.0 s"]);
+        assert!(with(&[]).histogram_labels().is_empty());
     }
 
     #[test]

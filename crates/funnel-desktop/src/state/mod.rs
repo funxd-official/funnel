@@ -339,6 +339,10 @@ impl AppState {
     /// The tree highlights the request of the active tab (or nothing).
     pub fn sync_tree_selection(&mut self) {
         self.tree.selected = self.active_tab().map(|t| t.request_id);
+        if self.tree.selected_example.is_some() {
+            let front = self.active_tab().and_then(|t| t.example.as_ref());
+            self.tree.selected_example = front.map(|e| (e.request, e.view.example.id.clone()));
+        }
     }
 
     pub fn mark_collection_dirty(&mut self, id: CollectionId) {

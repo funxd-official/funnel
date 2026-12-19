@@ -372,6 +372,12 @@ def git_cases(tmp):
          lambda h, s: field(s, "sidebar_width").startswith("Some(264.0)")),
         ("GTE87 Edge: after a first Connect that failed, a second Connect brings the team's collections (Git that starts on main)",
          no_remote_yet(main), lambda h, s: "tree Shop Backend" in s, {"env": main}),
+        ("GTE90 Edge: Push when the remote has every commit says so, and doesn't say a commit was pushed",
+         case(start + "gitpush,gitwait,x,gitwait,x,gitpush,gitwait,x,dump"),
+         lambda h, s: "Nothing to push" in toasts(s) and toasts(s).count("Pushed ") == 1),
+        ("GTN90 Negative: a tab with edits closed during a merge stays open, and says why",
+         case("x,tab:1,seturl:http://x.test/gtn90,x,x,closeall,x,x,dump", conflict),
+         lambda h, s: "Get user" in tabs(s) and "stays open" in toasts(s)),
     ]
     return C.run_cases(tmp, "git5", cases)
 
@@ -799,8 +805,9 @@ def layout_cases(tmp):
          lambda h, s: alive(s) and "not_a_repo=true" in s and "r" * 1000 in settings(h)),
         ("LYN88 Negative: a workspace folder that can't be written says so and keeps running", read_only, said_so),
         # Slow in a debug build: each of the last steps draws every letter again, five times as large.
+        # About 260 s alone, longer beside other cases.
         ("LYN89 Negative: zooming in with Cmd and + forty times (500%, a window narrower than the sidebar) doesn't stop the app",
-         "sample,tab:1,x," + zoom_in + ",x,dump", open_ok, {"timeout": 300}),
+         "sample,tab:1,x," + zoom_in + ",x,dump", open_ok, {"timeout": 600}),
         # ---- edge
         ("LYE71 Edge: at 150% the sidebar, the divider and the window's edge stay in that order",
          settings_file({"ui_scale": 1.5}, opened),
@@ -924,6 +931,9 @@ def palette_cases(tmp):
         ("PLE86 Edge: istanbul typed in small letters finds İstanbul API",
          "sample,tab:1,renamereq:İstanbul API,x,x,tab:2,x," + choose("istanbul") + "dump",
          lambda h, s: field(s, "active") == 'Some("İstanbul API")'),
+        ("PLE87 Edge: Use environment from the palette says which one is used now, as every other way does",
+         "sample,x," + choose("use environment production") + "dump",
+         lambda h, s: field(s, "env") == 'Some("Production")' and "Now using Production" in toasts(s)),
     ]
     return C.run_cases(tmp, "palette5", cases)
 

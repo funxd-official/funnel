@@ -66,8 +66,13 @@ fn env_chip(ui: &mut Ui, name: Option<&str>, protected: bool) {
         _ => c::ACCENT,
     };
     let label = name.unwrap_or("No environment");
-    let g = ui.painter().layout_no_wrap(label.into(), font::strong(12.0), c::TEXT);
-    let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    let most = (ui.available_width() * 0.25).clamp(90.0, 220.0);
+    let g = elided(ui, label, font::strong(12.0), c::TEXT, most);
+    let cut = g.elided;
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    if cut {
+        resp.on_hover_text(label);
+    }
     ui.painter().rect(
         rect,
         4,
@@ -508,12 +513,14 @@ fn form_body(
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(method_label(&current))
             .show_ui(ui, |ui| {
+                ui.set_max_width(520.0);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut search)
                         .hint_text("Search requests")
                         .font(font::sans(12.5))
-                        .desired_width(f32::INFINITY),
+                        .desired_width(ui.available_width()),
                 );
                 if !field.has_focus() && !field.lost_focus() {
                     field.request_focus();
@@ -1464,13 +1471,13 @@ fn histogram(ui: &mut Ui, s: &LoadSummary) {
         });
     });
     let max = s.histogram.iter().map(|b| b.1).max().unwrap_or(1).max(1);
-    for (upper, n) in &s.histogram {
+    for ((_, n), label) in s.histogram.iter().zip(s.histogram_labels()) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
         let p = ui.painter();
         p.text(
             pos2(rect.left() + 70.0, rect.center().y),
             Align2::RIGHT_CENTER,
-            format_ms(*upper),
+            label,
             font::mono(11.5),
             c::MUTED,
         );

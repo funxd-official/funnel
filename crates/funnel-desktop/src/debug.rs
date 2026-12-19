@@ -1250,8 +1250,9 @@ impl Screenshot {
                 out.extend(std::fs::read_to_string(&s[10..]).ok().map(Action::ImportPasted));
             }
             s if s.starts_with("envname:") => {
-                let id = state.envs.environments.iter().find(|e| e.name == s[8..]).map(|e| e.id);
-                out.push(Action::SetActiveEnv(id));
+                // Without the "Now using" toast, which would be in every case's way.
+                state.envs.active = state.envs.environments.iter().find(|e| e.name == s[8..]).map(|e| e.id);
+                state.mark_envs_dirty();
             }
             s if s.starts_with("newin:") => {
                 let target = state.collections.first().map(|c| {

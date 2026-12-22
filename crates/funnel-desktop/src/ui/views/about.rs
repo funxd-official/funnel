@@ -146,6 +146,17 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                             format!("Funnel {current} is the latest version, and no beta is newer · {when}")
                         }
                     };
+                    let skipped = (state.settings.update_skipped.as_deref())
+                        .filter(|v| funnel_domain::update::offer(v, current, None));
+                    if let Some(v) = skipped {
+                        let detail = format!("You have Funnel {current}. The next version is offered again · {when}");
+                        title_row(ui, None, &format!("Funnel {v} was skipped"), &detail, |ui| {
+                            if secondary_button(ui, &format!("Get {v}")).clicked() {
+                                out.push(Action::UnskipUpdate);
+                            }
+                        });
+                        return;
+                    }
                     title_row(ui, Some(c::OK), "You’re up to date", &detail, |ui| {
                         if secondary_button(ui, "Check now").clicked() {
                             out.push(Action::CheckForUpdates);

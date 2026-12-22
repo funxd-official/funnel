@@ -654,20 +654,12 @@ impl Canvas<'_, '_> {
     }
 
     /// Horizontal bars: `12 ms ▇▇▇ 140`.
-    fn histogram(&mut self, buckets: &[(f64, u64)]) {
+    fn histogram(&mut self, buckets: &[(f64, u64)], labels: &[String]) {
         let max = buckets.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1) as f32;
         let bar_x = M + 46.0;
         let bar_w = CONTENT_W - 46.0 - 52.0;
-        for (le, n) in buckets.iter().take(14) {
-            text_right(
-                self.s,
-                &self.f.mono,
-                7.5,
-                dim(),
-                bar_x - 8.0,
-                self.y + 7.5,
-                &format_ms(*le),
-            );
+        for ((_, n), label) in buckets.iter().zip(labels).take(14) {
+            text_right(self.s, &self.f.mono, 7.5, dim(), bar_x - 8.0, self.y + 7.5, label);
             fill_rect(self.s, bar_x, self.y + 1.5, bar_w * (*n as f32 / max), 7.0, teal());
             text_right(self.s, &self.f.mono, 7.5, ink(), W - M, self.y + 7.5, &thousands(*n));
             self.y += 12.5;
@@ -871,7 +863,7 @@ fn load_page_one(c: &mut Canvas, r: &Report, s: &LoadSummary) {
     ]);
     if !s.histogram.is_empty() {
         c.caption("Response time histogram");
-        c.histogram(&s.histogram);
+        c.histogram(&s.histogram, &s.histogram_labels());
     }
     if !s.percentiles.is_empty() {
         c.caption("Latency percentiles");

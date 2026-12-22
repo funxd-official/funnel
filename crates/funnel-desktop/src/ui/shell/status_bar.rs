@@ -21,8 +21,8 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                         crate::state::Tool::TextDiff => Some("compare"),
                         _ => None,
                     },
-                    Section::Settings if state.settings_page == crate::state::SettingsPage::About => None,
-                    _ => Some("send"),
+                    Section::Collections => Some("send"),
+                    _ => None,
                 };
                 let mut keys = vec![
                     ("?".to_string(), "shortcuts"),

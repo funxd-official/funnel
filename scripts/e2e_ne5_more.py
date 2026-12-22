@@ -20,6 +20,8 @@ import e2e_ne_common as C
 from e2e_ne_common import field, write
 from e2e_ne4_requests import alive, files, toasts
 
+PIPES = []  # named pipes of the Windows cases, open until the run ends
+
 SECRET = "staging-token-3f1a"  # the sample's {{token}}, a secret
 
 
@@ -143,13 +145,13 @@ def tool_cases(tmp):
         return p
 
     def locked(name):
-        p = f(name, "secret text")
-        os.chmod(p, 0)
-        return p
+        return C.no_read(f(name, "secret text"))
 
     b64 = lambda b: base64.b64encode(b).decode()
     pdf = b"%PDF-1.4\n" + b"1" * 300 + b"\n%%EOF\n"
     saved = lambda h: os.path.join(h, "saved")
+
+    endless = "NUL" if C.WINDOWS else "/dev/zero"
 
     def decode(path, extra="", before=None):
         def setup(home):
@@ -160,13 +162,20 @@ def tool_cases(tmp):
         return setup
 
     def pipe(home):
-        p = os.path.join(home, "pipe")
-        if not os.path.exists(p):
-            os.mkfifo(p)
+        if C.WINDOWS:
+            import _winapi
+            p = r"\\.\pipe\funnel-e2e-%d-%s" % (os.getpid(), os.path.basename(home))
+            # One instance for each time it is opened (to ask what it is, then to read); nobody ever writes.
+            PIPES.extend(_winapi.CreateNamedPipe(p, _winapi.PIPE_ACCESS_DUPLEX, 0, _winapi.PIPE_UNLIMITED_INSTANCES,
+                                                 4096, 4096, 0, _winapi.NULL) for _ in range(8))
+        else:
+            p = os.path.join(home, "pipe")
+            if not os.path.exists(p):
+                os.mkfifo(p)
         return "tools,x,toolfile:left:%s,x,x,key:Escape,x,x,dump" % p
 
     def unlock(h):
-        os.chmod(saved(h), 0o755)
+        C.allow(saved(h))
         return True
 
     as_file = lambda name, data, extra="": decode(f(name, b64(data)), extra)
@@ -201,7 +210,9 @@ def tool_cases(tmp):
          lambda h, s: alive(s) and "Png" in kind(s) and "preview=false" in decoded(s), {"timeout": 90}),
         ("TLN72 Negative: a JPEG cut off after its header still encodes whole", encode(f("n72.jpg", jpeg_cut)),
          lambda h, s: field(s, "tool_output").startswith('"data:image/jpeg;base64,/9j/') and " len=%d " % (23 + len(b64(jpeg_cut))) in field(s, "tool_output")),
-        ("TLN73 Negative: a file that never ends (/dev/zero) is refused as not a file, no hang", "tools,x,toolfile:left:/dev/zero,x,toolwait,x,dump",
+        # Windows has no /dev/zero; its devices (NUL, COM1) are what a path can name there.
+        ("TLN73 Negative: a file that never ends (%s) is refused as not a file, no hang" % endless,
+         "tools,x,toolfile:left:%s,x,toolwait,x,dump" % endless,
          lambda h, s: idle(s) and "Couldn't open" in toasts(s) and "not a file" in toasts(s) and field(s, "tool_left_len") == "0", {"timeout": 60}),
         ("TLN74 Negative: a named pipe nobody writes to can be cancelled, and the app still quits", pipe,
          lambda h, s: alive(s) and idle(s), {"timeout": 60}),
@@ -217,7 +228,7 @@ def tool_cases(tmp):
          decode(f("n78.b64", b64(pdf)), ",key:cmd+S,x,x", lambda home: os.makedirs(os.path.join(saved(home), "decoded.pdf"))),
          lambda h, s: "Couldn't save" in toasts(s) and os.path.isdir(os.path.join(saved(h), "decoded.pdf"))),
         ("TLN79 Negative: Save into a folder Funnel may not write to says it couldn't save",
-         decode(f("n79.b64", b64(pdf)), ",key:cmd+S,x,x", lambda home: os.chmod(saved(home), 0o555)),
+         decode(f("n79.b64", b64(pdf)), ",key:cmd+S,x,x", lambda home: C.no_write(saved(home))),
          lambda h, s: unlock(h) and "Couldn't save" in toasts(s) and os.listdir(saved(h)) == []),
         ("TLN80 Negative: SQL with a bracket that never closes is pointed out, nothing is compared",
          two(f("n80a.sql", "SELECT (a FROM t"), f("n80b.sql", "SELECT 1"), sql_mode),
@@ -422,8 +433,9 @@ def load_cases(tmp):
             outside = write(os.path.join(home, "outside.csv"), "u\nleaked\n")
             seed_requests(home, [base + "/%s/{{u}}" % os.path.basename(home)])
             if link:
-                os.makedirs(os.path.join(home, "workspace", "data"), exist_ok=True)
-                os.symlink(outside, os.path.join(home, "workspace", "data", "rows.csv"))
+                # Its own folder and the same name, so that a junction can stand in for the link (C.link_to).
+                target = write(os.path.join(home, "elsewhere", "rows.csv"), "u\nleaked\n")
+                C.link_to(target, os.path.join(home, "workspace", "data", "rows.csv"))
             seed_load(home, data_file=data_file.replace("{outside}", outside))
             return LOAD_RUN
         return setup
@@ -585,7 +597,7 @@ def report_cases(tmp):
         return loaded(vbase + "/r85", pre="setmsgfile:%s," % m, cmd="oha -n 4 -c 1", after="loaddata:data/rows.csv,x,", tab=2) + html
 
     def unlock(h):
-        os.chmod(os.path.join(h, "out"), 0o755)
+        C.allow(os.path.join(h, "out"))
         return True
 
     # Anything named up76 that is neither the report nor the load test's own file.
@@ -644,7 +656,7 @@ def report_cases(tmp):
          rep(loaded(vbase + "/r82", after="loaddata:data/none.csv,x,") + html),
          lambda h, s: "Didn't start" in field(s, "load_runs") and "The test couldn&#39;t start" in page(h), envd("RPN82")),
         ("RPN83 Negative: a folder Funnel may not write to says so, and no report is called saved",
-         lambda home: (os.makedirs(os.path.join(home, "out")), os.chmod(os.path.join(home, "out"), 0o555), loaded(vbase + "/r83") + html + "dump")[2],
+         lambda home: (os.makedirs(os.path.join(home, "out")), C.no_write(os.path.join(home, "out")), loaded(vbase + "/r83") + html + "dump")[2],
          lambda h, s: unlock(h) and "isn't allowed to write there" in toasts(s) and "Report saved" not in toasts(s) and out(h) == [],
          envd("RPN83")),
         ("RPN84 Negative: a password in a body that isn't JSON (grant_type=password&password=…) never reaches the HTML report",

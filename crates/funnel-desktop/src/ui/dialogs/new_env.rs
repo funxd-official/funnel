@@ -133,9 +133,9 @@ fn preview(ui: &mut Ui, d: &NewEnvironmentDialog) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Environment").font(font::sans(12.0)).color(c::DIM));
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(label.to_string(), font::strong(12.5), label_color);
+                // Room for "protected · active" on the right.
+                let room = ui.available_width() - 40.0 - 130.0;
+                let g = crate::ui::kit::elided(ui, label, font::strong(12.5), label_color, room);
                 let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + 40.0, 26.0), Sense::hover());
                 ui.painter().rect(
                     rect,

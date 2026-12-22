@@ -249,6 +249,23 @@ async fn read_json(resp: reqwest::Response) -> Result<Value, ()> {
     serde_json::from_slice(&bytes).map_err(drop)
 }
 
+/// The code to type, as the server's answer to starting a browser sign-in gives it.
+fn device_code(v: &Value) -> DeviceCode {
+    DeviceCode {
+        user_code: s(v, "user_code"),
+        verification_uri: v
+            .get("verification_uri_complete")
+            .or(v.get("verification_uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        device_code: s(v, "device_code"),
+        interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5),
+        // A day at most: a huge number would overflow the clock it is added to.
+        expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900).min(86_400),
+    }
+}
+
 fn s(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -421,18 +438,7 @@ impl GitHostApi for HttpGitHosts {
         let v = self
             .post_form(server, &device, &[("client_id", &client), ("scope", scope)])
             .await?;
-        let code = DeviceCode {
-            user_code: s(&v, "user_code"),
-            verification_uri: v
-                .get("verification_uri_complete")
-                .or(v.get("verification_uri"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            device_code: s(&v, "device_code"),
-            interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5),
-            expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
-        };
+        let code = device_code(&v);
         if code.device_code.is_empty() {
             return Err(HostError::Other(match s(&v, "error_description") {
                 d if d.is_empty() => format!("{} didn't start the sign-in.", host_of(server)),
@@ -483,6 +489,21 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser sign-in only talks to github.com and gitlab.com, so no
+    /// e2e case can send this answer: it is checked here.
+    #[test]
+    fn a_sign_in_code_lasts_a_day_at_most() {
+        let code = |expires: Value| {
+            device_code(&serde_json::json!({"device_code": "d", "user_code": "ABCD-1234", "expires_in": expires}))
+        };
+        assert_eq!(code(Value::from(u64::MAX)).expires_in_secs, 86_400);
+        assert_eq!(code(Value::from(600)).expires_in_secs, 600);
+        assert_eq!(code(Value::Null).expires_in_secs, 900);
+        // What the app does with it: before the cap this addition panicked.
+        let _ = std::time::Instant::now() + std::time::Duration::from_secs(code(Value::from(u64::MAX)).expires_in_secs);
+        assert_eq!(code(Value::from(1)).user_code, "ABCD-1234");
+    }
 
     #[test]
     fn api_addresses() {

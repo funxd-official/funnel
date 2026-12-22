@@ -1070,13 +1070,6 @@ fn failed(
 fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Action)>, out: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.max.y, stroke(1.0, c::LINE));
-    let asked = ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        question,
-        font::sans(font::BODY),
-        c::TEXT,
-    );
     let mut x = rect.max.x;
     if let Some((label, a)) = action {
         let galley = ui
@@ -1096,6 +1089,21 @@ fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Act
         }
         x = r.min.x - 12.0;
     }
+    // A long environment name is cut before the link; the value keeps what it needs, up to 45% of the row.
+    let row = x - rect.left();
+    let wanted = |text: &str| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font::mono(11.5), c::MUTED);
+        g.size().x.min(row * 0.45) + 16.0
+    };
+    let value_w = if value.is_empty() { 0.0 } else { wanted(value) };
+    let asked_g = crate::ui::kit::elided(ui, question, font::sans(font::BODY), c::TEXT, row - value_w);
+    let asked = Rect::from_min_size(
+        pos2(rect.left(), rect.center().y - asked_g.size().y / 2.0),
+        asked_g.size(),
+    );
+    ui.painter().galley(asked.min, asked_g, c::TEXT);
     if !value.is_empty() {
         // A long address is cut with "…" before the question.
         let g = crate::ui::kit::elided(ui, value, font::mono(11.5), c::MUTED, x - asked.max.x - 16.0);

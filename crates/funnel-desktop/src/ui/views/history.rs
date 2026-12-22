@@ -97,7 +97,7 @@ fn header(ui: &mut Ui, e: &HistoryEntry, sibling: Option<&HistoryEntry>, closed:
                 if let Some(env) = &e.environment {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Environment").font(font::sans(12.0)).color(c::SOFT));
-                    ui.label(RichText::new(env).font(font::sans(12.0)).color(c::ACCENT));
+                    super::common::elided_text(ui, env, font::sans(12.0), c::ACCENT, 190.0);
                 }
                 ui.add_space(8.0);
                 ui.label(

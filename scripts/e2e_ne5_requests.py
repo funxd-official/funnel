@@ -303,11 +303,13 @@ def leaf_cert(folder, name, san="DNS:localhost", expired=False):
                "[ext]\nsubjectAltName=%s\nbasicConstraints=critical,CA:FALSE\n" % san)
     args = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", cnf, "-keyout", key, "-out", cert]
     if expired:
-        stamp = lambda ago: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - ago * 86400))
-        args += ["-not_before", stamp(2), "-not_after", stamp(1)]
+        args += ["-not_before", C.days_ago(2), "-not_after", C.days_ago(1)]
     else:
         args += ["-days", "2"]
-    subprocess.run(args, check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    done = subprocess.run(args, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    if done.returncode and expired:  # an openssl before 3.4: the same certificate another way
+        return C.expired_cert(folder, name, cert, key, san=san, more="basicConstraints=critical,CA:FALSE\n")
+    done.check_returncode()
     return cert, key
 
 
@@ -505,6 +507,12 @@ def rest_cases(tmp):
          lambda h, s: sent("/re89", "user-agent") == ["agent-re89"]),
         ("RE90 Edge: a cURL with -d twice sends both fields in one POST", curl("re90.txt", "curl '%s/re90' -d a=1 -d b=2" % base),
          lambda h, s: [g[0] for g in hit("/re90")] == ["POST"] and form("/re90") == [{"a": ["1"], "b": ["2"]}]),
+        ("RN91 Negative: Esc that closes Quick look leaves the request that is being sent alone",
+         "sample,tab:1,seturl:%s/wait/2/rn91,x,send,x,quicklook,x,key:Escape,x,x,x,x,x,x,dump" % base,
+         lambda h, s: resp(s).startswith("200") and "cancelled" not in field(s, "status")),
+        ("RN92 Negative: deleting a request while it is sent cancels it; the status doesn't stay on Sending",
+         "sample,tab:1,seturl:%s/wait/4/rn92,x,send,x,delete,x,confirm,x,x,dump" % base,
+         lambda h, s: "Sending" not in field(s, "status") and "Get user" not in field(s, "tabs")),
     ]
     return C.run_cases(tmp, "rest5", cases)
 

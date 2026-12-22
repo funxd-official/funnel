@@ -73,6 +73,44 @@ pub fn check(ctx: &egui::Context, place: &str) {
     }
 }
 
+/// Every row of text this frame drew and where, the page first and what lies
+/// over it after: what the `texts` and `clicktext:` script steps read
+/// (debug.rs). A row under a dialog is still in the list.
+pub fn texts(ctx: &egui::Context) -> Vec<(String, Rect)> {
+    let mut layers = vec![egui::LayerId::background()];
+    for layer in ctx.memory(|m| m.layer_ids().collect::<Vec<_>>()) {
+        if !layers.contains(&layer) {
+            layers.push(layer);
+        }
+    }
+    let mut out = Vec::new();
+    ctx.graphics(|g| {
+        for layer in layers {
+            let Some(list) = g.get(layer) else { continue };
+            for entry in list.all_entries() {
+                rows(&entry.shape, entry.clip_rect, &mut out);
+            }
+        }
+    });
+    out
+}
+
+fn rows(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Vec(shapes) => shapes.iter().for_each(|s| rows(s, clip, out)),
+        Shape::Text(t) if t.opacity_factor > 0.0 => {
+            for row in &t.galley.rows {
+                let rect = row.visuals.mesh_bounds.translate(t.pos.to_vec2()).intersect(clip);
+                let text = row.text();
+                if !text.trim().is_empty() && rect.is_positive() {
+                    out.push((text.trim().to_string(), rect));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What one layer has drawn so far, in paint order.
 #[derive(Default)]
 struct Layer {

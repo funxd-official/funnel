@@ -120,7 +120,7 @@ fn entries(state: &AppState) -> Vec<Entry> {
             cmd(&format!("Run test \"{}\"", suite.name), Action::RunSuite(suite.id)),
         );
     }
-    if let Some(tab) = state.active_tab() {
+    if let Some(tab) = state.active_tab().filter(|t| t.example.is_none()) {
         if state.section == Section::Collections {
             list.insert(0, cmd("Send request", Action::Send(tab.id)));
         }
@@ -159,7 +159,7 @@ fn entries(state: &AppState) -> Vec<Entry> {
             badge: "ENV".into(),
             label: format!("Use environment {}", env.name),
             hint: "Environment".into(),
-            action: Action::SetActiveEnv(Some(env.id)),
+            action: Action::UseEnv(Some(env.id)),
         });
     }
     for col in &state.collections {

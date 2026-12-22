@@ -138,9 +138,8 @@ fn editor(ui: &mut Ui, state: &mut AppState, id: SuiteId, out: &mut Vec<Action>)
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
+                    let reserve = if last.is_some() { 520.0 } else { 340.0 };
                     ui.horizontal(|ui| {
-                        // Rename, then on the right: the last run, how many times, Run.
-                        let reserve = if last.is_some() { 520.0 } else { 340.0 };
                         super::common::elided_title(ui, &suite.name, 18.0, reserve);
                         if small_link(ui, "Rename", c::MUTED).clicked() {
                             out.push(Action::AskRename(RenameTarget::TestSuite(id)));
@@ -154,7 +153,9 @@ fn editor(ui: &mut Ui, state: &mut AppState, id: SuiteId, out: &mut Vec<Action>)
                         parts.push(format!("runs {} times", suite.iterations));
                     }
                     parts.push(format!("in {}", env.as_deref().unwrap_or("no environment")));
-                    muted(ui, parts.join(" · "));
+                    // The Run row is beside it: a long environment name is cut before it.
+                    let (text, font) = (parts.join(" · "), font::sans(font::SMALL + 0.5));
+                    super::common::elided_text(ui, &text, font, c::MUTED, reserve - 60.0);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -745,8 +746,14 @@ fn report(ui: &mut Ui, state: &mut AppState, run: &TestRun, live_total: Option<u
 }
 
 fn env_chip(ui: &mut Ui, env: &str) {
-    let g = ui.painter().layout_no_wrap(env.to_string(), font::sans(12.0), c::TEXT);
-    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    // A quarter of the row at most: the title and the buttons keep their room.
+    let most = (ui.available_width() * 0.25).clamp(90.0, 220.0);
+    let g = elided(ui, env, font::sans(12.0), c::TEXT, most);
+    let cut = g.elided;
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    if cut {
+        resp.on_hover_text(env);
+    }
     ui.painter().rect(
         r,
         4,

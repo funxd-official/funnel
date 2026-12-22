@@ -162,20 +162,20 @@ def collection_cases(tmp):
 
     def locked(home):
         seed(home, "good77.yaml", collection_yaml("Good77", request_yaml("g77")))
-        os.chmod(seed(home, "locked77.yaml", collection_yaml("Locked77", request_yaml("l77"))), 0)
+        C.no_read(seed(home, "locked77.yaml", collection_yaml("Locked77", request_yaml("l77"))))
         return "x,x,dump"
 
     def unlock(h):
-        os.chmod(os.path.join(h, "workspace", "collections", "locked77.yaml"), 0o644)
+        C.allow(os.path.join(h, "workspace", "collections", "locked77.yaml"))
         return True
 
     def readonly_folder(home):
         prime(home)
-        os.chmod(os.path.join(home, "workspace", "collections"), 0o555)
+        C.no_write(os.path.join(home, "workspace", "collections"))
         return "x,tab:1,renamereq:Renamed84,x,x,x,x,dump"
 
     def writable(h):
-        os.chmod(os.path.join(h, "workspace", "collections"), 0o755)
+        C.allow(os.path.join(h, "workspace", "collections"))
         return True
 
     def body(name, text):
@@ -719,11 +719,11 @@ def example_cases(tmp):
 
     def readonly(home):
         os.makedirs(folder(home), exist_ok=True)
-        os.chmod(folder(home), 0o555)
+        C.no_write(folder(home))
         return ex("/xn82")
 
     def writable(h):
-        os.chmod(folder(h), 0o755)
+        C.allow(folder(h))
         return True
 
     def scripted(tag, code, steps):
@@ -814,6 +814,9 @@ def example_cases(tmp):
          by_hand({"good-one.yaml": good.replace("\n", "\r\n").encode()}), lambda h, s: listed(s) == ["Good one"]),
         ("XE84 Edge: an example file with a byte-order mark from a teammate is listed",
          by_hand({"good-one.yaml": b"\xef\xbb\xbf" + good.encode()}), lambda h, s: listed(s) == ["Good one"]),
+        ("XN93 Negative: Delete pressed after going to another tab asks about that tab's request, not the example left behind",
+         ex("/xn93", ",tab:2,x,seltab:0,x,key:Delete,x"),
+         lambda h, s: len(exs(h)) == 1 and listed(s) == ["200 OK"] and field(s, "dialog") != "none"),
     ]
     return C.run_cases(tmp, "examples5", cases)
 

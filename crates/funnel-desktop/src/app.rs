@@ -114,6 +114,8 @@ impl eframe::App for FunnelApp {
 fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
     let tab = state.active_tab().map(|t| t.id);
+    let esc_is_free =
+        !state.env_view.quick_look && !ctx.memory(|m| m.any_popup_open()) && !egui::DragAndDrop::has_any_payload(ctx);
     ctx.input_mut(|i| {
         if state.dialog.is_some() {
             return; // dialogs handle their own keys
@@ -192,8 +194,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if state.toasts.iter().any(|t| t.undo.is_some()) && i.consume_shortcut(&cmd(Key::Z)) {
             out.push(Action::Undo);
         }
-        // Esc in Tools is about the tool, never about a request being sent.
-        if i.key_pressed(Key::Escape) && state.section != Section::Tools {
+        // Esc cancels the request only where it is in sight and nothing else
+        // is open for Esc to close (Quick look, a menu, a row being dragged).
+        if i.key_pressed(Key::Escape) && state.section == Section::Collections && esc_is_free {
             if let Some(t) = state.active_tab().filter(|t| t.is_sending()) {
                 out.push(Action::Cancel(t.id));
             }

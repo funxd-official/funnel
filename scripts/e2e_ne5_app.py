@@ -12,6 +12,7 @@ import re
 import shutil
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -102,9 +103,19 @@ CLI = ["git", "-c", "user.name=e2e", "-c", "user.email=e2e@funnel.test", "-c", "
        "-c", "init.defaultBranch=main"]
 
 
-def cli(cwd, *args):
-    """Git in `cwd`, as e2e (never the user's own settings)."""
-    return subprocess.run(CLI + ["-C", cwd] + list(args), capture_output=True, encoding="utf-8", errors="replace")
+def cli(cwd, *args, text=None):
+    """Git in `cwd`, as e2e (never the user's own settings). `text` goes to its standard input."""
+    return subprocess.run(CLI + ["-C", cwd] + list(args), capture_output=True, input=text, encoding="utf-8", errors="replace")
+
+
+def only_in_git(w, name, text):
+    """Put a file in the index that isn't on disk. NTFS has no file name with
+    a line break in it, yet a commit fetched from a Mac can. Git for Windows
+    refuses such a name unless told not to look (core.protectNTFS), and a
+    case that went on without it would check nothing: it stops here."""
+    blob = subprocess.run(CLI + ["-C", w, "hash-object", "-w", "--stdin"], capture_output=True, input=text.encode(), check=True)
+    subprocess.run(CLI + ["-c", "core.protectNTFS=false", "-C", w, "update-index", "--add", "--cacheinfo",
+                          "100644,%s,%s" % (blob.stdout.decode().strip(), name)], capture_output=True, check=True)
 
 
 TEMPLATES = {}
@@ -161,7 +172,9 @@ def conflict(w, _remote=None):
 
 def git_cases(tmp):
     root, template = git_template(tmp)
-    master = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch", "GIT_CONFIG_VALUE_0": "master"}
+    # With the run's own setting (e2e.py `own_git_settings`), which a count of 1 would drop.
+    master = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "init.defaultBranch", "GIT_CONFIG_VALUE_0": "master",
+              "GIT_CONFIG_KEY_1": "core.fsmonitor", "GIT_CONFIG_VALUE_1": "false"}
     main = dict(master, GIT_CONFIG_VALUE_0="main")
     case = lambda steps, prep=None: seeded(tmp, steps, prep)
     git = lambda h, *a: cli(ws(h), *a).stdout
@@ -194,6 +207,8 @@ def git_cases(tmp):
         return SIGN % ("gitlab", base, "glpat-any") + OPEN + "branchwait,x,dump"
 
     def odd_names(w, _):
+        if C.WINDOWS:
+            return odd_names_windows(w)
         for name in ("a\nb.txt", "m.txt", "z.txt"):
             write(os.path.join(w, name), name[0].upper() + "1\n")
         cli(w, "add", "-A")
@@ -201,6 +216,37 @@ def git_cases(tmp):
         for name in ("m.txt", "z.txt"):
             write(os.path.join(w, name), name[0].upper() + "2\n")
         cli(w, "commit", "-q", "-am", "three")
+
+    def odd_names_windows(w):
+        """The same two commits; the name with the line break only in Git."""
+        only_in_git(w, "a\nb.txt", "A1\n")
+        for n, message in (("1", "two"), ("2", "three")):
+            for name in ("m.txt", "z.txt"):
+                write(os.path.join(w, name), name[0].upper() + n + "\n")
+            cli(w, "add", "m.txt", "z.txt")
+            cli(w, "commit", "-q", "-m", message)
+        if "a\nb.txt" not in cli(w, "ls-tree", "-r", "-z", "--name-only", "HEAD~1").stdout:
+            raise RuntimeError("the commit has no file with a line break in its name")
+
+    def own_text(h, s):
+        """GTN77: every file has its own text. Windows can't write the name
+        with the line break, so there the restore says so and stops: the others
+        hold their own text, old or new, and nothing else got the odd file's."""
+        lf = lambda name: at(h, name).replace("\r\n", "\n")
+        if not C.WINDOWS:
+            return (at(h, "m.txt"), at(h, "z.txt"), at(h, "a\nb.txt")) == ("M1\n", "Z1\n", "A1\n")
+        stray = [p for p in glob.glob(os.path.join(ws(h), "*")) if os.path.isfile(p) and "A1" in read(p)]
+        return (alive(s) and lf("m.txt") in ("M1\n", "M2\n") and lf("z.txt") in ("Z1\n", "Z2\n") and stray == []
+                and "Can't write" in toasts(s))
+
+    def line_break_name(w, _):
+        if C.WINDOWS:  # as a pull from a Mac leaves it: known to Git, not on disk
+            only_in_git(w, "a\nb.txt", "x\n")
+            cli(w, "commit", "-q", "-m", "a name with a line break")
+            if "a\nb.txt" not in cli(w, "status", "--porcelain=v1", "-z").stdout:
+                raise RuntimeError("Git doesn't list the file with a line break in its name")
+        else:
+            write(os.path.join(w, "a\nb.txt"), "x\n")
 
     def hook(w, _):
         path = write(os.path.join(w, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho 'hook says no 76' >&2\nexit 1\n")
@@ -216,7 +262,7 @@ def git_cases(tmp):
         commit_file(inner, "keep.txt", "keep\n", "inner")
 
     def broken_link(w, _):
-        shutil.rmtree(os.path.join(w, ".git"))
+        C.rmtree(os.path.join(w, ".git"))
         write(os.path.join(w, ".git"), "gitdir: %s\n" % os.path.join(os.path.dirname(w), "gone-gitdir"))
 
     def binary_conflict(w, _):
@@ -266,7 +312,8 @@ def git_cases(tmp):
         for name in ("a[b].txt", "ab.txt"):
             write(os.path.join(w, name), "2\n")
 
-    odd = 'my "notes" #1 日本.md'
+    # A quote can't be in a file name on Windows: the other odd characters stay.
+    odd = "my 'notes' #1 日本.md" if C.WINDOWS else 'my "notes" #1 日本.md'
     cases = [
         ("GTN71 Negative: switching to a branch named -f never throws an uncommitted edit away",
          case(edit % "kept71" + "gitswitch:-f,x,gitswitchok,gitwait,x,gitwait,x,dump", lambda w, _: cli(w, "update-ref", "refs/heads/-f", "HEAD")),
@@ -288,7 +335,7 @@ def git_cases(tmp):
          lambda h, s: log(h) == ["one"] and "hook says no 76" in toasts(s) and "blocked by hook 76" in field(s, "git_message")),
         ("GTN77 Negative: Restore of a commit with a line break in a file name puts no file's text into another",
          case(start + "gitcommits,x,gitselcommit:1,x,gitrestore,gitwait,x,dump", odd_names),
-         lambda h, s: (at(h, "m.txt"), at(h, "z.txt"), at(h, "a\nb.txt")) == ("M1\n", "Z1\n", "A1\n")),
+         own_text),
         ("GTN78 Negative: a new branch Git refuses (a/.b) with 'leave my changes here' puts the changes back",
          case(edit % "kept78" + "gitnewbranch,x,gitbranchset:a/.b+leave,gitbranchok,gitwait,x,gitwait,x,dump"),
          lambda h, s: "kept78" in saved(h) and git(h, "stash", "list") == "" and head(h) == "refs/heads/main"
@@ -337,14 +384,16 @@ def git_cases(tmp):
          lambda h, s: not os.path.exists(os.path.join(ws(h), "notes.md")) and not merging(h) and git(h, "ls-files", "notes.md") == ""),
         ("GTE77 Edge: a merge left open with nothing to settle is finished from the app",
          case(start + finish, settled),
-         lambda h, s: not merging(h) and len(log(h, "--merges")) == 1 and at(h, "side.txt") == "side\n"),
+         lambda h, s: not merging(h) and len(log(h, "--merges")) == 1
+         and at(h, "side.txt").replace("\r\n", "\n") == "side\n"),  # Git for Windows checks text out with CRLF
         ("GTE78 Edge: of 151 commits the newest 100 are listed, newest first", case(start + "gitcommits,x,dump", many),
          lambda h, s: field(s, "git_commits").startswith('[("c149"') and field(s, "git_commits").count('("c') == 100),
         ("GTE79 Edge: on a branch with no commit yet (orphan), everything is new and the first commit is made",
          case(start + "gitmsg:first on fresh,gitcommit,gitwait,x,dump", lambda w, _: cli(w, "checkout", "-q", "--orphan", "fresh")),
          lambda h, s: log(h) == ["first on fresh"] and head(h) == "refs/heads/fresh"),
-        ("GTE80 Edge: a new file with a line break in its name doesn't make an edited request look like a new collection",
-         case(edit % "e80" + "x,dump", lambda w, _: write(os.path.join(w, "a\nb.txt"), "x\n")),
+        ("GTE80 Edge: a %s file with a line break in its name doesn't make an edited request look like a new collection"
+         % ("missing" if C.WINDOWS else "new"),
+         case(edit % "e80" + "x,dump", line_break_name),
          lambda h, s: "M GET Get user" in changes(s) and "New collection" not in changes(s)),
         ("GTE81 Edge: with a repository inside the workspace, a change to a request is still committed",
          case(edit % "e81" + "gitmsg:with a nested repository,gitcommit,gitwait,x,dump", nested),
@@ -372,6 +421,12 @@ def git_cases(tmp):
          lambda h, s: field(s, "sidebar_width").startswith("Some(264.0)")),
         ("GTE87 Edge: after a first Connect that failed, a second Connect brings the team's collections (Git that starts on main)",
          no_remote_yet(main), lambda h, s: "tree Shop Backend" in s, {"env": main}),
+        ("GTE90 Edge: Push when the remote has every commit says so, and doesn't say a commit was pushed",
+         case(start + "gitpush,gitwait,x,gitwait,x,gitpush,gitwait,x,dump"),
+         lambda h, s: "Nothing to push" in toasts(s) and toasts(s).count("Pushed ") == 1),
+        ("GTN90 Negative: a tab with edits closed during a merge stays open, and says why",
+         case("x,tab:1,seturl:http://x.test/gtn90,x,x,closeall,x,x,dump", conflict),
+         lambda h, s: "Get user" in tabs(s) and "stays open" in toasts(s)),
     ]
     return C.run_cases(tmp, "git5", cases)
 
@@ -553,8 +608,15 @@ def update_cases(tmp):
     paused_base, paused_seen = C.H.update_server(served)
     deaf = files_server(served, cut_first=True)
     secure = files_server(served, tls=C.make_cert(os.path.join(d, "certs")))
-    plat = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
-    app = "Funnel/Funnel.app/Contents/marker.txt"
+    # What the updater looks for after unpacking: the bundle on macOS, the executable elsewhere.
+    mac = sys.platform == "darwin"
+    APP = "Funnel.app" if mac else "funnel" + C.H.EXE
+    if mac:
+        plat = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
+    else:
+        plat = "windows-x64" if os.name == "nt" else "linux-x64"
+    inside = lambda folder="Funnel": folder + ("/Funnel.app/Contents/marker.txt" if mac else "/" + APP)
+    app = inside()
 
     def archive(name, entries, fill=0):
         path = os.path.join(served, name)
@@ -562,7 +624,8 @@ def update_cases(tmp):
             for entry, text in entries:
                 z.writestr(entry, text)
             if fill:  # doesn't compress, so a slow download lasts
-                z.writestr("Funnel/Funnel.app/Contents/filler.bin", bytes(random.Random(5).getrandbits(8) for _ in range(fill)))
+                z.writestr("Funnel/Funnel.app/Contents/filler.bin" if mac else "Funnel/filler.bin",
+                           bytes(random.Random(5).getrandbits(8) for _ in range(fill)))
         return name
 
     good = archive("good.zip", [(app, "new")])
@@ -594,7 +657,7 @@ def update_cases(tmp):
     manifest("leadzero", version="09.9.9")
     manifest("slip", archive("slip.zip", [(app, "new"), ("../../escaped88.txt", "out"), ("Funnel/../../../escaped88b.txt", "out")]))
     manifest("nochannel", channel=None)
-    manifest("deep", archive("deep.zip", [("Funnel/inner/Funnel.app/Contents/marker.txt", "new")]))
+    manifest("deep", archive("deep.zip", [(inside("Funnel/inner"), "new")]))
     manifest("slowly", big, url=base + "/slow/" + big)  # not "slow": the server reads /slow/… as a speed
     manifest("paused", big, url=paused_base + "/slow/" + big)
     manifest("deaf", big, url=deaf + "/" + big)
@@ -622,18 +685,21 @@ def update_cases(tmp):
             return steps
         return setup
 
-    def payload(home, where=("updates", "staged-99.0.0", "Funnel.app")):
-        folder = os.path.join(home, *where)
-        write(os.path.join(folder, "keep.txt"), "keep")
-        return folder
+    def payload(home, where=("updates", "staged-99.0.0", APP)):
+        path = os.path.join(home, *where)
+        write(os.path.join(path, "keep.txt") if mac else path, "keep")  # a bundle is a folder, an executable a file
+        return path
 
     def outside(home):
-        write(os.path.join(home, "installed", "Funnel.app", "Contents", "marker.txt"), "old")
+        installed = os.path.join(home, "installed", APP)
+        write(os.path.join(installed, "Contents", "marker.txt") if mac else installed, "old")
         return {"version": "99.0.0", "payload": payload(home, ("precious",)), "notes": "- n"}
 
     def still_there(h, s):
         time.sleep(4)  # the installer waits for Funnel to quit, then moves things
-        return read(os.path.join(h, "precious", "keep.txt")) == "keep"
+        installed = os.path.join(h, "installed", APP)
+        return (read(os.path.join(h, "precious", "keep.txt") if mac else os.path.join(h, "precious")) == "keep"
+                and read(os.path.join(installed, "Contents", "marker.txt") if mac else installed) == "old")
 
     def part(size, text=b"junk"):
         def setup(home):
@@ -654,7 +720,7 @@ def update_cases(tmp):
         write(updates(home), "a file where the updates folder goes")
         return twice
 
-    target = lambda name: {"FUNNEL_UPDATE_TARGET": os.path.join(tmp, "ne", "updates5", name, "installed", "Funnel.app")}
+    target = lambda name: {"FUNNEL_UPDATE_TARGET": os.path.join(tmp, "ne", "updates5", name, "installed", APP)}
     cases = [
         ("UPN71 Negative: a beta manifest put under the stable name isn't offered on Stable", check,
          lambda h, s: alive(s) and "9.9.9" not in everything(s), env("wrongchan")),
@@ -669,10 +735,10 @@ def update_cases(tmp):
         ("UPN76 Negative: a half-written staged.json isn't an update that is ready", with_staged(lambda home: '{"version": "99.0.0", "payl'),
          lambda h, s: alive(s) and "Ready" not in st(s), env("none")),
         ("UPN77 Negative: a staged update whose folder is gone isn't ready",
-         with_staged(lambda home: {"version": "99.0.0", "payload": updates(home, "staged-99.0.0", "Funnel.app"), "notes": ""}),
+         with_staged(lambda home: {"version": "99.0.0", "payload": updates(home, "staged-99.0.0", APP), "notes": ""}),
          lambda h, s: alive(s) and "Ready" not in st(s), env("none")),
         ("UPN78 Negative: a staged update older than this version is cleaned up, not offered",
-         with_staged(lambda home: {"version": "0.0.1", "payload": payload(home, ("updates", "staged-0.0.1", "Funnel.app")), "notes": ""}),
+         with_staged(lambda home: {"version": "0.0.1", "payload": payload(home, ("updates", "staged-0.0.1", APP)), "notes": ""}),
          lambda h, s: alive(s) and "Ready" not in st(s) and not os.path.exists(updates(h)), env("none")),
         ("UPN79 Negative: a staged.json that points outside the updates folder is never moved into Funnel's place",
          with_staged(outside, "x,dump,restartupdate,x,x"), still_there, env("none", **target("UPN79"))),
@@ -694,8 +760,8 @@ def update_cases(tmp):
                                     if os.sep + "updates" + os.sep not in p] == [], env("slip")),
         # ---- edge
         ("UPE71 Edge: a manifest with no channel is read as Stable", twice, lambda h, s: ready(s), env("nochannel")),
-        ("UPE72 Edge: the staged update is the .app inside the archive", twice,
-         lambda h, s: ready(s) and json.loads(staged(h) or "{}").get("payload", "").endswith(os.path.join("Funnel", "Funnel.app")), env("ok")),
+        ("UPE72 Edge: the staged update is the %s inside the archive" % (".app" if mac else "executable"), twice,
+         lambda h, s: ready(s) and json.loads(staged(h) or "{}").get("payload", "").endswith(os.path.join("Funnel", APP)), env("ok")),
         ("UPE73 Edge: a leftover partial download bigger than the update is thrown away", part(lambda n: n + 500),
          lambda h, s: ready(s), env("ok")),
         ("UPE74 Edge: a leftover partial download of the right size but wrong bytes fails once, then Try again works",
@@ -754,12 +820,12 @@ def layout_cases(tmp):
     def read_only(home):
         ro = os.path.join(home, "ro")
         os.makedirs(ro)
-        os.chmod(ro, 0o555)
+        C.no_write(ro)
         write(os.path.join(home, "settings.json"), json.dumps({"workspace_dir": ro}))
         return "sample,x,x,dump"
 
     def said_so(h, s):
-        os.chmod(os.path.join(h, "ro"), 0o755)
+        C.allow(os.path.join(h, "ro"))
         return alive(s) and (toasts(s) != "[]" or "an't" in field(s, "status"))
 
     def below_only(home):
@@ -799,8 +865,9 @@ def layout_cases(tmp):
          lambda h, s: alive(s) and "not_a_repo=true" in s and "r" * 1000 in settings(h)),
         ("LYN88 Negative: a workspace folder that can't be written says so and keeps running", read_only, said_so),
         # Slow in a debug build: each of the last steps draws every letter again, five times as large.
+        # About 260 s alone, longer beside other cases.
         ("LYN89 Negative: zooming in with Cmd and + forty times (500%, a window narrower than the sidebar) doesn't stop the app",
-         "sample,tab:1,x," + zoom_in + ",x,dump", open_ok, {"timeout": 300}),
+         "sample,tab:1,x," + zoom_in + ",x,dump", open_ok, {"timeout": 600}),
         # ---- edge
         ("LYE71 Edge: at 150% the sidebar, the divider and the window's edge stay in that order",
          settings_file({"ui_scale": 1.5}, opened),
@@ -924,6 +991,9 @@ def palette_cases(tmp):
         ("PLE86 Edge: istanbul typed in small letters finds İstanbul API",
          "sample,tab:1,renamereq:İstanbul API,x,x,tab:2,x," + choose("istanbul") + "dump",
          lambda h, s: field(s, "active") == 'Some("İstanbul API")'),
+        ("PLE87 Edge: Use environment from the palette says which one is used now, as every other way does",
+         "sample,x," + choose("use environment production") + "dump",
+         lambda h, s: field(s, "env") == 'Some("Production")' and "Now using Production" in toasts(s)),
     ]
     return C.run_cases(tmp, "palette5", cases)
 

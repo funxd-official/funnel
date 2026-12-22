@@ -234,7 +234,7 @@ pub(super) fn saved_toast(title: &str, path: PathBuf, pages: usize, bytes: u64) 
         .unwrap_or_default();
     let mut facts = vec![short_folder(&path)];
     if pages > 0 {
-        facts.push(format!("{pages} pages"));
+        facts.push(crate::ui::kit::plural(pages, "page"));
     }
     facts.push(size_label(bytes));
     Toast {

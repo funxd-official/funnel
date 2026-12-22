@@ -5,18 +5,24 @@ use crate::runtime::AppEvent;
 use crate::state::{AppState, Dialog, RunState, StatusKind, TabId, WsDir, WsStatus};
 use funnel_application::import::curl;
 use funnel_application::ports::{Phase, ProgressSink, WsConnection, WsEvent, WsEventSink};
-use funnel_application::services::prepare::prepare_http;
+use funnel_application::services::prepare::{prepare_grpc, prepare_http};
 use funnel_application::SendContext;
+use funnel_domain::env_save::{self, SaveOutcome};
 use funnel_domain::{RequestError, RequestKind, Response};
 use std::sync::Arc;
 use std::time::Instant;
 
 impl Controller {
     pub(super) fn send(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool) {
+        self.send_with(state, tab_id, confirmed, true);
+    }
+
+    /// Send, running the request's scripts unless `scripts` is false.
+    pub(super) fn send_with(&mut self, state: &mut AppState, tab_id: TabId, confirmed: bool, scripts: bool) {
         let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.is_sending() {
+        if tab.is_sending() || tab.example.is_some() {
             return;
         }
         if matches!(tab.draft.kind, RequestKind::WebSocket(_)) {
@@ -26,28 +32,59 @@ impl Controller {
                 self.ws_connect(state, tab_id)
             };
         }
-        if !confirmed && state.settings.confirm_production && tab.draft.is_mutating() {
-            if let Some(env) = state.envs.active_env().filter(|e| e.protected) {
-                let method = match &tab.draft.kind {
-                    RequestKind::Http(h) => h.method.as_str().to_string(),
-                    _ => "this call".into(),
-                };
-                state.dialog = Some(Dialog::ConfirmProduction {
-                    tab: tab_id,
-                    method,
-                    env: env.name.clone(),
-                });
+        let draft = tab.draft.clone();
+        if !confirmed && ask_production(state, tab_id, &draft, scripts) {
+            return;
+        }
+
+        // Before request: it may set values (used below), change this send or stop it.
+        let (changes, local) = if scripts {
+            match self.run_before(state, tab_id) {
+                super::scripts::Before::Send { request, local } => (request, local),
+                super::scripts::Before::Stop => return,
+            }
+        } else {
+            (None, Vec::new())
+        };
+        if !scripts {
+            if let Some(t) = state.tab_mut(tab_id) {
+                t.view.console = vec![crate::state::ConsoleLine {
+                    phase: "request",
+                    kind: crate::state::ConsoleKind::Note,
+                    text: "Sent without scripts".into(),
+                    detail: String::new(),
+                }];
+                t.view.script_failed = None;
+            }
+        }
+        let Some(tab) = state.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut request = tab.draft.clone();
+        if let Some(to) = &changes {
+            to.apply_to(&mut request);
+            // A script that turned a GET into a POST is asked about like any POST
+            // (once confirmed, the script runs again and makes the same change).
+            if !confirmed && ask_production(state, tab_id, &request, scripts) {
                 return;
             }
         }
-
-        let request = tab.draft.clone();
         let name = request.name.clone();
+        let mut scope = state.envs.scope();
+        for (k, v) in local {
+            let secret = funnel_domain::environment::looks_secret(&k);
+            scope.insert(k, v, secret);
+        }
+        let grpc_host = match &request.kind {
+            RequestKind::Grpc(g) => Some(scope.interpolate(g.address.trim()).0),
+            _ => None,
+        };
         let ctx = SendContext {
-            scope: state.envs.scope(),
+            scope,
             settings: state.settings.clone(),
             environment: state.envs.active_env().map(|e| e.name.clone()),
         };
+        let env = state.envs.active_env().map(|e| e.id);
         let job = state.next_job_id();
         let service = self.services.requests.clone();
         let emitter = self.runtime.emitter();
@@ -60,7 +97,14 @@ impl Controller {
             })
         });
         let handle = self.runtime.spawn(async move {
-            let result = service.send(request, ctx, progress).await;
+            let mut work = tokio::task::JoinSet::new();
+            work.spawn(async move { service.send(request, ctx, progress).await });
+            let result = match work.join_next().await {
+                Some(Ok(result)) => result,
+                _ => Err(RequestError::Other(
+                    "Funnel hit a bug while handling this request.".into(),
+                )),
+            };
             emitter.emit(AppEvent::Finished {
                 tab: tab_id,
                 job,
@@ -72,11 +116,16 @@ impl Controller {
             tab.preview = false;
             tab.view.banner_closed = false;
             tab.view.show_full_body = false;
+            // Without a script's changes: they can hold a secret's value.
+            tab.view.sent = Some(tab.draft.clone());
             tab.view.run = RunState::Sending {
                 job,
                 started: Instant::now(),
+                env,
+                grpc_host,
                 phases: Vec::new(),
                 handle,
+                scripts,
             };
         }
         state.set_status(format!("Sending {name}…"), StatusKind::Busy);
@@ -189,7 +238,7 @@ impl Controller {
             Ok(()) => tab
                 .view
                 .ws
-                .push(WsDir::Sent, compact_json(&text), chrono::Local::now(), keep),
+                .push(WsDir::Sent, scope.mask(&text), chrono::Local::now(), keep),
             Err(e) => tab.view.ws.push(WsDir::Error, e, chrono::Local::now(), keep),
         }
     }
@@ -217,30 +266,13 @@ impl Controller {
         let RequestKind::Grpc(g) = &tab.draft.kind else {
             return;
         };
-        let scope = state.envs.scope();
-        let resolve = |s: &str| scope.interpolate(s).0;
-        let mut parts = vec!["grpcurl".to_string()];
-        if !g.tls {
-            parts.push("-plaintext".into());
-        }
-        for m in g.metadata.iter().filter(|m| m.enabled) {
-            parts.push(format!("-H '{}: {}'", m.key, resolve(&m.value)));
-        }
-        for file in &g.proto_files {
-            if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-                parts.push(format!(
-                    "-import-path '{}' -proto '{}'",
-                    dir.display(),
-                    name.to_string_lossy()
-                ));
+        match prepare_grpc(g, &state.envs.scope(), &state.settings) {
+            Ok(p) => {
+                ctx.copy_text(curl::to_grpcurl(&p));
+                state.toast("Copied as grpcurl");
             }
+            Err(e) => state.toast_error(e.sentence()),
         }
-        let body = compact_json(&resolve(&g.message)).replace('\'', r"'\''");
-        parts.push(format!("-d '{body}'"));
-        parts.push(resolve(&g.address));
-        parts.push(format!("{}/{}", g.service, g.method));
-        ctx.copy_text(parts.join(" "));
-        state.toast("Copied as grpcurl");
     }
 
     pub(super) fn save_response(&mut self, state: &mut AppState, tab_id: TabId) {
@@ -250,10 +282,15 @@ impl Controller {
         let RunState::Done(resp) = &tab.view.run else {
             return;
         };
-        let default_name = format!("{}.json", tab.draft.name.replace(['/', '\\', ' '], "-"));
-        if let Some(path) = rfd::FileDialog::new().set_file_name(default_name).save_file() {
-            match std::fs::write(&path, &resp.body) {
-                Ok(()) => state.toast(format!("Saved to {}", path.display())),
+        // The body as received; the extension follows the content-type.
+        let live = crate::examples::live(resp);
+        if let Some(path) = funnel_save_response::ui::pick_save_path(&live) {
+            match funnel_save_response::export::save_to(&path, &live) {
+                Ok(()) => {
+                    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    let toast = super::report::saved_toast("Response saved", path, 0, bytes);
+                    state.toasts.push(toast);
+                }
                 Err(e) => state.toast_error(format!("Couldn't save: {e}")),
             }
         }
@@ -348,26 +385,159 @@ pub(super) fn on_progress(state: &mut AppState, tab: TabId, job: u64, phase: Pha
     }
 }
 
-pub(super) fn on_finished(state: &mut AppState, tab: TabId, job: u64, result: Result<Response, RequestError>) {
+pub(super) fn on_finished(
+    state: &mut AppState,
+    tab: TabId,
+    job: u64,
+    result: Result<Response, RequestError>,
+    runner: &dyn funnel_application::ports::ScriptRunner,
+) {
     let Some(t) = state.tab_mut(tab) else {
         return;
     };
-    if !matches!(&t.view.run, RunState::Sending { job: j, .. } if *j == job) {
-        return;
-    }
+    let (env, scripts, grpc_host) = match &t.view.run {
+        RunState::Sending {
+            job: j,
+            env,
+            scripts,
+            grpc_host,
+            ..
+        } if *j == job => (*env, *scripts, grpc_host.clone()),
+        _ => return,
+    };
     let failed = match &result {
         Ok(r) => !r.status.is_success(),
         Err(_) => true,
     };
+    let saves = match &result {
+        Ok(r) => env_save::run(&t.draft.captures, r),
+        Err(_) => Vec::new(),
+    };
+    let from = t.draft.name.clone();
+    // Normal gRPC was refused and gRPC-Web answered: Auto goes straight there next time.
+    // (The server it was sent to: the tab and the environment may have changed since.)
+    let switched = grpc_host.filter(|_| result.as_ref().is_ok_and(|r| r.switched_to_grpc_web()));
     t.view.run = match result {
         Ok(r) => RunState::Done(r),
         Err(e) => RunState::Failed(e),
     };
     t.view.response_pane = crate::state::ResponsePane::Body;
+    t.view.banner_since = Some(Instant::now());
     if failed {
         state.set_status("Last request failed", StatusKind::Error);
     } else {
         state.set_status("Ready", StatusKind::Normal);
+    }
+    apply_captures(state, saves, env, &from);
+    if let Some(host) = switched {
+        if !state.settings.grpc_web_hosts.contains(&host) {
+            state.settings.grpc_web_hosts.push(host);
+            state.mark_settings_dirty();
+        }
+    }
+    if scripts {
+        if let Some(RunState::Done(r)) = state.tab_mut(tab).map(|t| &t.view.run) {
+            let r = r.clone();
+            super::scripts::run_after(runner, state, tab, &r, env);
+        }
+    }
+}
+
+/// The active environment's name, when it's protected and sending to it asks.
+pub(super) fn protected_env(state: &AppState) -> Option<String> {
+    let env = state.envs.active_env().filter(|e| e.protected)?;
+    state.settings.confirm_production.then(|| env.name.clone())
+}
+
+/// A change sent to a protected environment asks first: shows the dialog and
+/// returns true when it does.
+fn ask_production(state: &mut AppState, tab: TabId, request: &funnel_domain::Request, scripts: bool) -> bool {
+    if !request.is_mutating() {
+        return false;
+    }
+    let Some(env) = protected_env(state) else {
+        return false;
+    };
+    let method = match &request.kind {
+        RequestKind::Http(h) => h.method.as_str().to_string(),
+        _ => "this call".into(),
+    };
+    state.dialog = Some(Dialog::ConfirmProduction {
+        tab,
+        method,
+        env,
+        scripts,
+    });
+    true
+}
+
+/// Write what the request's Capture rules found into `env`, and say so.
+/// The values are marked `auto`, from the request `from`, with the time.
+pub(super) fn apply_captures(
+    state: &mut AppState,
+    saves: Vec<SaveOutcome>,
+    env: Option<funnel_domain::EnvironmentId>,
+    from: &str,
+) {
+    if saves.is_empty() {
+        return;
+    }
+    let Some(id) = env else {
+        state.toast_error("No environment is active, so nothing was saved. Choose one in Env.");
+        return;
+    };
+    let Some(env) = state
+        .envs
+        .environments
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| (e.id, e.name.clone()))
+    else {
+        state.toast_error("The environment this request was sent with is gone, so nothing was saved.");
+        return;
+    };
+    let mut saved = Vec::new();
+    let mut missing = Vec::new();
+    let mut found_nothing = Vec::new();
+    for outcome in saves {
+        match outcome {
+            SaveOutcome::Saved { variable, value } => {
+                if !env_save::valid_variable(&variable) {
+                    missing.push(format!("\"{variable}\" isn't a valid variable name"));
+                    continue;
+                }
+                state.envs.set_value(env.0, &variable, &value);
+                if let Some(v) = state.envs.variables.iter_mut().find(|v| v.name == variable) {
+                    v.auto.insert(
+                        env.0,
+                        funnel_domain::environment::AutoSource {
+                            from: from.to_string(),
+                            at: chrono::Utc::now(),
+                        },
+                    );
+                }
+                if !saved.contains(&variable) {
+                    saved.push(variable);
+                }
+            }
+            SaveOutcome::Missing { variable, source } => {
+                missing.push(format!("{variable}: no {source} in the response"));
+                found_nothing.push(variable);
+            }
+        }
+    }
+    if !saved.is_empty() {
+        state.mark_envs_dirty();
+        state.toast(format!("Saved {} to {}", saved.join(", "), env.1));
+    }
+    if !missing.is_empty() {
+        // Not when another rule did save that variable just now.
+        let kept = if found_nothing.iter().any(|v| saved.contains(v)) {
+            ""
+        } else {
+            ", kept the old value"
+        };
+        state.toast_error(format!("Not saved{kept} · {}", missing.join(" · ")));
     }
 }
 
@@ -430,12 +600,6 @@ pub(super) fn on_ws_event(state: &mut AppState, tab: TabId, attempt: u64, event:
             ws.status = WsStatus::Closed { reason };
         }
     }
-}
-
-fn compact_json(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| text.to_string())
 }
 
 /// The new method's example with values copied from the old message for

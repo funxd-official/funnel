@@ -40,7 +40,7 @@ async fn websocket_echo_round_trip() {
 async fn http_post_json() {
     use funnel_application::ports::{HttpTransport, PreparedBody, PreparedHttp};
     use funnel_infrastructure::ReqwestHttpTransport;
-    let resp = ReqwestHttpTransport
+    let resp = ReqwestHttpTransport::default()
         .send(
             PreparedHttp {
                 method: "POST".into(),
@@ -80,6 +80,7 @@ async fn grpc_unary_with_tls() {
                 metadata: Vec::new(),
                 timeout: Duration::from_secs(20),
                 max_message_bytes: 4 << 20,
+                transport: Default::default(),
             },
             Arc::new(|_| {}),
         )

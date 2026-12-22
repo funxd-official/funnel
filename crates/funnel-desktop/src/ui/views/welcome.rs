@@ -8,7 +8,7 @@ use egui::{pos2, vec2, Align2, Color32, Margin, Rect, RichText, Sense, StrokeKin
 
 pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     let area = ui.available_rect_before_wrap();
-    let width = 688.0_f32.min(area.width() - 48.0);
+    let width = 688.0_f32.min(area.width() - 48.0).max(0.0);
     let top = area.min.y + (area.height() - 400.0).max(0.0) * 0.42;
     let rect = Rect::from_min_size(pos2(area.center().x - width / 2.0, top), vec2(width, 400.0));
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -32,7 +32,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     ui.add_space(26.0);
 
     let gap = 14.0;
-    let card_w = (width - gap * 2.0) / 3.0;
+    let card_w = ((width - gap * 2.0) / 3.0).max(0.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         if card(
@@ -108,7 +108,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         },
     );
     ui.add_space(26.0);
-    const LINKS: [&str; 3] = ["Try a sample collection", "Import from Postman", "View shortcuts ?"];
+    const LINKS: [&str; 3] = ["Try a sample collection", "Import a collection", "View shortcuts ?"];
     let gap = 24.0;
     let links_w: f32 = LINKS
         .iter()

@@ -13,6 +13,7 @@ use crate::ui::kit::{
 };
 use crate::ui::theme::{c, font, stroke, tint};
 use crate::ui::views::accounts::{avatar, status_chip};
+use crate::ui::views::common::elided_text;
 use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense, StrokeKind, Ui};
 use funnel_application::services::git::{Change, SwitchMode};
 use funnel_domain::accounts::{Account, AccountStatus, Provider, SignInMethod};
@@ -62,7 +63,7 @@ fn option_card(
 ) -> bool {
     let w = ui.available_width();
     let desc_g = ui.painter().layout(desc.into(), font::sans(11.5), c::MUTED, w - 54.0);
-    let h = 30.0 + desc_g.size().y;
+    let h = 38.0 + desc_g.size().y;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let (fill, border) = if selected {
         (tint(c::ACCENT, 16), c::ACCENT)
@@ -80,9 +81,14 @@ fn option_card(
         ui.painter().circle_filled(dot, 3.5, c::ACCENT);
     }
     let alpha = if enabled { 1.0 } else { 0.5 };
-    let t = ui
-        .painter()
-        .layout_no_wrap(title.into(), font::strong(12.5), title_color.gamma_multiply(alpha));
+    let title_w = w - 52.0 - if tag.is_some() { 110.0 } else { 0.0 };
+    let t = elided(
+        ui,
+        title,
+        font::strong(12.5),
+        title_color.gamma_multiply(alpha),
+        title_w,
+    );
     let tw = t.size().x;
     ui.painter()
         .galley(pos2(rect.left() + 38.0, rect.top() + 10.0), t, c::TEXT);
@@ -643,8 +649,10 @@ fn account_card(ui: &mut Ui, a: &Account, sub: &str, chip: bool) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let name = if a.name.is_empty() { &a.user } else { &a.name };
-                    ui.label(RichText::new(name).font(font::strong(13.0)).color(c::TEXT));
-                    ui.label(RichText::new(sub).font(font::mono(11.5)).color(c::MUTED));
+                    // A long name is cut before the chip on the right.
+                    let chip_w = if chip { 130.0 } else { 0.0 };
+                    elided_text(ui, name, font::strong(13.0), c::TEXT, chip_w);
+                    elided_text(ui, sub, font::mono(11.5), c::MUTED, chip_w);
                 });
                 if chip {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -710,7 +718,7 @@ pub fn account_confirm(ctx: &egui::Context, account: Option<&Account>, remove: b
                             Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).font(font::sans(12.5)).color(c::TEXT));
+                                    elided_text(ui, name, font::sans(12.5), c::TEXT, 280.0);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let g = elided(ui, remote, font::mono(11.5), c::MUTED, 260.0);
                                         ui.label(g);
@@ -951,14 +959,18 @@ pub fn discard(ctx: &egui::Context, git: &GitState, key: &ItemKey, out: &mut Vec
                                 Frame::new().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(vec2(64.0, 16.0), Sense::hover());
-                                        ui.painter().text(
-                                            r.left_center(),
-                                            Align2::LEFT_CENTER,
-                                            section.to_uppercase(),
+                                        let half = ui.available_width() * 0.5;
+                                        let g = elided(
+                                            ui,
+                                            &section.to_uppercase(),
                                             font::strong(font::CAPTION),
                                             c::DIM,
+                                            half,
                                         );
+                                        let (r, _) =
+                                            ui.allocate_exact_size(vec2(g.size().x.max(64.0), 16.0), Sense::hover());
+                                        ui.painter()
+                                            .galley(r.left_center() - vec2(0.0, g.size().y / 2.0), g, c::DIM);
                                         let g = elided(ui, text, font::mono(12.0), c::TEXT, ui.available_width());
                                         ui.label(g);
                                     });
@@ -1066,6 +1078,7 @@ pub fn new_branch(ctx: &egui::Context, d: &mut NewBranchDialog, git: &GitState, 
                 let label = d.starts.get(d.start).map(|(l, _)| l.clone()).unwrap_or_default();
                 egui::ComboBox::from_id_salt("branch_start")
                     .width(w)
+                    .truncate()
                     .selected_text(RichText::new(label).font(font::mono(12.0)))
                     .show_ui(ui, |ui| {
                         for (i, (l, _)) in d.starts.iter().enumerate() {
@@ -1248,13 +1261,7 @@ pub fn switch(ctx: &egui::Context, d: &mut SwitchDialog, git: &GitState, out: &m
 
 // ------------------------------------------------------------------ 21.11
 
-pub fn fill_env(
-    ctx: &egui::Context,
-    d: &mut FillEnvDialog,
-    envs: &EnvironmentSet,
-    users: &dyn Fn(&str) -> usize,
-    out: &mut Vec<Action>,
-) -> bool {
+pub fn fill_env(ctx: &egui::Context, d: &mut FillEnvDialog, envs: &EnvironmentSet, out: &mut Vec<Action>) -> bool {
     let missing = |id| envs.empty_in(id);
     modal(ctx, "fill_env", 600.0, "Fill in environment values", None, |ui| {
         Frame::new()
@@ -1326,7 +1333,7 @@ pub fn fill_env(
                                                 .font(font::mono(12.0))
                                                 .color(c::ACCENT),
                                         );
-                                        let n = users(&v.name);
+                                        let n = d.users.get(&v.name).copied().unwrap_or(0);
                                         let hint = match (v.secret, v.description.is_empty(), n) {
                                             (true, false, _) => format!("secret · {}", v.description),
                                             (true, true, _) => "secret".to_string(),
@@ -1433,4 +1440,153 @@ pub fn fill_env(
             },
         );
     })
+}
+
+// ------------------------------------------------------------------ change repository
+
+/// Switching repository with uncommitted changes (22.8): Commit · Stash · Cancel.
+pub fn switch_repo(ctx: &egui::Context, path: &std::path::Path, git: &GitState, out: &mut Vec<Action>) -> bool {
+    let target = git
+        .recent
+        .iter()
+        .find(|r| r.path == path)
+        .map(|r| r.describe(false, &git.accounts).0)
+        .unwrap_or_else(|| path.display().to_string());
+    let n = git.changes().len();
+    let message = if git.message.trim().is_empty() {
+        crate::controller::suggest_message(git.changes())
+    } else {
+        git.message.trim().lines().next().unwrap_or_default().to_string()
+    };
+    modal(
+        ctx,
+        "switch_repo",
+        480.0,
+        &format!("Switch to {target}?"),
+        Some(&format!(
+            "You have {} here. What should happen to {}?",
+            plural(n, "uncommitted change"),
+            if n == 1 { "it" } else { "them" }
+        )),
+        |ui| {
+            body(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let row = |ui: &mut Ui, title: &str, text: &str| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(RichText::new(title).font(font::strong(12.5)).color(c::TEXT));
+                        ui.label(RichText::new(text).font(font::sans(12.5)).color(c::SOFT));
+                    });
+                };
+                row(ui, "Commit", &format!(" · saved in Git as “{message}”, then switch."));
+                row(
+                    ui,
+                    "Stash",
+                    " · set aside; they come back when you open this workspace again.",
+                );
+                row(ui, "Cancel", " · stay here.");
+            });
+            foot(
+                ui,
+                out,
+                |_, _| {},
+                |ui, out| {
+                    if primary_button_enabled(ui, "Commit", true).clicked() {
+                        out.push(Action::SwitchRepoCommit);
+                    }
+                    if secondary_button(ui, "Stash").clicked() {
+                        out.push(Action::SwitchRepoStash);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        out.push(Action::CloseDialog);
+                    }
+                },
+            );
+        },
+    )
+}
+
+/// Disconnect (22.9).
+pub fn disconnect(ctx: &egui::Context, git: &GitState, workspace: &str, out: &mut Vec<Action>) -> bool {
+    let (repo, provider) = match (git.remote_repo(), git.provider()) {
+        (Some(r), Some(p)) => (r.display_path(p), p.name().to_string()),
+        (Some(r), None) => (r.path.clone(), r.host.clone()),
+        _ => ("the remote".to_string(), "the server".to_string()),
+    };
+    let n = git.changes().len();
+    let mut close = false;
+    let closed = modal(
+        ctx,
+        "disconnect",
+        500.0,
+        &format!("Disconnect {workspace} from Git?"),
+        None,
+        |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 0,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let t = |s: &str| RichText::new(s).font(font::sans(12.5)).color(c::MUTED);
+                        ui.label(t("Funnel stops syncing this folder with "));
+                        ui.label(RichText::new(&repo).font(font::mono_strong(12.0)).color(c::TEXT));
+                        ui.label(t(&format!(" on {provider}.")));
+                    });
+                });
+            body(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                outcome(
+                    ui,
+                    true,
+                    "Collections, requests, environments and scenarios stay on this computer.",
+                );
+                outcome(ui, true, &format!("Nothing is deleted on {provider}."));
+                outcome(
+                    ui,
+                    true,
+                    "Git history is kept, so you can reconnect later from the Git tab.",
+                );
+                if n > 0 {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new("!").font(font::strong(12.5)).color(c::ACCENT));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                RichText::new(plural(n, "change"))
+                                    .font(font::strong(12.5))
+                                    .color(c::TEXT),
+                            );
+                            ui.label(
+                                RichText::new(" is not committed. It stays as a normal local edit.")
+                                    .font(font::sans(12.5))
+                                    .color(c::TEXT),
+                            );
+                        });
+                    });
+                }
+            });
+            foot(
+                ui,
+                out,
+                |ui, _| {
+                    muted(ui, "Want to keep syncing? Commit first.");
+                },
+                |ui, out| {
+                    if danger_button(ui, "Disconnect").clicked() {
+                        out.push(Action::ConfirmDisconnect);
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        close = true;
+                    }
+                },
+            );
+        },
+    );
+    closed || close
 }

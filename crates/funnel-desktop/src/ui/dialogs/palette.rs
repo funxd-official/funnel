@@ -1,9 +1,9 @@
 //! ⌘K command palette: every menu action plus every request, fuzzy-matched.
 
 use crate::actions::Action;
-use crate::state::{AppState, Dialog, Section, SettingsPage};
+use crate::state::{AppState, Dialog, Section, SettingsPage, Tool, ToolAction};
 use crate::ui::theme::{badge_color, c, font, stroke};
-use egui::{vec2, Align2, Frame, Margin, RichText, Sense};
+use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense};
 
 struct Entry {
     badge: String,
@@ -36,14 +36,28 @@ fn entries(state: &AppState) -> Vec<Entry> {
         cmd("Go to Environments", Action::Section(Section::Env)),
         cmd("Go to Tests", Action::Section(Section::Tests)),
         cmd("Go to Git", Action::Section(Section::Git)),
+        cmd("Go to Tools", Action::Section(Section::Tools)),
+        cmd("Tools: Text Diff", Action::Tool(ToolAction::Show(Tool::TextDiff))),
+        cmd(
+            "Tools: Base64 text (encode, decode)",
+            Action::Tool(ToolAction::Show(Tool::Codec)),
+        ),
+        cmd("Tools: Base64 to file", Action::Tool(ToolAction::Show(Tool::Decode))),
+        cmd("Tools: File to Base64", Action::Tool(ToolAction::Show(Tool::Encode))),
         cmd("Settings", Action::OpenSettings(SettingsPage::Requests)),
         cmd("Keyboard shortcuts", Action::OpenShortcuts),
+        if state.settings.response_below {
+            cmd("Show the response on the right", Action::SetResponseBelow(false))
+        } else {
+            cmd("Show the response below", Action::SetResponseBelow(true))
+        },
         cmd("Clear history", Action::ClearHistory),
         cmd("Open data folder", Action::OpenDataFolder),
         cmd("Open workspace folder", Action::OpenWorkspaceFolder),
         cmd("Change workspace folder…", Action::ChooseWorkspace),
         cmd("Reload workspace from disk", Action::ReloadWorkspace),
         cmd("Close all tabs", Action::CloseAllTabs),
+        cmd("Reopen closed tab", Action::ReopenClosedTab),
         cmd("Save now", Action::SaveNow),
     ];
     if state.git.snapshot.is_some() {
@@ -61,6 +75,38 @@ fn entries(state: &AppState) -> Vec<Entry> {
     } else {
         list.push(cmd("Connect Git repository…", Action::OpenGitConnect));
     }
+    if let Some(run) = state.open_report() {
+        use crate::actions::ReportFormat;
+        list.insert(
+            0,
+            cmd("Export report (PDF)", Action::ExportReport(run, ReportFormat::Pdf)),
+        );
+        list.insert(
+            1,
+            cmd("Export report as HTML", Action::ExportReport(run, ReportFormat::Html)),
+        );
+        list.insert(
+            2,
+            cmd("Export report as JSON", Action::ExportReport(run, ReportFormat::Json)),
+        );
+        list.insert(
+            3,
+            cmd("Export report as CSV", Action::ExportReport(run, ReportFormat::Csv)),
+        );
+        list.insert(
+            4,
+            cmd("Copy report summary", Action::ExportReport(run, ReportFormat::Summary)),
+        );
+        if matches!(run, crate::actions::ReportRun::Load(_)) {
+            list.insert(
+                5,
+                cmd(
+                    "Copy terminal output",
+                    Action::ExportReport(run, ReportFormat::Terminal),
+                ),
+            );
+        }
+    }
     // The first command matches the page the user is looking at.
     let on_tests = state.section == Section::Tests;
     if let Some(suite) = state
@@ -74,11 +120,16 @@ fn entries(state: &AppState) -> Vec<Entry> {
             cmd(&format!("Run test \"{}\"", suite.name), Action::RunSuite(suite.id)),
         );
     }
-    if let Some(tab) = state.active_tab() {
+    if let Some(tab) = state.active_tab().filter(|t| t.example.is_none()) {
         if state.section == Section::Collections {
             list.insert(0, cmd("Send request", Action::Send(tab.id)));
         }
-        list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id)));
+        // Each kind of request has its own; a WebSocket has none.
+        match tab.draft.kind {
+            funnel_domain::RequestKind::Http(_) => list.push(cmd("Copy as cURL", Action::CopyAsCurl(tab.id))),
+            funnel_domain::RequestKind::Grpc(_) => list.push(cmd("Copy as grpcurl", Action::CopyAsGrpcurl(tab.id))),
+            _ => {}
+        }
         list.push(cmd(
             "Duplicate request",
             Action::Duplicate {
@@ -108,7 +159,7 @@ fn entries(state: &AppState) -> Vec<Entry> {
             badge: "ENV".into(),
             label: format!("Use environment {}", env.name),
             hint: "Environment".into(),
-            action: Action::SetActiveEnv(Some(env.id)),
+            action: Action::UseEnv(Some(env.id)),
         });
     }
     for col in &state.collections {
@@ -229,19 +280,22 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>) ->
                             badge_color(&e.badge),
                         );
                     }
-                    ui.painter().text(
-                        rect.left_center() + vec2(52.0, 0.0),
-                        Align2::LEFT_CENTER,
+                    // Hint on the right (at most 40%), the label cut with "…" before it.
+                    let hint = crate::ui::kit::elided(ui, &e.hint, font::sans(11.0), c::DIM, rect.width() * 0.4);
+                    let hint_x = rect.max.x - 12.0 - hint.size().x;
+                    ui.painter()
+                        .galley(pos2(hint_x, rect.center().y - hint.size().y / 2.0), hint, c::DIM);
+                    let label = crate::ui::kit::elided(
+                        ui,
                         &e.label,
                         font::sans(13.0),
                         c::TEXT,
+                        hint_x - 12.0 - (rect.min.x + 52.0),
                     );
-                    ui.painter().text(
-                        rect.right_center() - vec2(12.0, 0.0),
-                        Align2::RIGHT_CENTER,
-                        &e.hint,
-                        font::sans(11.0),
-                        c::DIM,
+                    ui.painter().galley(
+                        pos2(rect.min.x + 52.0, rect.center().y - label.size().y / 2.0),
+                        label,
+                        c::TEXT,
                     );
                     if row.clicked() {
                         chosen = Some(e.action.clone());

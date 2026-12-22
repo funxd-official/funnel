@@ -1,6 +1,7 @@
 use crate::ids::RequestId;
 use crate::url;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,15 +79,11 @@ impl HttpMethod {
             HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
         )
     }
-
-    pub fn usually_has_body(self) -> bool {
-        matches!(self, HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KeyValue {
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub enabled: bool,
     pub key: String,
     #[serde(default)]
@@ -97,6 +94,20 @@ pub struct KeyValue {
 
 fn enabled_default() -> bool {
     true
+}
+
+// Helpers that keep the YAML short: a value equal to what reading assumes
+// when it's missing isn't written.
+pub(crate) fn is_true(v: &bool) -> bool {
+    *v
+}
+
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub(crate) fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 impl KeyValue {
@@ -148,23 +159,28 @@ pub fn kv_to_json(rows: &[KeyValue]) -> String {
 /// nested object stays JSON. Descriptions and switched-off rows of `old`
 /// are kept.
 pub fn kv_from_json(text: &str, old: &[KeyValue]) -> Result<Vec<KeyValue>, String> {
-    let pairs: OrderedObject = serde_json::from_str(text).map_err(|e| {
+    let pairs: OrderedObject = serde_json::from_str(crate::without_bom(text)).map_err(|e| {
         if e.is_data() {
             "Expected an object like {\"key\": \"value\"}.".to_string()
         } else {
             format!("Line {}, column {}: {}", e.line(), e.column(), plain_json_error(&e))
         }
     })?;
-    let as_text = |v: &serde_json::Value| match v {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+    // A number stays as it was typed: read as a value, 1.10 would come back as 1.1.
+    // What only looks like JSON (half a surrogate pair, a number too big to
+    // count) is refused here, as it was when the whole text was read at once.
+    let as_text = |key: &str, raw: &RawValue| match serde_json::from_str(raw.get()) {
+        Ok(serde_json::Value::String(s)) => Ok(s),
+        Ok(serde_json::Value::Null) => Ok(String::new()),
+        Ok(serde_json::Value::Number(_)) => Ok(raw.get().to_string()),
+        Ok(other) => Ok(other.to_string()),
+        Err(e) => Err(format!("{key}: {}", plain_json_error(&e))),
     };
     let mut rows = Vec::new();
     for (key, value) in pairs.0 {
-        let values = match &value {
-            serde_json::Value::Array(items) => items.iter().map(as_text).collect(),
-            v => vec![as_text(v)],
+        let values: Vec<String> = match serde_json::from_str::<Vec<&RawValue>>(value.get()) {
+            Ok(items) => items.into_iter().map(|v| as_text(&key, v)).collect::<Result<_, _>>()?,
+            Err(_) => vec![as_text(&key, &value)?],
         };
         for value in values {
             let description = old
@@ -191,7 +207,7 @@ fn plain_json_error(e: &serde_json::Error) -> String {
 }
 
 /// A JSON object read in the order it was written.
-struct OrderedObject(Vec<(String, serde_json::Value)>);
+struct OrderedObject(Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for OrderedObject {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -205,7 +221,7 @@ impl<'de> Deserialize<'de> for OrderedObject {
 
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<OrderedObject, A::Error> {
                 let mut out = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                while let Some((k, v)) = map.next_entry::<String, Box<RawValue>>()? {
                     out.push((k, v));
                 }
                 Ok(OrderedObject(out))
@@ -287,25 +303,25 @@ impl RawType {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MultipartField {
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub enabled: bool,
     pub key: String,
     /// Text value, or the file path when `is_file` is set.
     #[serde(default)]
     pub value: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_file: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Body {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub kind: BodyKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub json: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub raw_type: RawType,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub form: Vec<KeyValue>,
@@ -374,6 +390,19 @@ impl Auth {
         !matches!(self, Auth::None)
     }
 
+    /// The header this auth sets (`Authorization`, or the API key's name).
+    pub fn header_name(&self) -> Option<&str> {
+        match self {
+            Auth::None
+            | Auth::ApiKey {
+                location: ApiKeyLocation::Query,
+                ..
+            } => None,
+            Auth::Bearer { .. } | Auth::Basic { .. } => Some("Authorization"),
+            Auth::ApiKey { key, .. } => Some(key),
+        }
+    }
+
     pub fn bearer() -> Self {
         Auth::Bearer {
             token: String::new(),
@@ -385,11 +414,11 @@ impl Auth {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HttpOptions {
     /// `None` means "use the Settings › Requests default".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub follow_redirects: bool,
-    #[serde(default = "enabled_default")]
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
     pub verify_tls: bool,
 }
 
@@ -414,11 +443,11 @@ pub struct HttpRequest {
     pub params: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub body: Body,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub auth: Auth,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub options: HttpOptions,
 }
 
@@ -470,16 +499,29 @@ impl HttpRequest {
         self.params = next;
     }
 
-    /// Rewrite the query string of `url` from the enabled `params`.
+    /// Rewrite the query string of `url` from the enabled `params`. A
+    /// parameter that didn't change stays as written (`debug`, `{{rest}}`,
+    /// `%E9`), and so does the `#fragment`.
     pub fn sync_url_from_params(&mut self) {
-        let (base, _) = url::split_query(&self.url);
-        let pairs: Vec<(String, String)> = self
-            .params
-            .iter()
-            .filter(|p| p.enabled && !p.key.is_empty())
-            .map(|p| (p.key.clone(), p.value.clone()))
+        let (before, fragment) = self.url.split_at(self.url.find('#').unwrap_or(self.url.len()));
+        let (base, query) = before.split_once('?').unwrap_or((before, ""));
+        let mut written: Vec<(&str, (String, String))> = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| (p, url::decode_pair(p)))
             .collect();
-        self.url = url::join_query(base, &pairs);
+        let mut query = String::new();
+        for p in self.params.iter().filter(|p| p.enabled) {
+            let pair = (p.key.clone(), p.value.clone());
+            let text = match written.iter().position(|(_, w)| *w == pair) {
+                Some(i) => written.remove(i).0.to_string(),
+                None if p.key.is_empty() => continue,
+                None => url::encode_pair(&p.key, &p.value),
+            };
+            query.push(if query.is_empty() { '?' } else { '&' });
+            query += &text;
+        }
+        self.url = format!("{base}{query}{fragment}");
     }
 
     /// Headers Funnel sets for the user. A user header with the same name
@@ -531,27 +573,70 @@ impl HttpRequest {
     }
 }
 
+/// How a gRPC call travels. Some servers sit behind a proxy that only
+/// passes gRPC-Web (one plain HTTP POST per call) through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrpcTransportKind {
+    /// Normal gRPC first; gRPC-Web when the server doesn't take it.
+    #[default]
+    Auto,
+    Grpc,
+    GrpcWeb,
+}
+
+impl GrpcTransportKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Grpc => "gRPC",
+            Self::GrpcWeb => "gRPC-Web",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GrpcRequest {
     /// `host:port`, may contain variables like `{{host}}`.
     pub address: String,
     /// .proto files that define the service.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proto_files: Vec<PathBuf>,
     /// Fully qualified service name, e.g. `orders.v1.OrderService`.
     pub service: String,
     pub method: String,
     /// Request message as JSON.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub tls: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub auth: Auth,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
+    /// `None`: the default from Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<GrpcTransportKind>,
+}
+
+impl GrpcRequest {
+    /// The one descriptor set the schema comes from (what Load services
+    /// stores), which the server can send again; none for `.proto` sources,
+    /// whose copy in the workspace no longer knows where it came from.
+    pub fn server_schema(&self) -> Option<&std::path::Path> {
+        match self.proto_files.as_slice() {
+            [one]
+                if one
+                    .extension()
+                    .is_some_and(|e| e == "binpb" || e == "pb" || e == "desc") =>
+            {
+                Some(one)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -559,7 +644,7 @@ pub struct WsRequest {
     pub url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<KeyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compose: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_messages: Vec<String>,
@@ -580,6 +665,13 @@ pub struct Request {
     pub name: String,
     #[serde(flatten)]
     pub kind: RequestKind,
+    /// Values copied into the active environment after a successful
+    /// response (Capture tab).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<crate::env_save::EnvSave>,
+    /// Before request / After response scripts (Scripts tab).
+    #[serde(default, skip_serializing_if = "crate::script::Scripts::is_empty")]
+    pub scripts: crate::script::Scripts,
 }
 
 impl Request {
@@ -588,6 +680,8 @@ impl Request {
             id: RequestId::new(),
             name: name.into(),
             kind,
+            captures: Vec::new(),
+            scripts: Default::default(),
         }
     }
 
@@ -629,6 +723,25 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_one_param_leaves_the_rest_of_the_url_as_written() {
+        let mut r = HttpRequest {
+            url: "https://x.dev/p?debug&a=%E9&{{rest}}&q=1+2&=v&f[x]=1&a=1#frag".into(),
+            ..Default::default()
+        };
+        r.sync_params_from_url();
+        r.params[3].value = "3 4".into();
+        r.params.push(KeyValue::new("new", "é"));
+        r.sync_url_from_params();
+        assert_eq!(
+            r.url,
+            "https://x.dev/p?debug&a=%E9&{{rest}}&q=3%204&=v&f[x]=1&a=1&new=%C3%A9#frag"
+        );
+        r.params.clear();
+        r.sync_url_from_params();
+        assert_eq!(r.url, "https://x.dev/p#frag");
+    }
 
     #[test]
     fn params_follow_url_and_keep_disabled() {
@@ -713,6 +826,34 @@ mod tests {
         assert_eq!(kv_from_json(&json, &[]).unwrap().len(), 5);
         assert_eq!(kv_to_json(&[]), "{}");
         assert!(kv_from_json("[1]", &[]).unwrap_err().starts_with("Expected an object"));
+        let typed = kv_from_json(
+            r#"{"a": 123456789012345678901234567890, "b": [1.10, true], "c": {"d": 1}}"#,
+            &[],
+        )
+        .unwrap();
+        let values: Vec<&str> = typed.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(values, ["123456789012345678901234567890", "1.10", "true", r#"{"d":1}"#]);
         assert!(kv_from_json("{\"a\": ", &[]).unwrap_err().starts_with("Line 1"));
+        // Pasted from a file a Windows editor saved.
+        assert_eq!(kv_from_json("\u{feff}{\"a\": \"1\"}", &[]).unwrap()[0].key, "a");
+        // Half a surrogate pair isn't text: refused, alone or in a list.
+        assert!(kv_from_json(r#"{"X-U": "\ud83d"}"#, &[])
+            .unwrap_err()
+            .starts_with("X-U: "));
+        assert!(kv_from_json(r#"{"X-U": ["ok", "\ud83d"]}"#, &[]).is_err());
+    }
+
+    #[test]
+    fn only_a_single_descriptor_set_comes_from_a_server() {
+        let with = |files: &[&str]| GrpcRequest {
+            proto_files: files.iter().map(PathBuf::from).collect(),
+            ..Default::default()
+        };
+        assert!(with(&["protos/localhost-8081.binpb"]).server_schema().is_some());
+        assert!(with(&["protos/orders/orders/v1/orders.proto"])
+            .server_schema()
+            .is_none());
+        assert!(with(&["a.binpb", "b.binpb"]).server_schema().is_none());
+        assert!(with(&[]).server_schema().is_none());
     }
 }

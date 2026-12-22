@@ -5,6 +5,7 @@
 
 use crate::ids::{CollectionId, RequestId};
 use crate::response::{format_ms, RequestError, Response, ResponseStatus};
+use crate::variables::VariableScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +19,7 @@ macro_rules! uuid_id {
 
         impl $name {
             pub fn new() -> Self {
-                Self(Uuid::new_v4())
+                Self(Uuid::now_v7())
             }
         }
 
@@ -47,8 +48,12 @@ pub struct TestSuite {
     #[serde(default)]
     pub steps: Vec<TestStep>,
     /// Times the whole list of steps runs.
-    #[serde(default = "one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub iterations: u32,
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 fn one() -> u32 {
@@ -78,9 +83,13 @@ pub struct TestStep {
     pub id: StepId,
     pub collection: CollectionId,
     pub request: RequestId,
-    #[serde(default)]
+    /// `POST Create session`: for people reading the file. Funnel goes by
+    /// `request` and fills this in when it saves.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<Assertion>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<Capture>,
 }
 
@@ -92,6 +101,7 @@ impl TestStep {
             id: StepId::new(),
             collection,
             request,
+            request_name: String::new(),
             assertions: vec![Assertion::succeeds()],
             captures: Vec::new(),
         }
@@ -176,9 +186,9 @@ pub struct Assertion {
     #[serde(flatten)]
     pub target: Target,
     pub op: Op,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub expected: String,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", skip_serializing_if = "crate::request::is_true")]
     pub enabled: bool,
 }
 
@@ -213,37 +223,71 @@ impl Assertion {
             (_, Op::Succeeds) => response.status.is_success(),
             (None, Op::Exists) => false,
             (Some(_), Op::Exists) => true,
-            (None, Op::NotEquals) => true,
+            // A body that isn't JSON says nothing about its fields.
+            (None, Op::NotEquals) => !matches!(self.target, Target::Body(_)) || response.json().is_some(),
             (None, _) => false,
-            (Some(a), op) => compare(&self.target, &response.status, a, op, self.expected.trim()),
+            // A list contains its items: as text, [10,20,30] would contain 2.
+            (Some(Value::Array(items)), Op::Contains) => items.iter().any(|item| {
+                let item = value_text(item);
+                compare(&self.target, &response.status, &item, Op::Equals, self.expected.trim())
+            }),
+            (Some(a), op) => compare(&self.target, &response.status, &value_text(a), op, self.expected.trim()),
         };
         AssertionResult {
             description: self.describe(),
             passed,
-            actual: match (&self.target, found) {
+            actual: match (&self.target, found.as_ref().map(value_text)) {
                 (_, None) => "not present".into(),
                 (Target::ResponseTime, Some(ms)) => format!("{ms} ms"),
                 (Target::Status, Some(_)) => response.status.label(),
-                (_, Some(v)) => v,
+                (_, Some(v)) => found_text(v),
             },
         }
     }
 }
 
-fn actual(target: &Target, response: &Response) -> Option<String> {
-    match target {
-        Target::Status => Some(response.status.short()),
-        Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64)),
-        Target::Body(path) => {
-            let json: Value = serde_json::from_str(&response.body).ok()?;
-            lookup(&json, path).map(value_text)
+impl Assertion {
+    /// [`evaluate`](Self::evaluate) with the `{{variables}}` of the expected
+    /// value filled in. The report keeps it as written: a value can be secret.
+    fn evaluate_in(&self, response: &Response, scope: &VariableScope) -> AssertionResult {
+        let (expected, missing) = scope.interpolate(&self.expected);
+        let filled = Self {
+            expected,
+            ..self.clone()
+        };
+        let mut result = filled.evaluate(response);
+        result.description = self.describe();
+        if let (true, Some(name)) = (self.op.takes_value(), missing.first()) {
+            result.passed = false;
+            result.actual = format!("{{{{{name}}}}} has no value");
         }
-        Target::Header(name) => response
-            .headers
-            .iter()
-            .chain(response.trailers.iter())
-            .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
-            .map(|(_, v)| v.clone()),
+        result
+    }
+}
+
+/// What was found, as a report keeps it: a piece of a long value.
+pub fn found_text(text: String) -> String {
+    const MOST: usize = 1000;
+    match text.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
+fn actual(target: &Target, response: &Response) -> Option<Value> {
+    match target {
+        Target::Status => Some(response.status.short().into()),
+        Target::ResponseTime => Some(format!("{}", response.timing.total_ms.round() as i64).into()),
+        Target::Body(path) => lookup(&response.json()?, path).cloned(),
+        // A header sent twice is one header with both values (RFC 9110, 5.3).
+        Target::Header(name) => [&response.headers, &response.trailers].into_iter().find_map(|list| {
+            let values: Vec<&str> = list
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            (!values.is_empty()).then(|| values.join(", ").into())
+        }),
     }
 }
 
@@ -252,7 +296,7 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
     let equal = || {
         actual == expected_unquoted
             || matches!((target, status), (Target::Status, ResponseStatus::Grpc { code, .. }) if expected_unquoted == code.to_string())
-            || matches!((actual.parse::<f64>(), expected_unquoted.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+            || matches!((plain_number(actual), plain_number(expected_unquoted)), (Some(a), Some(b)) if a == b)
     };
     let numbers = || Some((actual.parse::<f64>().ok()?, expected_unquoted.parse::<f64>().ok()?));
     match op {
@@ -265,19 +309,36 @@ fn compare(target: &Target, status: &ResponseStatus, actual: &str, op: Op, expec
     }
 }
 
-/// `data.items[0].id`, `$.user.name`, `items.0.id`. Keys may contain any
-/// character except `.` and `[`.
+/// A number `f64` holds exactly. Longer ones are ids, and `007` or `+62` are
+/// text: those are only equal when written the same.
+fn plain_number(s: &str) -> Option<f64> {
+    let digits = s.strip_prefix('-').unwrap_or(s).as_bytes();
+    let id_like = digits.first() == Some(&b'+')
+        || digits.first() == Some(&b'0') && digits.get(1).is_some_and(u8::is_ascii_digit)
+        || digits.iter().filter(|b| b.is_ascii_digit()).count() > 15;
+    (!id_like).then(|| s.parse().ok()).flatten()
+}
+
+/// `data.items[0].id`, `$.user.name`, `items.0.id`. A key with a `.` or a
+/// `[` in it is written as JSON in brackets: `data["a.b"]`. Nothing, `$` and
+/// `.` are the whole body; a part with nothing in it (`...`, `data..token`,
+/// `data.`) is a slip of the hand and finds nothing — read as the whole
+/// body, `...` saved every answer whole into the variable.
 pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
-    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let path = path.trim();
+    let path = path.strip_prefix('$').unwrap_or(path);
+    let mut rest = path.strip_prefix('.').unwrap_or(path);
     let mut current = json;
-    if path.is_empty() {
+    if rest.is_empty() {
         return Some(current);
     }
-    for part in path.split('.') {
-        let (key, indexes) = match part.find('[') {
-            Some(i) => (&part[..i], &part[i..]),
-            None => (part, ""),
-        };
+    loop {
+        // One part: a key, then any `[0]` and `["a.b"]` behind it.
+        let key = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+        rest = &rest[key.len()..];
+        if key.is_empty() && !rest.starts_with('[') {
+            return None;
+        }
         if !key.is_empty() {
             current = match current {
                 Value::Object(map) => map.get(key)?,
@@ -285,16 +346,28 @@ pub fn lookup<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
                 _ => return None,
             };
         }
-        for index in indexes.split('[').filter(|s| !s.is_empty()) {
-            let i: usize = index.trim_end_matches(']').trim().parse().ok()?;
-            current = current.as_array()?.get(i)?;
+        while let Some(inner) = rest.strip_prefix('[') {
+            if inner.starts_with('"') {
+                let mut read = serde_json::Deserializer::from_str(inner).into_iter::<String>();
+                let key = read.next()?.ok()?;
+                current = current.as_object()?.get(&key)?;
+                rest = inner[read.byte_offset()..].strip_prefix(']')?;
+            } else {
+                let (index, after) = inner.split_once(']')?;
+                current = current.as_array()?.get(index.trim().parse::<usize>().ok()?)?;
+                rest = after;
+            }
+        }
+        match rest.strip_prefix('.') {
+            Some(next) => rest = next,
+            None if rest.is_empty() => return Some(current),
+            None => return None, // `items[1]x`
         }
     }
-    Some(current)
 }
 
 /// Strings without quotes, everything else as compact JSON.
-fn value_text(v: &Value) -> String {
+pub(crate) fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -310,9 +383,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// `None` for a `null` too: there is nothing there to save, and the
+    /// word "null" in the next step's URL or token helps nobody.
     pub fn value(&self, response: &Response) -> Option<String> {
-        let json: Value = serde_json::from_str(&response.body).ok()?;
-        lookup(&json, &self.path).map(value_text)
+        let json = response.json()?;
+        lookup(&json, &self.path).filter(|v| !v.is_null()).map(value_text)
     }
 }
 
@@ -359,6 +434,7 @@ impl CaseResult {
         request_name: &str,
         badge: &str,
         assertions: &[Assertion],
+        scope: &VariableScope,
         result: &Result<Response, RequestError>,
     ) -> Self {
         let mut case = Self {
@@ -380,7 +456,7 @@ impl CaseResult {
                 case.assertions = assertions
                     .iter()
                     .filter(|a| a.enabled)
-                    .map(|a| a.evaluate(response))
+                    .map(|a| a.evaluate_in(response, scope))
                     .collect();
                 if case.assertions.iter().any(|a| !a.passed) {
                     case.outcome = CaseOutcome::Failed;
@@ -515,6 +591,7 @@ mod tests {
             headers: vec![("Content-Type".into(), "application/json".into())],
             trailers: Vec::new(),
             body: body.into(),
+            raw: Default::default(),
             size_bytes: body.len(),
             truncated: false,
             timing: Timing {
@@ -532,6 +609,82 @@ mod tests {
             enabled: true,
         }
         .evaluate(r)
+    }
+
+    #[test]
+    fn a_report_keeps_a_piece_of_a_long_value_and_the_check_sees_all_of_it() {
+        let long = "é".repeat(5000);
+        let check = |expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, &format!("{{\"id\":\"{long}\"}}")))
+        };
+        assert!(check(&long).passed);
+        let failed = check("x");
+        assert!(!failed.passed && failed.actual.chars().count() == 1001);
+    }
+
+    #[test]
+    fn an_expected_value_can_be_a_variable() {
+        let mut scope = VariableScope::new();
+        scope.insert("id", "7", true);
+        let check = |op, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate_in(&http(200, r#"{"id":7}"#), &scope)
+        };
+        let ok = check(Op::Equals, "{{id}}");
+        assert!(ok.passed);
+        assert_eq!(ok.description, "body.id equals {{id}}", "not the secret's value");
+        let missing = check(Op::NotEquals, "{{gone}}");
+        assert!(!missing.passed);
+        assert_eq!(missing.actual, "{{gone}} has no value");
+    }
+
+    #[test]
+    fn a_cut_body_is_checked_whole_and_an_unreadable_one_never_passes() {
+        let not_bad = Assertion {
+            target: Target::Body("id".into()),
+            op: Op::NotEquals,
+            expected: "bad".into(),
+            enabled: true,
+        };
+        let mut cut = http(200, r#"{"x":[1,"#);
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.truncated = true;
+        cut.raw = br#"{"x":[1],"id":"bad"}"#.to_vec().into();
+        assert!(!not_bad.evaluate(&cut).passed);
+        cut.raw = br#"{"x":[1],"id":"good"}"#.to_vec().into();
+        assert!(not_bad.evaluate(&cut).passed);
+        assert!(not_bad.evaluate(&http(200, "{}")).passed, "no such field");
+    }
+
+    #[test]
+    fn equals_tells_ids_apart_but_not_the_same_number_written_differently() {
+        let passes = |body: &str, expected: &str| {
+            Assertion {
+                target: Target::Body("id".into()),
+                op: Op::Equals,
+                expected: expected.into(),
+                enabled: true,
+            }
+            .evaluate(&http(200, body))
+            .passed
+        };
+        assert!(passes(r#"{"id":1.0}"#, "1"));
+        assert!(passes(r#"{"id":1234567890123456789}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":9007199254740992}"#, "9007199254740993"));
+        assert!(!passes(r#"{"id":"1234567890123456788"}"#, "1234567890123456789"));
+        assert!(!passes(r#"{"id":"007"}"#, "7"));
+        assert!(!passes(r#"{"id":"+62812"}"#, "62812"));
     }
 
     #[test]
@@ -554,6 +707,25 @@ mod tests {
         assert!(!missing.passed);
         assert_eq!(missing.actual, "not present");
         assert_eq!(missing.description, "body.data.nope exists");
+    }
+
+    #[test]
+    fn contains_is_an_item_of_a_list_and_a_header_is_all_its_values() {
+        let mut r = http(
+            200,
+            r#"{"arr":[10,20,30],"tags":["admin"],"text":"[10,20,30]","big":123456789012345678901234567890}"#,
+        );
+        r.headers.push(("Set-Cookie".into(), "a=1".into()));
+        r.headers.push(("set-cookie".into(), "session=s".into()));
+        let body = |path: &str, op, expected| check(Target::Body(path.into()), op, expected, &r).passed;
+        assert!(body("arr", Op::Contains, "20") && body("arr", Op::Contains, "20.0"));
+        assert!(!body("arr", Op::Contains, "2") && !body("tags", Op::Contains, "adm"));
+        assert!(body("tags", Op::Contains, "\"admin\"") && body("text", Op::Contains, "2"));
+        assert!(body("big", Op::Equals, "123456789012345678901234567890"));
+        assert!(!body("big", Op::Equals, "123456789012345678901234567891"));
+        let cookie = check(Target::Header("Set-Cookie".into()), Op::Contains, "session=", &r);
+        assert!(cookie.passed);
+        assert_eq!(cookie.actual, "a=1, session=s");
     }
 
     #[test]
@@ -580,8 +752,24 @@ mod tests {
         };
         assert_eq!(cap.value(&r).as_deref(), Some("abc"));
 
-        let ok = CaseResult::from_response(0, 1, "Login", "POST", &[Assertion::succeeds()], &Ok(r.clone()));
-        let bad = CaseResult::from_response(1, 1, "Me", "GET", &[Assertion::succeeds()], &Ok(http(500, "{}")));
+        let ok = CaseResult::from_response(
+            0,
+            1,
+            "Login",
+            "POST",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(r.clone()),
+        );
+        let bad = CaseResult::from_response(
+            1,
+            1,
+            "Me",
+            "GET",
+            &[Assertion::succeeds()],
+            &VariableScope::new(),
+            &Ok(http(500, "{}")),
+        );
         let run = TestRun {
             id: RunId::new(),
             suite: SuiteId::new(),

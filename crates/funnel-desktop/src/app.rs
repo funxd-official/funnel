@@ -1,6 +1,6 @@
 use crate::actions::Action;
 use crate::controller::Controller;
-use crate::state::{AppState, DeleteTarget, RenameTarget, Section, SettingsPage};
+use crate::state::{AppState, DeleteTarget, RenameTarget, Section, SettingsPage, Tool, ToolAction, ToolsState};
 use crate::ui::{dialogs, shell, views};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -10,6 +10,8 @@ pub struct FunnelApp {
     zoom: f32,
     /// The window had focus last frame (coming back re-reads Git).
     focused: bool,
+    /// A Control-click is being held (macOS).
+    control_click: bool,
     #[cfg(feature = "screenshot")]
     shot: crate::debug::Screenshot,
 }
@@ -21,6 +23,7 @@ impl FunnelApp {
             controller,
             zoom: 0.0,
             focused: true,
+            control_click: false,
             #[cfg(feature = "screenshot")]
             shot: crate::debug::Screenshot::from_env(),
         }
@@ -28,9 +31,12 @@ impl FunnelApp {
 }
 
 impl eframe::App for FunnelApp {
-    #[cfg(feature = "screenshot")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(feature = "screenshot")]
         self.shot.inject(raw_input);
+        if crate::platform::is_mac() {
+            crate::platform::control_click(raw_input, &mut self.control_click);
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -42,8 +48,10 @@ impl eframe::App for FunnelApp {
         if !scripted && ctx.input(|i| i.viewport().close_requested()) && !self.controller.may_quit(&mut self.state) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if self.zoom != self.state.settings.ui_scale {
-            self.zoom = self.state.settings.ui_scale;
+        // `zoom()`, not `ui_scale` as it is saved: a size out of range stops the app.
+        let zoom = self.state.settings.zoom();
+        if self.zoom != zoom {
+            self.zoom = zoom;
             ctx.set_zoom_factor(self.zoom);
         }
 
@@ -57,24 +65,38 @@ impl eframe::App for FunnelApp {
         #[cfg(feature = "screenshot")]
         self.shot.script(ctx, &mut self.state, &mut out);
         shortcuts(ctx, &self.state, &mut out);
-        dropped_files(ctx, &mut out);
+        dropped_files(ctx, &self.state, &mut out);
 
-        shell::title_bar::show(ctx, &self.state, &mut out);
-        shell::status_bar::show(ctx, &self.state, &mut out);
-        shell::rail::show(ctx, &self.state, &mut out);
-        shell::sidebar::show(ctx, &mut self.state, &mut out);
-        views::central(ctx, &mut self.state, &mut out);
-        dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
-        dialogs::toasts::show(ctx, &self.state, &mut out);
-        if crate::platform::draws_window_controls() {
-            shell::window_frame::frame(ctx);
+        // Minimized on Windows the window is 0 × 0: the views can't be laid
+        // out in that (egui panics on a negative width). The work above and
+        // below goes on, only the drawing waits.
+        if ctx.screen_rect().size().min_elem() > 64.0 {
+            shell::title_bar::show(ctx, &self.state, &mut out);
+            shell::status_bar::show(ctx, &self.state, &mut out);
+            shell::rail::show(ctx, &self.state, &mut out);
+            shell::sidebar::show(ctx, &mut self.state, &mut out);
+            views::central(ctx, &mut self.state, &mut out);
+            shell::quick_look::show(ctx, &mut self.state, &mut out);
+            dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
+            dialogs::toasts::show(ctx, &self.state, &mut out);
+            if crate::platform::draws_window_controls() {
+                shell::window_frame::frame(ctx);
+            }
         }
 
         for action in out {
             self.controller.dispatch(&mut self.state, action, ctx);
         }
         #[cfg(feature = "screenshot")]
-        self.shot.capture(ctx);
+        {
+            let place = format!(
+                "{:?}{}",
+                self.state.section,
+                if self.state.dialog.is_some() { " + dialog" } else { "" }
+            );
+            crate::overlap::check(ctx, &place);
+            self.shot.capture(ctx);
+        }
     }
 
     /// Nothing outside the panels should ever show; match the work area.
@@ -92,9 +114,14 @@ impl eframe::App for FunnelApp {
 fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
     let tab = state.active_tab().map(|t| t.id);
+    let esc_is_free =
+        !state.env_view.quick_look && !ctx.memory(|m| m.any_popup_open()) && !egui::DragAndDrop::has_any_payload(ctx);
     ctx.input_mut(|i| {
         if state.dialog.is_some() {
             return; // dialogs handle their own keys
+        }
+        if state.section == Section::Tools {
+            tool_shortcuts(i, &state.tools, out);
         }
         if state.section == Section::Git && i.consume_shortcut(&cmd(Key::Enter)) {
             out.push(Action::GitCommit { push: false });
@@ -108,7 +135,7 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
                 out.push(Action::RunSuite(id));
             }
         }
-        if i.consume_shortcut(&cmd(Key::Enter)) {
+        if i.consume_shortcut(&cmd(Key::Enter)) && state.section == Section::Collections {
             if let Some(t) = tab {
                 let live_ws = state.active_tab().is_some_and(|t| t.view.ws.conn.is_some());
                 out.push(if live_ws { Action::WsSend(t) } else { Action::Send(t) });
@@ -120,11 +147,23 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if i.consume_shortcut(&cmd(Key::P)) {
             out.push(Action::FocusSearch);
         }
+        // ⇧⌘E before ⌘E, which would also take it.
+        if let Some(run) = state.open_report() {
+            if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
+                out.push(Action::ExportReport(run, crate::actions::ReportFormat::Pdf));
+            }
+        }
         if i.consume_shortcut(&cmd(Key::E)) {
             out.push(Action::CycleEnv);
         }
         if i.consume_shortcut(&cmd(Key::N)) {
             out.push(Action::NewHttp);
+        }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::T)) {
+            out.push(Action::ReopenClosedTab);
+        }
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+            out.push(Action::OpenFromGit);
         }
         if i.consume_shortcut(&cmd(Key::I)) {
             out.push(Action::OpenImport(Vec::new()));
@@ -155,7 +194,9 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         if state.toasts.iter().any(|t| t.undo.is_some()) && i.consume_shortcut(&cmd(Key::Z)) {
             out.push(Action::Undo);
         }
-        if i.key_pressed(Key::Escape) {
+        // Esc cancels the request only where it is in sight and nothing else
+        // is open for Esc to close (Quick look, a menu, a row being dragged).
+        if i.key_pressed(Key::Escape) && state.section == Section::Collections && esc_is_free {
             if let Some(t) = state.active_tab().filter(|t| t.is_sending()) {
                 out.push(Action::Cancel(t.id));
             }
@@ -173,7 +214,17 @@ fn shortcuts(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
             out.push(Action::OpenShortcuts);
         }
         if state.dialog.is_none() && state.section == Section::Collections {
-            if let Some((collection, id)) = selected_request(state) {
+            if let Some((request, id)) = state.tree.selected_example.clone() {
+                if delete {
+                    out.push(Action::DeleteExample {
+                        request,
+                        id: id.clone(),
+                    });
+                }
+                if rename {
+                    out.push(Action::AskRename(RenameTarget::Example { request, id }));
+                }
+            } else if let Some((collection, id)) = selected_request(state) {
                 if delete {
                     out.push(Action::AskDelete(DeleteTarget::Request { collection, id }));
                 }
@@ -192,9 +243,53 @@ fn selected_request(state: &AppState) -> Option<(funnel_domain::CollectionId, fu
     Some((c.id, rid))
 }
 
-fn dropped_files(ctx: &egui::Context, out: &mut Vec<Action>) {
+fn tool_shortcuts(i: &mut egui::InputState, tools: &ToolsState, out: &mut Vec<Action>) {
+    let mut push = |action| out.push(Action::Tool(action));
+    let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+    let shift = |key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key);
+    let plain = |key| KeyboardShortcut::new(Modifiers::NONE, key);
+    let diff = tools.tool == Tool::TextDiff;
+    // Taken in every tool: ⌘↵ must not send the request behind this page.
+    if i.consume_shortcut(&cmd(Key::Enter)) && diff {
+        push(match tools.diff.result {
+            Some(_) => ToolAction::Edit,
+            None => ToolAction::Compare,
+        });
+    }
+    if i.consume_shortcut(&shift(Key::R)) {
+        push(ToolAction::CopyResult);
+    }
+    if diff {
+        // ⇧F7 before F7, which would also take it.
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::F7)) {
+            push(ToolAction::Step(-1));
+        }
+        if i.consume_shortcut(&plain(Key::F7)) {
+            push(ToolAction::Step(1));
+        }
+        if i.consume_shortcut(&shift(Key::F)) && tools.diff.result.is_none() {
+            push(ToolAction::Format);
+        }
+    }
+    if (diff || tools.tool == Tool::Codec) && i.consume_shortcut(&plain(Key::F6)) {
+        push(ToolAction::Swap);
+    }
+    if tools.tool == Tool::Decode && tools.decode.loaded.is_some() && i.consume_shortcut(&cmd(Key::S)) {
+        push(ToolAction::Save);
+    }
+    if tools.is_busy() && i.key_pressed(Key::Escape) {
+        push(ToolAction::Cancel);
+    }
+}
+
+fn dropped_files(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
     let files: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-    if !files.is_empty() {
+    if files.is_empty() {
+        return;
+    }
+    if state.section == Section::Tools && state.dialog.is_none() {
+        out.push(Action::Tool(ToolAction::Drop(files)));
+    } else {
         out.push(Action::OpenImport(files));
     }
 }

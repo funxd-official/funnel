@@ -75,6 +75,9 @@ pub struct PreparedGrpc {
     pub metadata: Vec<(String, String)>,
     pub timeout: Duration,
     pub max_message_bytes: usize,
+    /// What applies to this call: the request's own choice, else gRPC-Web
+    /// for a server remembered to need it, else the default from Settings.
+    pub transport: funnel_domain::request::GrpcTransportKind,
 }
 
 #[async_trait]
@@ -127,6 +130,13 @@ pub trait ProtoRegistry: Send + Sync {
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String>;
     /// Extra folders where imported files are looked for (chosen by the user).
     fn set_search_folders(&self, _dirs: Vec<PathBuf>) {}
+    /// Every `.proto` file `files` needs on disk, with its contents:
+    /// themselves and what they import (not the compiler's own
+    /// `google/protobuf/…`), so they can be copied as they are. Unknown: the
+    /// caller keeps a descriptor set.
+    fn source_files(&self, _files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        Err("not supported".into())
+    }
 }
 
 // ---------------------------------------------------------------- WebSocket
@@ -171,6 +181,16 @@ pub trait WsTransport: Send + Sync {
 /// Collections as YAML files in the workspace folder (Git-friendly).
 pub trait CollectionRepository: Send + Sync {
     fn load_all(&self) -> StorageResult<Vec<Collection>>;
+    /// For opening the app: every collection that can be read, and what's
+    /// wrong with the others, so one bad file doesn't hide the rest.
+    fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
+        self.load_all().map(|c| (c, Vec::new()))
+    }
+    /// A collection read from a Git version of its file, with the paths a
+    /// file on disk gets when it loads (and the same limits on them).
+    fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        Ok(collection)
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
@@ -187,15 +207,29 @@ pub trait CollectionRepository: Send + Sync {
     fn root(&self) -> &Path;
 }
 
+/// Runs a request's Before request or After response script.
+pub trait ScriptRunner: Send + Sync {
+    fn run(
+        &self,
+        phase: funnel_domain::script::Phase,
+        input: &funnel_domain::script::ScriptInput,
+    ) -> funnel_domain::script::ScriptOutput;
+}
+
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
-    fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;
+    /// Every suite that can be read, and what's wrong with the others.
+    fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)>;
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()>;
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()>;
     /// Oldest first.
     fn load_runs(&self) -> StorageResult<Vec<TestRun>>;
     /// Keeps at most `keep` runs.
     fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()>;
+    /// Remove these runs (by id) from the log.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 /// Environment names and non-secret values. Secret values never land here.
@@ -209,12 +243,30 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> StorageResult<()>;
     fn delete(&self, key: &str);
+    /// Why values couldn't be read since the last call (a locked keychain,
+    /// access refused), once: `get` only says "not there".
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HistoryRepository: Send + Sync {
     fn load(&self) -> StorageResult<Vec<HistoryEntry>>;
     fn append(&self, entry: &HistoryEntry) -> StorageResult<()>;
     fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()>;
+    /// Drop entries older than `cutoff`, and all but the newest `keep` (no
+    /// more than History shows). Lines that can't be read (from another
+    /// version) are kept, never thrown away with the old ones.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>, keep: usize) -> StorageResult<()> {
+        let entries = self.load()?;
+        let mut newest_first: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
+        newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+        newest_first.truncate(keep);
+        if newest_first.len() != entries.len() {
+            self.replace_all(&newest_first)?;
+        }
+        Ok(())
+    }
 }
 
 pub trait SettingsRepository: Send + Sync {
@@ -263,6 +315,13 @@ impl GitError {
 
 /// HTTPS sign-in for Git, from the accounts in Settings › Accounts.
 pub trait GitCredentials: Send + Sync {
+    /// The host has an account in Funnel that can't be used now (signed
+    /// out, expired, or its token is gone): Git mustn't fall back to the
+    /// computer's saved passwords, so push and pull ask to sign in.
+    fn blocked(&self, _host: &str) -> bool {
+        false
+    }
+
     /// `(user, token)` for a host such as `github.com`, when signed in. An
     /// empty user means a bearer token (Bitbucket Data Center).
     fn for_host(&self, host: &str) -> Option<(String, String)>;
@@ -368,6 +427,16 @@ pub enum Version<'a> {
     Commit(&'a str),
 }
 
+/// What a conflicted file becomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    Text(String),
+    Deleted,
+    /// One side's file as it is (it isn't text).
+    Ours,
+    Theirs,
+}
+
 /// Version control for the workspace. Push, pull and fetch use the Git
 /// setup of this computer (SSH keys, credential manager); they never ask
 /// for a password interactively.
@@ -380,6 +449,9 @@ pub trait GitPort: Send + Sync {
     /// Get a repository into `dir` (which may hold Funnel's own files).
     /// `branch`: check out this one instead of the remote's default.
     fn clone_repo(&self, url: &str, dir: &Path, branch: Option<&str>) -> GitResult<()>;
+    /// The branches of a repository that isn't downloaded yet, and which
+    /// one it opens by default (for picking what to open).
+    fn remote_branches(&self, url: &str) -> GitResult<RemoteBranches>;
     /// Add or update `origin`.
     fn set_remote(&self, root: &Path, url: &str) -> GitResult<()>;
     fn state(&self, root: &Path) -> GitResult<RepoState>;
@@ -418,6 +490,11 @@ pub trait GitPort: Send + Sync {
     fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Bring back the newest stash named `message`; false when there's none.
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// Other files of the item in `path`, left by a rename: the same folder
+    /// and id in the name (`shop.3f9a1c2e.yaml`).
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String>;
+    /// The files [`unstash`](Self::unstash) would bring back.
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String>;
     /// Files under `within` that differ between two revisions.
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>>;
     /// Files under `within` that differ between `rev` and the files on disk.
@@ -425,11 +502,10 @@ pub trait GitPort: Send + Sync {
     /// Write files as they were at `rev` (removing those it didn't have),
     /// without committing.
     fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()>;
-    /// `(working, ours, theirs)` texts of a conflicted file.
-    fn conflict_versions(&self, root: &Path, path: &str)
-        -> GitResult<(Option<String>, Option<String>, Option<String>)>;
-    /// Write the resolved files (`None`: delete) and commit the merge.
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
+    /// A conflicted file, ready to resolve.
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<funnel_domain::merge::MergeFile>;
+    /// Write the resolved files and commit the merge.
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}
@@ -514,7 +590,6 @@ pub trait GitHostApi: Send + Sync {
         provider: funnel_domain::accounts::Provider,
         server: &str,
         token: &str,
-        query: &str,
     ) -> Result<Vec<HostRepo>, HostError>;
     /// What runs at a self-hosted address, e.g. `Bitbucket Data Center 8.19`
     /// (checked as the URL is typed, 21.1b).
@@ -544,6 +619,10 @@ pub trait GitHostApi: Send + Sync {
 pub trait LoadTarget: Send + Sync {
     /// Send variant `variant` (one per data-file row, round-robin).
     async fn hit(&self, variant: usize) -> funnel_domain::loadtest::CallResult;
+    /// `(status, body)` of the first success and the first failure so far.
+    fn samples(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Builds [`LoadTarget`]s. Connecting happens here, so a wrong address fails
@@ -556,7 +635,8 @@ pub trait LoadTransport: Send + Sync {
 
 /// Load tests (YAML in the workspace) and their reports (local).
 pub trait LoadRepository: Send + Sync {
-    fn load_tests(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadTest>>;
+    /// Every load test that can be read, and what's wrong with the others.
+    fn load_tests(&self) -> StorageResult<(Vec<funnel_domain::loadtest::LoadTest>, Vec<String>)>;
     fn save_test(&self, test: &funnel_domain::loadtest::LoadTest) -> StorageResult<()>;
     fn delete_test(&self, id: funnel_domain::loadtest::LoadTestId) -> StorageResult<()>;
     /// Oldest first.
@@ -565,4 +645,169 @@ pub trait LoadRepository: Send + Sync {
     fn append_run(&self, run: &funnel_domain::loadtest::LoadRun, keep: usize) -> StorageResult<()>;
     /// A data file, by a path relative to the workspace (or absolute).
     fn read_data_file(&self, path: &str) -> StorageResult<String>;
+    /// Every call of a run as CSV, for the report export (kept as long as
+    /// the run is).
+    fn save_calls(&self, _run: funnel_domain::loadtest::LoadRunId, _csv: &str) -> StorageResult<()> {
+        Ok(())
+    }
+    fn load_calls(&self, _run: funnel_domain::loadtest::LoadRunId) -> StorageResult<Option<String>> {
+        Ok(None)
+    }
+    /// Remove these reports (by id) and their call logs.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// Branches on a remote, by name, and the one it opens by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteBranches {
+    /// Sorted, the default first.
+    pub branches: Vec<String>,
+    pub default: Option<String>,
+}
+
+impl RemoteBranches {
+    /// Read `git ls-remote --symref <url> HEAD refs/heads/*`.
+    pub fn parse(out: &str) -> Self {
+        let mut head = None;
+        let mut branches = Vec::new();
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("ref: ") {
+                // `ref: refs/heads/main<TAB>HEAD`
+                if let Some((target, "HEAD")) = rest.split_once('\t') {
+                    head = target.strip_prefix("refs/heads/").map(str::to_string);
+                }
+            } else if let Some((_, name)) = line.split_once('\t') {
+                if let Some(b) = name.strip_prefix("refs/heads/") {
+                    branches.push(b.to_string());
+                }
+            }
+        }
+        branches.sort();
+        branches.dedup();
+        // HEAD can name a branch nobody pushed (an old bare repo says
+        // `master`): then main, master or the first one.
+        let default = head
+            .filter(|h| branches.contains(h))
+            .or_else(|| {
+                ["main", "master"]
+                    .iter()
+                    .find(|b| branches.iter().any(|x| x == *b))
+                    .map(|b| b.to_string())
+            })
+            .or_else(|| branches.first().cloned());
+        if let Some(d) = &default {
+            branches.retain(|b| b != d);
+            branches.insert(0, d.clone());
+        }
+        Self { branches, default }
+    }
+}
+
+#[cfg(test)]
+mod remote_branch_tests {
+    use super::RemoteBranches;
+
+    #[test]
+    fn the_default_comes_first() {
+        let out = "ref: refs/heads/main\tHEAD\nabc\tHEAD\nabc\trefs/heads/main\ndef\trefs/heads/stagging\n111\trefs/heads/feature/login\n";
+        let b = RemoteBranches::parse(out);
+        assert_eq!(b.default.as_deref(), Some("main"));
+        assert_eq!(b.branches, ["main", "feature/login", "stagging"]);
+    }
+
+    #[test]
+    fn a_head_nobody_pushed_falls_back() {
+        let out = "ref: refs/heads/master\tHEAD\nabc\trefs/heads/develop\ndef\trefs/heads/main\n";
+        assert_eq!(RemoteBranches::parse(out).default.as_deref(), Some("main"));
+        let only = RemoteBranches::parse("abc\trefs/heads/develop\n");
+        assert_eq!(only.default.as_deref(), Some("develop"));
+        let empty = RemoteBranches::parse("");
+        assert!(empty.branches.is_empty() && empty.default.is_none());
+    }
+}
+
+/// Why checking for an update didn't give a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckError {
+    /// No connection: silent, tried again later.
+    Offline,
+    /// The manifest's signature didn't match this build's key.
+    BadSignature,
+    /// Anything else (a server error, an unreadable file).
+    Other(String),
+}
+
+/// Why a download stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadError {
+    /// Paused by the user; resumes from `done`.
+    Stopped { done: u64 },
+    /// The connection dropped at `done`; Try again resumes.
+    Network { done: u64 },
+    /// Size or checksum didn't match: the file was removed.
+    Damaged,
+}
+
+/// A downloaded, checked and unpacked update, waiting for a restart.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedUpdate {
+    pub version: String,
+    /// The new `Funnel.app` (macOS) or executable.
+    pub payload: PathBuf,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Where updates come from and how they are installed (37.x).
+#[async_trait]
+pub trait Updates: Send + Sync {
+    /// Shown only in Copy version info.
+    fn endpoint_host(&self) -> String;
+    /// Fetch both channels' manifests (signatures checked): what `channel`
+    /// offers, and the newest version on each.
+    async fn check(
+        &self,
+        channel: funnel_domain::update::Channel,
+    ) -> Result<funnel_domain::update::Checked, UpdateCheckError>;
+    /// Bytes of `manifest`'s installer already on disk (to resume).
+    fn downloaded(&self, manifest: &funnel_domain::update::Manifest) -> u64;
+    /// Download (resuming), check, then unpack it for the next restart.
+    async fn download(
+        &self,
+        manifest: &funnel_domain::update::Manifest,
+        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StagedUpdate, UpdateDownloadError>;
+    /// The update waiting for a restart, if any.
+    fn staged(&self) -> Option<StagedUpdate>;
+    /// Remove downloads and staged files.
+    fn discard(&self);
+    /// Why Funnel can't replace itself where it runs, in words for the user.
+    fn install_blocked(&self) -> Option<String> {
+        None
+    }
+    /// Start the helper that swaps in `staged` once this process exits,
+    /// then opens Funnel again. The caller quits right after.
+    fn install_on_exit(&self, staged: &StagedUpdate) -> Result<(), String>;
+}
+
+/// Unlocks one `ENC[…]` token: `None` for a wrong password or a changed token.
+pub type Unlock = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// Locks and unlocks exported environment values with a password
+/// (`ENC[v1:…]` tokens). The password is never stored.
+pub trait Sealer: Send + Sync {
+    /// Locks values with `password`; the key is made once per call.
+    fn lock_with(&self, password: &str) -> Box<dyn Fn(&str) -> String>;
+    /// Unlocks `ENC[…]` tokens with `password`: `None` for a wrong password
+    /// or a changed token.
+    fn unlock_with(&self, password: &str) -> Unlock;
+}
+
+/// Turns a test report into a PDF (screen 20.3).
+pub trait ReportPdf: Send + Sync {
+    /// The file and how many pages it has.
+    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<(Vec<u8>, usize), String>;
 }

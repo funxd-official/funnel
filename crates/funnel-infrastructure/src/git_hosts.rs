@@ -12,6 +12,9 @@ use std::time::Duration;
 /// How many repositories get the "has Funnel files" check.
 const CHECKED: usize = 15;
 
+/// Pages of 100 repositories read at most.
+const PAGES: usize = 10;
+
 pub struct HttpGitHosts {
     client: Client,
 }
@@ -19,13 +22,12 @@ pub struct HttpGitHosts {
 impl Default for HttpGitHosts {
     fn default() -> Self {
         Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(15))
-                .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
-                // Company servers often use the company's own certificate authority.
-                .tls_built_in_native_certs(true)
-                .build()
-                .unwrap_or_default(),
+            // Company servers often use the company's own certificate authority.
+            client: crate::tls::http_client(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+            }),
         }
     }
 }
@@ -99,6 +101,13 @@ impl HttpGitHosts {
             if who.status().is_success() {
                 login = who.text().await.unwrap_or_default().trim().to_string();
             }
+            // A sign-in page (a proxy, a session that ended) answers 200 too.
+            if !is_user_name(&login) {
+                return Err(HostError::Other(format!(
+                    "{} sent an answer Funnel can't read.",
+                    host_of(server)
+                )));
+            }
         }
         if login.is_empty() {
             return Err(HostError::Unauthorized);
@@ -112,16 +121,12 @@ impl HttpGitHosts {
     }
 
     /// Bitbucket Data Center: repositories the token can read.
-    async fn dc_repos(&self, server: &str, token: &str, query: &str) -> Result<Vec<HostRepo>, HostError> {
+    async fn dc_repos(&self, server: &str, token: &str) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(Provider::Bitbucket, server);
-        let v = self
-            .get_json(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
+        let items = self
+            .pages(Provider::Bitbucket, server, &format!("{base}/repos?limit=100"), token)
             .await?;
-        let mut repos: Vec<HostRepo> = v
-            .get("values")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        let mut repos: Vec<HostRepo> = items
             .iter()
             .map(|r| {
                 let project = r.pointer("/project/key").and_then(Value::as_str).unwrap_or("");
@@ -138,7 +143,6 @@ impl HttpGitHosts {
                     funnel: None,
                 }
             })
-            .filter(|r| query.is_empty() || r.path.to_lowercase().contains(query))
             .collect();
         let checks = repos.iter().take(CHECKED).map(|r| {
             let (project, slug) = r.path.split_once('/').unwrap_or_default();
@@ -167,6 +171,33 @@ impl HttpGitHosts {
                 s.canonical_reason().unwrap_or("")
             ))),
         }
+    }
+
+    /// Every item of a list that comes in pages of 100.
+    async fn pages(&self, provider: Provider, server: &str, url: &str, token: &str) -> Result<Vec<Value>, HostError> {
+        let mut items = Vec::new();
+        let mut at = String::new();
+        for page in 2..=PAGES + 1 {
+            let mut v = self.get_json(provider, server, &format!("{url}{at}"), token).await?;
+            let list = match provider {
+                Provider::Bitbucket => v["values"].take(),
+                _ => v.take(),
+            };
+            let Value::Array(list) = list else { break };
+            let full = list.len() == 100;
+            items.extend(list);
+            // Data Center counts items, the others pages. It, like Bitbucket's
+            // cloud, can send short pages before the last.
+            at = match v.get("nextPageStart").and_then(Value::as_u64) {
+                Some(start) => format!("&start={start}"),
+                None if full || v.get("next").is_some() => format!("&page={page}"),
+                None => break,
+            };
+            if v.get("isLastPage") == Some(&Value::Bool(true)) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     async fn exists(&self, provider: Provider, url: &str, token: &str) -> bool {
@@ -208,9 +239,31 @@ impl HttpGitHosts {
     }
 }
 
+/// What Bitbucket's who-am-I answers with: one name, not a page.
+fn is_user_name(text: &str) -> bool {
+    text.len() <= 255 && !text.contains(['<', '>']) && !text.chars().any(char::is_control)
+}
+
 async fn read_json(resp: reqwest::Response) -> Result<Value, ()> {
     let bytes = resp.bytes().await.map_err(drop)?;
     serde_json::from_slice(&bytes).map_err(drop)
+}
+
+/// The code to type, as the server's answer to starting a browser sign-in gives it.
+fn device_code(v: &Value) -> DeviceCode {
+    DeviceCode {
+        user_code: s(v, "user_code"),
+        verification_uri: v
+            .get("verification_uri_complete")
+            .or(v.get("verification_uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        device_code: s(v, "device_code"),
+        interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5),
+        // A day at most: a huge number would overflow the clock it is added to.
+        expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900).min(86_400),
+    }
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -243,35 +296,20 @@ impl GitHostApi for HttpGitHosts {
         Ok(HostUser { login, name })
     }
 
-    async fn repos(
-        &self,
-        provider: Provider,
-        server: &str,
-        token: &str,
-        query: &str,
-    ) -> Result<Vec<HostRepo>, HostError> {
+    async fn repos(&self, provider: Provider, server: &str, token: &str) -> Result<Vec<HostRepo>, HostError> {
         let base = api_base(provider, server);
-        let query = query.trim().to_lowercase();
         if data_center(provider, server) {
-            return self.dc_repos(server, token, &query).await;
+            return self.dc_repos(server, token).await;
         }
         let url = match provider {
             Provider::GitHub => format!("{base}/user/repos?per_page=100&sort=updated"),
-            Provider::GitLab => format!(
-                "{base}/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true&search={}",
-                urlencode(&query)
-            ),
+            Provider::GitLab => {
+                format!("{base}/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true")
+            }
             Provider::Bitbucket => format!("{base}/repositories?role=member&sort=-updated_on&pagelen=100"),
         };
-        let v = self.get_json(provider, server, &url, token).await?;
-        let items = match provider {
-            Provider::Bitbucket => v.get("values").cloned().unwrap_or(Value::Null),
-            _ => v,
-        };
+        let items = self.pages(provider, server, &url, token).await?;
         let mut repos: Vec<HostRepo> = items
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
             .iter()
             .map(|r| match provider {
                 Provider::GitHub => HostRepo {
@@ -305,7 +343,7 @@ impl GitHostApi for HttpGitHosts {
                     funnel: None,
                 },
             })
-            .filter(|r| !r.path.is_empty() && (query.is_empty() || r.path.to_lowercase().contains(&query)))
+            .filter(|r| !r.path.is_empty())
             .collect();
 
         // Does it hold a Funnel workspace? Only the most recent few are asked.
@@ -400,18 +438,7 @@ impl GitHostApi for HttpGitHosts {
         let v = self
             .post_form(server, &device, &[("client_id", &client), ("scope", scope)])
             .await?;
-        let code = DeviceCode {
-            user_code: s(&v, "user_code"),
-            verification_uri: v
-                .get("verification_uri_complete")
-                .or(v.get("verification_uri"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            device_code: s(&v, "device_code"),
-            interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5),
-            expires_in_secs: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
-        };
+        let code = device_code(&v);
         if code.device_code.is_empty() {
             return Err(HostError::Other(match s(&v, "error_description") {
                 d if d.is_empty() => format!("{} didn't start the sign-in.", host_of(server)),
@@ -463,6 +490,21 @@ fn urlencode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The browser sign-in only talks to github.com and gitlab.com, so no
+    /// e2e case can send this answer: it is checked here.
+    #[test]
+    fn a_sign_in_code_lasts_a_day_at_most() {
+        let code = |expires: Value| {
+            device_code(&serde_json::json!({"device_code": "d", "user_code": "ABCD-1234", "expires_in": expires}))
+        };
+        assert_eq!(code(Value::from(u64::MAX)).expires_in_secs, 86_400);
+        assert_eq!(code(Value::from(600)).expires_in_secs, 600);
+        assert_eq!(code(Value::Null).expires_in_secs, 900);
+        // What the app does with it: before the cap this addition panicked.
+        let _ = std::time::Instant::now() + std::time::Duration::from_secs(code(Value::from(u64::MAX)).expires_in_secs);
+        assert_eq!(code(Value::from(1)).user_code, "ABCD-1234");
+    }
+
     #[test]
     fn api_addresses() {
         assert_eq!(
@@ -488,5 +530,82 @@ mod tests {
         assert!(data_center(Provider::Bitbucket, "https://bitbucket.company.id"));
         assert!(!data_center(Provider::Bitbucket, "https://bitbucket.org"));
         assert_eq!(urlencode("imam.h/sandbox"), "imam.h%2Fsandbox");
+    }
+
+    /// Bitbucket Data Center behind a sign-in page: the page is not a user.
+    #[tokio::test]
+    async fn a_sign_in_page_is_not_a_user() {
+        use std::io::{Read, Write};
+        assert!(is_user_name("imam.hidayat@company.id"));
+        assert!(!is_user_name(
+            "<html><body><form>Sign in to continue</form></body></html>"
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = match head.contains("application-properties") {
+                    true => r#"{"version":"8.19.0"}"#,
+                    false => "<html><body><form>Sign in to continue</form></body></html>",
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let user = HttpGitHosts::default().user(Provider::Bitbucket, &server, "t").await;
+        assert!(matches!(user, Err(HostError::Other(_))), "{user:?}");
+    }
+
+    /// 250 repositories: GitHub and GitLab say nothing, a full page means more.
+    #[tokio::test]
+    async fn repositories_past_the_first_page_are_listed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = head.split(' ').nth(1).unwrap();
+                let number = |key: &str| path.split(key).nth(1).and_then(|p| p.parse::<usize>().ok());
+                let repos = |from: usize| -> Vec<Value> {
+                    (from..250.min(from + 100))
+                        .map(|i| serde_json::json!({"full_name": format!("a/r{i}"), "slug": format!("r{i}")}))
+                        .collect()
+                };
+                let body = if path.contains("/rest/") {
+                    let from = number("&start=").unwrap_or(0);
+                    let last = from + 100 >= 250;
+                    let next = (!last).then_some(from + 100);
+                    serde_json::json!({"values": repos(from), "isLastPage": last, "nextPageStart": next})
+                } else {
+                    Value::Array(repos((number("&page=").unwrap_or(1) - 1) * 100))
+                }
+                .to_string();
+                let (status, body) = match path.contains("/repos?") {
+                    true => ("200 OK", body),
+                    false => ("404 Not Found", String::new()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        for provider in [Provider::GitHub, Provider::Bitbucket] {
+            let repos = HttpGitHosts::default().repos(provider, &server, "t").await.unwrap();
+            assert_eq!(repos.len(), 250, "{provider:?}");
+            assert!(repos[249].path.ends_with("/r249"));
+        }
     }
 }

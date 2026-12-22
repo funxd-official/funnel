@@ -1,3 +1,4 @@
+use super::text::elided;
 use crate::ui::theme::{c, font, stroke, tint, CONTROL_H};
 use egui::{Color32, CursorIcon, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -137,15 +138,20 @@ pub fn danger_outline_button(ui: &mut Ui, label: &str) -> Response {
 
 /// Text-only action in a colour (accent by default), e.g. "Auto-fix".
 pub fn link(ui: &mut Ui, label: &str, color: Color32) -> Response {
-    text_action(ui, label, color, font::sans(font::BODY))
+    text_action(ui, label, color, font::sans(font::BODY), f32::INFINITY)
 }
 
 pub fn small_link(ui: &mut Ui, label: &str, color: Color32) -> Response {
-    text_action(ui, label, color, font::sans(font::SMALL + 0.5))
+    text_action(ui, label, color, font::sans(font::SMALL + 0.5), f32::INFINITY)
 }
 
-fn text_action(ui: &mut Ui, label: &str, color: Color32, font: egui::FontId) -> Response {
-    let probe = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), color);
+/// A link with a name somebody typed: cut at `max_width`, whole on hover.
+pub fn link_within(ui: &mut Ui, label: &str, color: Color32, font: egui::FontId, max_width: f32) -> Response {
+    text_action(ui, label, color, font, max_width)
+}
+
+fn text_action(ui: &mut Ui, label: &str, color: Color32, font: egui::FontId, max_width: f32) -> Response {
+    let probe = elided(ui, label, font.clone(), color, max_width);
     let (rect, resp) = ui.allocate_exact_size(probe.size(), Sense::click());
     let color = if resp.hovered() {
         if color == c::ACCENT {
@@ -156,7 +162,13 @@ fn text_action(ui: &mut Ui, label: &str, color: Color32, font: egui::FontId) -> 
     } else {
         color
     };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let galley = elided(ui, label, font, color, max_width);
+    let cut = galley.elided;
     ui.painter().galley(rect.min, galley, color);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if cut {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
 }

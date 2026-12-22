@@ -5,7 +5,7 @@ use crate::actions::Action;
 use crate::controller::Controller;
 use crate::state::{AppState, Dialog, ImportTarget};
 use crate::ui::kit::{
-    caption, dashed_rect, field_label, input_with_vars, primary_button, secondary_button, small_link,
+    caption, dashed_rect, field_label, input_with_vars, primary_button_enabled, secondary_button, small_link,
 };
 use crate::ui::theme::{c, font, stroke, CONTROL_H};
 use egui::{pos2, vec2, Align2, Frame, Margin, RichText, Sense};
@@ -68,7 +68,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 ui.painter().text(
                     pos2(rect.min.x + 66.0, rect.min.y + 44.0),
                     Align2::LEFT_CENTER,
-                    ".proto · Postman .json · .env · cURL in a text file",
+                    ".proto · collection .json · .env · cURL in a text file",
                     font::sans(11.0),
                     c::DIM,
                 );
@@ -138,7 +138,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                 if i > 0 {
                                     crate::ui::kit::hline(ui);
                                 }
-                                source_row(ui, s);
+                                if source_row(ui, s) {
+                                    out.push(Action::RemoveImportSource(i));
+                                }
                                 // A missing import: point at the folder that has it.
                                 let missing = s
                                     .error
@@ -157,7 +159,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                                         })
                                         .show(ui, |ui| {
                                             let label = format!("Choose the folder that has {top}/…");
-                                            if crate::ui::kit::small_link(ui, &label, c::ACCENT)
+                                            let font = font::sans(font::SMALL + 0.5);
+                                            let w = ui.available_width();
+                                            if crate::ui::kit::link_within(ui, &label, c::ACCENT, font, w)
                                                 .on_hover_text(format!(
                                                     "The folder that {import} is inside, like protoc -I"
                                                 ))
@@ -184,6 +188,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     .icon(crate::ui::kit::caret)
                     .selected_text(selected)
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for (id, name) in &collections {
                             ui.selectable_value(&mut dialog.target, ImportTarget::Existing(*id), name);
@@ -207,7 +212,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                     ui.label(RichText::new(&summary).font(font::sans(12.0)).color(c::SOFT));
                 },
                 |ui| {
-                    let resp = primary_button(ui, "Import all");
+                    let resp = primary_button_enabled(ui, "Import all", can_import);
                     if resp.clicked() && can_import {
                         out.push(Action::ApplyImport);
                     }
@@ -224,8 +229,22 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
     close
 }
 
-fn source_row(ui: &mut egui::Ui, s: &ImportSource) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+/// One detected source; true when its Remove was clicked.
+fn source_row(ui: &mut egui::Ui, s: &ImportSource) -> bool {
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    // The row cuts a long one.
+    if let Some(why) = s.error.as_ref().or(s.warning.as_ref()) {
+        row.on_hover_text(why);
+    }
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(12.0, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let removed = small_link(&mut child, "Remove", c::DIM)
+        .on_hover_text("Remove from this import")
+        .clicked();
+    let remove_w = child.min_rect().width() + 12.0;
     let mark_at = pos2(rect.min.x + 18.0, rect.center().y);
     if s.error.is_some() {
         ui.painter()
@@ -249,7 +268,7 @@ fn source_row(ui: &mut egui::Ui, s: &ImportSource) {
         badge_color,
     );
     let x = rect.min.x + 124.0;
-    let clip = egui::Rect::from_min_max(pos2(x, rect.min.y), rect.max - vec2(12.0, 0.0));
+    let clip = egui::Rect::from_min_max(pos2(x, rect.min.y), rect.max - vec2(12.0 + remove_w, 0.0));
     let p = ui.painter().with_clip_rect(clip);
     p.text(
         pos2(x, rect.min.y + 17.0),
@@ -270,4 +289,5 @@ fn source_row(ui: &mut egui::Ui, s: &ImportSource) {
         font::sans(11.0),
         color,
     );
+    removed
 }

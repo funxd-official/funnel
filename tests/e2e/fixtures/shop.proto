@@ -1,0 +1,16 @@
+syntax = "proto3";
+package shop.v1;
+service CartService {
+  rpc AddItem(Item) returns (Cart);
+  rpc GetCart(CartId) returns (Cart);
+  rpc RemoveItem(Item) returns (Cart);
+}
+service UserService {
+  rpc GetUser(UserId) returns (User);
+  rpc ListUsers(UserId) returns (User);
+}
+message Item { string sku = 1; }
+message CartId { string id = 1; }
+message Cart { repeated Item items = 1; }
+message UserId { string id = 1; }
+message User { string name = 1; }

@@ -7,7 +7,7 @@ use crate::actions::Action;
 use crate::state::EnvView;
 use crate::state::{AppState, HistoryFilter, Section, SettingsPage};
 use crate::ui::kit::icons::{self, Icon};
-use crate::ui::kit::{caption, dashed_rect, elided, input, primary_button, small_link};
+use crate::ui::kit::{caption, dashed_rect, elided, primary_button, small_link};
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke};
 use chrono::{Datelike, Local};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, ScrollArea, Sense, Ui};
@@ -1107,10 +1107,7 @@ fn tools(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
 
 fn settings(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     let _ = out;
-    Frame::new().inner_margin(Margin::symmetric(10, 10)).show(ui, |ui| {
-        let mut q = String::new();
-        input(ui, &mut q, ui.available_width(), false, "Search settings…");
-    });
+    ui.add_space(10.0);
     for page in SettingsPage::ALL {
         let active = state.settings_page == page;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());

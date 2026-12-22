@@ -10,6 +10,7 @@ import http.client
 import http.server
 import json
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -250,6 +251,31 @@ def neg_server():
     return "http://127.0.0.1:%d" % server.server_address[1], rec
 
 
+def days_ago(n):
+    return time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - n * 86400))
+
+
+def expired_cert(folder, name, cert, key, cn="localhost", san="DNS:localhost", more=""):
+    """A self-signed certificate that was valid for one day, two days ago,
+    for an openssl whose `req` has no -not_before (before 3.4, as Git for
+    Windows brings): `ca -selfsign` takes the dates there. `more` are extra
+    lines for its extensions."""
+    slash = lambda p: p.replace("\\", "/")  # a backslash is an escape in openssl's config
+    db = os.path.join(folder, name + "-ca")
+    os.makedirs(db, exist_ok=True)
+    write(os.path.join(db, "index.txt"), "")
+    cnf, csr = os.path.join(folder, name + "-old.cnf"), os.path.join(folder, name + "-old.csr")
+    write(cnf, "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=%s\n[ext]\nsubjectAltName=%s\n%s"
+               "[ca]\ndefault_ca=own\n[own]\ndatabase=%s\nnew_certs_dir=%s\nserial=%s\ndefault_md=sha256\n"
+               "policy=any\nunique_subject=no\nx509_extensions=ext\n[any]\ncommonName=supplied\n"
+          % (cn, san, more, slash(os.path.join(db, "index.txt")), slash(db), slash(os.path.join(db, "serial"))))
+    quiet = {"check": True, "stderr": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-config", cnf, "-keyout", key, "-out", csr], **quiet)
+    subprocess.run(["openssl", "ca", "-batch", "-selfsign", "-config", cnf, "-keyfile", key, "-in", csr, "-out", cert,
+                    "-notext", "-create_serial", "-startdate", days_ago(2), "-enddate", days_ago(1)], **quiet)
+    return cert, key
+
+
 def make_cert(folder, name="localhost", days=2, expired=False):
     """A self-signed certificate for `name` (openssl). Returns (cert, key)."""
     os.makedirs(folder, exist_ok=True)
@@ -257,13 +283,78 @@ def make_cert(folder, name="localhost", days=2, expired=False):
     args = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=%s" % name,
             "-addext", "subjectAltName=DNS:%s" % name, "-keyout", key, "-out", cert]
     if expired:
-        # Valid for one day, starting two days ago (openssl 3.x).
-        args += ["-not_before", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - 2 * 86400)),
-                 "-not_after", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - 86400))]
+        # Valid for one day, starting two days ago (openssl 3.4 and later).
+        args += ["-not_before", days_ago(2), "-not_after", days_ago(1)]
     else:
         args += ["-days", str(days)]
-    subprocess.run(args, check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    done = subprocess.run(args, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    if done.returncode and expired:
+        return expired_cert(folder, name, cert, key, cn=name, san="DNS:%s" % name)
+    done.check_returncode()
     return cert, key
+
+
+# ---- files and folders Funnel may not read or write
+#
+# os.chmod takes nothing away on Windows (a folder stays writable, a file
+# readable), so there the same is said with an access rule for everyone.
+
+WINDOWS = os.name == "nt"
+
+
+def _icacls(path, *args):
+    subprocess.run(["icacls", path] + list(args), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return path
+
+
+def no_read(path):
+    """Nobody may read this file's content (its name and size still show)."""
+    if WINDOWS:
+        return _icacls(path, "/deny", "*S-1-1-0:(RD)")
+    os.chmod(path, 0)
+    return path
+
+
+def no_write(folder):
+    """Nothing may be added to, renamed in or deleted from this folder."""
+    if WINDOWS:
+        return _icacls(folder, "/deny", "*S-1-1-0:(WD,AD,DC)")
+    os.chmod(folder, 0o555)
+    return folder
+
+
+def allow(path):
+    """Undo `no_read` / `no_write`, so the check can look and the folder can be removed."""
+    if WINDOWS:
+        return _icacls(path, "/remove:d", "*S-1-1-0")
+    os.chmod(path, 0o755 if os.path.isdir(path) else 0o644)
+    return path
+
+
+def rmtree(path):
+    """shutil.rmtree, also of what Git wrote: its object files are read-only,
+    and Windows doesn't delete those."""
+    def writable(func, p, _):
+        os.chmod(p, 0o700)
+        func(p)
+    shutil.rmtree(path, onerror=writable)
+
+
+def link_to(target, link):
+    """`link` leads to the file `target`. Where a symbolic link needs a right
+    this account doesn't have (Windows without developer mode), the folder of
+    `link` becomes a junction to the folder of `target`, which needs none: the
+    file is reached through a link out of the workspace either way."""
+    try:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(target, link)
+    except OSError:
+        if not WINDOWS or os.path.basename(target) != os.path.basename(link):
+            raise
+        os.rmdir(os.path.dirname(link))
+        subprocess.run(["cmd", "/c", "mklink", "/J", os.path.dirname(link), os.path.dirname(target)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return link
 
 
 def tls_server(cert, key):

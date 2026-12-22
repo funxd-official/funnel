@@ -427,7 +427,7 @@ mod tests {
             assert_eq!(git(&["status", "--porcelain"]), "", "{case}");
 
             for _ in &keys {
-                app.undo(&mut state);
+                app.undo(&mut state, None);
                 wait(&mut app, &mut state);
             }
             assert_eq!(
@@ -503,7 +503,7 @@ mod tests {
             .find_request_mut(other.id)
             .unwrap()
             .name = "Other 2".into();
-        c.undo(&mut state);
+        c.undo(&mut state, None);
         assert_eq!(names(&state), ["Edited", "Other 2"]);
 
         // Copied into an empty folder, values included.
@@ -513,5 +513,17 @@ mod tests {
         c.confirm_workspace_switch(&mut state);
         assert_eq!(names(&state), ["Edited", "Other 2"]);
         assert_eq!(state.envs.scope().get("token"), Some("secret-a"));
+
+        // A toast's own Undo brings back what that toast is about, not the newest delete.
+        for id in [r.id, other.id] {
+            c.ask_delete(&mut state, DeleteTarget::Request { collection: cid, id });
+            c.confirm_delete(&mut state);
+        }
+        let first = state.toasts.iter().find(|t| t.undo.is_some()).map(|t| t.created);
+        c.undo(&mut state, first);
+        assert_eq!(names(&state), ["Edited"]);
+        c.undo(&mut state, None);
+        // Both are back. Undone oldest first, the second lands where it was when it was deleted: before the first.
+        assert_eq!(names(&state), ["Other 2", "Edited"]);
     }
 }

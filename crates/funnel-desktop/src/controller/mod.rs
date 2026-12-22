@@ -151,14 +151,14 @@ impl Controller {
                 if i < state.tabs.len() {
                     state.active = Some(i);
                     state.section = Section::Collections;
-                    state.tree.selected = Some(state.tabs[i].request_id);
+                    state.sync_tree_selection();
                 }
             }
             Action::MoveTab { from, to } => move_tab(state, from, to),
-            Action::CloseTab(i) => self.close_tabs(state, |idx, _| idx == i),
-            Action::CloseOtherTabs(i) => self.close_tabs(state, |idx, _| idx != i),
+            Action::CloseTab(i) => self.close_asked(state, |idx, _| idx == i),
+            Action::CloseOtherTabs(i) => self.close_asked(state, |idx, _| idx != i),
             Action::CloseSavedTabs => self.close_tabs(state, |_, t| !t.is_dirty() && !t.is_sending()),
-            Action::CloseAllTabs => self.close_tabs(state, |_, _| true),
+            Action::CloseAllTabs => self.close_asked(state, |_, _| true),
 
             Action::Send(tab) => self.send(state, tab, false),
             Action::SendWithoutScripts(tab) => self.send_with(state, tab, false, false),
@@ -269,13 +269,10 @@ impl Controller {
             Action::ImportPasted(text) => self.import_pasted(state, text),
             Action::AskDelete(target) => self.ask_delete(state, target),
             Action::ConfirmDelete => self.confirm_delete(state),
-            Action::Undo => self.undo(state),
+            Action::Undo => self.undo(state, None),
+            Action::UndoToast(at) => self.undo(state, Some(at)),
             Action::AskRename(target) => self.ask_rename(state, target),
             Action::ConfirmRename => self.confirm_rename(state),
-            Action::SetActiveEnv(id) => {
-                state.envs.active = id;
-                state.mark_envs_dirty();
-            }
             Action::CycleEnv => self.cycle_env(state),
             Action::ImportDotEnv(env) => self.import_dotenv(state, env),
             Action::Resend(id) => self.resend(state, id),
@@ -460,6 +457,11 @@ impl Controller {
             Action::PauseUpdate => self.pause_update(state),
             Action::ResumeUpdate => self.start_download(state),
             Action::SkipUpdate => self.skip_update(state),
+            Action::UnskipUpdate => {
+                state.settings.update_skipped = None;
+                state.mark_settings_dirty();
+                self.check_for_updates(state, true);
+            }
             Action::RestartToUpdate => self.restart_to_update(state),
             Action::RestartWhenIdle => {
                 state.update.restart_when_idle = true;
@@ -842,6 +844,32 @@ impl Controller {
             AppEvent::ServerChecked { url, result } => self.on_server_checked(state, url, result),
             AppEvent::AccountsChecked(expired) => self.on_accounts_checked(state, expired),
         }
+    }
+
+    /// Close asked for by hand. While Git holds the workspace files a tab's
+    /// edits can't be saved yet, so that tab stays open instead of losing them.
+    fn close_asked(&mut self, state: &mut AppState, close: impl Fn(usize, &Tab) -> bool) {
+        let waits = |t: &Tab| t.is_dirty() && t.example.is_none();
+        let kept = if state.git.files_locked() {
+            (state.tabs.iter().enumerate())
+                .filter(|(i, t)| close(*i, t) && waits(t))
+                .count()
+        } else {
+            0
+        };
+        if kept == 0 {
+            return self.close_tabs(state, close);
+        }
+        self.close_tabs(state, |i, t| close(i, t) && !waits(t));
+        let when = if state.git.merging() {
+            "after the merge"
+        } else {
+            "when Git is done"
+        };
+        state.toast(match kept {
+            1 => format!("That tab stays open: its edits are saved {when}."),
+            n => format!("{n} tabs stay open: their edits are saved {when}."),
+        });
     }
 
     fn close_tabs(&mut self, state: &mut AppState, close: impl Fn(usize, &Tab) -> bool) {

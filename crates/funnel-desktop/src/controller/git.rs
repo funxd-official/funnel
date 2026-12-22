@@ -235,6 +235,12 @@ impl Controller {
             state.toast_error("This repository has no remote yet. Add one with Git › Add a remote….");
             return;
         }
+        // Every commit is on the remote already: say that, not "Pushed 1 commit".
+        let nothing_new = |r: &funnel_application::ports::RepoState| r.branch.is_some() && r.published && r.ahead == 0;
+        if matches!(op, GitOp::Push) && state.git.repo().is_some_and(nothing_new) {
+            state.toast("Nothing to push: the remote has every commit.");
+            return;
+        }
         let root = root.unwrap_or_default();
         // What's on screen goes to disk first, so Git sees it.
         if !matches!(op, GitOp::Fetch { .. } | GitOp::Push) && !self.flush_or_stop(state) {

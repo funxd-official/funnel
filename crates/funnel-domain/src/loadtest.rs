@@ -656,7 +656,14 @@ pub fn parse_csv(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallResult {
     /// The server answered: its status (`200 OK`, `UNAVAILABLE`) and whether it counts as success.
-    Answered { status: String, ok: bool },
+    Answered {
+        status: String,
+        ok: bool,
+    },
+    Refused {
+        status: String,
+        message: String,
+    },
     /// No answer: timeout, refused connection… in plain words.
     Failed(String),
 }
@@ -690,7 +697,19 @@ pub const MAX_CALL_ROWS: usize = 200_000;
 /// Different statuses / messages kept for the CSV; more (a server that puts
 /// an id in every error) share one "(other)" entry, so recording stays fast.
 const MAX_OUTCOMES: usize = 500;
+/// The most frequent errors a report lists.
+const MAX_ERRORS: usize = 10;
 const OTHER_OUTCOME: &str = "(other)";
+
+/// One more of this error. Different texts are capped like the CSV's
+/// outcomes: a server that puts an id in every message mustn't grow the list
+/// without end.
+fn count_error(errors: &mut BTreeMap<String, u64>, text: String) {
+    let known = errors.len() < MAX_OUTCOMES || errors.contains_key(&text);
+    *errors
+        .entry(if known { text } else { OTHER_OUTCOME.into() })
+        .or_default() += 1;
+}
 
 impl LoadStats {
     /// A call still waiting when a timed run ends. Usually it only started
@@ -724,6 +743,7 @@ impl LoadStats {
         if self.calls.len() < MAX_CALL_ROWS {
             let (text, ok) = match &result {
                 CallResult::Answered { status, ok } => (status.as_str(), *ok),
+                CallResult::Refused { status, .. } => (status.as_str(), false),
                 CallResult::Failed(reason) => (reason.as_str(), false),
             };
             let idx = match self.outcomes.iter().position(|o| o == text) {
@@ -740,7 +760,7 @@ impl LoadStats {
                     }
                 },
             };
-            let answered = matches!(result, CallResult::Answered { .. });
+            let answered = !matches!(result, CallResult::Failed(_));
             // Answered: the status column; no answer: the error column.
             let idx = if answered { idx as u32 } else { idx as u32 | 1 << 31 };
             self.calls.push(((at_secs * 1000.0) as f32, latency_ms as f32, idx, ok));
@@ -754,13 +774,19 @@ impl LoadStats {
                 } else {
                     bucket.1 += 1;
                     bucket.3.get_or_insert_with(|| status.clone());
-                    *self.errors.entry(status).or_default() += 1;
+                    count_error(&mut self.errors, status);
                 }
+            }
+            CallResult::Refused { status, message } => {
+                self.statuses.entry(status).or_insert((false, 0)).1 += 1;
+                bucket.1 += 1;
+                bucket.3.get_or_insert_with(|| message.clone());
+                count_error(&mut self.errors, message);
             }
             CallResult::Failed(reason) => {
                 bucket.1 += 1;
                 bucket.3.get_or_insert_with(|| reason.clone());
-                *self.errors.entry(reason).or_default() += 1;
+                count_error(&mut self.errors, reason);
             }
         }
     }
@@ -868,7 +894,7 @@ impl LoadStats {
         statuses.sort_by_key(|s| std::cmp::Reverse(s.count));
         let mut errors: Vec<(String, u64)> = self.errors.iter().map(|(k, v)| (k.clone(), *v)).collect();
         errors.sort_by_key(|e| std::cmp::Reverse(e.1));
-        errors.truncate(5);
+        errors.truncate(MAX_ERRORS);
         let timeline = self
             .seconds
             .iter()
@@ -964,6 +990,25 @@ pub struct LoadSummary {
 }
 
 impl LoadSummary {
+    /// The upper edge of each histogram bucket, for reading: whole
+    /// milliseconds, or with decimals when the buckets are closer together
+    /// than that (ten rows all saying "1 ms" tell nothing).
+    pub fn histogram_labels(&self) -> Vec<String> {
+        let step = match self.histogram.as_slice() {
+            [first, second, ..] => second.0 - first.0,
+            _ => 1.0,
+        };
+        let decimals = match step {
+            s if s >= 1.0 => return self.histogram.iter().map(|b| crate::response::format_ms(b.0)).collect(),
+            s if s >= 0.1 => 1,
+            _ => 2,
+        };
+        self.histogram
+            .iter()
+            .map(|b| format!("{:.decimals$} ms", b.0))
+            .collect()
+    }
+
     pub fn percentile(&self, p: u8) -> f64 {
         self.percentiles.iter().find(|(q, _)| *q == p).map_or(0.0, |(_, v)| *v)
     }
@@ -1193,6 +1238,73 @@ mod tests {
             ("503 Service Unavailable", "503 Service Unavailable")
         );
         assert!(rows.iter().all(|r| r.step == "Create session"));
+    }
+
+    #[test]
+    fn histogram_rows_of_a_fast_server_dont_all_read_the_same() {
+        let with = |edges: &[f64]| LoadSummary {
+            histogram: edges.iter().map(|e| (*e, 1)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            with(&[12.0, 24.0, 36.0]).histogram_labels(),
+            ["12 ms", "24 ms", "36 ms"]
+        );
+        assert_eq!(
+            with(&[0.4, 0.6, 0.8]).histogram_labels(),
+            ["0.4 ms", "0.6 ms", "0.8 ms"]
+        );
+        assert_eq!(
+            with(&[0.21, 0.24, 0.27]).histogram_labels(),
+            ["0.21 ms", "0.24 ms", "0.27 ms"]
+        );
+        assert_eq!(with(&[1500.0, 3000.0]).histogram_labels(), ["1.5 s", "3.0 s"]);
+        assert!(with(&[]).histogram_labels().is_empty());
+    }
+
+    #[test]
+    fn a_refused_call_keeps_its_status_and_the_servers_message() {
+        let mut s = LoadStats::default();
+        let refused = |code: &str, why: &str| CallResult::Refused {
+            status: code.into(),
+            message: format!("rpc error: code = {code} desc = {why}"),
+        };
+        for i in 0..3 {
+            s.record(0.0, 1.0, refused("INTERNAL", "the server broke"));
+            s.record(
+                0.0,
+                1.0,
+                refused("INVALID_ARGUMENT", &format!("greeting {} is not allowed", i % 2)),
+            );
+        }
+        let sum = s.summary(1000.0);
+        assert_eq!((sum.count, sum.failed), (6, 6));
+        let statuses: Vec<_> = sum
+            .statuses
+            .iter()
+            .map(|st| (st.label.as_str(), st.ok, st.count))
+            .collect();
+        assert_eq!(
+            statuses.len(),
+            2,
+            "one row per status, whatever the message: {statuses:?}"
+        );
+        assert!(statuses.contains(&("INTERNAL", false, 3)) && statuses.contains(&("INVALID_ARGUMENT", false, 3)));
+        assert_eq!(
+            sum.errors[0],
+            ("rpc error: code = INTERNAL desc = the server broke".into(), 3)
+        );
+        assert_eq!(sum.errors.len(), 3, "each message with its own count");
+        assert_eq!(
+            s.csv_rows("t")[0].status,
+            "INTERNAL",
+            "the CSV's status column has the status, not the sentence"
+        );
+        // An id in every message: the list stops growing.
+        for i in 0..2 * MAX_OUTCOMES {
+            s.record(0.0, 1.0, refused("INTERNAL", &format!("request {i} failed")));
+        }
+        assert!(s.errors.len() <= MAX_OUTCOMES + 1 && s.errors.contains_key(OTHER_OUTCOME));
     }
 
     #[test]

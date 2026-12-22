@@ -32,7 +32,8 @@ pub struct GitCli {
 
 /// A network command with no output (progress included) for this long is
 /// stuck — on Windows usually behind a sign-in window nobody will see — and
-/// is stopped. Elsewhere Git is left to finish as before.
+/// is stopped; so is a command that only reads the repository. Elsewhere Git
+/// is left to finish as before.
 const STALL_LIMIT: Option<Duration> = if cfg!(windows) {
     Some(Duration::from_secs(60))
 } else {
@@ -191,19 +192,22 @@ impl GitCli {
 /// Run a push or fetch, stopping it (with its credential helper or ssh) when
 /// it shows no sign of life for `limit`. `--progress` keeps a big clone
 /// talking, so only a stuck one is stopped; the progress lines are dropped
-/// from stderr afterwards.
+/// from stderr afterwards. Commands that only read the repository
+/// (`only_reads`) are watched the same way.
 fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitResult<Output> {
     let mut args = args.to_vec();
     // Only these report progress; `ls-remote` refuses the option.
-    if matches!(args.first(), Some(&"push" | &"fetch")) {
+    let progress = matches!(args.first(), Some(&"push" | &"fetch"));
+    if progress {
         args.insert(1, "--progress");
     }
+    let local = only_reads(&args);
     let mut child = c
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| GitError(format!("Can't run git: {e}")))?;
+        .map_err(cant_run)?;
     let tree = ProcessTree::adopt(&child);
     let start = Instant::now();
     // Milliseconds after `start` of the last output.
@@ -238,24 +242,36 @@ fn output_unless_stalled(mut c: Command, args: &[&str], limit: Duration) -> GitR
             tree.kill(&mut child);
             let _ = child.wait();
             return Err(GitError(format!(
-                "Git stopped responding for {} seconds, so Funnel stopped it. Check the internet \
-                 connection and this computer's Git sign-in, then try again.",
-                limit.as_secs()
+                "Git stopped responding for {} seconds, so Funnel stopped it. {}",
+                limit.as_secs(),
+                if local {
+                    "Nothing was changed. Try again."
+                } else {
+                    "Check the internet connection and this computer's Git sign-in, then try again."
+                }
             )));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // Most local commands end within milliseconds: look often at first,
+        // so the Git page isn't slower for being watched.
+        let nap = if start.elapsed() < Duration::from_millis(500) {
+            2
+        } else {
+            100
+        };
+        std::thread::sleep(Duration::from_millis(nap));
     };
     // Something git started (an ssh connection kept open) can hold the pipes
     // after git is gone: don't wait on it for long.
     let until = Instant::now() + Duration::from_secs(1);
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
     let take = |v: &Mutex<Vec<u8>>| std::mem::take(&mut *v.lock().expect("git output"));
+    let stderr = take(&stderr);
     Ok(Output {
         status,
         stdout: take(&stdout),
-        stderr: without_progress(&take(&stderr)),
+        stderr: if progress { without_progress(&stderr) } else { stderr },
     })
 }
 
@@ -389,15 +405,58 @@ fn command(dir: &Path) -> Command {
             // An askpass helper (VS Code's, from its terminal) is asked even
             // with terminal prompts off; empty means none.
             .env("GIT_ASKPASS", "");
+        // Git's file watcher (`core.fsmonitor`, built in since Git for Windows
+        // 2.36) is for huge repositories. Its daemon can stop answering, and
+        // then `git status` waits on it forever; one also stays behind for
+        // every workspace. Funnel's own commands don't ask it (empty is "off"
+        // in every Git version; `false` would name a hook before 2.36).
+        c.args(["-c", "core.fsmonitor="]);
     }
     c
 }
 
+/// Commands that only read the repository, so stopping one loses nothing
+/// (`output` runs them without the lock `git status` would take to save its
+/// own notes). The others (commit, checkout, merge, stash…) are left to
+/// finish as before: stopped half-way they could leave a lock behind.
+fn only_reads(args: &[&str]) -> bool {
+    const READS: [&str; 12] = [
+        "status",
+        "log",
+        "rev-parse",
+        "rev-list",
+        "for-each-ref",
+        "diff",
+        "diff-tree",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "show",
+        "merge-base",
+    ];
+    args.first().is_some_and(|a| READS.contains(a))
+}
+
 fn output(dir: &Path, args: &[&str]) -> GitResult<Output> {
-    command(dir).args(args).output().map_err(|e| match e.kind() {
+    // A command that only reads and never comes back (seen with `git status`
+    // waiting on Git's file watcher) left the Git page empty for good and
+    // kept a closed Funnel running: it is stopped like a stuck push.
+    if let Some(limit) = STALL_LIMIT.filter(|_| only_reads(args)) {
+        let mut c = command(dir);
+        // `git status` keeps `index.lock` while it looks around, only to save
+        // what it learnt on the way. Stopped then, the lock stayed behind and
+        // Git refused every later commit: a watched command doesn't take it.
+        c.env("GIT_OPTIONAL_LOCKS", "0");
+        return output_unless_stalled(c, args, limit);
+    }
+    command(dir).args(args).output().map_err(cant_run)
+}
+
+fn cant_run(e: std::io::Error) -> GitError {
+    match e.kind() {
         std::io::ErrorKind::NotFound => GitError("Git isn't installed on this computer.".into()),
         _ => GitError(format!("Can't run git: {e}")),
-    })
+    }
 }
 
 /// `main`, else `master`, else the first branch fetched from origin; `None`
@@ -1477,6 +1536,19 @@ mod tests {
                       Total 3 (delta 0), reused 0 (delta 0)\nfatal: the remote end hung up unexpectedly\n";
         let left = String::from_utf8(without_progress(stderr.as_bytes())).unwrap();
         assert_eq!(left, "fatal: the remote end hung up unexpectedly");
+    }
+
+    #[test]
+    fn only_commands_that_read_are_stopped_when_stuck() {
+        assert!(only_reads(&["status", "--porcelain=v1"]));
+        assert!(only_reads(&["log", "-1"]));
+        // Stopped half-way these could leave a lock or half a change behind.
+        for writes in [
+            "commit", "checkout", "merge", "stash", "add", "reset", "config", "remote",
+        ] {
+            assert!(!only_reads(&[writes]), "{writes}");
+        }
+        assert!(!only_reads(&[]));
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
         );
     });
     let rect = ui.available_rect_before_wrap();
-    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, hint_top - 8.0));
+    let list = Rect::from_min_max(rect.min, pos2(rect.max.x, hint_top - 12.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
     ScrollArea::vertical()
         .id_salt("tests_list")
@@ -129,7 +129,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                     (false, Some(r)) => Some((format!("#{}", r.number), run_color(r))),
                     (false, None) => None,
                 };
-                let right_w = right.as_ref().map_or(0.0, |_| 52.0);
+                // While hovered the ⋯ takes the place of the run number.
+                let hovered = ui.rect_contains_pointer(rect);
+                let right = right.filter(|_| !hovered);
+                let right_w = if hovered {
+                    32.0
+                } else {
+                    // `running` is wider than a run number.
+                    right.as_ref().map_or(0.0, |_| if running { 76.0 } else { 52.0 })
+                };
                 let name_x = chip.max.x + 8.0;
                 let g = elided(
                     ui,
@@ -154,18 +162,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 if resp.clicked() {
                     out.push(Action::SelectSuite(id));
                 }
-                resp.context_menu(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if menu::item(ui, "Run", "", !running) {
-                        out.push(Action::RunSuite(id));
-                    }
-                    if menu::item(ui, "Rename…", "", true) {
-                        out.push(Action::AskRename(RenameTarget::TestSuite(id)));
-                    }
-                    menu::sep(ui);
-                    if menu::danger_item(ui, "Delete test…", "") {
-                        out.push(Action::AskDelete(DeleteTarget::TestSuite(id)));
-                    }
+                resp.context_menu(|ui| suite_menu(ui, id, running, out));
+                let btn = Rect::from_center_size(rect.right_center() - vec2(18.0, 0.0), vec2(22.0, 20.0));
+                menu::more_button(ui, rect, btn, false, ui.id().with(("suite_more", id)), |ui| {
+                    suite_menu(ui, id, running, out)
                 });
             }
 
@@ -175,6 +175,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 caption(ui, "Recent runs");
+                if !state.tests.runs.is_empty() || !state.tests.load.runs.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        if crate::ui::kit::small_link(ui, "Clear all…", c::MUTED).clicked() {
+                            out.push(Action::AskDelete(DeleteTarget::AllReports));
+                        }
+                    });
+                }
             });
             ui.add_space(4.0);
             if state.tests.runs.is_empty() && state.tests.load.runs.is_empty() {
@@ -234,16 +242,22 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
                 );
                 ui.painter()
                     .galley(pos2(rect.min.x + 28.0, y - g.size().y / 2.0), g, c::SOFT);
-                ui.painter().text(
-                    pos2(rect.max.x - 12.0, y),
-                    Align2::RIGHT_CENTER,
-                    when,
-                    font::sans(11.0),
-                    c::DIM,
-                );
-                if resp.on_hover_text(run.headline()).clicked() {
+                if !ui.rect_contains_pointer(rect) {
+                    ui.painter().text(
+                        pos2(rect.max.x - 12.0, y),
+                        Align2::RIGHT_CENTER,
+                        when,
+                        font::sans(11.0),
+                        c::DIM,
+                    );
+                }
+                let resp = resp.on_hover_text(run.headline());
+                if resp.clicked() {
                     out.push(Action::OpenRun(run.id));
                 }
+                let report = crate::actions::ReportRun::Test(run.id);
+                resp.context_menu(|ui| export_menu(ui, report, out));
+                run_more(ui, rect, report, out);
             }
         });
 }
@@ -284,6 +298,8 @@ fn load_rows(ui: &mut Ui, state: &AppState, query: &str, out: &mut Vec<Action>) 
             (false, Some(r)) => Some((format!("#{}", r.number), load_color(r))),
             (false, None) => Some(("new".to_string(), c::ACCENT)),
         };
+        // While hovered the ⋯ takes the place of the run number.
+        let right = right.filter(|_| !ui.rect_contains_pointer(rect));
         let name_x = chip.max.x + 8.0;
         let g = elided(
             ui,
@@ -308,19 +324,40 @@ fn load_rows(ui: &mut Ui, state: &AppState, query: &str, out: &mut Vec<Action>) 
         if resp.clicked() {
             out.push(Action::SelectLoadTest(id));
         }
-        resp.context_menu(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if menu::item(ui, "Run", "", state.tests.load.running.is_none()) {
-                out.push(Action::RunLoadTest(id));
-            }
-            if menu::item(ui, "Rename…", "", true) {
-                out.push(Action::AskRename(RenameTarget::LoadTest(id)));
-            }
-            menu::sep(ui);
-            if menu::danger_item(ui, "Delete load test…", "") {
-                out.push(Action::AskDelete(DeleteTarget::LoadTest(id)));
-            }
+        let can_run = state.tests.load.running.is_none();
+        resp.context_menu(|ui| load_menu(ui, id, can_run, out));
+        let btn = Rect::from_center_size(rect.right_center() - vec2(18.0, 0.0), vec2(22.0, 20.0));
+        menu::more_button(ui, rect, btn, false, ui.id().with(("load_more", id)), |ui| {
+            load_menu(ui, id, can_run, out)
         });
+    }
+}
+
+fn suite_menu(ui: &mut egui::Ui, id: funnel_domain::testing::SuiteId, running: bool, out: &mut Vec<Action>) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if menu::item(ui, "Run", "", !running) {
+        out.push(Action::RunSuite(id));
+    }
+    if menu::item(ui, "Rename…", "", true) {
+        out.push(Action::AskRename(RenameTarget::TestSuite(id)));
+    }
+    menu::sep(ui);
+    if menu::danger_item(ui, "Delete test…", "") {
+        out.push(Action::AskDelete(DeleteTarget::TestSuite(id)));
+    }
+}
+
+fn load_menu(ui: &mut egui::Ui, id: funnel_domain::loadtest::LoadTestId, can_run: bool, out: &mut Vec<Action>) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if menu::item(ui, "Run", "", can_run) {
+        out.push(Action::RunLoadTest(id));
+    }
+    if menu::item(ui, "Rename…", "", true) {
+        out.push(Action::AskRename(RenameTarget::LoadTest(id)));
+    }
+    menu::sep(ui);
+    if menu::danger_item(ui, "Delete load test…", "") {
+        out.push(Action::AskDelete(DeleteTarget::LoadTest(id)));
     }
 }
 
@@ -345,15 +382,69 @@ fn load_run_row(ui: &mut Ui, state: &AppState, run: &LoadRun, out: &mut Vec<Acti
     );
     ui.painter()
         .galley(pos2(rect.min.x + 28.0, y - g.size().y / 2.0), g, c::SOFT);
-    ui.painter().text(
-        pos2(rect.max.x - 12.0, y),
-        Align2::RIGHT_CENTER,
-        crate::ui::kit::ago(run.started_at),
-        font::sans(11.0),
-        c::DIM,
-    );
-    if resp.on_hover_text(run.headline()).clicked() {
+    if !ui.rect_contains_pointer(rect) {
+        ui.painter().text(
+            pos2(rect.max.x - 12.0, y),
+            Align2::RIGHT_CENTER,
+            crate::ui::kit::ago(run.started_at),
+            font::sans(11.0),
+            c::DIM,
+        );
+    }
+    let resp = resp.on_hover_text(run.headline());
+    if resp.clicked() {
         out.push(Action::OpenLoadRun(run.id));
+    }
+    let report = crate::actions::ReportRun::Load(run.id);
+    resp.context_menu(|ui| export_menu(ui, report, out));
+    run_more(ui, rect, report, out);
+}
+
+/// ⋯ on a hovered run: the same menu as right-click (export, delete), over its time.
+fn run_more(ui: &mut Ui, rect: Rect, report: crate::actions::ReportRun, out: &mut Vec<Action>) {
+    let btn = Rect::from_center_size(rect.right_center() - vec2(18.0, 0.0), vec2(22.0, 20.0));
+    menu::more_button(
+        ui,
+        rect,
+        btn,
+        false,
+        ui.id().with(("run_more", format!("{report:?}"))),
+        |ui| export_menu(ui, report, out),
+    );
+}
+
+/// Right-click on a run in Recent runs (20.1).
+fn export_menu(ui: &mut egui::Ui, run: crate::actions::ReportRun, out: &mut Vec<Action>) {
+    use crate::actions::ReportFormat;
+    use crate::ui::shell::menu;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if menu::item(
+        ui,
+        "Export report (PDF)…",
+        &crate::ui::views::report_export::shift_shortcut(),
+        true,
+    ) {
+        out.push(Action::ExportReport(run, ReportFormat::Pdf));
+    }
+    if menu::item(ui, "Export as HTML…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Html));
+    }
+    if menu::item(ui, "Export as JSON…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Json));
+    }
+    if menu::item(ui, "Export as CSV…", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Csv));
+    }
+    menu::sep(ui);
+    if menu::item(ui, "Copy summary", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Summary));
+    }
+    if matches!(run, crate::actions::ReportRun::Load(_)) && menu::item(ui, "Copy terminal output", "", true) {
+        out.push(Action::ExportReport(run, ReportFormat::Terminal));
+    }
+    menu::sep(ui);
+    if menu::danger_item(ui, "Delete report…", "") {
+        out.push(Action::AskDelete(crate::state::DeleteTarget::Report(run)));
     }
 }
 

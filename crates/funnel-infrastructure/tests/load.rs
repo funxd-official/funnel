@@ -69,6 +69,8 @@ async fn http_load_test_counts_every_call_and_reuses_connections() {
     let mut test = LoadTest::new("Health · load", Default::default(), request.id);
     test.stop = StopWhen::Requests(500);
     test.concurrency = 10;
+    // No timeout: calls must still be sent and answered as usual.
+    test.timeout_secs = 0;
     test.limits.error_pct = Some(15.0);
     test.limits.p95_ms = Some(2000);
     let ctx = SendContext {
@@ -89,9 +91,17 @@ async fn http_load_test_counts_every_call_and_reuses_connections() {
     // Keep-alive: about one connection per worker, not one per call.
     assert!(connections.load(Ordering::Relaxed) <= 20, "{connections:?}");
     assert_eq!(service.load_runs().len(), 1);
+    // What the server really sent, once per kind; a body can hold a token,
+    // so the saved run has none.
+    let sample = |status: &str, body: &str| (status.to_string(), body.to_string());
+    assert_eq!(
+        run.summary.samples,
+        vec![sample("200 OK", "ok"), sample("503 Service Unavailable", "busy")]
+    );
+    assert!(service.load_runs()[0].summary.samples.is_empty());
 
     // Saved tests round-trip through the workspace.
     service.save_test(&test).unwrap();
-    assert_eq!(service.load_tests(), vec![test]);
+    assert_eq!(service.load_tests(), (vec![test], vec![]));
     let _ = std::fs::remove_dir_all(dir);
 }

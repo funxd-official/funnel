@@ -43,7 +43,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, out: &mut Vec<Action>) {
     state.history.selected = Some(entry.id);
     let sibling = entry.find_successful_sibling(&state.history.entries).cloned();
 
-    header(ui, &entry, sibling.as_ref(), &mut state.history.banner_closed, out);
+    header(ui, &entry, sibling.as_deref(), &mut state.history.banner_closed, out);
     let pane = &mut state.history.pane;
     match &sibling {
         Some(ok) => split(ui, 0.5, |ui, side| match side {
@@ -66,13 +66,13 @@ fn header(ui: &mut Ui, e: &HistoryEntry, sibling: Option<&HistoryEntry>, closed:
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
                 badge(ui, &e.badge);
-                ui.label(RichText::new(&e.name).font(font::strong(16.0)).color(c::TEXT));
+                super::common::elided_title(ui, &e.name, 16.0, 260.0);
                 let target = e.sent.target.split_once(' ').map_or(e.sent.target.as_str(), |(_, t)| t);
                 let path = funnel_domain::url::split_query(target).0;
                 let path = path
                     .split_once("://")
                     .map_or(path, |(_, r)| r.find('/').map_or(r, |i| &r[i..]));
-                ui.label(RichText::new(path).font(font::mono(12.0)).color(c::DIM));
+                super::common::elided_text(ui, path, font::mono(12.0), c::DIM, 210.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "↻ Resend").clicked() {
                         out.push(Action::Resend(e.id));
@@ -97,7 +97,7 @@ fn header(ui: &mut Ui, e: &HistoryEntry, sibling: Option<&HistoryEntry>, closed:
                 if let Some(env) = &e.environment {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Environment").font(font::sans(12.0)).color(c::SOFT));
-                    ui.label(RichText::new(env).font(font::sans(12.0)).color(c::ACCENT));
+                    super::common::elided_text(ui, env, font::sans(12.0), c::ACCENT, 190.0);
                 }
                 ui.add_space(8.0);
                 ui.label(
@@ -168,29 +168,26 @@ fn detail(ui: &mut Ui, e: &HistoryEntry, pane: &mut HistoryPane) {
                         "Headers"
                     },
                 );
+                // An empty grid still takes a row of spacing, so it is only drawn with headers.
                 if e.sent.headers.is_empty() {
                     muted(ui, "None sent.");
-                }
-                egui::Grid::new("sent_headers")
-                    .num_columns(2)
-                    .spacing(vec2(24.0, 6.0))
-                    .show(ui, |ui| {
-                        for (k, v) in &e.sent.headers {
-                            ui.label(RichText::new(k).font(font::mono(12.0)).color(c::SOFT));
-                            ui.label(RichText::new(v).font(font::mono(12.0)).color(c::TEXT));
-                            ui.end_row();
-                        }
-                    });
-                if !e.sent.headers.is_empty() {
+                } else {
+                    egui::Grid::new("sent_headers")
+                        .num_columns(2)
+                        .spacing(vec2(24.0, 6.0))
+                        .show(ui, |ui| {
+                            for (k, v) in &e.sent.headers {
+                                ui.label(RichText::new(k).font(font::mono(12.0)).color(c::SOFT));
+                                ui.label(RichText::new(v).font(font::mono(12.0)).color(c::TEXT));
+                                ui.end_row();
+                            }
+                        });
                     muted(ui, "Secret values are masked in history.");
                 }
                 if !e.sent.body.is_empty() {
                     ui.add_space(6.0);
                     caption(ui, "Body");
-                    let body = serde_json::from_str::<serde_json::Value>(&e.sent.body)
-                        .ok()
-                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                        .unwrap_or_else(|| e.sent.body.clone());
+                    let body = funnel_domain::json::pretty(&e.sent.body).unwrap_or_else(|| e.sent.body.clone());
                     code_view(ui, ("hist_body", e.id.to_string()), &body, Lang::guess(&body));
                 }
             }
@@ -208,6 +205,12 @@ fn detail(ui: &mut Ui, e: &HistoryEntry, pane: &mut HistoryPane) {
                             format!("{} · {}", format_ms(r.timing.total_ms), format_bytes(r.size_bytes)),
                         );
                     });
+                    if r.truncated {
+                        muted(
+                            ui,
+                            format!("History keeps the first {} of the body.", format_bytes(r.body.len())),
+                        );
+                    }
                     code_view(ui, ("hist_resp", e.id.to_string()), &r.body, Lang::guess(&r.body));
                 }
                 HistoryOutcome::Failed(err) => {

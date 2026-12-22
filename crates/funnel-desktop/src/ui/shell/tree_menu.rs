@@ -30,6 +30,8 @@ pub struct MenuCx {
     pub places: Vec<Place>,
     /// WebSocket requests, which can't be load tested.
     pub websockets: Vec<RequestId>,
+    /// Folders holding gRPC requests whose schema came from a server.
+    pub server_folders: Vec<FolderId>,
 }
 
 /// A destination for "Move to": a collection's top level or a folder.
@@ -73,6 +75,13 @@ pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
                 out.push(Action::AskRename(RenameTarget::Collection(collection)));
             }
             menu::sep(ui);
+            if menu::item(ui, "Collapse all collections", "", true) {
+                out.push(Action::CollapseCollections(true));
+            }
+            if menu::item(ui, "Expand all collections", "", true) {
+                out.push(Action::CollapseCollections(false));
+            }
+            menu::sep(ui);
             if menu::danger_item(ui, "Delete collection…", "") {
                 out.push(Action::AskDelete(DeleteTarget::Collection(collection)));
             }
@@ -83,6 +92,11 @@ pub fn show(ui: &mut Ui, target: Target, cx: &MenuCx, out: &mut Vec<Action>) {
             move_to(ui, collection, NodeKey::Folder(id), cx, out);
             if menu::item(ui, "Rename…", "", true) {
                 out.push(Action::AskRename(RenameTarget::Folder { collection, id }));
+            }
+            if cx.server_folders.contains(&id) && menu::item(ui, "Reload schema from server", "", true) {
+                out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Folder(
+                    collection, id,
+                )));
             }
             menu::sep(ui);
             if menu::danger_item(ui, "Delete folder…", "") {

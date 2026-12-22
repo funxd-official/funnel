@@ -117,14 +117,28 @@ pub async fn descriptor_set(address: &str, tls: bool, timeout: Duration) -> Resu
             .flat_map(|f| f.dependency.clone())
             .filter(|d| !files.contains_key(d))
             .collect();
+        let mut unavailable = BTreeSet::new();
         while let Some(name) = missing.pop_front() {
-            if files.contains_key(&name) {
+            if files.contains_key(&name) || unavailable.contains(&name) {
                 continue;
             }
-            for f in client.files(Ask::FileByFilename(name.clone())).await? {
-                missing.extend(f.dependency.iter().filter(|d| !files.contains_key(*d)).cloned());
-                files.entry(f.name().to_string()).or_insert(f);
+            match client.file_by_name(&name).await? {
+                Some(found) => {
+                    for f in found {
+                        missing.extend(f.dependency.iter().filter(|d| !files.contains_key(*d)).cloned());
+                        files.entry(f.name().to_string()).or_insert(f);
+                    }
+                }
+                // Some servers register a file under another path than the one
+                // its importers use (e.g. `validator.proto`). Such imports are
+                // usually only options, which requests don't need.
+                None => {
+                    unavailable.insert(name);
+                }
             }
+        }
+        for f in files.values_mut() {
+            drop_dependencies(f, &unavailable);
         }
         Ok(FileDescriptorSet {
             file: dependency_order(files),
@@ -162,6 +176,30 @@ impl Client {
     }
 
     async fn ask(&mut self, ask: Ask) -> Result<Answer, RequestError> {
+        match self.ask_raw(ask).await? {
+            Answer::Error(e) => Err(RequestError::Other(format!(
+                "Reflection error {}: {}",
+                e.error_code, e.error_message
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// A file by its path; `None` when the server says it has no such file.
+    async fn file_by_name(&mut self, name: &str) -> Result<Option<Vec<FileDescriptorProto>>, RequestError> {
+        match self.ask_raw(Ask::FileByFilename(name.to_string())).await? {
+            Answer::Error(e) if e.error_code == Code::NotFound as i32 => Ok(None),
+            Answer::Files(f) => decode_files(&f).map(Some),
+            Answer::Error(e) => Err(RequestError::Other(format!(
+                "Reflection error {} for {name}: {}",
+                e.error_code, e.error_message
+            ))),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The server's answer, an error reply included.
+    async fn ask_raw(&mut self, ask: Ask) -> Result<Answer, RequestError> {
         self.grpc
             .ready()
             .await
@@ -183,34 +221,57 @@ impl Client {
                 code => RequestError::Other(format!("Reflection failed: {} {}", code_name(code), status.message())),
             })?;
         let mut stream = response.into_inner();
-        let reply = stream
+        stream
             .message()
             .await
             .map_err(|s| RequestError::Other(format!("Reflection failed: {}", s.message())))?
             .and_then(|r| r.answer)
-            .ok_or_else(|| RequestError::Other("The server sent an empty reflection reply.".into()))?;
-        match reply {
-            Answer::Error(e) => Err(RequestError::Other(format!(
-                "Reflection error {}: {}",
-                e.error_code, e.error_message
-            ))),
-            other => Ok(other),
-        }
+            .ok_or_else(|| RequestError::Other("The server sent an empty reflection reply.".into()))
     }
 
     async fn files(&mut self, ask: Ask) -> Result<Vec<FileDescriptorProto>, RequestError> {
         match self.ask(ask).await? {
-            Answer::Files(f) => f
-                .file_descriptor_proto
-                .iter()
-                .map(|bytes| {
-                    FileDescriptorProto::decode(bytes.as_slice())
-                        .map_err(|e| RequestError::Other(format!("Bad descriptor from server: {e}")))
-                })
-                .collect(),
+            Answer::Files(f) => decode_files(&f),
             other => Err(unexpected(other)),
         }
     }
+}
+
+fn decode_files(f: &FileDescriptorResponse) -> Result<Vec<FileDescriptorProto>, RequestError> {
+    f.file_descriptor_proto
+        .iter()
+        .map(|bytes| {
+            FileDescriptorProto::decode(bytes.as_slice())
+                .map_err(|e| RequestError::Other(format!("Bad descriptor from server: {e}")))
+        })
+        .collect()
+}
+
+/// Remove imports the server couldn't send, keeping `public_dependency` and
+/// `weak_dependency` (indexes into `dependency`) pointing at the same files.
+fn drop_dependencies(file: &mut FileDescriptorProto, gone: &BTreeSet<String>) {
+    if !file.dependency.iter().any(|d| gone.contains(d)) {
+        return;
+    }
+    let mut new_index = Vec::with_capacity(file.dependency.len());
+    let mut kept = Vec::new();
+    for dep in file.dependency.drain(..) {
+        if gone.contains(&dep) {
+            new_index.push(None);
+        } else {
+            new_index.push(Some(kept.len() as i32));
+            kept.push(dep);
+        }
+    }
+    file.dependency = kept;
+    let remap = |list: &mut Vec<i32>| {
+        *list = list
+            .iter()
+            .filter_map(|&i| new_index.get(i as usize).copied().flatten())
+            .collect();
+    };
+    remap(&mut file.public_dependency);
+    remap(&mut file.weak_dependency);
 }
 
 fn unexpected(answer: Answer) -> RequestError {
@@ -248,4 +309,24 @@ fn dependency_order(mut files: BTreeMap<String, FileDescriptorProto>) -> Vec<Fil
         visit(&name, &mut files, &mut done, &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_the_server_cant_send_are_dropped_and_indexes_kept() {
+        let mut f = FileDescriptorProto {
+            dependency: vec!["a.proto".into(), "validator.proto".into(), "b.proto".into()],
+            // b.proto is public, validator.proto weak.
+            public_dependency: vec![2],
+            weak_dependency: vec![1],
+            ..Default::default()
+        };
+        drop_dependencies(&mut f, &BTreeSet::from(["validator.proto".to_string()]));
+        assert_eq!(f.dependency, ["a.proto", "b.proto"]);
+        assert_eq!(f.public_dependency, [1]);
+        assert!(f.weak_dependency.is_empty());
+    }
 }

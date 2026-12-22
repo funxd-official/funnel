@@ -3,6 +3,7 @@ use crate::request::Protocol;
 use crate::response::{RequestError, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// What was actually sent, with secrets already masked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -55,7 +56,7 @@ impl HistoryEntry {
 
     /// The closest later-or-earlier successful attempt of the same request,
     /// used to explain a failure by comparison.
-    pub fn find_successful_sibling<'a>(&self, all: &'a [HistoryEntry]) -> Option<&'a HistoryEntry> {
+    pub fn find_successful_sibling<'a>(&self, all: &'a [Arc<HistoryEntry>]) -> Option<&'a Arc<HistoryEntry>> {
         if self.succeeded() {
             return None;
         }

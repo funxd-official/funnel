@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// The services bound to one workspace folder.
 pub struct WorkspaceParts {
     pub workspace: WorkspaceService,
+    pub environments: EnvironmentService,
     pub tests: Arc<TestService>,
     pub load: Arc<LoadService>,
 }
@@ -30,6 +31,14 @@ pub struct Services {
     pub load: Arc<LoadService>,
     pub git: Arc<GitService>,
     pub accounts: Arc<AccountService>,
+    /// Writes test reports as PDF.
+    pub reports: Arc<dyn funnel_application::ports::ReportPdf>,
+    /// Runs request scripts (Before request / After response).
+    pub scripts: Arc<dyn funnel_application::ports::ScriptRunner>,
+    /// Locks exported environment values with a password.
+    pub sealer: Arc<dyn funnel_application::ports::Sealer>,
+    /// Where app updates come from and how they are installed.
+    pub updates: Arc<dyn funnel_application::ports::Updates>,
     pub paths: AppPaths,
     pub open_workspace: WorkspaceFactory,
 }

@@ -69,6 +69,29 @@ pub mod font {
     pub const CAPTION: f32 = 10.0;
 }
 
+/// An environment's own colour (the New environment dialog): green, cyan,
+/// amber (the default) or red.
+pub fn env_color(name: &str) -> Color32 {
+    match name {
+        "green" => c::OK,
+        "cyan" => c::INFO,
+        "red" => c::ERR,
+        _ => c::ACCENT,
+    }
+}
+
+/// The dot before an environment's name: red while protected, its colour
+/// while active, grey otherwise (state is also said in words next to it).
+pub fn env_dot(env: &funnel_domain::Environment, active: bool) -> Color32 {
+    if env.protected {
+        c::ERR
+    } else if active {
+        env_color(&env.color)
+    } else {
+        c::MUTED
+    }
+}
+
 /// Protocol / kind badge colour (rule 4).
 pub fn badge_color(badge: &str) -> Color32 {
     match badge {
@@ -87,6 +110,9 @@ pub fn install(ctx: &egui::Context) {
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();
     v.panel_fill = c::MAIN;
+    // Scrolled content stops exactly at its area's edge; egui's default
+    // 3 px margin let it show over header lines and boxes next to lists.
+    v.clip_rect_margin = 0.0;
     v.window_fill = c::PANEL;
     v.window_stroke = stroke(1.0, c::LINE);
     v.window_corner_radius = 8.into();
@@ -158,6 +184,12 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
 }
 
+/// The bundled fonts (also embedded in PDF reports).
+pub const PLEX: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
+pub const PLEX_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf");
+pub const MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+pub const MONO_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf");
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
@@ -165,28 +197,11 @@ fn install_fonts(ctx: &egui::Context) {
             .font_data
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
     };
-    add(
-        &mut fonts,
-        "plex",
-        include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf"),
-    );
-    add(
-        &mut fonts,
-        "plex-sb",
-        include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
-    );
-    add(
-        &mut fonts,
-        "jb",
-        include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
-    );
-    add(
-        &mut fonts,
-        "jb-sb",
-        include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
-    );
+    add(&mut fonts, "plex", PLEX);
+    add(&mut fonts, "plex-sb", PLEX_SEMIBOLD);
+    add(&mut fonts, "jb", MONO);
+    add(&mut fonts, "jb-sb", MONO_SEMIBOLD);
 
-    // OS symbol fonts cover ⌘ ⎇ ✦ and friends that Plex and the egui defaults lack.
     let mut fallbacks: Vec<String> = Vec::new();
     for (name, path) in [
         ("sys-symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
@@ -234,5 +249,4 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-// Shortcut and key labels follow the platform (see `crate::platform`).
 pub use crate::platform::{delete_key, shortcut};

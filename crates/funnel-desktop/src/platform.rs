@@ -62,6 +62,15 @@ pub fn shortcut(keys: &str) -> String {
     }
 }
 
+/// With Shift too: `⇧⌘E` on macOS, `Ctrl+Shift+E` elsewhere.
+pub fn shift_shortcut(key: &str) -> String {
+    if is_mac() {
+        format!("⇧⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
 /// The delete key as printed on the keyboard: `⌫` on macOS, `Del` elsewhere.
 pub fn delete_key() -> &'static str {
     if is_mac() {
@@ -141,7 +150,72 @@ pub fn open_folder_label() -> &'static str {
     }
 }
 
+/// Link that shows a saved file in the file manager.
+pub fn show_file_label() -> &'static str {
+    if is_windows() {
+        "Show in Explorer"
+    } else {
+        "Show in Finder"
+    }
+}
+
+/// Control-click is a right-click on macOS; the window reports it as a plain
+/// click. `held` is kept from the press to its release.
+pub fn control_click(raw: &mut egui::RawInput, held: &mut bool) {
+    for event in &mut raw.events {
+        if let egui::Event::PointerButton {
+            button: button @ egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        {
+            if *pressed {
+                *held = modifiers.ctrl;
+            }
+            if *held {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- files
+
+/// Open a file with the app the system uses for it (Preview for a PDF…).
+pub fn open_file(path: &std::path::Path) {
+    use std::process::Command;
+    let result = if cfg!(target_os = "windows") {
+        explorer(path, false)
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(path).spawn()
+    } else {
+        Command::new("xdg-open").arg(path).spawn()
+    };
+    drop(result);
+}
+
+/// Explorer opens a file with its usual app or shows a folder, and, unlike
+/// `cmd /C start`, doesn't read `&` in a name as a second command. It wants
+/// backslashes, and with `/select,` only the path in quotes: Rust would quote
+/// the whole argument, and a path with a space would open Documents instead.
+#[cfg(windows)]
+fn explorer(path: &std::path::Path, select: bool) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    let path = path.display().to_string().replace('/', "\\");
+    let mut c = std::process::Command::new("explorer");
+    if select {
+        c.raw_arg(format!("/select,\"{path}\""));
+    } else {
+        c.arg(path);
+    }
+    c.spawn()
+}
+
+#[cfg(not(windows))]
+fn explorer(_: &std::path::Path, _: bool) -> std::io::Result<std::process::Child> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 /// Show a folder in the file manager, or a file selected in its folder
 /// (Explorer `/select,`, Finder `-R`).
@@ -152,13 +226,7 @@ pub fn reveal(path: &std::path::Path) {
     }
     let is_file = path.is_file();
     let result = if cfg!(target_os = "windows") {
-        let mut c = Command::new("explorer");
-        if is_file {
-            c.arg(format!("/select,{}", path.display()));
-        } else {
-            c.arg(path);
-        }
-        c.spawn()
+        explorer(path, is_file)
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
         if is_file {
@@ -180,6 +248,33 @@ pub fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_click_is_a_right_click_until_released() {
+        use egui::{Event, Modifiers, PointerButton};
+        let click = |pressed, modifiers| egui::RawInput {
+            events: vec![Event::PointerButton {
+                pos: egui::Pos2::ZERO,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut held = false;
+        let mut button = |mut raw: egui::RawInput| {
+            control_click(&mut raw, &mut held);
+            match raw.events[0] {
+                Event::PointerButton { button, .. } => button,
+                _ => unreachable!(),
+            }
+        };
+        // Control may be let go before the button is.
+        assert_eq!(button(click(true, Modifiers::CTRL)), PointerButton::Secondary);
+        assert_eq!(button(click(false, Modifiers::NONE)), PointerButton::Secondary);
+        assert_eq!(button(click(true, Modifiers::NONE)), PointerButton::Primary);
+        assert_eq!(button(click(false, Modifiers::CTRL)), PointerButton::Primary);
+    }
 
     #[test]
     fn labels_match_the_platform() {

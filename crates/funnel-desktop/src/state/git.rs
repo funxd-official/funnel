@@ -30,6 +30,8 @@ pub enum GitOp {
     Pull,
     /// Pull, then push (after a rejected push, 22.1).
     PullPush,
+    /// Write the chosen versions and commit the merge.
+    FinishMerge(Vec<funnel_domain::merge::MergeFile>),
     /// `quiet`: the automatic fetch, which only reports in the sidebar.
     Fetch {
         quiet: bool,
@@ -72,6 +74,7 @@ impl GitOp {
             GitOp::Push => "Pushing…".into(),
             GitOp::Pull => "Pulling…".into(),
             GitOp::PullPush => "Pulling, then pushing…".into(),
+            GitOp::FinishMerge(_) => "Finishing the merge…".into(),
             GitOp::Fetch { .. } => "Checking the remote…".into(),
             GitOp::Switch { branch, .. } => format!("Switching to {branch}…"),
             GitOp::NewBranch { branch, .. } => format!("Creating {branch}…"),
@@ -99,6 +102,8 @@ pub struct GitState {
     pub raw_diff: Option<(String, Option<String>, String)>,
     pub message: String,
     pub busy: Option<GitOp>,
+    /// When `busy` started, for "· 12 s" next to it.
+    pub busy_since: Option<std::time::Instant>,
     pub fetched_at: Option<Instant>,
     pub fetch_error: Option<String>,
     pub commits: Vec<CommitInfo>,
@@ -118,6 +123,13 @@ pub struct GitState {
     pub push_rejected: bool,
     /// A push waits for the remote (offline) or a sign-in (22.2).
     pub push_queued: bool,
+    /// What was asked for during the background check, and in which
+    /// repository: it runs when the check ends.
+    pub after_check: Option<(std::path::PathBuf, GitOp)>,
+    /// A merge was waiting on disk when the workspace opened. Until Git's
+    /// own answer arrives, files stay as they are: a reopened tab's edits
+    /// would otherwise be saved over the conflicted file.
+    pub merge_on_disk: bool,
     /// Push once the pull (or the merge it started) is done.
     pub push_after_pull: bool,
     /// What was just pushed, for "Everything is pushed" (22.3).
@@ -128,6 +140,73 @@ pub struct GitState {
     pub merge: Option<MergeView>,
     /// The banner above a change was closed (not published / rejected).
     pub banner_closed: bool,
+    /// Workspaces for Switch repository, newest first.
+    pub recent: Vec<RecentRepo>,
+    /// Switch to this workspace once the commit in flight is done (22.8).
+    pub switch_after_commit: Option<PathBuf>,
+    /// The rule-based message put in the commit box, while it's unedited.
+    pub suggested: Option<String>,
+}
+
+/// Who push and pull go as (README: `auth: SignedIn{user} | SignedOut | Expired`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoAuth {
+    /// An account in Funnel (`Some(user)`), or the computer's own sign-in
+    /// (SSH key, saved password) when there's none (`None`).
+    SignedIn(Option<String>),
+    SignedOut,
+    Expired,
+}
+
+/// A workspace in Switch repository (22.8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentRepo {
+    pub path: PathBuf,
+    /// Its `origin` URL, read from `.git/config`.
+    pub remote: Option<String>,
+}
+
+impl RecentRepo {
+    /// `("psw/1-0old", "Bitbucket · Shop Backend · this window")`.
+    pub fn describe(&self, current: bool, accounts: &[Account]) -> (String, String) {
+        let folder = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string());
+        let repo = self.remote.as_deref().and_then(RemoteRepo::parse);
+        let provider = repo.as_ref().and_then(|r| {
+            accounts
+                .iter()
+                .find(|a| a.host() == r.host)
+                .map(|a| a.provider)
+                .or_else(|| Provider::guess(&r.host))
+        });
+        let title = match (&repo, provider) {
+            (Some(r), Some(p)) => r.display_path(p),
+            (Some(r), None) => r.path.clone(),
+            (None, _) => folder.clone(),
+        };
+        let kind = match (&repo, provider) {
+            (_, Some(p)) => p.name().to_string(),
+            (Some(r), None) => r.host.clone(),
+            (None, _) if self.remote.is_some() => "Git".into(),
+            (None, _) => "Not connected to Git".into(),
+        };
+        let place = if current {
+            format!("{folder} · this window")
+        } else {
+            let full = self.path.display().to_string();
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default();
+            match full.strip_prefix(&home) {
+                Some(rest) if !home.is_empty() => format!("~{rest}"),
+                _ => full,
+            }
+        };
+        (title, format!("{kind} · {place}"))
+    }
 }
 
 pub struct LastPush {
@@ -204,6 +283,7 @@ impl GitState {
         self.accounts
             .iter()
             .filter(on_host)
+            .rev()
             .find(|a| a.status == AccountStatus::Connected)
             .or_else(|| self.accounts.iter().find(on_host))
     }
@@ -211,7 +291,9 @@ impl GitState {
     /// Autosave waits: Git is changing the workspace, or a merge is open
     /// (the in-memory collections are the version from before the pull).
     pub fn files_locked(&self) -> bool {
-        self.busy.as_ref().is_some_and(GitOp::changes_files) || self.merging()
+        self.busy.as_ref().is_some_and(GitOp::changes_files)
+            || self.merging()
+            || (self.merge_on_disk && self.snapshot.is_none() && self.version.is_some())
     }
 
     /// Git is working on something other than the quiet background check.
@@ -219,6 +301,29 @@ impl GitState {
         self.busy
             .as_ref()
             .is_some_and(|op| !matches!(op, GitOp::Fetch { quiet: true }))
+    }
+
+    /// How push and pull sign in to the remote.
+    pub fn auth(&self) -> RepoAuth {
+        let https = self.remote_repo().is_some_and(|r| r.is_https());
+        match self.remote_account().filter(|_| https) {
+            None => RepoAuth::SignedIn(None),
+            Some(a) => match a.status {
+                AccountStatus::Connected => RepoAuth::SignedIn(Some(a.user.clone())),
+                AccountStatus::SignedOut => RepoAuth::SignedOut,
+                AccountStatus::Expired => RepoAuth::Expired,
+            },
+        }
+    }
+
+    /// Pull, push and fetch can reach the remote now.
+    pub fn can_sync(&self) -> bool {
+        self.repo().is_some_and(|r| r.remote.is_some()) && matches!(self.auth(), RepoAuth::SignedIn(_))
+    }
+
+    /// The remote is checked every few minutes (paused while signed out).
+    pub fn auto_fetch(&self) -> bool {
+        self.can_sync()
     }
 
     pub fn merging(&self) -> bool {

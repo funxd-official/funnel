@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Response};
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
+const PING_EVERY: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct TungsteniteWsTransport;
@@ -39,6 +41,25 @@ async fn connect_tcp(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Result<
         }
     }
     Err(last)
+}
+
+/// The server answered, but not with a WebSocket: a 401, a redirect…
+fn refused(answer: &Response<Option<Vec<u8>>>) -> RequestError {
+    let status = answer.status();
+    let mut text = format!(
+        "The server answered {} {} instead of opening a WebSocket.",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or_default()
+    );
+    if let Some(to) = answer.headers().get("location").and_then(|v| v.to_str().ok()) {
+        text += &format!(" It points to {to}.");
+    }
+    let body = String::from_utf8_lossy(answer.body().as_deref().unwrap_or_default());
+    let body: String = body.trim().chars().take(300).collect();
+    if !body.is_empty() {
+        text += &format!(" It said: {body}");
+    }
+    RequestError::Other(text)
 }
 
 enum Command {
@@ -71,12 +92,23 @@ impl WsTransport for TungsteniteWsTransport {
         events: WsEventSink,
     ) -> Result<Box<dyn WsConnection>, RequestError> {
         let host = host_of(&url);
-        let mut request = url
+        // Spaces and letters like `é` are encoded, as for REST.
+        let sent = reqwest::Url::parse(&url).map_or_else(|_| url.clone(), String::from);
+        let mut request = sent
             .as_str()
             .into_client_request()
             .map_err(|e| RequestError::InvalidTarget(format!("{url} is not a valid WebSocket URL ({e}).")))?;
-        for (k, v) in headers {
-            if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+        for (i, (k, v)) in headers.iter().enumerate() {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| RequestError::InvalidTarget(format!("\"{k}\" can't be a header name.")))?;
+            let value = HeaderValue::from_str(v).map_err(|_| {
+                RequestError::InvalidTarget(format!(
+                    "The value of header \"{k}\" has characters that can't be sent."
+                ))
+            })?;
+            if headers[..i].iter().any(|(earlier, _)| earlier.eq_ignore_ascii_case(k)) {
+                request.headers_mut().append(name, value);
+            } else {
                 request.headers_mut().insert(name, value);
             }
         }
@@ -87,15 +119,16 @@ impl WsTransport for TungsteniteWsTransport {
                 host: host.clone(),
                 detail,
             })?;
-        let handshake = tokio_tungstenite::client_async_tls(request, tcp);
+        let handshake =
+            tokio_tungstenite::client_async_tls_with_config(request, tcp, None, Some(crate::tls::connector()));
         let (stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
             .await
             .map_err(|_| RequestError::Timeout {
                 after_secs: CONNECT_TIMEOUT.as_secs() as u32,
             })?
-            .map_err(|e| RequestError::Unreachable {
-                host,
-                detail: error_chain(&e),
+            .map_err(|e| match e {
+                Error::Http(answer) => refused(&answer),
+                e => crate::tls::connect_error(host, error_chain(&e)),
             })?;
         let (mut write, mut read) = stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
@@ -103,7 +136,7 @@ impl WsTransport for TungsteniteWsTransport {
 
         tokio::spawn(async move {
             let mut ping_sent: Option<Instant> = None;
-            let mut ping = tokio::time::interval(Duration::from_secs(15));
+            let mut ping = tokio::time::interval(PING_EVERY);
             ping.tick().await;
             loop {
                 tokio::select! {
@@ -144,24 +177,73 @@ impl WsTransport for TungsteniteWsTransport {
                     },
                     command = rx.recv() => match command {
                         Some(Command::Text(text)) => {
-                            if let Err(e) = write.send(Message::Text(text)).await {
-                                events(WsEvent::Error(error_chain(&e)));
+                            match tokio::time::timeout(SEND_TIMEOUT, write.send(Message::Text(text))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => events(WsEvent::Error(error_chain(&e))),
+                                Err(_) => {
+                                    events(WsEvent::Closed { reason: format!("The server stopped taking messages for {} s", SEND_TIMEOUT.as_secs()) });
+                                    break;
+                                }
                             }
                         }
                         Some(Command::Close) | None => {
-                            let _ = write.send(Message::Close(None)).await;
+                            // A server that stops reading can't keep Disconnect waiting.
+                            let _ = tokio::time::timeout(Duration::from_secs(2), write.send(Message::Close(None))).await;
                             events(WsEvent::Closed { reason: "Disconnected".into() });
                             break;
                         }
                     },
                     _ = ping.tick() => {
+                        // The last ping got no pong in 15 s: the line is dead (no FIN ever came).
+                        if ping_sent.is_some() {
+                            events(WsEvent::Closed { reason: format!("No answer from the server for {} s", PING_EVERY.as_secs()) });
+                            break;
+                        }
                         ping_sent = Some(Instant::now());
-                        let _ = write.send(Message::Ping(Vec::new())).await;
+                        let _ = tokio::time::timeout(SEND_TIMEOUT, write.send(Message::Ping(Vec::new()))).await;
                     }
                 }
             }
         });
 
         Ok(Box::new(Connection { tx }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_refusal_says_what_the_server_said_and_any_url_is_sent_encoded() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/é b?q=ü", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 9\r\nconnection: close\r\n\r\nbad token")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let twice = vec![
+            ("X-M".to_string(), "a".to_string()),
+            ("x-m".to_string(), "b".to_string()),
+        ];
+        let result = TungsteniteWsTransport.connect(url, twice, Arc::new(|_| {})).await;
+        let said = result.err().unwrap().sentence();
+        assert!(
+            said.contains("401 Unauthorized") && said.contains("bad token"),
+            "{said}"
+        );
+        let asked = asked.join().unwrap();
+        assert!(asked.starts_with("GET /%C3%A9%20b?q=%C3%BC HTTP/1.1"));
+        assert_eq!(
+            asked.to_lowercase().matches("x-m: ").count(),
+            2,
+            "a name on two rows: {asked}"
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::ports::{ProtoRegistry, ProtoSchema};
 use funnel_domain::{
     Collection, EnvironmentSet, Folder, GrpcRequest, HttpRequest, Node, Request, RequestKind, Variable,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A file picked or dropped by the user, already read by the caller.
@@ -122,6 +122,8 @@ pub struct ImportSummary {
     pub requests: usize,
     pub environments: usize,
     pub proto_files: usize,
+    /// Collections left out because the same one is already there.
+    pub already_there: usize,
 }
 
 impl ImportSummary {
@@ -138,10 +140,16 @@ impl ImportSummary {
         if self.proto_files > 0 {
             parts.push(plural(self.proto_files, "proto file", "proto files"));
         }
-        if parts.is_empty() {
-            "Nothing to import yet".into()
-        } else {
-            format!("Adds {}", parts.join(", "))
+        let already = match self.already_there {
+            0 => String::new(),
+            1 => "1 collection was already there".into(),
+            n => format!("{n} collections were already there"),
+        };
+        match (parts.is_empty(), already.is_empty()) {
+            (true, true) => "Nothing to import yet".into(),
+            (true, false) => format!("Nothing new: {already}"),
+            (false, true) => format!("Adds {}", parts.join(", ")),
+            (false, false) => format!("Adds {} ({already})", parts.join(", ")),
         }
     }
 }
@@ -220,16 +228,36 @@ impl ImportService {
     }
 
     pub fn apply(&self, sources: &[ImportSource], target: &mut Collection, envs: &mut EnvironmentSet) -> ImportSummary {
-        let summary = self.summarize(sources);
+        let mut summary = self.summarize(sources);
         for src in sources.iter().filter(|s| s.is_importable()) {
             match &src.payload {
                 Payload::Proto { files, schema, server } => {
                     add_protos(target, envs, files, schema, server.as_ref(), self.protos.as_ref())
                 }
                 Payload::Postman(c) => {
+                    // The same file imported again: a second, identical folder
+                    // would only make the user pick between twins.
+                    let twin = target
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n, Node::Folder(f) if f.name == c.name && same_nodes(&f.children, &c.nodes)));
+                    if twin {
+                        summary.requests -= c.request_count;
+                        summary.already_there += 1;
+                        continue;
+                    }
                     let mut folder = Folder::new(&c.name);
                     folder.children = c.nodes.clone();
                     target.nodes.push(Node::Folder(folder));
+                    // For every environment, like the collection had them; a
+                    // value already here stays.
+                    for (key, value, secret) in &c.variables {
+                        if !envs.variables.iter().any(|v| &v.name == key) {
+                            let var = upsert_variable(envs, key, *secret);
+                            var.in_globals = true;
+                            var.global = value.clone();
+                        }
+                    }
                 }
                 Payload::Curl(req) => {
                     let name = curl_request_name(req);
@@ -303,7 +331,7 @@ impl ImportService {
     /// don't depend on where the .proto tree lives on this machine. On
     /// failure the files are kept; the repository then keeps their paths
     /// out of the shared YAML.
-    pub fn bundle_protos(&self, sources: &mut [ImportSource], bundle: impl Fn(&[PathBuf]) -> Option<PathBuf>) {
+    pub fn bundle_protos(&self, sources: &mut [ImportSource], bundle: impl Fn(&[PathBuf]) -> Option<Vec<PathBuf>>) {
         for src in sources.iter_mut() {
             let Payload::Proto {
                 files, server: None, ..
@@ -314,8 +342,25 @@ impl ImportService {
             if files.iter().all(|f| f.extension().is_some_and(|e| e == "binpb")) {
                 continue;
             }
-            if let Some(path) = bundle(files) {
-                *files = vec![path];
+            if let Some(paths) = bundle(files) {
+                *files = paths;
+            }
+        }
+    }
+
+    /// Servers' schemas (reflection) kept outside the workspace while the
+    /// Import dialog was open move into it now, at Apply.
+    pub fn store_reflected(&self, sources: &mut [ImportSource], store: impl Fn(&Path) -> Option<PathBuf>) {
+        for src in sources.iter_mut() {
+            if let Payload::Proto {
+                files, server: Some(_), ..
+            } = &mut src.payload
+            {
+                for f in files.iter_mut() {
+                    if let Some(path) = store(f) {
+                        *f = path;
+                    }
+                }
             }
         }
     }
@@ -412,8 +457,7 @@ fn detect_file(file: ImportFile) -> ImportSource {
             kind: SourceKind::Postman,
             title: name,
             detail: format!("Collection · {} requests · {} folders", c.request_count, c.folder_count),
-            warning: (c.script_count > 0)
-                .then(|| format!("{} scripts can't be imported and are skipped", c.script_count)),
+            warning: postman_warning(&c),
             error: None,
             payload: Payload::Postman(c),
         }
@@ -434,6 +478,49 @@ fn detect_file(file: ImportFile) -> ImportSource {
             "This JSON isn’t a collection or an environment Funnel can read.".into(),
         )
     }
+}
+
+/// What of a collection won't come along, for the Import dialog.
+/// Same names, requests and folders, whatever their ids (every import
+/// makes new ones).
+fn same_nodes(a: &[Node], b: &[Node]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (Node::Folder(x), Node::Folder(y)) => x.name == y.name && same_nodes(&x.children, &y.children),
+            (Node::Request(x), Node::Request(y)) => {
+                let Request {
+                    id: _,
+                    name,
+                    kind,
+                    captures,
+                    scripts,
+                } = x;
+                (name, kind, captures, scripts) == (&y.name, &y.kind, &y.captures, &y.scripts)
+            }
+            _ => false,
+        })
+}
+
+fn postman_warning(c: &postman::PostmanCollection) -> Option<String> {
+    let mut parts = Vec::new();
+    if c.script_count > 0 {
+        parts.push(format!("{} scripts can't be imported and are skipped", c.script_count));
+    }
+    if c.example_count > 0 {
+        parts.push(format!(
+            "{} examples can't be imported and are skipped",
+            c.example_count
+        ));
+    }
+    if !c.skipped.is_empty() {
+        let more = match c.skipped.len().saturating_sub(3) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let first: Vec<&str> = c.skipped.iter().take(3).map(String::as_str).collect();
+        parts.push(format!("Not supported: {}{more}", first.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// One request per method, grouped `file › service`. Importing the same
@@ -657,7 +744,7 @@ mod tests {
         let asked = std::sync::Mutex::new(Vec::new());
         import.bundle_protos(&mut sources, |files| {
             asked.lock().unwrap().push(files.to_vec());
-            Some(PathBuf::from("/ws/protos/rs.binpb"))
+            Some(vec![PathBuf::from("/ws/protos/rs.binpb")])
         });
         assert_eq!(*asked.lock().unwrap(), vec![vec![PathBuf::from("/far/away/rs.proto")]]);
 
@@ -668,6 +755,47 @@ mod tests {
             files.iter().all(|f| f == &vec![PathBuf::from("/ws/protos/rs.binpb")]),
             "{files:?}"
         );
+    }
+
+    #[test]
+    fn a_collections_variables_become_globals_and_never_replace_a_value() {
+        let import = ImportService::new(Arc::new(FakeRegistry));
+        let sources = import.detect(vec![ImportFile {
+            path: "shop.json".into(),
+            contents: Ok(r#"{"info": {"name": "Shop", "schema": "postman"}, "item": [],
+                "variable": [{"key": "baseUrl", "value": "https://a.dev"}, {"key": "mine", "value": "theirs"}]}"#
+                .into()),
+        }]);
+        let mut envs = EnvironmentSet::default();
+        let env = envs.add_environment("Staging");
+        envs.set_value(env, "mine", "kept");
+        import.apply(&sources, &mut Collection::new("c"), &mut envs);
+        let scope = envs.scope();
+        assert_eq!(scope.get("baseUrl"), Some("https://a.dev"));
+        let mine = envs.variables.iter().find(|v| v.name == "mine").unwrap();
+        assert_eq!((mine.value_in(env), mine.global.as_str()), ("kept", ""));
+    }
+
+    #[test]
+    fn the_same_postman_file_twice_is_imported_once() {
+        let import = ImportService::new(Arc::new(FakeRegistry));
+        let file = |url: &str| ImportFile {
+            path: "shop.json".into(),
+            contents: Ok(format!(
+                r#"{{"info": {{"name": "Shop", "schema": "postman"}},
+                    "item": [{{"name": "Get", "request": {{"method": "GET", "url": "{url}"}}}}]}}"#
+            )),
+        };
+        let (mut target, mut envs) = (Collection::new("c"), EnvironmentSet::default());
+        let first = import.apply(&import.detect(vec![file("https://a.dev/x")]), &mut target, &mut envs);
+        assert_eq!(first.requests, 1);
+        let again = import.apply(&import.detect(vec![file("https://a.dev/x")]), &mut target, &mut envs);
+        assert_eq!((again.requests, again.already_there), (0, 1));
+        assert_eq!(again.sentence(), "Nothing new: 1 collection was already there");
+        assert_eq!(target.nodes.len(), 1);
+        // Changed since: it's another collection, and it's added.
+        import.apply(&import.detect(vec![file("https://a.dev/y")]), &mut target, &mut envs);
+        assert_eq!(target.nodes.len(), 2);
     }
 
     #[test]

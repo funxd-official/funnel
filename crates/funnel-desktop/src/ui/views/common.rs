@@ -173,6 +173,7 @@ pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
     let (cut, full) = (galley.elided, galley.job.text.clone());
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
     ui.painter().galley(rect.min, galley, c::TEXT);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
     if cut {
         resp.on_hover_text(full);
     }
@@ -180,26 +181,59 @@ pub fn elided_line(ui: &mut Ui, job: LayoutJob, max_width: f32) {
 
 /// [`elided_line`] for a title, leaving `reserve` px for what follows it.
 pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
-    let job = LayoutJob::simple_singleline(title.to_owned(), font::strong(size), c::TEXT);
-    elided_line(ui, job, ui.available_width() - reserve);
+    elided_text(ui, title, font::strong(size), c::TEXT, reserve);
 }
 
-/// Pane header (36 px): tabs on the left, small actions on the right.
+/// A name or a path somebody typed, in a row with buttons after it: cut so
+/// that `reserve` px stay free for them.
+pub fn elided_text(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32, reserve: f32) {
+    let job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    elided_line(ui, job, (ui.available_width() - reserve).max(0.0));
+}
+
+/// Pane header (36 px): tabs on the left, small actions on the right. When
+/// both don't fit in one row, the actions get a row of their own below the
+/// tabs instead of being drawn over them.
 pub fn pane_header(ui: &mut Ui, tabs: impl FnOnce(&mut Ui), actions: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::hover());
+    // Widths from the last frame decide the layout of this one.
+    let id = ui.id().with(("pane_header_widths", ui.cursor().min.x as i32));
+    let (tabs_w, actions_w): (f32, f32) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let width = ui.available_width();
+    let pad = PAD as f32;
+    let two_rows = actions_w > 0.0 && tabs_w + actions_w + 24.0 > width - 2.0 * pad;
+    let height = if two_rows { 37.0 + 32.0 } else { 37.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
-    let inner = rect.shrink2(vec2(PAD as f32, 0.0));
-    let mut child = ui.new_child(
+    let inner = rect.shrink2(vec2(pad, 0.0));
+    let (tabs_rect, actions_rect) = if two_rows {
+        let (top, bottom) = inner.split_top_bottom_at_y(inner.min.y + 37.0);
+        ui.painter()
+            .hline(rect.x_range(), top.max.y - 0.5, stroke(1.0, c::LINE));
+        (top, bottom)
+    } else {
+        (inner, inner)
+    };
+    let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(inner)
+            .max_rect(tabs_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    tabs(&mut child);
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        actions(ui);
-    });
+    row.set_clip_rect(tabs_rect.intersect(ui.clip_rect()));
+    tabs(&mut row);
+    let new_tabs_w = row.min_rect().width();
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(actions_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 16.0;
+    actions(&mut right);
+    let new_actions_w = right.min_rect().width();
+    if (new_tabs_w - tabs_w).abs() > 0.5 || (new_actions_w - actions_w).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, (new_tabs_w, new_actions_w)));
+        ui.ctx().request_repaint();
+    }
 }
 
 pub fn padded(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -295,14 +329,29 @@ pub fn auth_editor(
                 changed |= if password.contains("{{") {
                     input_with_vars(ui, password, field_w, "", font::BODY).changed()
                 } else {
-                    ui.add(
+                    // 👁 shows the typed password until clicked again.
+                    let shown_id = ui.id().with("basic_password_shown");
+                    let shown = ui.data(|d| d.get_temp::<bool>(shown_id).unwrap_or(false));
+                    // Room on the right of the text for the 👁 inside the field.
+                    let field = ui.add(
                         egui::TextEdit::singleline(password)
-                            .password(true)
+                            .password(!shown)
                             .font(font::mono(font::BODY))
-                            .desired_width(field_w)
-                            .margin(Margin::symmetric(10, 6)),
-                    )
-                    .changed()
+                            // Same outer width as Username: the extra right margin comes out of the text.
+                            .desired_width(field_w - 26.0)
+                            .margin(Margin {
+                                left: 10,
+                                right: 36,
+                                top: 6,
+                                bottom: 6,
+                            }),
+                    );
+                    // The response rect leaves out the margins: the 👁 sits in the right one.
+                    let eye = Rect::from_center_size(field.rect.right_center() + vec2(22.0, 0.0), vec2(28.0, 24.0));
+                    if eye_button(ui, eye, shown).clicked() {
+                        ui.data_mut(|d| d.insert_temp(shown_id, !shown));
+                    }
+                    field.changed()
                 }
             });
         }
@@ -460,7 +509,14 @@ pub fn toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) -> boo
 
 /// Request bar: the Send/Cancel column is placed first from the right, then
 /// `rest` lays out left-to-right in the remaining width.
-pub fn request_bar(ui: &mut Ui, sending: bool, on_send: &mut dyn FnMut(bool), rest: impl FnOnce(&mut Ui)) {
+/// An example's tab says so where Send is, and can't be changed.
+pub fn request_bar(
+    ui: &mut Ui,
+    sending: bool,
+    on_send: &mut dyn FnMut(bool),
+    example: bool,
+    rest: impl FnOnce(&mut Ui),
+) {
     Frame::new()
         .inner_margin(Margin {
             left: PAD,
@@ -472,22 +528,31 @@ pub fn request_bar(ui: &mut Ui, sending: bool, on_send: &mut dyn FnMut(bool), re
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let hint = if sending {
-                        "Esc".to_string()
-                    } else {
-                        crate::ui::theme::shortcut(" Enter")
-                    };
-                    field_label(ui, &hint);
-                    let label = if sending { "  Cancel  " } else { "   Send   " };
-                    if crate::ui::kit::primary_button(ui, label).clicked() {
-                        on_send(sending);
-                    }
-                });
+                if example {
+                    ui.allocate_ui_with_layout(vec2(120.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        field_label(ui, "Example");
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Read-only").font(font::sans(12.5)).color(c::MUTED));
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(vec2(84.0, 52.0), egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let hint = if sending {
+                            "Esc".to_string()
+                        } else {
+                            crate::ui::theme::shortcut(" Enter")
+                        };
+                        field_label(ui, &hint);
+                        let label = if sending { "  Cancel  " } else { "   Send   " };
+                        if crate::ui::kit::primary_button(ui, label).clicked() {
+                            on_send(sending);
+                        }
+                    });
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    rest(ui);
+                    ui.add_enabled_ui(!example, rest);
                 });
             });
         });
@@ -568,6 +633,28 @@ pub fn kv_json_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &mut Vec
         }
     }
     changed
+}
+
+/// A 👁 button inside a password field that shows or hides it; struck
+/// through while shown.
+fn eye_button(ui: &mut Ui, rect: Rect, shown: bool) -> egui::Response {
+    let label = if shown { "Hide password" } else { "Show password" };
+    let resp = ui.interact(rect, ui.id().with("password_eye"), Sense::click());
+    let color = if resp.hovered() || shown { c::TEXT } else { c::MUTED };
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4, c::INPUT);
+    }
+    crate::ui::kit::icons::paint(ui.painter(), crate::ui::kit::icons::Icon::Eye, rect.center(), color);
+    if shown {
+        let d = egui::vec2(7.0, 7.0);
+        ui.painter().line_segment(
+            [rect.center() - d, rect.center() + d],
+            crate::ui::theme::stroke(1.4, color),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

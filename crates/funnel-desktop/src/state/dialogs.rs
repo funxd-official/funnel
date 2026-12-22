@@ -7,14 +7,26 @@ use std::path::PathBuf;
 pub enum Dialog {
     Import(ImportDialog),
     Delete(DeleteDialog),
+    /// A test or load test on a protected environment: what it does there,
+    /// and the action that runs it.
+    ConfirmRun {
+        name: String,
+        env: String,
+        what: String,
+        run: crate::actions::Action,
+    },
     ConfirmProduction {
         tab: TabId,
         method: String,
         env: String,
+        /// Send without scripts asks too, and keeps them off once confirmed.
+        scripts: bool,
     },
     Palette(PaletteState),
     Rename(RenameDialog),
     Shortcuts,
+    /// Support Funnel: the QRIS code.
+    Donate,
     SwitchWorkspace(SwitchWorkspaceDialog),
     GitConnect(GitConnectDialog),
     /// Sign in to GitHub, GitLab or Bitbucket (21.1–21.4).
@@ -43,6 +55,17 @@ pub enum Dialog {
     Unlock(UnlockDialog),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
+    /// + New environment (B2).
+    NewEnvironment(NewEnvironmentDialog),
+}
+
+/// The New environment dialog: name, colour, protection and "use right away".
+pub struct NewEnvironmentDialog {
+    pub name: String,
+    pub color: String,
+    pub protected: bool,
+    pub use_now: bool,
+    pub error: Option<String>,
 }
 
 /// Save one value of a response into a variable of the active environment.
@@ -215,6 +238,8 @@ pub struct FillEnvDialog {
     pub values: std::collections::HashMap<(EnvironmentId, String), String>,
     /// Secret rows shown in plain text.
     pub shown: std::collections::HashSet<String>,
+    /// Requests using each variable, counted when the dialog opens.
+    pub users: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,24 +420,84 @@ pub struct ImportDialog {
     pub server: ServerImport,
 }
 
+impl ImportDialog {
+    /// Drop the Nth source the dialog shows (files, then the pasted text,
+    /// then servers). A file source takes its files along, so reading the
+    /// files again (a proto folder chosen) doesn't bring it back.
+    pub fn remove_source(&mut self, mut i: usize) {
+        if i < self.sources.len() {
+            let gone = source_files(&self.files, i);
+            self.files.retain(|f| !gone.contains(f));
+            self.sources.remove(i);
+            return;
+        }
+        i -= self.sources.len();
+        if self.pasted.is_some() {
+            if i == 0 {
+                self.pasted = None;
+                self.paste.clear();
+                return;
+            }
+            i -= 1;
+        }
+        if i < self.server.sources.len() {
+            self.server.sources.remove(i);
+        }
+    }
+}
+
+fn is_proto(f: &std::path::Path) -> bool {
+    f.extension().is_some_and(|e| e == "proto")
+}
+
+/// The files behind file source `i`, in the order detection makes them:
+/// all .proto files as one source first (when there are any), then one
+/// source per other file.
+fn source_files(files: &[PathBuf], i: usize) -> Vec<PathBuf> {
+    let protos: Vec<PathBuf> = files.iter().filter(|f| is_proto(f)).cloned().collect();
+    let first_other = usize::from(!protos.is_empty());
+    if i < first_other {
+        return protos;
+    }
+    files
+        .iter()
+        .filter(|f| !is_proto(f))
+        .nth(i - first_other)
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
 #[derive(Default)]
 pub struct ServerImport {
     pub address: String,
     pub tls: bool,
     pub loading: bool,
+    /// The Load services being waited for: an older answer is dropped.
+    pub job: u64,
     /// Sources found on servers so far, one per address.
     pub sources: Vec<ImportSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
-    Request { collection: CollectionId, id: RequestId },
-    Folder { collection: CollectionId, id: FolderId },
+    Request {
+        collection: CollectionId,
+        id: RequestId,
+    },
+    Folder {
+        collection: CollectionId,
+        id: FolderId,
+    },
     Collection(CollectionId),
     Environment(EnvironmentId),
     Variable(String),
     TestSuite(SuiteId),
     LoadTest(funnel_domain::loadtest::LoadTestId),
+    /// One report under Recent runs.
+    Report(crate::actions::ReportRun),
+    /// Every report under Recent runs.
+    AllReports,
 }
 
 pub struct DeleteDialog {
@@ -421,6 +506,8 @@ pub struct DeleteDialog {
     pub body: String,
     pub impact: Vec<String>,
     pub not_affected: String,
+    /// Deleting a test that has reports: also delete them (ticked by hand).
+    pub also_reports: Option<bool>,
     pub confirm: String,
 }
 
@@ -438,6 +525,7 @@ pub enum RenameTarget {
     Environment(EnvironmentId),
     TestSuite(SuiteId),
     LoadTest(funnel_domain::loadtest::LoadTestId),
+    Example { request: RequestId, id: String },
 }
 
 pub struct RenameDialog {
@@ -448,6 +536,25 @@ pub struct RenameDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_file_source_takes_its_files_along() {
+        let files: Vec<PathBuf> = ["a.proto", "env.json", "b.proto", "curl.txt"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let p = |n: &[&str]| n.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            source_files(&files, 0),
+            p(&["a.proto", "b.proto"]),
+            "all protos are one source"
+        );
+        assert_eq!(source_files(&files, 1), p(&["env.json"]));
+        assert_eq!(source_files(&files, 2), p(&["curl.txt"]));
+        assert_eq!(source_files(&files, 3), p(&[]), "past the end: nothing");
+        let no_protos = p(&["env.json", "curl.txt"]);
+        assert_eq!(source_files(&no_protos, 0), p(&["env.json"]));
+    }
 
     #[test]
     fn addresses_that_can_list_branches() {

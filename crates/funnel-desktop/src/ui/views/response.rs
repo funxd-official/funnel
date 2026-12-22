@@ -7,8 +7,8 @@ use crate::actions::Action;
 use crate::controller::elapsed_label;
 use crate::state::{ResponsePane, RunState, Tab, TabId};
 use crate::ui::kit::{
-    banner, caption, code_view, code_view_menu, input, link, muted, primary_button, secondary_button, small_link,
-    tab_strip, BannerKind, Lang, TabItem,
+    banner, caption, code_view_menu, input, link, muted, primary_button, secondary_button, small_link, tab_strip,
+    BannerKind, BannerOutcome, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, shortcut, stroke};
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
@@ -16,6 +16,7 @@ use funnel_domain::env_save;
 use funnel_domain::response::{format_bytes, format_ms};
 use funnel_domain::Auth;
 use funnel_domain::{RequestError, RequestKind, Response, ResponseStatus, Settings};
+use std::time::{Duration, Instant};
 
 pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: TabId) {
     let grpc = matches!(tab.draft.kind, RequestKind::Grpc(_));
@@ -29,10 +30,16 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
         _ => 0,
     };
-    let body = match &tab.view.run {
-        RunState::Done(r) => Some(r.body.clone()),
+    let has_body = matches!(tab.view.run, RunState::Done(_));
+    let console_item = console_tab(&tab.view);
+    // On the Console there's no response to save, and the tabs need the room.
+    let on_console = tab.view.response_pane == ResponsePane::Console;
+    let below_layout = cx.settings.response_below;
+    let live = match &tab.view.run {
+        RunState::Done(r) => Some(crate::examples::menu_live(r)),
         _ => None,
     };
+    let name = tab.draft.name.clone();
     pane_header(
         ui,
         |ui| {
@@ -43,6 +50,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
                     TabItem::new(ResponsePane::Body, if grpc { "Response" } else { "Body" }),
                     TabItem::new(ResponsePane::Headers, if grpc { "Trailers" } else { "Headers" }).count(header_count),
                     TabItem::new(ResponsePane::Timing, "Timing"),
+                    console_item,
                 ],
             );
         },
@@ -58,10 +66,19 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
                     out.push(Action::SetResponseBelow(false));
                 }
             });
-            if let Some(b) = &body {
+            // Response below: Save Response in the header, as before. On the
+            // right the header is narrow, so it's in the footer instead.
+            if below_layout && !on_console {
+                save_menu(ui, live.as_ref(), &name, tab_id, out);
+            }
+            if let (RunState::Done(r), false) = (&tab.view.run, on_console) {
                 if small_link(ui, "Copy", c::SOFT).clicked() {
-                    out.push(Action::Copy(b.clone()));
+                    out.push(Action::Copy(r.body.clone()));
                 }
+            }
+            if tab.view.banner_closed && status_label(ui, &tab.view.run) {
+                tab.view.banner_closed = false;
+                tab.view.banner_since = Some(Instant::now());
             }
         },
     );
@@ -71,21 +88,47 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     let content = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - footer_h));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content.shrink2(vec2(PAD as f32, 12.0))));
     child.spacing_mut().item_spacing.y = 10.0;
+    if tab.view.response_pane == ResponsePane::Console {
+        console(&mut child, &tab.view, tab_id, out);
+    } else {
+        response_content(&mut child, tab, cx, tab_id, out);
+    }
+
+    footer(ui, rect, footer_h, tab, has_body, !below_layout, out);
+}
+
+/// Save Response ▾ (as an example, to a file); greyed out until there's a response.
+fn save_menu(
+    ui: &mut Ui,
+    live: Option<&funnel_save_response::model::LiveResponse>,
+    name: &str,
+    tab_id: TabId,
+    out: &mut Vec<Action>,
+) {
+    match funnel_save_response::ui::save_response_menu(ui, live, name) {
+        Some(funnel_save_response::ui::SaveAction::SaveAsExample) => out.push(Action::SaveResponseAsExample(tab_id)),
+        Some(funnel_save_response::ui::SaveAction::SaveToFile) => out.push(Action::SaveResponse(tab_id)),
+        None => {}
+    }
+}
+
+fn response_content(child: &mut Ui, tab: &mut Tab, cx: &Cx, tab_id: TabId, out: &mut Vec<Action>) {
+    let child = &mut *child;
     match &tab.view.run {
-        RunState::Idle => idle(&mut child),
+        RunState::Idle => idle(child),
         RunState::Sending { started, phases, .. } => {
             let host = cx.envs.scope().interpolate(&target_host(tab)).0;
-            sending(&mut child, &host, *started, phases, cx.settings, tab_id, out)
+            sending(child, &host, *started, phases, cx.settings, tab_id, out)
         }
         RunState::Done(_) | RunState::Failed(_) => {}
     }
     let view = &mut tab.view;
     match &view.run {
         RunState::Done(resp) => done(
-            &mut child,
+            child,
             resp,
             view.response_pane,
-            &mut view.banner_closed,
+            (&mut view.banner_closed, &mut view.banner_since),
             view.show_full_body,
             &tab.draft,
             cx,
@@ -95,9 +138,9 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         RunState::Failed(err) => {
             let err = err.clone();
             failed(
-                &mut child,
+                child,
                 &err,
-                &mut view.banner_closed,
+                (&mut view.banner_closed, &mut view.banner_since),
                 &mut view.retry_timeout,
                 &tab.draft,
                 cx,
@@ -107,10 +150,14 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
         _ => {}
     }
+}
 
-    // Footer actions.
+/// Copy as cURL / grpcurl, Save to file, Copy error.
+fn footer(ui: &mut Ui, rect: Rect, footer_h: f32, tab: &Tab, has_body: bool, save: bool, out: &mut Vec<Action>) {
+    let (tab_id, grpc) = (tab.id, matches!(tab.draft.kind, RequestKind::Grpc(_)));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - footer_h), rect.max);
     ui.painter().hline(footer.x_range(), footer.min.y, stroke(1.0, c::LINE));
+    crate::ui::dialogs::toasts::keep_clear(ui.ctx(), footer);
     let mut f = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(footer.shrink2(vec2(PAD as f32, 0.0)))
@@ -124,7 +171,14 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     } else if small_link(&mut f, "Copy as cURL", c::SOFT).clicked() {
         out.push(Action::CopyAsCurl(tab_id));
     }
-    if body.is_some() && small_link(&mut f, "Save to file", c::SOFT).clicked() {
+    // Response on the right: Save Response sits here, so the header's tabs keep their room.
+    if save {
+        let live = match &tab.view.run {
+            RunState::Done(r) => Some(crate::examples::menu_live(r)),
+            _ => None,
+        };
+        save_menu(&mut f, live.as_ref(), &tab.draft.name, tab_id, out);
+    } else if has_body && small_link(&mut f, "Save to file", c::SOFT).clicked() {
         out.push(Action::SaveResponse(tab_id));
     }
     // Same footer row as every other state, rather than a line of its own.
@@ -134,6 +188,97 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         }
     }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// The right side of an example's tab (06.9 / 06.11): its response, to read.
+pub fn example(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
+    let Some(e) = tab.example.as_mut() else {
+        return;
+    };
+    let mut delete = false;
+    Frame::new().inner_margin(Margin::same(PAD)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        delete = e.view.show(ui);
+    });
+    if delete {
+        out.push(Action::DeleteExample {
+            request: e.request,
+            id: e.view.example.id.clone(),
+        });
+    }
+}
+
+/// A status banner folds away by itself, 3 s after a success and 8 s after an
+/// error, but not while the pointer is on it; the header keeps a short label.
+/// Nor while a mouse button is held: the text under a selection being
+/// dragged would jump up, and the selection with it.
+fn folding(
+    ui: &mut Ui,
+    closed: &mut bool,
+    since: &mut Option<Instant>,
+    error: bool,
+    show: impl FnOnce(&mut Ui) -> BannerOutcome,
+) -> BannerOutcome {
+    let shown = ui.scope(show);
+    if let Some(at) = *since {
+        let stay = Duration::from_secs(if error { 8 } else { 3 });
+        let held = ui.input(|i| i.pointer.any_down());
+        if ui.rect_contains_pointer(shown.response.rect) {
+            *since = Some(Instant::now());
+        } else if at.elapsed() >= stay && !held {
+            *closed = true;
+            *since = None;
+        } else {
+            // The time is read again here: it can have passed `stay` since.
+            ui.ctx().request_repaint_after(stay.saturating_sub(at.elapsed()));
+        }
+    }
+    shown.inner
+}
+
+/// `● 200 OK · 120 ms` in the header once the banner is folded; a click
+/// shows the banner again.
+fn status_label(ui: &mut Ui, run: &RunState) -> bool {
+    let (status, time, color) = match run {
+        RunState::Done(r) => (
+            r.status.short(),
+            format!(" · {}", format_ms(r.timing.total_ms)),
+            if r.status.is_success() { c::OK } else { c::ERR },
+        ),
+        RunState::Failed(e) => (e.label(), String::new(), c::ERR),
+        _ => return false,
+    };
+    // Only the room the tabs leave: the time goes first, then the words.
+    let room = ui.available_width() - 12.0;
+    let width = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.into(), font::mono(11.5), c::SOFT)
+            .size()
+            .x
+            + 14.0
+    };
+    // Not even the dot fits: show nothing rather than run into the tabs.
+    if room < width("") {
+        return false;
+    }
+    let text = [format!("{status}{time}"), status, String::new()]
+        .into_iter()
+        .find(|t| t.is_empty() || width(t) <= room)
+        .unwrap_or_default();
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |color| egui::TextFormat {
+        font_id: font::mono(11.5),
+        color,
+        ..Default::default()
+    };
+    job.append("●", 0.0, fmt(color));
+    if !text.is_empty() {
+        job.append(&format!(" {text}"), 0.0, fmt(c::SOFT));
+    }
+    ui.add(egui::Label::new(job).sense(Sense::click()))
+        .on_hover_text("Show the status again")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// A window with its response half filled: on the right, or `below`.
@@ -172,6 +317,155 @@ fn target_host(tab: &Tab) -> String {
     }
 }
 
+/// Console tab: a red count of failed tests, a red ! when a script threw,
+/// ✓ when tests ran and all passed.
+fn console_tab(view: &crate::state::RequestView) -> TabItem<'static, ResponsePane> {
+    use crate::state::ConsoleKind;
+    let fails = view.console.iter().filter(|l| l.kind == ConsoleKind::Fail).count();
+    let error = view.console.iter().any(|l| l.kind == ConsoleKind::Error);
+    let passes = view.console.iter().any(|l| l.kind == ConsoleKind::Pass);
+    TabItem::new(ResponsePane::Console, "Console")
+        .count(fails)
+        .alert(fails > 0 || error)
+        .check(passes && fails == 0 && !error)
+}
+
+/// What the scripts did on the last send; when the Before request script
+/// threw, why the request wasn't sent and what to do (S1).
+fn console(ui: &mut Ui, view: &crate::state::RequestView, tab_id: TabId, out: &mut Vec<Action>) {
+    use crate::state::ConsoleKind;
+    if let Some(f) = &view.script_failed {
+        let at = f.line.map(|n| format!(" (before.js:{n})")).unwrap_or_default();
+        let reason = match &f.fill {
+            Some(name) => format!("Before request script failed: {name} has no value in {}.{at}", f.env),
+            None => format!("Before request script failed: {}{at}", f.message),
+        };
+        let fill = f.fill.as_ref().map(|n| format!("Fill {n}"));
+        let o = banner(ui, BannerKind::Error, "Not sent", &reason, None, fill.as_deref(), false);
+        if o.action {
+            if let Some(n) = &f.fill {
+                out.push(Action::FillVariable(n.clone()));
+            }
+        }
+        // The hint sits beside the button when it fits, else on its own line under it.
+        let hint = "Fix the script or the value, then Send again.";
+        let hint_w = ui.fonts(|f| {
+            f.layout_no_wrap(hint.into(), font::sans(font::SMALL + 0.5), c::MUTED)
+                .size()
+                .x
+        });
+        let fits = ui.available_width() > hint_w + 190.0;
+        ui.horizontal(|ui| {
+            if secondary_button(ui, "Send without scripts").clicked() {
+                out.push(Action::SendWithoutScripts(tab_id));
+            }
+            if fits {
+                muted(ui, hint);
+            }
+        });
+        if !fits {
+            muted(ui, hint);
+        }
+    }
+    if view.console.is_empty() {
+        ui.add_space(ui.available_height() * 0.3);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No script ran").font(font::strong(13.0)).color(c::TEXT));
+            ui.label(
+                RichText::new("Add a Before request or After response script in the Scripts tab.")
+                    .font(font::sans(12.0))
+                    .color(c::MUTED),
+            );
+        });
+        return;
+    }
+    let count = |k: ConsoleKind| view.console.iter().filter(|l| l.kind == k).count();
+    let (pass, fail, skip) = (
+        count(ConsoleKind::Pass),
+        count(ConsoleKind::Fail),
+        count(ConsoleKind::Skip),
+    );
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if pass + fail + skip > 0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                crate::ui::kit::pill(ui, &crate::ui::kit::plural(pass + fail + skip, "test"), c::SOFT, false);
+                for (n, word, color) in [
+                    (pass, "passed", c::OK),
+                    (fail, "failed", c::ERR),
+                    (skip, "skipped", c::MUTED),
+                ] {
+                    if n > 0 {
+                        crate::ui::kit::pill(ui, &format!("{n} {word}"), color, false);
+                    }
+                }
+            });
+        }
+        for (phase, title) in [
+            ("before", "Before request"),
+            ("request", "Request"),
+            ("after", "After response"),
+        ] {
+            let lines: Vec<_> = view.console.iter().filter(|l| l.phase == phase).collect();
+            if lines.is_empty() {
+                continue;
+            }
+            caption(ui, title);
+            Frame::new()
+                .fill(c::PANEL)
+                .stroke(stroke(1.0, c::LINE))
+                .corner_radius(4)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, l) in lines.iter().enumerate() {
+                        if i > 0 {
+                            crate::ui::kit::hline(ui);
+                        }
+                        console_row(ui, l);
+                    }
+                });
+        }
+    });
+}
+
+/// One Console line: an icon in its own column, the text, and a dim detail under it.
+fn console_row(ui: &mut Ui, l: &crate::state::ConsoleLine) {
+    use crate::state::ConsoleKind;
+    let (icon, icon_color, text_color) = match l.kind {
+        ConsoleKind::Set => ("=", c::INFO, c::INFO),
+        ConsoleKind::Change => ("~", c::ACCENT, c::TEXT),
+        ConsoleKind::Log => ("›", c::DIM, c::TEXT),
+        ConsoleKind::Pass => ("✓", c::OK, c::TEXT),
+        ConsoleKind::Fail => ("✕", c::ERR, c::TEXT),
+        ConsoleKind::Skip => ("○", c::MUTED, c::MUTED),
+        ConsoleKind::Error => ("!", c::ERR, c::ERR),
+        ConsoleKind::NotSent => ("—", c::MUTED, c::MUTED),
+        ConsoleKind::Note => ("›", c::MUTED, c::SOFT),
+    };
+    Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add_sized(
+                [14.0, 18.0],
+                egui::Label::new(RichText::new(icon).font(font::mono_strong(12.5)).color(icon_color)),
+            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(RichText::new(&l.text).font(font::mono(12.5)).color(text_color)).wrap());
+                if !l.detail.is_empty() {
+                    let detail_color = if l.kind == ConsoleKind::Fail { c::SOFT } else { c::DIM };
+                    ui.add(
+                        egui::Label::new(RichText::new(&l.detail).font(font::sans(11.5)).color(detail_color)).wrap(),
+                    );
+                }
+            });
+        });
+    });
+}
+
 fn idle(ui: &mut Ui) {
     ui.add_space(ui.available_height() * 0.35);
     ui.vertical_centered(|ui| {
@@ -204,7 +498,8 @@ fn sending(
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0).color(c::MUTED));
                 ui.label(RichText::new("Waiting for").font(font::sans(font::BODY)).color(c::TEXT));
-                ui.label(RichText::new(host).font(font::mono(12.0)).color(c::TEXT));
+                // Room for the time and Cancel on the right.
+                super::common::elided_text(ui, host, font::mono(12.0), c::TEXT, 105.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if link(ui, "Cancel", c::ACCENT).clicked() {
                         out.push(Action::Cancel(tab_id));
@@ -272,7 +567,7 @@ fn done(
     ui: &mut Ui,
     resp: &Response,
     pane: ResponsePane,
-    closed: &mut bool,
+    (closed, since): (&mut bool, &mut Option<Instant>),
     full: bool,
     request: &funnel_domain::Request,
     cx: &Cx,
@@ -280,21 +575,34 @@ fn done(
     out: &mut Vec<Action>,
 ) {
     let meta = format!(
-        "{} · {}",
+        "{} · {}{}",
         format_ms(resp.timing.total_ms),
-        format_bytes(resp.size_bytes)
+        format_bytes(resp.size_bytes),
+        if resp.grpc_web() { " · gRPC-Web" } else { "" }
     );
+    if let (true, funnel_domain::RequestKind::Grpc(g)) = (resp.switched_to_grpc_web(), &request.kind) {
+        let host = cx.envs.scope().interpolate(g.address.trim()).0;
+        let said = format!(
+            "Sent again over gRPC-Web, automatically. {host} only accepts gRPC-Web, so Funnel will use it for this server from now on."
+        );
+        if banner(ui, BannerKind::Info, "gRPC-Web", &said, None, Some("Change"), false).action {
+            out.push(Action::OpenSettings(crate::state::SettingsPage::Requests));
+        }
+    }
     if !*closed {
         let (kind, sentence, action) = status_message(resp, request, cx, tab_id);
-        let o = banner(
-            ui,
-            kind,
-            &resp.status.label(),
-            &sentence,
-            Some(&meta),
-            action.as_ref().map(|(l, _)| *l),
-            true,
-        );
+        let error = !resp.status.is_success();
+        let o = folding(ui, closed, since, error, |ui| {
+            banner(
+                ui,
+                kind,
+                &resp.status.label(),
+                &sentence,
+                Some(&meta),
+                action.as_ref().map(|(l, _)| *l),
+                true,
+            )
+        });
         if o.closed {
             *closed = true;
         }
@@ -309,7 +617,11 @@ fn done(
             ui,
             BannerKind::Warning,
             "Large",
-            &format!("Showing the first 5 MB of {}.", format_bytes(resp.size_bytes)),
+            &format!(
+                "Showing the first {} of {}.",
+                format_bytes(resp.body.len()),
+                format_bytes(resp.size_bytes)
+            ),
             None,
             Some("Save to file"),
             false,
@@ -319,16 +631,19 @@ fn done(
         }
     }
     match pane {
+        ResponsePane::Console => {}
         // Keyed by the response too, so a new response starts at the top-left.
         ResponsePane::Body => {
             let key = ("resp", tab_id.0, resp.size_bytes, resp.timing.total_ms.to_bits());
             let lang = Lang::guess(&resp.body);
-            if lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_)) {
-                let mut menu = |ui: &mut Ui, line: usize| line_menu(ui, resp, key, line, tab_id, out);
-                code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
-            } else {
-                code_view(ui, key, &resp.body, lang);
-            }
+            let json = lang == Lang::Json && !matches!(request.kind, funnel_domain::RequestKind::WebSocket(_));
+            let mut menu = |ui: &mut Ui, line: usize| {
+                if json {
+                    line_menu(ui, resp, key, line, tab_id, out);
+                }
+                tools_menu(ui, resp, &request.name, out);
+            };
+            code_view_menu(ui, key, &resp.body, lang, Some(&mut menu));
         }
         ResponsePane::Headers => {
             let list = if resp.headers.is_empty() {
@@ -361,7 +676,7 @@ fn done(
 }
 
 /// Right-click on a line of a JSON body: copy its value, or save it to a
-/// variable (once, or on every send).
+/// variable (once, or on every send), or decode its Base64.
 fn line_menu(
     ui: &mut Ui,
     resp: &Response,
@@ -383,6 +698,7 @@ fn line_menu(
     };
     let Some(path) = path else {
         crate::ui::shell::menu::item(ui, "No value on this line", "", false);
+        crate::ui::shell::menu::sep(ui);
         return;
     };
     // The heading fits the menu: a long path keeps its end.
@@ -409,7 +725,35 @@ fn line_menu(
         out.push(Action::AskSaveVariable(tab_id, path.clone()));
     }
     if crate::ui::shell::menu::item(ui, "Capture on every send", "", true) {
-        out.push(Action::AddSaveRule(tab_id, path));
+        out.push(Action::AddSaveRule(tab_id, path.clone()));
+    }
+    crate::ui::shell::menu::sep(ui);
+    // Only whether it is, not the value: it can be large, and this is kept.
+    let id = id.with("base64");
+    let value = || env_save::value_of(env_save::SaveFrom::Body, &path, resp);
+    let is_base64 = match ui.data(|d| d.get_temp::<bool>(id)) {
+        Some(known) => known,
+        None => {
+            let is = value().is_some_and(|v| funnel_domain::tools::looks_like_base64(&v));
+            ui.data_mut(|d| d.insert_temp(id, is));
+            is
+        }
+    };
+    if is_base64 && crate::ui::shell::menu::item(ui, "Decode Base64", "", true) {
+        out.extend(value().map(|v| Action::Tool(crate::state::ToolAction::DecodeValue(v))));
+    }
+}
+
+/// The ways from a response into Tools.
+fn tools_menu(ui: &mut Ui, resp: &Response, name: &str, out: &mut Vec<Action>) {
+    use crate::state::ToolAction;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if crate::ui::shell::menu::item(ui, "Open body in Text Diff", "", !resp.body.is_empty()) {
+        out.push(Action::Tool(ToolAction::DiffBody(
+            resp.body.clone(),
+            name.to_string(),
+            resp.truncated,
+        )));
     }
 }
 
@@ -425,7 +769,7 @@ fn timing(ui: &mut Ui, t: &funnel_domain::Timing) {
             let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
             ui.painter().rect_filled(r, 4, c::INPUT);
             ui.painter().rect_filled(
-                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total) as f32).max(2.0), 8.0)),
+                Rect::from_min_size(r.min, vec2((r.width() * (*ms / total).min(1.0) as f32).max(2.0), 8.0)),
                 4,
                 c::INFO,
             );
@@ -576,7 +920,7 @@ fn status_message(
 fn failed(
     ui: &mut Ui,
     err: &RequestError,
-    closed: &mut bool,
+    (closed, since): (&mut bool, &mut Option<Instant>),
     retry_timeout: &mut String,
     draft: &funnel_domain::Request,
     cx: &Cx,
@@ -619,7 +963,9 @@ fn failed(
             }
             _ => err.sentence(),
         };
-        let o = banner(ui, kind, &err.label(), &sentence, None, action, true);
+        let o = folding(ui, closed, since, true, |ui| {
+            banner(ui, kind, &err.label(), &sentence, None, action, true)
+        });
         if o.closed {
             *closed = true;
         }
@@ -649,8 +995,9 @@ fn failed(
                     None,
                     out,
                 );
-            } else {
-                check_row(ui, "Do you need a VPN or proxy?", "System proxy", None, out);
+            } else if matches!(draft.kind, RequestKind::Http(_)) {
+                // The system's proxy settings aren't read.
+                check_row(ui, "Do you need a VPN or proxy?", "HTTPS_PROXY", None, out);
             }
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());
@@ -689,12 +1036,32 @@ fn failed(
         RequestError::Tls { detail, .. } => {
             muted(
                 ui,
-                "For local servers with self-signed certificates, turn off Verify TLS in this request's Options tab.",
+                if matches!(draft.kind, RequestKind::Http(_)) {
+                    "For local servers with self-signed certificates, turn off Verify TLS in this request's Options tab."
+                } else {
+                    "For local servers with self-signed certificates, add the certificate to this computer's trusted ones."
+                },
             );
             ui.add(egui::Label::new(RichText::new(detail).font(font::mono(11.0)).color(c::DIM)).wrap());
         }
         RequestError::Schema { .. } => {
             muted(ui, "Fix the highlighted line in the Message tab, then send again.");
+            // The server may have a newer schema than the one stored.
+            if let RequestKind::Grpc(g) = &draft.kind {
+                if let Some(file) = g.server_schema().and_then(|f| f.file_name()) {
+                    ui.add_space(8.0);
+                    check_row(
+                        ui,
+                        "Did the server's schema change?",
+                        &file.to_string_lossy(),
+                        Some((
+                            "Reload from server",
+                            Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)),
+                        )),
+                        out,
+                    );
+                }
+            }
         }
         _ => {}
     }
@@ -703,13 +1070,6 @@ fn failed(
 fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Action)>, out: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.max.y, stroke(1.0, c::LINE));
-    ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        question,
-        font::sans(font::BODY),
-        c::TEXT,
-    );
     let mut x = rect.max.x;
     if let Some((label, a)) = action {
         let galley = ui
@@ -729,14 +1089,26 @@ fn check_row(ui: &mut Ui, question: &str, value: &str, action: Option<(&str, Act
         }
         x = r.min.x - 12.0;
     }
+    // A long environment name is cut before the link; the value keeps what it needs, up to 45% of the row.
+    let row = x - rect.left();
+    let wanted = |text: &str| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font::mono(11.5), c::MUTED);
+        g.size().x.min(row * 0.45) + 16.0
+    };
+    let value_w = if value.is_empty() { 0.0 } else { wanted(value) };
+    let asked_g = crate::ui::kit::elided(ui, question, font::sans(font::BODY), c::TEXT, row - value_w);
+    let asked = Rect::from_min_size(
+        pos2(rect.left(), rect.center().y - asked_g.size().y / 2.0),
+        asked_g.size(),
+    );
+    ui.painter().galley(asked.min, asked_g, c::TEXT);
     if !value.is_empty() {
-        ui.painter().text(
-            pos2(x, rect.center().y),
-            Align2::RIGHT_CENTER,
-            value,
-            font::mono(11.5),
-            c::MUTED,
-        );
+        // A long address is cut with "…" before the question.
+        let g = crate::ui::kit::elided(ui, value, font::mono(11.5), c::MUTED, x - asked.max.x - 16.0);
+        ui.painter()
+            .galley(pos2(x - g.size().x, rect.center().y - g.size().y / 2.0), g, c::MUTED);
     }
 }
 

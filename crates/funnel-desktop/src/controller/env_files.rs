@@ -73,6 +73,7 @@ impl Controller {
             ttl: Duration::from_secs(8),
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 

@@ -9,6 +9,7 @@ use crate::ui::kit::{
     ago, banner, elided, field_label, input, muted, primary_button_enabled, secondary_button, segmented, BannerKind,
 };
 use crate::ui::theme::{c, font, stroke, tint, CONTROL_H};
+use crate::ui::views::common::elided_text;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, StrokeKind, Ui};
 use funnel_domain::accounts::{Account, Provider};
 
@@ -42,10 +43,7 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                 let mut mode = d.mode;
                 if tabs(ui, &mut mode) {
                     d.mode = mode;
-                    out.push(Action::LoadRepos {
-                        key: String::new(),
-                        query: String::new(),
-                    });
+                    out.push(Action::LoadRepos);
                 }
                 ui.add_space(8.0);
                 if let (ConnectMode::Connect, Some(name)) = (d.mode, &d.reconnect) {
@@ -58,6 +56,8 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
+                                    // A long address wraps beside the button.
+                                    ui.set_max_width(ui.available_width() - 110.0);
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.label(
                                         RichText::new(format!("Reconnect to {name}?"))
@@ -92,7 +92,8 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add(egui::Spinner::new().size(13.0).color(c::ACCENT));
                     let label = git.busy.as_ref().map(|op| op.busy_label()).unwrap_or_default();
-                    ui.label(RichText::new(label).font(font::sans(font::BODY)).color(c::TEXT));
+                    // Room for the seconds and the two buttons.
+                    elided_text(ui, &label, font::sans(font::BODY), c::TEXT, 260.0);
                     if let Some(since) = git.busy_since {
                         let secs = since.elapsed().as_secs();
                         if secs >= 2 {
@@ -112,11 +113,7 @@ pub fn show(ctx: &egui::Context, d: &mut GitConnectDialog, git: &GitState, out: 
                     if let Some(a) = d.clone_from.and_then(account) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         muted(ui, format!("Uses your {} account", a.provider.name()));
-                        ui.label(
-                            RichText::new(format!("@{}", a.user))
-                                .font(font::mono(11.5))
-                                .color(c::SOFT),
-                        );
+                        elided_text(ui, &format!("@{}", a.user), font::mono(11.5), c::SOFT, 230.0);
                     }
                 }
             },
@@ -244,10 +241,7 @@ fn connect_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out:
             } else if clicked && d.remote != RemoteChoice::Provider(p) {
                 d.remote = RemoteChoice::Provider(p);
                 d.repos = Default::default();
-                out.push(Action::LoadRepos {
-                    key: String::new(),
-                    query: String::new(),
-                });
+                out.push(Action::LoadRepos);
             }
         }
         let (clicked, _) = card(
@@ -437,22 +431,24 @@ fn repo_combo(ui: &mut Ui, d: &mut GitConnectDialog, w: f32, signed_in: bool) {
                 if resp.hovered() {
                     ui.painter().rect_filled(r, 3, c::INPUT);
                 }
-                ui.painter().text(
-                    pos2(r.left() + 8.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    path,
-                    font::mono(12.0),
-                    c::TEXT,
-                );
+                let mut right = r.right() - 8.0;
                 if *funnel == Some(true) {
-                    ui.painter().text(
-                        pos2(r.right() - 8.0, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        "Funnel",
-                        font::sans(10.5),
-                        c::OK,
-                    );
+                    right = ui
+                        .painter()
+                        .text(
+                            pos2(r.right() - 8.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            "Funnel",
+                            font::sans(10.5),
+                            c::OK,
+                        )
+                        .min
+                        .x
+                        - 8.0;
                 }
+                let g = crate::ui::kit::elided(ui, path, font::mono(12.0), c::TEXT, right - (r.left() + 8.0));
+                ui.painter()
+                    .galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, c::TEXT);
                 if resp.clicked() {
                     picked = Some(path.clone());
                 }
@@ -483,10 +479,7 @@ fn clone_tab(ui: &mut Ui, d: &mut GitConnectDialog, accounts: &[Account], out: &
             d.clone_from = from;
             d.clone_pick = None;
             d.repos = Default::default();
-            out.push(Action::LoadRepos {
-                key: String::new(),
-                query: String::new(),
-            });
+            out.push(Action::LoadRepos);
         }
         if let Some(a) = d.clone_from.and_then(|p| signed_in(accounts, p)) {
             let w = ui.available_width();
@@ -639,11 +632,28 @@ fn repo_list(ui: &mut Ui, d: &mut GitConnectDialog) {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, 0, c::PANEL);
                     }
-                    ui.painter().text(
-                        pos2(rect.left() + 12.0, rect.top() + 16.0),
-                        Align2::LEFT_CENTER,
+                    let when = r.updated.map_or("—".to_string(), |t| format!("updated {}", ago(t)));
+                    let when_x = ui
+                        .painter()
+                        .text(
+                            pos2(rect.right() - 12.0, rect.top() + 16.0),
+                            Align2::RIGHT_CENTER,
+                            when,
+                            font::sans(11.0),
+                            c::DIM,
+                        )
+                        .min
+                        .x;
+                    let g = crate::ui::kit::elided(
+                        ui,
                         &r.path,
                         font::mono_strong(12.5),
+                        c::TEXT,
+                        when_x - 12.0 - (rect.left() + 12.0),
+                    );
+                    ui.painter().galley(
+                        pos2(rect.left() + 12.0, rect.top() + 16.0 - g.size().y / 2.0),
+                        g,
                         c::TEXT,
                     );
                     let sub = match r.funnel {
@@ -657,14 +667,6 @@ fn repo_list(ui: &mut Ui, d: &mut GitConnectDialog) {
                         sub,
                         font::sans(11.0),
                         if r.funnel == Some(true) { c::SOFT } else { c::DIM },
-                    );
-                    let when = r.updated.map_or("—".to_string(), |t| format!("updated {}", ago(t)));
-                    ui.painter().text(
-                        pos2(rect.right() - 12.0, rect.top() + 16.0),
-                        Align2::RIGHT_CENTER,
-                        when,
-                        font::sans(11.0),
-                        c::DIM,
                     );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         d.clone_branch = r.default_branch.clone();
@@ -693,7 +695,7 @@ fn list_branches_when_ready(ui: &Ui, d: &mut GitConnectDialog, out: &mut Vec<Act
     const REST: std::time::Duration = std::time::Duration::from_millis(600);
     let typed = d.clone_from.is_none();
     match d.clone_url_edited {
-        Some(t) if typed && t.elapsed() < REST => ui.ctx().request_repaint_after(REST - t.elapsed()),
+        Some(t) if typed && t.elapsed() < REST => ui.ctx().request_repaint_after(REST.saturating_sub(t.elapsed())),
         _ => {
             d.clone_branches = BranchList::Loading { url: url.clone() };
             out.push(Action::ListCloneBranches(url));
@@ -742,6 +744,7 @@ fn branch_field(ui: &mut Ui, d: &mut GitConnectDialog, width: f32) {
             egui::ComboBox::from_id_salt("clone_branch")
                 .icon(crate::ui::kit::caret)
                 .width(width)
+                .truncate()
                 .selected_text(RichText::new(label(&selected)).font(font::mono(font::BODY)))
                 .show_ui(ui, |ui| {
                     ui.set_min_width(width);

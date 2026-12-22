@@ -6,7 +6,7 @@ use super::Controller;
 use crate::runtime::{AppEvent, UpdateEvent};
 use crate::state::{AppState, Section, SettingsPage, Toast};
 use funnel_application::ports::{StagedUpdate, UpdateCheckError, UpdateDownloadError};
-use funnel_domain::update::{offer, FailReason, Manifest, UpdateState};
+use funnel_domain::update::{back_to_stable, offer, Checked, FailReason, UpdateState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +27,9 @@ struct Session {
 struct SessionTab {
     collection: funnel_domain::CollectionId,
     draft: funnel_domain::Request,
+    /// The request as saved when Funnel closed. `None` from older builds.
+    #[serde(default)]
+    saved: Option<funnel_domain::Request>,
     preview: bool,
 }
 
@@ -55,9 +58,11 @@ impl Controller {
                         crate::actions::Action::OpenSettings(SettingsPage::About),
                     )),
                     created: Instant::now(),
-                    ttl: Duration::from_secs(8),
+                    // Two things to read: what happened, and the ask.
+                    ttl: Duration::from_secs(12),
                     error: false,
-                    links: Vec::new(),
+                    links: vec![("Donate".into(), crate::actions::Action::OpenDonate)],
+                    note: Some("Funnel is free. Support its development?".into()),
                 });
             } else {
                 state.toasts.push(Toast {
@@ -72,8 +77,13 @@ impl Controller {
                     ttl: Duration::from_secs(10),
                     error: true,
                     links: Vec::new(),
+                    note: None,
                 });
             }
+        } else if state.settings.reopen_tabs {
+            self.restore_session(state);
+        } else {
+            let _ = std::fs::remove_file(self.session_file());
         }
         match self.services.updates.staged() {
             Some(staged) if offer(&staged.version, current, None) => {
@@ -147,10 +157,13 @@ impl Controller {
         }
     }
 
-    fn on_checked(&mut self, state: &mut AppState, result: Result<Manifest, UpdateCheckError>) {
+    fn on_checked(&mut self, state: &mut AppState, result: Result<Checked, UpdateCheckError>) {
         let now = chrono::Utc::now();
         let manifest = match result {
-            Ok(m) => m,
+            Ok(checked) => {
+                state.update.latest = checked.latest;
+                checked.offer
+            }
             Err(_) => {
                 // Offline (or a manifest that isn't ours) is silent: the card
                 // shows a small "Couldn't check" line; the next interval retries.
@@ -164,7 +177,8 @@ impl Controller {
         state.mark_settings_dirty();
         let current = crate::build_info::version();
         let skipped = state.settings.update_skipped.as_deref();
-        if !offer(&manifest.version, current, skipped) || manifest.asset().is_none() {
+        let back = back_to_stable(state.settings.update_channel, &manifest.version, current, skipped);
+        if !(offer(&manifest.version, current, skipped) || back) || manifest.asset().is_none() {
             if matches!(
                 state.update.state,
                 UpdateState::Checking | UpdateState::Offline { .. } | UpdateState::Idle
@@ -182,7 +196,8 @@ impl Controller {
         }
         let version = manifest.version.clone();
         state.update.release = Some(manifest);
-        if state.settings.update_auto_download {
+        state.update.back_to_stable = back;
+        if state.settings.update_auto_download && !back {
             self.start_download(state);
         } else {
             state.update.state = UpdateState::Available { version };
@@ -305,7 +320,9 @@ impl Controller {
             state.update.state = UpdateState::Idle;
             return;
         };
-        self.flush(state);
+        if !self.flush_or_stop(state) {
+            return;
+        }
         if let Err(e) = self.save_session(state) {
             state.toast_error(format!("Couldn't keep your tabs for the restart: {e}"));
             return;
@@ -335,7 +352,13 @@ impl Controller {
         }
         state.settings.update_channel = channel;
         state.mark_settings_dirty();
-        // A download of the other channel's version is no longer wanted.
+        // A download of the other channel's version is no longer wanted;
+        // neither is going back to Stable once Beta is chosen again.
+        if state.update.back_to_stable && matches!(state.update.state, UpdateState::Ready { .. }) {
+            self.services.updates.discard();
+            state.update.state = UpdateState::Idle;
+        }
+        state.update.back_to_stable = false;
         if !matches!(state.update.state, UpdateState::Ready { .. }) {
             if let Some(stop) = state.update.stop.take() {
                 stop.store(true, Ordering::Relaxed);
@@ -349,7 +372,7 @@ impl Controller {
     pub(super) fn set_update_auto_download(&mut self, state: &mut AppState, on: bool) {
         state.settings.update_auto_download = on;
         state.mark_settings_dirty();
-        if on && matches!(state.update.state, UpdateState::Available { .. }) {
+        if on && !state.update.back_to_stable && matches!(state.update.state, UpdateState::Available { .. }) {
             self.start_download(state);
         }
     }
@@ -370,6 +393,58 @@ impl Controller {
         }
     }
 
+    /// At quit: keep the open tabs for the next launch (Settings › General).
+    /// A restart into an update has already saved them.
+    pub(super) fn keep_tabs_for_next_launch(&mut self, state: &AppState) {
+        if state.settings.update_installing.is_some() {
+            return;
+        }
+        if let Err(e) = self.keep_tabs(state) {
+            eprintln!("funnel: couldn't keep the open tabs: {e}");
+        }
+    }
+
+    /// While Funnel runs, the open tabs are kept too (at most once a second,
+    /// only when they changed): after a crash, a power cut or Windows
+    /// restarting for an update, the next launch still has them. Edits are
+    /// on disk already (autosave); this is the list of tabs.
+    pub(super) fn keep_tabs_meanwhile(&mut self, state: &AppState) {
+        if self
+            .session_checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.session_checked = Some(Instant::now());
+        // A restart into an update has saved them for the update.
+        if state.settings.update_installing.is_some() {
+            return;
+        }
+        let _ = self.keep_tabs(state);
+    }
+
+    /// Write session.json if what it should hold changed (or remove it).
+    fn keep_tabs(&mut self, state: &AppState) -> std::io::Result<()> {
+        let json = if !state.settings.reopen_tabs || state.tabs.is_empty() {
+            String::new()
+        } else {
+            self.session_json(state)?
+        };
+        if self.session_written.as_deref() == Some(json.as_str()) {
+            return Ok(());
+        }
+        if json.is_empty() {
+            match std::fs::remove_file(self.session_file()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        } else {
+            self.write_session(&json)?;
+        }
+        self.session_written = Some(json);
+        Ok(())
+    }
+
     fn session_file(&self) -> std::path::PathBuf {
         self.services.paths.data_dir.join("session.json")
     }
@@ -379,20 +454,33 @@ impl Controller {
     }
 
     fn save_session(&self, state: &AppState) -> std::io::Result<()> {
+        self.write_session(&self.session_json(state)?)
+    }
+
+    /// A crash while writing leaves the last whole session, never half of one.
+    fn write_session(&self, json: &str) -> std::io::Result<()> {
+        funnel_infrastructure::storage::write_atomic(&self.session_file(), json.as_bytes())
+            .map_err(|e| std::io::Error::other(e.0))
+    }
+
+    fn session_json(&self, state: &AppState) -> std::io::Result<String> {
+        // Quitting during a merge said "Quit again to leave without them":
+        // those edits don't come back at the next launch either.
+        let leave_edits = state.git.merging() && state.quit_asked.is_some();
         let session = Session {
             tabs: state
                 .tabs
                 .iter()
                 .map(|t| SessionTab {
                     collection: t.collection,
-                    draft: t.draft.clone(),
+                    draft: if leave_edits { t.saved.clone() } else { t.draft.clone() },
+                    saved: Some(t.saved.clone()),
                     preview: t.preview,
                 })
                 .collect(),
             active: state.active,
         };
-        let json = serde_json::to_string(&session).map_err(std::io::Error::other)?;
-        std::fs::write(self.session_file(), json)
+        serde_json::to_string(&session).map_err(std::io::Error::other)
     }
 
     /// Reopen the tabs from before the update restart; drafts that weren't
@@ -406,7 +494,11 @@ impl Controller {
         let Ok(session) = serde_json::from_str::<Session>(&text) else {
             return false;
         };
+        let mut left_out = Vec::new();
         for t in session.tabs {
+            if state.tabs.iter().any(|open| open.request_id == t.draft.id) {
+                continue;
+            }
             let saved = state
                 .collections
                 .iter()
@@ -416,9 +508,27 @@ impl Controller {
                 continue; // the request is gone (deleted by a pull meanwhile)
             };
             let id = state.next_tab_id();
+            let name = saved.name.clone();
             let mut tab = crate::state::Tab::new(id, t.collection, saved, t.preview);
-            tab.draft = t.draft;
+            // The file may have changed while Funnel was closed (a pull, a
+            // teammate, an editor): an old draft must not be saved over it.
+            match t.saved {
+                // No edits when it closed: open what's there now.
+                Some(then) if t.draft == then => {}
+                // Edits, and the file is as it was: they come back.
+                Some(then) if then == tab.saved => tab.draft = t.draft,
+                // Edits, but the file changed since: the file wins, and says so.
+                Some(_) => left_out.push(name),
+                // Kept by an older build: as before.
+                None => tab.draft = t.draft,
+            }
             state.tabs.push(tab);
+        }
+        if !left_out.is_empty() {
+            state.toast(format!(
+                "Edits from last time left out: {} changed while Funnel was closed.",
+                left_out.join(", ")
+            ));
         }
         if !state.tabs.is_empty() {
             state.active = Some(session.active.unwrap_or(0).min(state.tabs.len() - 1));

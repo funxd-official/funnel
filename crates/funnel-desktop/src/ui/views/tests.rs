@@ -5,7 +5,7 @@
 use crate::actions::Action;
 use crate::state::{AppState, CaseFilter, DeleteTarget, RenameTarget};
 use crate::ui::kit::{
-    badge, caption, checkbox, elided, empty_state, icons::Icon, input, link, muted, plural, secondary_button,
+    badge, caption, checkbox, elided, empty_state, icons::Icon, input, link_within, muted, plural, secondary_button,
     segmented, small_link, unit_input,
 };
 use crate::ui::theme::{badge_color, c, font, shortcut, stroke, tint, BORDER_45, FILL_8};
@@ -138,8 +138,9 @@ fn editor(ui: &mut Ui, state: &mut AppState, id: SuiteId, out: &mut Vec<Action>)
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
+                    let reserve = if last.is_some() { 520.0 } else { 340.0 };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&suite.name).font(font::strong(18.0)).color(c::TEXT));
+                        super::common::elided_title(ui, &suite.name, 18.0, reserve);
                         if small_link(ui, "Rename", c::MUTED).clicked() {
                             out.push(Action::AskRename(RenameTarget::TestSuite(id)));
                         }
@@ -152,7 +153,9 @@ fn editor(ui: &mut Ui, state: &mut AppState, id: SuiteId, out: &mut Vec<Action>)
                         parts.push(format!("runs {} times", suite.iterations));
                     }
                     parts.push(format!("in {}", env.as_deref().unwrap_or("no environment")));
-                    muted(ui, parts.join(" · "));
+                    // The Run row is beside it: a long environment name is cut before it.
+                    let (text, font) = (parts.join(" · "), font::sans(font::SMALL + 0.5));
+                    super::common::elided_text(ui, &text, font, c::MUTED, reserve - 60.0);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -274,14 +277,20 @@ fn step_card(
                 match info {
                     Some(info) => {
                         badge(ui, &info.badge);
-                        if link(ui, &info.name, c::TEXT).on_hover_text("Open request").clicked() {
+                        // Room for the step's own actions, and the WebSocket note.
+                        let after = if info.websocket { 350.0 } else { 115.0 };
+                        let w = (ui.available_width() - after).max(0.0) * 0.6;
+                        if link_within(ui, &info.name, c::TEXT, font::sans(font::BODY), w)
+                            .on_hover_text("Open request")
+                            .clicked()
+                        {
                             out.push(Action::OpenRequest {
                                 collection: info.collection,
                                 request: info.id,
                                 preview: false,
                             });
                         }
-                        muted(ui, &info.place);
+                        super::common::elided_text(ui, &info.place, font::sans(font::SMALL + 0.5), c::MUTED, after);
                         if info.websocket {
                             ui.label(
                                 RichText::new("WebSocket steps aren't supported yet")
@@ -370,7 +379,7 @@ fn step_card(
             if let Some(k) = remove {
                 step.captures.remove(k);
             }
-            if small_link(ui, "+ Save a value from the response as {{variable}}", c::MUTED).clicked() {
+            if small_link(ui, "+ Capture a value from the response as {{variable}}", c::MUTED).clicked() {
                 step.captures.push(Capture {
                     variable: String::new(),
                     path: String::new(),
@@ -737,8 +746,14 @@ fn report(ui: &mut Ui, state: &mut AppState, run: &TestRun, live_total: Option<u
 }
 
 fn env_chip(ui: &mut Ui, env: &str) {
-    let g = ui.painter().layout_no_wrap(env.to_string(), font::sans(12.0), c::TEXT);
-    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    // A quarter of the row at most: the title and the buttons keep their room.
+    let most = (ui.available_width() * 0.25).clamp(90.0, 220.0);
+    let g = elided(ui, env, font::sans(12.0), c::TEXT, most);
+    let cut = g.elided;
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::hover());
+    if cut {
+        resp.on_hover_text(env);
+    }
     ui.painter().rect(
         r,
         4,
@@ -913,25 +928,8 @@ fn case_row(ui: &mut Ui, case: &CaseResult, show_iteration: bool, open: bool) ->
         font::mono_strong(font::CAPTION),
         badge_color(&case.badge),
     );
-    let name = ui
-        .painter()
-        .layout_no_wrap(case.request_name.clone(), font::sans(font::BODY), c::TEXT);
-    let name_w = name.size().x;
-    ui.painter()
-        .galley(pos2(x + 40.0, y - name.size().y / 2.0), name, c::TEXT);
-    let mut where_ = format!("Step {}", case.step + 1);
-    if show_iteration {
-        where_.push_str(&format!(" · iteration {}", case.iteration));
-    }
-    ui.painter().text(
-        pos2(x + 52.0 + name_w, y),
-        Align2::LEFT_CENTER,
-        where_,
-        font::sans(11.0),
-        c::DIM,
-    );
-
-    // Right: status · time.
+    // Right first (status · time), so the name is cut with "…" before it.
+    let mut right = rect.max.x - 14.0;
     if case.outcome != CaseOutcome::Skipped {
         let ok_status = case.error.is_none() && !case.status.starts_with(['4', '5']) && case.status != "UNAVAILABLE";
         let status_color = if ok_status && case.status == "OK" || case.status.starts_with(['2', '3']) {
@@ -944,14 +942,23 @@ fn case_row(ui: &mut Ui, case: &CaseResult, show_iteration: bool, open: bool) ->
         let tw = tg.size().x;
         ui.painter()
             .galley(pos2(rect.max.x - 14.0 - tw, y - tg.size().y / 2.0), tg, c::DIM);
-        ui.painter().text(
-            pos2(rect.max.x - 14.0 - tw, y),
-            Align2::RIGHT_CENTER,
-            &case.status,
-            font::mono(11.5),
-            status_color,
-        );
+        let sg = crate::ui::kit::elided(ui, &case.status, font::mono(11.5), status_color, rect.width() * 0.3);
+        right = rect.max.x - 14.0 - tw - sg.size().x;
+        ui.painter()
+            .galley(pos2(right, y - sg.size().y / 2.0), sg, status_color);
     }
+    let mut where_ = format!("Step {}", case.step + 1);
+    if show_iteration {
+        where_.push_str(&format!(" · iteration {}", case.iteration));
+    }
+    let wg = ui.painter().layout_no_wrap(where_, font::sans(11.0), c::DIM);
+    let name_max = right - 16.0 - wg.size().x - 12.0 - (x + 40.0);
+    let name = crate::ui::kit::elided(ui, &case.request_name, font::sans(font::BODY), c::TEXT, name_max);
+    let name_w = name.size().x;
+    ui.painter()
+        .galley(pos2(x + 40.0, y - name.size().y / 2.0), name, c::TEXT);
+    ui.painter()
+        .galley(pos2(x + 52.0 + name_w, y - wg.size().y / 2.0), wg, c::DIM);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 

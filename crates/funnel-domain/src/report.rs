@@ -69,18 +69,21 @@ impl Verdict {
     }
 }
 
-/// A pass limit with what came out: `p95 ≤ 300 ms ✓ 212 ms`.
+/// A pass limit with what came out: `p95 < 300 ms ✓ 212 ms`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LimitCheck {
     /// `p95_ms`, `error_pct`.
     pub metric: &'static str,
-    /// `p95 ≤ 300 ms`.
+    /// `p95 < 300 ms`.
     pub label: String,
     pub max: f64,
     pub actual: f64,
-    /// `212 ms`, `1.2%`.
+    /// `212 ms`, `1.2%`, or `not measured`.
     pub actual_label: String,
     pub pass: bool,
+    /// False when the test didn't start or no call finished: nothing was
+    /// judged, so the limit neither passed nor failed (`pass` is false).
+    pub measured: bool,
 }
 
 /// One step of a scenario run (its last iteration's result).
@@ -147,6 +150,11 @@ pub struct Report {
 
 impl Report {
     /// A load test run. Host names are shortened in the command.
+    /// The limit set on a metric (`p95_ms`, …), if any.
+    pub fn limit(&self, metric: &str) -> Option<f64> {
+        self.limits.iter().find(|l| l.metric == metric).map(|l| l.max)
+    }
+
     pub fn from_load(run: &LoadRun) -> Self {
         let s = &run.summary;
         let verdict = if run.error.is_some() {
@@ -159,27 +167,42 @@ impl Report {
             Verdict::Failed
         };
         let mut limits = Vec::new();
-        if let Some(max) = run.config.limits.p95_ms {
-            let p95 = s.percentile(95);
-            limits.push(LimitCheck {
-                metric: "p95_ms",
-                label: format!("p95 ≤ {max} ms"),
-                max: max as f64,
-                actual: p95.round(),
-                actual_label: format_ms(p95),
-                pass: p95 < max as f64,
-            });
+        let measured = run.error.is_none() && s.count > 0;
+        let l = &run.config.limits;
+        let latency = [
+            ("avg_ms", "avg", l.avg_ms, s.avg_ms),
+            ("p95_ms", "p95", l.p95_ms, s.percentile(95)),
+            ("p99_ms", "p99", l.p99_ms, s.percentile(99)),
+        ];
+        for (metric, name, max, actual) in latency {
+            if let Some(max) = max {
+                limits.push(LimitCheck {
+                    metric,
+                    label: format!("{name} < {max} ms"),
+                    max: max as f64,
+                    actual: actual.round(),
+                    actual_label: format_ms(actual),
+                    pass: crate::loadtest::latency_within(actual, max),
+                    measured,
+                });
+            }
         }
         if let Some(max) = run.config.limits.error_pct {
             let e = s.error_pct();
+            let (actual_label, max_label) = crate::loadtest::error_labels(e, max);
             limits.push(LimitCheck {
                 metric: "error_pct",
-                label: format!("errors ≤ {}", pct_label(max)),
+                label: format!("errors ≤ {max_label}"),
                 max,
                 actual: (e * 100.0).round() / 100.0,
-                actual_label: pct_label(e),
-                pass: e < max,
+                actual_label,
+                pass: crate::loadtest::errors_within(e, max),
+                measured,
             });
+        }
+        for l in limits.iter_mut().filter(|_| !measured) {
+            l.pass = false;
+            l.actual_label = "not measured".into();
         }
         let reason = load_reason(run, &limits);
         let c = &run.config;
@@ -205,14 +228,21 @@ impl Report {
             if grpc {
                 format!(
                     "gRPC · {} connection{}",
-                    c.connections,
-                    if c.connections == 1 { "" } else { "s" }
+                    c.connection_count(),
+                    if c.connection_count() == 1 { "" } else { "s" }
                 )
             } else {
                 "HTTP keep-alive".into()
             },
         ));
-        config.push(("Timeout".into(), format!("{} s", c.timeout_secs)));
+        config.push((
+            "Timeout".into(),
+            if c.timeout_secs == 0 {
+                "none".into()
+            } else {
+                format!("{} s", c.timeout_secs)
+            },
+        ));
         config.push((
             "Environment".into(),
             match &run.environment {
@@ -351,7 +381,19 @@ impl Report {
     /// `Funnel Report - Load Test - Create session - 2026-10-30 1659.pdf`.
     pub fn file_name(&self, extension: &str) -> String {
         let stamp = self.started_at.with_timezone(&Local).format("%Y-%m-%d %H%M");
-        let name = format!("Funnel Report - {} - {} - {stamp}", self.kind.feature(), self.name);
+        // A file name gets 255 bytes: a long test name is cut, the rest stays.
+        let most = self
+            .name
+            .char_indices()
+            .map(|(at, c)| at + c.len_utf8())
+            .take_while(|end| *end <= 120)
+            .last()
+            .unwrap_or(0);
+        let name = format!(
+            "Funnel Report - {} - {} - {stamp}",
+            self.kind.feature(),
+            &self.name[..most]
+        );
         format!("{}.{extension}", safe_file_name(&name))
     }
 
@@ -369,7 +411,8 @@ impl Report {
             "target": self.target,
             "environment": self.environment,
             "limits": self.limits.iter().map(|l| serde_json::json!({
-                "metric": l.metric, "max": l.max, "actual": l.actual, "pass": l.pass,
+                "metric": l.metric, "max": l.max, "pass": l.pass,
+                "actual": if l.measured { serde_json::json!(l.actual) } else { serde_json::Value::Null },
             })).collect::<Vec<_>>(),
         });
         match &self.body {
@@ -415,7 +458,13 @@ impl Report {
                     .timeline
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() }))
+                    .map(|(i, t)| {
+                        let mut tick = serde_json::json!({ "second": i, "requests": t.calls, "failed": t.failed, "p95_ms": t.p95_ms.round() });
+                        if let Some(p99) = t.p99_ms {
+                            tick["p99_ms"] = p99.round().into();
+                        }
+                        tick
+                    })
                     .collect::<Vec<_>>()
                     .into();
                 out["config"] = config
@@ -473,12 +522,13 @@ impl Report {
         ];
         match &self.body {
             ReportBody::Load { summary: s, .. } => lines.push(format!(
-                "{} requests in {} · {} req/s · avg {} · p95 {} · errors {}",
+                "{} requests in {} · {} req/s · avg {} · p95 {} · p99 {} · errors {}",
                 thousands(s.count),
                 format_ms(s.duration_ms),
                 s.rps.round(),
                 format_ms(s.avg_ms),
                 format_ms(s.percentile(95)),
+                format_ms(s.percentile(99)),
                 pct_label(s.error_pct())
             )),
             ReportBody::Scenario {
@@ -499,6 +549,72 @@ impl Report {
             .unwrap_or_default();
         lines.push(format!("{}{env} · {}", self.target, self.when()));
         lines.join("\n")
+    }
+
+    /// The load test as `ghz` / `oha` print it in a terminal: the command,
+    /// then the numbers. `None` for a scenario or a run without calls.
+    pub fn terminal_text(&self) -> Option<String> {
+        let ReportBody::Load {
+            summary: s, command, ..
+        } = &self.body
+        else {
+            return None;
+        };
+        if s.count == 0 {
+            return None;
+        }
+        let ms = |v: f64| format!("{v:.2} ms");
+        let mut out = Vec::new();
+        if let Some(command) = command {
+            out.push(format!("❯ {command}\n"));
+        }
+        out.push("Summary:".into());
+        for (label, value) in [
+            ("Count:", s.count.to_string()),
+            ("Total:", ms(s.duration_ms)),
+            ("Slowest:", ms(s.slowest_ms)),
+            ("Fastest:", ms(s.fastest_ms)),
+            ("Average:", ms(s.avg_ms)),
+            ("Requests/sec:", format!("{:.2}", s.rps)),
+        ] {
+            out.push(format!("  {label:<13} {value}"));
+        }
+        if !s.histogram.is_empty() {
+            out.push("\nResponse time histogram:".into());
+            let rows: Vec<(String, String, u64)> = s
+                .histogram
+                .iter()
+                .map(|(le, n)| (format!("{le:.3}"), format!("[{n}]"), *n))
+                .collect();
+            let width = |f: &dyn Fn(&(String, String, u64)) -> usize| rows.iter().map(f).max().unwrap_or(0);
+            let (le_w, n_w) = (width(&|r| r.0.len()), width(&|r| r.1.len()));
+            let most = s.histogram.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+            for (le, label, n) in &rows {
+                let bar = "∎".repeat((*n as f64 / most as f64 * 40.0).round() as usize);
+                out.push(format!("  {le:<le_w$} {label:<n_w$} |{bar}"));
+            }
+        }
+        if !s.percentiles.is_empty() {
+            out.push("\nLatency distribution:".into());
+            for (p, v) in &s.percentiles {
+                out.push(format!("  {p} % in {}", ms(*v)));
+            }
+        }
+        if !s.statuses.is_empty() {
+            out.push("\nStatus code distribution:".into());
+            let labels: Vec<String> = s.statuses.iter().map(|st| format!("[{}]", st.label)).collect();
+            let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            for (label, st) in labels.iter().zip(&s.statuses) {
+                out.push(format!("  {label:<w$}   {} responses", st.count));
+            }
+        }
+        if !s.errors.is_empty() {
+            out.push("\nError distribution:".into());
+            for (message, n) in &s.errors {
+                out.push(format!("  [{n}]   {message}"));
+            }
+        }
+        Some(out.join("\n"))
     }
 }
 
@@ -550,7 +666,7 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 _ => String::new(),
             };
             let step = if run.iterations > 1 {
-                format!("{} #{}", c.request_name, c.iteration + 1)
+                format!("{} #{}", c.request_name, c.iteration)
             } else {
                 c.request_name.clone()
             };
@@ -559,7 +675,8 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
                 step,
                 status: c.status.clone(),
                 latency_ms: c.duration_ms,
-                bytes: c.body.as_ref().map(|b| b.len() as u64),
+                // The report keeps a piece of a failed body, not its size.
+                bytes: None,
                 error,
             }
         })
@@ -567,6 +684,11 @@ pub fn test_csv_rows(run: &TestRun) -> Vec<CsvRow> {
 }
 
 fn csv_field(s: &str) -> String {
+    // Excel runs a cell that starts like a formula; `'` makes it text.
+    let s = &match s.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{s}"),
+        _ => s.to_string(),
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -584,6 +706,8 @@ fn outcome(o: CaseOutcome) -> &'static str {
 
 /// "Errors were 1.2%, above the 1% limit. 84 requests got 429 Too Many
 /// Requests and 36 got 503 Service Unavailable. Latency passed."
+const NO_CALL_FINISHED: &str = "No call finished before the test ended, so there is nothing to judge.";
+
 fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     if let Some(e) = &run.error {
         return format!("The test couldn't start: {e}");
@@ -592,10 +716,19 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     if run.cancelled {
         return format!("Stopped after {} requests.", thousands(s.count));
     }
+    if s.count == 0 {
+        return NO_CALL_FINISHED.into();
+    }
     let mut parts = Vec::new();
     for l in limits.iter().filter(|l| !l.pass) {
         parts.push(match l.metric {
-            "error_pct" => format!("Errors were {}, above the {} limit.", l.actual_label, pct_label(l.max)),
+            "error_pct" => format!(
+                "Errors were {}, above the {} limit.",
+                l.actual_label,
+                crate::loadtest::limit_label(l.max)
+            ),
+            "avg_ms" => format!("Average latency was {}, above the {} ms limit.", l.actual_label, l.max),
+            "p99_ms" => format!("p99 latency was {}, above the {} ms limit.", l.actual_label, l.max),
             _ => format!("p95 latency was {}, above the {} ms limit.", l.actual_label, l.max),
         });
     }
@@ -624,7 +757,9 @@ fn load_reason(run: &LoadRun, limits: &[LimitCheck]) -> String {
     for l in limits.iter().filter(|l| l.pass) {
         parts.push(match l.metric {
             "error_pct" => format!("Errors passed ({}).", l.actual_label),
-            _ => format!("Latency passed (p95 {}).", l.actual_label),
+            "avg_ms" => format!("Average latency passed ({}).", l.actual_label),
+            "p99_ms" => format!("p99 latency passed ({}).", l.actual_label),
+            _ => format!("p95 latency passed ({}).", l.actual_label),
         });
     }
     if parts.is_empty() {
@@ -653,7 +788,7 @@ fn safe_command(run: &LoadRun) -> String {
             "ghz --call {} {stop} -c {}{rate} --connections {} {host}",
             call.replace('/', "."),
             c.concurrency,
-            c.connections
+            c.connection_count()
         )
     } else {
         let (method, path) = run.target.split_once(' ').unwrap_or(("GET", run.target.as_str()));
@@ -732,8 +867,10 @@ mod tests {
         }))
         .unwrap();
         config.limits = Limits {
+            avg_ms: Some(3000),
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
         LoadRun {
             id: LoadRunId::new(),
@@ -779,11 +916,44 @@ mod tests {
                     calls: 450,
                     failed: 5,
                     p95_ms: 200.0,
+                    p99_ms: Some(260.0),
+                    error: None,
                 }],
+                samples: Vec::new(),
             },
             cancelled: false,
             error: None,
+            not_saved: None,
         }
+    }
+
+    #[test]
+    fn a_run_where_no_call_finished_fails_everywhere() {
+        let mut run = load_run();
+        run.summary = LoadSummary::default();
+        let r = Report::from_load(&run);
+        assert_eq!(r.verdict, Verdict::Failed);
+        assert_eq!(r.reason, NO_CALL_FINISHED);
+        assert!(!run.passed());
+        assert_eq!(run.headline(), "Failed · no call finished");
+    }
+
+    #[test]
+    fn limits_of_a_run_that_measured_nothing_are_not_judged() {
+        let mut run = load_run();
+        run.summary = LoadSummary::default();
+        run.error = Some("connection refused".into());
+        let r = Report::from_load(&run);
+        assert_eq!(r.verdict, Verdict::NotStarted);
+        assert_eq!(r.limits.len(), 3, "the limits that were set are still listed");
+        assert!(r
+            .limits
+            .iter()
+            .all(|l| !l.measured && !l.pass && l.actual_label == "not measured"));
+        let j = r.to_json("1.0");
+        assert!(j["limits"][0]["actual"].is_null() && j["limits"][0]["pass"] == false);
+        // A run that measured something is judged as before.
+        assert!(Report::from_load(&load_run()).limits.iter().all(|l| l.measured));
     }
 
     #[test]
@@ -794,10 +964,11 @@ mod tests {
         assert_eq!(
             r.reason,
             "Errors were 1.2%, above the 1% limit. 84 requests got 429 Too Many Requests and 36 got 503 Service \
-             Unavailable. Latency passed (p95 212 ms)."
+             Unavailable. Average latency passed (84 ms). p95 latency passed (212 ms)."
         );
-        assert_eq!(r.limits.len(), 2);
-        assert!(r.limits[0].pass && !r.limits[1].pass);
+        assert_eq!(r.limits.len(), 3);
+        assert_eq!(r.limits[0].metric, "avg_ms");
+        assert!(r.limits[0].pass && r.limits[1].pass && !r.limits[2].pass);
     }
 
     #[test]
@@ -839,8 +1010,9 @@ mod tests {
         assert_eq!(j["summary"]["duration_s"], 21.4);
         assert_eq!(j["percentiles_ms"]["p95"], 212.0);
         assert_eq!(j["status_codes"]["429 Too Many Requests"], 84);
-        assert_eq!(j["limits"][1]["metric"], "error_pct");
-        assert_eq!(j["limits"][1]["pass"], false);
+        assert_eq!(j["limits"][0]["metric"], "avg_ms");
+        assert_eq!(j["limits"][2]["metric"], "error_pct");
+        assert_eq!(j["limits"][2]["pass"], false);
         assert_eq!(j["environment"], "Staging");
         assert!(
             !j.to_string().contains("staging.api.example.com"),
@@ -855,6 +1027,13 @@ mod tests {
         let name = Report::from_load(&run).file_name("pdf");
         assert!(name.starts_with("Funnel Report - Load Test - Create-session- v2- - "));
         assert!(name.ends_with(".pdf"));
+        // A name longer than a file name may be is cut, at a whole character.
+        run.name = "é".repeat(300);
+        let name = Report::from_load(&run).file_name("html");
+        assert!(
+            name.len() < 200 && name.contains(&"é".repeat(60)) && name.ends_with(".html"),
+            "{name}"
+        );
         let csv = to_csv(&[CsvRow {
             time_ms: 12.4,
             step: "Create, session".into(),
@@ -867,7 +1046,30 @@ mod tests {
             csv,
             "time_ms,step,status,latency_ms,bytes,error\n12,\"Create, session\",503,41.3,,\"said \"\"no\"\"\"\n"
         );
+        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("Get user"), "Get user");
         assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn csv_counts_iterations_as_the_screen_does() {
+        let answer = Err(crate::RequestError::Cancelled);
+        let case =
+            |n| crate::testing::CaseResult::from_response(0, n, "Get user", "GET", &[], &Default::default(), &answer);
+        let run = TestRun {
+            id: crate::testing::RunId::new(),
+            suite: crate::testing::SuiteId::new(),
+            suite_name: "s".into(),
+            number: 1,
+            started_at: Utc::now(),
+            duration_ms: 1.0,
+            environment: None,
+            iterations: 2,
+            cases: vec![case(1), case(2)],
+            cancelled: false,
+        };
+        let steps: Vec<String> = test_csv_rows(&run).into_iter().map(|r| r.step).collect();
+        assert_eq!(steps, ["Get user #1", "Get user #2"]);
     }
 
     #[test]
@@ -889,10 +1091,46 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_names_the_error_limit_as_typed() {
+        let mut run = load_run();
+        run.config.limits.error_pct = Some(1.15);
+        let r = Report::from_load(&run);
+        assert!(
+            r.reason.starts_with("Errors were 1.20%, above the 1.15% limit."),
+            "{}",
+            r.reason
+        );
+        assert_eq!(r.limits.last().unwrap().label, "errors ≤ 1.15%");
+    }
+
+    #[test]
+    fn the_terminal_text_reads_like_ghz() {
+        let mut run = load_run();
+        run.command = "oha \\\n-n 10000".into();
+        run.summary.histogram = vec![(9.5, 1), (12.0, 20), (1210.0, 0)];
+        let text = Report::from_load(&run).terminal_text().unwrap();
+        assert!(
+            text.starts_with("❯ oha \\\n-n 10000\n\nSummary:\n  Count:        10000\n"),
+            "{text}"
+        );
+        let bars = [
+            "  9.500    [1]  |∎∎".to_string(),
+            format!("  12.000   [20] |{}", "∎".repeat(40)),
+            "  1210.000 [0]  |".to_string(),
+        ];
+        assert!(text.contains(&bars.join("\n")), "{text}");
+        assert!(text.contains("\nLatency distribution:\n"), "{text}");
+        assert!(text.contains("\nStatus code distribution:\n  ["), "{text}");
+        run.summary = Default::default();
+        assert_eq!(Report::from_load(&run).terminal_text(), None, "nothing was sent");
+    }
+
+    #[test]
     fn the_chat_summary_is_short() {
         let text = Report::from_load(&load_run()).summary_text();
         assert_eq!(text.lines().count(), 4);
         assert!(text.starts_with("Funnel Report - Load Test · Create session #1\nFAILED: Errors were 1.2%"));
         assert!(text.contains("10,000 requests in 21.4 s"));
+        assert!(text.contains(" · p95 212 ms · p99 "));
     }
 }

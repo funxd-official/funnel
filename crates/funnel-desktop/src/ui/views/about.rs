@@ -97,6 +97,7 @@ pub fn page(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         .color(c::DIM),
                 );
             });
+            latest_line(ui, &state.update.latest);
             ui.add_space(18.0);
             whats_new(ui, state, out);
         });
@@ -136,10 +137,26 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         .update_last_checked
                         .map(checked_label)
                         .unwrap_or_else(|| "not checked yet".into());
-                    let detail = format!(
-                        "Funnel {current} is the latest {} version · {when}",
-                        state.settings.update_channel.label()
-                    );
+                    let detail = match state.settings.update_channel {
+                        funnel_domain::update::Channel::Stable => {
+                            format!("Funnel {current} is the latest Stable version · {when}")
+                        }
+                        // Beta gets Stable releases too: no beta newer than this yet.
+                        funnel_domain::update::Channel::Beta => {
+                            format!("Funnel {current} is the latest version, and no beta is newer · {when}")
+                        }
+                    };
+                    let skipped = (state.settings.update_skipped.as_deref())
+                        .filter(|v| funnel_domain::update::offer(v, current, None));
+                    if let Some(v) = skipped {
+                        let detail = format!("You have Funnel {current}. The next version is offered again · {when}");
+                        title_row(ui, None, &format!("Funnel {v} was skipped"), &detail, |ui| {
+                            if secondary_button(ui, &format!("Get {v}")).clicked() {
+                                out.push(Action::UnskipUpdate);
+                            }
+                        });
+                        return;
+                    }
                     title_row(ui, Some(c::OK), "You’re up to date", &detail, |ui| {
                         if secondary_button(ui, "Check now").clicked() {
                             out.push(Action::CheckForUpdates);
@@ -165,6 +182,22 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                                 .font(font::strong(13.0))
                                 .color(c::TEXT),
                         );
+                    });
+                }
+                UpdateState::Available { version } if update.back_to_stable => {
+                    labelled(
+                        ui,
+                        ("STABLE", c::OK),
+                        &format!("Go back to Stable {version}"),
+                        &format!(
+                            "You have beta {current}, newer than Stable. Settings added in the beta may be reset; collections stay."
+                        ),
+                    );
+                    ui.add_space(8.0);
+                    footer(ui, out, skip_link, |ui, out| {
+                        if primary_button(ui, &format!("Download Stable {version}")).clicked() {
+                            out.push(Action::ResumeUpdate);
+                        }
                     });
                 }
                 UpdateState::Available { version } => {
@@ -251,12 +284,12 @@ fn status_card(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                         FailReason::Network if *done > 0 => format!("Try again resumes from {}.", mb(*done)),
                         _ => "Try again starts the download again.".to_string(),
                     };
+                    // On its own line: beside two buttons it has no room in a small window.
+                    ui.label(RichText::new(hint).font(font::sans(font::SMALL)).color(c::DIM));
                     footer(
                         ui,
                         out,
-                        |ui, _| {
-                            ui.label(RichText::new(hint).font(font::sans(font::SMALL)).color(c::DIM));
-                        },
+                        |_, _| {},
                         |ui, out| {
                             if primary_button(ui, "Try again").clicked() {
                                 out.push(Action::ResumeUpdate);
@@ -482,8 +515,18 @@ fn about(ui: &mut Ui, out: &mut Vec<Action>) {
             out.push(Action::CopyVersionInfo);
         }
     });
+    setting_row(
+        ui,
+        "Support Funnel",
+        "Funnel is free. If it saves you time, you can support its development.",
+        |ui| {
+            if primary_button(ui, "Donate").clicked() {
+                out.push(Action::OpenDonate);
+            }
+        },
+    );
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         if small_link(ui, "Documentation ↗", c::ACCENT).clicked() {
             out.push(Action::OpenUrl(DOCS.into()));
@@ -546,12 +589,16 @@ fn title_row(ui: &mut Ui, check: Option<Color32>, title: &str, detail: &str, con
                     .line_segment([p + vec2(-5.0, 0.0), p + vec2(5.0, 0.0)], stroke(2.0, c::DIM));
             }
         }
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).font(font::strong(13.0)).color(c::TEXT));
-            ui.label(RichText::new(detail).font(font::sans(font::SMALL)).color(c::MUTED));
+        // The control takes its room first; the text wraps in what is left
+        // of the row, so a long detail never runs under the button.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            control(ui);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(RichText::new(title).font(font::strong(13.0)).color(c::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(detail).font(font::sans(font::SMALL)).color(c::MUTED)).wrap());
+            });
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
     });
 }
 
@@ -653,6 +700,24 @@ pub fn when_label(at: chrono::DateTime<chrono::Utc>) -> String {
     } else {
         local.format("%-d %b, %H:%M").to_string()
     }
+}
+
+/// "Latest: Stable 1.0.1 · Beta 1.0.2-beta.1", from the last check, whichever
+/// channel is chosen.
+fn latest_line(ui: &mut Ui, latest: &funnel_domain::update::Latest) {
+    let parts: Vec<String> = [("Stable", &latest.stable), ("Beta", &latest.beta)]
+        .into_iter()
+        .filter_map(|(name, v)| v.as_ref().map(|v| format!("{name} {v}")))
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!("Latest: {}", parts.join(" · ")))
+            .font(font::sans(font::SMALL))
+            .color(c::DIM),
+    );
 }
 
 #[cfg(test)]

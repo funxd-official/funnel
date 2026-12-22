@@ -5,6 +5,7 @@
 
 use funnel_domain::loadtest::{pct_label, LoadSummary};
 use funnel_domain::report::{thousands, LimitCheck, Report, ReportBody, StepLine, Verdict};
+use funnel_domain::report_html::FXD_PATHS;
 use funnel_domain::response::format_ms;
 use funnel_domain::testing::CaseOutcome;
 use krilla::color::rgb;
@@ -37,7 +38,7 @@ pub struct PdfReports {
 }
 
 impl funnel_application::ports::ReportPdf for PdfReports {
-    fn pdf(&self, report: &Report) -> Result<Vec<u8>, String> {
+    fn pdf(&self, report: &Report) -> Result<(Vec<u8>, usize), String> {
         render(
             report,
             self.fonts,
@@ -89,14 +90,13 @@ fn drop_amber() -> rgb::Color {
     rgb::Color::new(0xdb, 0xae, 0x66)
 }
 
-/// Build the PDF.
-pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<Vec<u8>, String> {
+/// Build the PDF: the file and how many pages it has.
+pub fn render(report: &Report, fonts: ReportFonts, info: &PdfInfo) -> Result<(Vec<u8>, usize), String> {
     let f = Fonts::load(fonts)?;
     // A long command can need more pages; the first pass counts them so
     // the footer can say "Page X of Y".
     let (_, pages) = build(report, &f, info, None)?;
-    let (bytes, _) = build(report, &f, info, Some(pages))?;
-    Ok(bytes)
+    build(report, &f, info, Some(pages))
 }
 
 fn build(report: &Report, f: &Fonts, info: &PdfInfo, total: Option<usize>) -> Result<(Vec<u8>, usize), String> {
@@ -323,11 +323,16 @@ fn fit(face: &Face, size: f32, t: &str, max: f32) -> String {
     if face.width(t, size) <= max {
         return t.to_string();
     }
-    let mut out: String = t.to_string();
-    while !out.is_empty() && face.width(&format!("{out}…"), size) > max {
-        out.pop();
+    let mut room = max - face.width("…", size);
+    let mut end = 0;
+    for (at, ch) in t.char_indices() {
+        room -= face.width(&t[at..at + ch.len_utf8()], size);
+        if room < 0.0 {
+            break;
+        }
+        end = at + ch.len_utf8();
     }
-    format!("{}…", out.trim_end())
+    format!("{}…", t[..end].trim_end())
 }
 
 /// Break `t` into lines no wider than `max`.
@@ -335,14 +340,16 @@ fn wrap(face: &Face, size: f32, t: &str, max: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in t.split_whitespace() {
+        // A word wider than the line would run off the page.
+        let word = fit(face, size, word, max);
         let next = if cur.is_empty() {
-            word.to_string()
+            word.clone()
         } else {
             format!("{cur} {word}")
         };
         if face.width(&next, size) > max && !cur.is_empty() {
             lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
+            cur = word;
         } else {
             cur = next;
         }
@@ -416,19 +423,9 @@ fn funnel_mark(s: &mut Surface, x: f32, y: f32, height: f32) {
     }
 }
 
-/// The FXD mark, traced from the brand artwork
-/// (crates/funnel-desktop/assets/brand/logo-fxd.svg, from logo-fxd.png),
-/// coordinates in its 1932 px drawing.
-const FXD_PATHS: [&str; 5] = [
-    "M453 595 L757 595 L871 737 L582 737 L582 921 L820 921 L869 987 L826 1047 L582 1047 L582 1382 L453 1382 Z",
-    "M776 595 L1260 595 C1330 603 1410 630 1460 660 C1540 705 1586 830 1586 990 C1586 1150 1540 1260 1470 1310 \
-     C1390 1365 1280 1380 1237 1380 L806 1380 L878 1273 L981 1131 L1022 1192 L1047 1235 L1225 1238 \
-     C1300 1238 1390 1190 1420 1120 C1450 1060 1445 1000 1437 960 C1425 880 1390 810 1330 770 \
-     C1280 742 1240 735 1210 735 L1044 735 L1027 765 L979 845 Z",
-    "M733 757 L876 757 L980 878 L981 1095 L898 990 Z",
-    "M898 990 L981 1095 L780 1373 L624 1374 Z",
-    "M981 878 L1061 757 L1211 758 L1063 987 L1220 1213 L1061 1212 L981 1095 Z",
-];
+// The FXD mark (FXD_PATHS) is traced from the brand artwork
+// (crates/funnel-desktop/assets/brand/logo-fxd.svg, from logo-fxd.png),
+// coordinates in its 1932 px drawing; the HTML report draws it too.
 const FXD_CENTER: (f32, f32) = (1020.0, 990.0);
 const FXD_WIDTH: f32 = 1133.0;
 
@@ -609,7 +606,7 @@ impl Canvas<'_, '_> {
         self.y += h + 18.0;
     }
 
-    /// Pass limits on one line: `p95 ≤ 300 ms ✓ 212 ms · errors ≤ 1% ✕ 1.2%`.
+    /// Pass limits on one line: `p95 < 300 ms ✓ 212 ms · errors ≤ 1% ✕ 1.2%`.
     fn limits(&mut self, limits: &[LimitCheck]) {
         text(self.s, &self.f.sans, 8.5, dim(), M, self.y + 8.0, "Pass limits");
         let mut x = M + 110.0;
@@ -623,9 +620,16 @@ impl Canvas<'_, '_> {
             }
             text(self.s, &self.f.sans, 8.5, ink(), x, self.y + 8.0, &l.label);
             x += self.f.sans.width(&l.label, 8.5) + 5.0;
-            check_mark(self.s, x, self.y + 5.0, l.pass);
-            x += 10.0;
-            let color = if l.pass { green() } else { red() };
+            // Not measured (the test didn't start): no mark, the words in grey.
+            if l.measured {
+                check_mark(self.s, x, self.y + 5.0, l.pass);
+                x += 10.0;
+            }
+            let color = match (l.measured, l.pass) {
+                (false, _) => dim(),
+                (true, true) => green(),
+                (true, false) => red(),
+            };
             text(self.s, &self.f.bold, 8.5, color, x, self.y + 8.0, &l.actual_label);
             x += self.f.bold.width(&l.actual_label, 8.5) + 8.0;
         }
@@ -650,20 +654,12 @@ impl Canvas<'_, '_> {
     }
 
     /// Horizontal bars: `12 ms ▇▇▇ 140`.
-    fn histogram(&mut self, buckets: &[(f64, u64)]) {
+    fn histogram(&mut self, buckets: &[(f64, u64)], labels: &[String]) {
         let max = buckets.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1) as f32;
         let bar_x = M + 46.0;
         let bar_w = CONTENT_W - 46.0 - 52.0;
-        for (le, n) in buckets.iter().take(14) {
-            text_right(
-                self.s,
-                &self.f.mono,
-                7.5,
-                dim(),
-                bar_x - 8.0,
-                self.y + 7.5,
-                &format_ms(*le),
-            );
+        for ((_, n), label) in buckets.iter().zip(labels).take(14) {
+            text_right(self.s, &self.f.mono, 7.5, dim(), bar_x - 8.0, self.y + 7.5, label);
             fill_rect(self.s, bar_x, self.y + 1.5, bar_w * (*n as f32 / max), 7.0, teal());
             text_right(self.s, &self.f.mono, 7.5, ink(), W - M, self.y + 7.5, &thousands(*n));
             self.y += 12.5;
@@ -671,8 +667,8 @@ impl Canvas<'_, '_> {
         self.y += 10.0;
     }
 
-    /// p10 … p99 in a row of cells, p95 highlighted.
-    fn percentiles(&mut self, values: &[(u8, f64)]) {
+    /// p10 … p99 in a row of cells, the `marked` ones highlighted.
+    fn percentiles(&mut self, values: &[(u8, f64)], marked: &[u8]) {
         if values.is_empty() {
             return;
         }
@@ -680,7 +676,7 @@ impl Canvas<'_, '_> {
         box_path(self.s, rounded(M, self.y, CONTENT_W, 36.0, 3.0), None, Some(line()));
         for (i, (p, v)) in values.iter().enumerate() {
             let x = M + i as f32 * w;
-            if *p == 95 {
+            if marked.contains(p) {
                 fill_rect(
                     self.s,
                     x + 0.5,
@@ -867,11 +863,17 @@ fn load_page_one(c: &mut Canvas, r: &Report, s: &LoadSummary) {
     ]);
     if !s.histogram.is_empty() {
         c.caption("Response time histogram");
-        c.histogram(&s.histogram);
+        c.histogram(&s.histogram, &s.histogram_labels());
     }
     if !s.percentiles.is_empty() {
         c.caption("Latency percentiles");
-        c.percentiles(&s.percentiles);
+        // Percentiles with a limit are marked; with none, p95 as before.
+        let marked: Vec<u8> = [(95, "p95_ms"), (99, "p99_ms")]
+            .into_iter()
+            .filter(|(_, m)| r.limit(m).is_some())
+            .map(|(p, _)| p)
+            .collect();
+        c.percentiles(&s.percentiles, if marked.is_empty() { &[95] } else { &marked });
     }
 }
 
@@ -882,13 +884,13 @@ fn load_page_two(c: &mut Canvas, r: &Report, s: &LoadSummary, config: &[(String,
         c.caption("Throughput · req/s");
         let calls: Vec<f64> = s.timeline.iter().map(|t| t.calls as f64).collect();
         c.bars(&calls, teal(), None, &end);
-        let limit = r.limits.iter().find(|l| l.metric == "p95_ms").map(|l| l.max);
-        c.caption(&match limit {
-            Some(l) => format!("p95 latency · limit {l} ms"),
-            None => "p95 latency".to_string(),
-        });
-        let p95: Vec<f64> = s.timeline.iter().map(|t| t.p95_ms).collect();
-        c.bars(&p95, bar_amber(), limit, &end);
+        for (p, limit, latency) in s.latency_timelines(r.limit("p95_ms"), r.limit("p99_ms")) {
+            c.caption(&match limit {
+                Some(l) => format!("p{p} latency · limit {l} ms"),
+                None => format!("p{p} latency"),
+            });
+            c.bars(&latency, bar_amber(), limit, &end);
+        }
     }
     if !s.statuses.is_empty() {
         c.caption(&format!("Status codes · errors {}", pct_label(s.error_pct())));
@@ -1082,8 +1084,10 @@ mod tests {
         }))
         .unwrap();
         config.limits = Limits {
+            avg_ms: Some(3000),
             p95_ms: Some(300),
             error_pct: Some(1.0),
+            ..Default::default()
         };
         let hist = [
             (12.0, 140),
@@ -1152,18 +1156,22 @@ mod tests {
                         calls: 380 + (i * 37 % 90) as u64,
                         failed: 5,
                         p95_ms: 150.0 + (i * 53 % 80) as f64,
+                        p99_ms: Some(190.0 + (i * 53 % 80) as f64),
+                        error: None,
                     })
                     .collect(),
+                samples: Vec::new(),
             },
             cancelled: false,
             error: None,
+            not_saved: None,
         }
     }
 
     #[test]
     fn a_load_report_is_a_two_page_pdf() {
         let report = Report::from_load(&load_run());
-        let pdf = render(
+        let (pdf, _) = render(
             &report,
             FONTS,
             &PdfInfo {
@@ -1220,7 +1228,7 @@ mod tests {
             cancelled: false,
         };
         let report = Report::from_test(&run, vec!["host".into(), "token".into(), "cart_id".into()]);
-        let pdf = render(
+        let (pdf, _) = render(
             &report,
             FONTS,
             &PdfInfo {
@@ -1243,6 +1251,19 @@ mod tests {
         format!(
             "oha \\\n-n 10000 -c 50 -t 20s \\\n-m POST \\\n-H 'Authorization: ••••' \\\n-H 'Cookie: ••••' \\\n-d '{{{body}}}' \\\n'https://api.example.com/v1/sessions'"
         )
+    }
+
+    #[test]
+    fn long_text_is_cut_to_the_line_quickly() {
+        let f = Fonts::load(FONTS).unwrap();
+        let long = "wide é ".repeat(20_000);
+        let begun = std::time::Instant::now();
+        let cut = fit(&f.sans, 9.0, &long, 200.0);
+        assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+        assert!(cut.ends_with('…') && f.sans.width(&cut, 9.0) <= 200.0 && f.sans.width(&cut, 9.0) > 170.0);
+        assert_eq!(fit(&f.sans, 9.0, "short", 200.0), "short");
+        let lines = wrap(&f.sans, 9.0, &format!("a {}", "x".repeat(500)), 200.0);
+        assert!(lines.iter().all(|l| f.sans.width(l, 9.0) <= 200.0));
     }
 
     #[test]
@@ -1283,7 +1304,8 @@ mod tests {
         let report = Report::from_load(&run);
         let (_, pages) = build(&report, &f, &info, None).unwrap();
         assert!(pages >= 3, "{pages} pages");
-        let pdf = render(&report, FONTS, &info).unwrap();
+        let (pdf, counted) = render(&report, FONTS, &info).unwrap();
+        assert_eq!(counted, pages, "what the toast says");
         if let Ok(dir) = std::env::var("REPORT_PDF_OUT") {
             std::fs::write(format!("{dir}/long.pdf"), &pdf).unwrap();
         }

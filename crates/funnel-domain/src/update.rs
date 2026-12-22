@@ -93,6 +93,43 @@ pub fn offer(manifest: &str, current: &str, skipped: Option<&str>) -> bool {
     m > c
 }
 
+/// A beta is installed, the channel is Stable and Stable has nothing newer:
+/// the Stable release can be installed instead, but only when asked.
+pub fn back_to_stable(channel: Channel, manifest: &str, current: &str, skipped: Option<&str>) -> bool {
+    let (Some(m), Some(c)) = (parse_version(manifest), parse_version(current)) else {
+        return false;
+    };
+    channel == Channel::Stable
+        && !c.pre.is_empty()
+        && m.pre.is_empty()
+        && m < c
+        && skipped.and_then(parse_version) != Some(m)
+}
+
+/// The newest version on each channel, as last read (None: couldn't be read).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Latest {
+    pub stable: Option<String>,
+    pub beta: Option<String>,
+}
+
+/// A check's answer: what to offer on the chosen channel, and what each
+/// channel has (shown in About).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub offer: Manifest,
+    pub latest: Latest,
+}
+
+/// The Beta channel gets Stable releases too: of the two manifests, the
+/// newer one (Stable on a tie, and when a version can't be read).
+pub fn newest(stable: Manifest, beta: Manifest) -> Manifest {
+    match (stable.parsed_version(), beta.parsed_version()) {
+        (Some(s), Some(b)) if b > s => beta,
+        _ => stable,
+    }
+}
+
 /// Which installer a build takes from the manifest.
 pub fn platform_key() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -284,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn a_beta_can_go_back_to_stable_only_on_the_stable_channel() {
+        assert!(back_to_stable(Channel::Stable, "1.0.2", "1.0.3-beta.1", None));
+        assert!(!back_to_stable(Channel::Beta, "1.0.2", "1.0.3-beta.1", None));
+        // Already on a Stable build: nothing to go back to.
+        assert!(!back_to_stable(Channel::Stable, "1.0.1", "1.0.2", None));
+        // A newer Stable is an ordinary update, not going back.
+        assert!(!back_to_stable(Channel::Stable, "1.0.3", "1.0.3-beta.1", None));
+        assert!(!back_to_stable(Channel::Stable, "1.0.2", "1.0.3-beta.1", Some("1.0.2")));
+        assert!(!back_to_stable(Channel::Stable, "nope", "1.0.3-beta.1", None));
+    }
+
+    #[test]
     fn the_signed_payload_leaves_out_the_signature_and_sorts_keys() {
         let raw = r#"{ "version": "1.3.0", "signature": "abc",
             "platforms": { "windows-x64": {"url": "u", "size": 2, "sha256": "s"} }, "channel": "stable" }"#;
@@ -335,5 +384,34 @@ mod tests {
         assert_eq!(m.platforms["macos-arm64"].size, 50331648);
         assert_eq!(m.parsed_version().unwrap().minor, 3);
         assert_eq!(Channel::Beta.manifest_file(), "latest-beta.json");
+    }
+
+    #[test]
+    fn beta_gets_whichever_release_is_newer() {
+        let m = |v: &str, c: Channel| Manifest {
+            version: v.into(),
+            channel: c,
+            ..Default::default()
+        };
+        // A stable release after the last beta: Beta users get it too.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("1.0.0-beta.7", Channel::Beta)).version,
+            "1.0.0"
+        );
+        // A new beta: Beta users get it before Stable does.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("1.0.1-beta.1", Channel::Beta)).version,
+            "1.0.1-beta.1"
+        );
+        // The same version in both: the Stable one.
+        assert_eq!(
+            newest(m("1.1.0", Channel::Stable), m("1.1.0", Channel::Beta)).channel,
+            Channel::Stable
+        );
+        // A version that can't be read never wins.
+        assert_eq!(
+            newest(m("1.0.0", Channel::Stable), m("next", Channel::Beta)).version,
+            "1.0.0"
+        );
     }
 }

@@ -1,6 +1,7 @@
 use crate::ids::{CollectionId, FolderId, RequestId};
 use crate::request::{Protocol, Request};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// A collection is one YAML file on disk: a named tree of folders and requests.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +196,106 @@ impl Collection {
     }
 
     /// Copy a request right below the original ("Get user copy").
+    /// Name, folders and order as in `old`; what's in the requests stays.
+    /// A request `old` doesn't have goes last in its folder, or at the top
+    /// level when that's gone.
+    pub fn lay_out_as(&mut self, old: &Collection) {
+        fn go(old: &[Node], mine: &mut Vec<(Option<FolderId>, Request)>) -> Vec<Node> {
+            let mut out = Vec::new();
+            for node in old {
+                match node {
+                    Node::Request(r) => {
+                        let at = mine.iter().position(|(_, m)| m.id == r.id);
+                        out.extend(at.map(|i| Node::Request(mine.remove(i).1)));
+                    }
+                    Node::Folder(f) => out.push(Node::Folder(Folder {
+                        children: go(&f.children, mine),
+                        ..f.clone()
+                    })),
+                }
+            }
+            out
+        }
+        fn list(nodes: &[Node], folder: Option<FolderId>, out: &mut Vec<(Option<FolderId>, Request)>) {
+            for node in nodes {
+                match node {
+                    Node::Request(r) => out.push((folder, r.clone())),
+                    Node::Folder(f) => list(&f.children, Some(f.id), out),
+                }
+            }
+        }
+        let mut mine = Vec::new();
+        list(&self.nodes, None, &mut mine);
+        self.name = old.name.clone();
+        self.nodes = go(&old.nodes, &mut mine);
+        for (folder, request) in mine {
+            let folder = folder.filter(|f| self.keys().contains(&NodeKey::Folder(*f)));
+            if let Some(children) = self.children_mut(folder) {
+                children.push(Node::Request(request));
+            }
+        }
+    }
+
+    /// Every request and folder in it.
+    pub fn keys(&self) -> HashSet<NodeKey> {
+        fn go(nodes: &[Node], out: &mut HashSet<NodeKey>) {
+            for n in nodes {
+                out.insert(n.key());
+                if let Node::Folder(f) = n {
+                    go(&f.children, out);
+                }
+            }
+        }
+        let mut out = HashSet::new();
+        go(&self.nodes, &mut out);
+        out
+    }
+
+    /// Make every request and folder id the only one: in this collection and
+    /// among `seen`, those of the collections before it. The same request twice
+    /// is kept once; one that differs gets an id of its own. Whether anything
+    /// changed.
+    pub fn own_ids(&mut self, seen: &mut HashSet<NodeKey>) -> bool {
+        fn go(
+            nodes: &mut Vec<Node>,
+            elsewhere: &HashSet<NodeKey>,
+            here: &mut HashMap<NodeKey, Node>,
+            changed: &mut bool,
+        ) {
+            nodes.retain_mut(|node| {
+                let key = node.key();
+                match here.get(&key) {
+                    Some(first) if first == node => {
+                        *changed = true;
+                        return false;
+                    }
+                    Some(_) => {}
+                    None if elsewhere.contains(&key) => {}
+                    None => {
+                        here.insert(key, node.clone());
+                        if let Node::Folder(f) = node {
+                            go(&mut f.children, elsewhere, here, changed);
+                        }
+                        return true;
+                    }
+                }
+                *changed = true;
+                match node {
+                    Node::Request(r) => r.id = RequestId::new(),
+                    Node::Folder(f) => {
+                        f.id = FolderId::new();
+                        go(&mut f.children, elsewhere, here, changed);
+                    }
+                }
+                true
+            });
+        }
+        let mut changed = false;
+        go(&mut self.nodes, seen, &mut HashMap::new(), &mut changed);
+        seen.extend(self.keys());
+        changed
+    }
+
     pub fn duplicate_request(&mut self, id: RequestId) -> Option<RequestId> {
         let path = path_to(&self.nodes, id)?;
         let mut copy = self.find_request(id)?.clone();
@@ -384,6 +485,71 @@ fn remove_at(nodes: &mut Vec<Node>, path: &[usize]) -> Option<Request> {
 mod tests {
     use super::*;
     use crate::request::{HttpRequest, RequestKind};
+
+    #[test]
+    fn the_old_layout_keeps_what_is_in_the_requests() {
+        let request = |name: &str| Request::new(name, RequestKind::Http(Default::default()));
+        let mut f = Folder::new("F");
+        f.children = vec![Node::Request(request("C"))];
+        let mut old = Collection::new("Shop");
+        old.nodes = vec![
+            Node::Request(request("A")),
+            Node::Request(request("B")),
+            Node::Folder(f),
+        ];
+        let mut now = old.clone();
+        now.name = "Toko".into();
+        now.nodes.reverse();
+        if let Node::Folder(f) = &mut now.nodes[0] {
+            f.name = "G".into();
+            f.children.push(Node::Request(request("new in F")));
+        }
+        if let Node::Request(b) = &mut now.nodes[1] {
+            b.name = "B edited".into();
+        }
+        now.nodes.pop(); // A was deleted
+        let mut added = Folder::new("Added");
+        added.children = vec![Node::Request(request("new elsewhere"))];
+        now.nodes.push(Node::Folder(added));
+        now.lay_out_as(&old);
+        assert_eq!(now.name, "Shop");
+        let names: Vec<_> = now.requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["B edited", "C", "new in F", "new elsewhere"]);
+        assert!(
+            matches!(&now.nodes[1], Node::Folder(f) if f.name == "F"),
+            "{:?}",
+            now.nodes
+        );
+        assert_eq!(now.nodes.len(), 3, "the added folder is gone, its request isn't");
+    }
+
+    #[test]
+    fn ids_a_merge_left_twice_become_one_each() {
+        let request = |name: &str| Request::new(name, RequestKind::Http(Default::default()));
+        let (a, b, d) = (request("A"), request("B"), request("D"));
+        let mut edited = b.clone();
+        edited.name = "B edited".into();
+        let mut f = Folder::new("F");
+        f.children = vec![Node::Request(d.clone()), Node::Request(a.clone())];
+        let mut c = Collection::new("Shop");
+        c.nodes = [a.clone(), b.clone(), edited].into_iter().map(Node::Request).collect();
+        c.nodes.push(Node::Folder(f.clone()));
+        c.nodes.push(Node::Folder(f));
+        let mut seen = HashSet::new();
+        assert!(c.own_ids(&mut seen));
+        let names: Vec<_> = c.requests().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["A", "B", "B edited", "D"], "the same one is kept once");
+        assert_eq!(c.find_request(b.id).unwrap().name, "B");
+        assert_eq!(c.keys().len(), 5, "four requests and a folder, each its own id");
+        assert!(!c.own_ids(&mut HashSet::new()), "nothing left to change");
+
+        // One moved to another collection on one side, edited on the other.
+        let mut other = Collection::new("Other");
+        other.nodes = vec![Node::Request(d.clone()), Node::Request(request("E"))];
+        assert!(other.own_ids(&mut seen));
+        assert_eq!(other.requests().len(), 2);
+        assert!(other.find_request(d.id).is_none());
+    }
 
     #[test]
     fn remove_and_undo_restores_position() {

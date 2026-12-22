@@ -5,7 +5,8 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{GrpcPane, Tab};
 use crate::ui::kit::{
-    banner, code_editor, highlight_inline, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
+    banner, highlight_inline, kv_table, line_start, numbered_editor, small_link, tab_strip, BannerKind, KvColumns,
+    Lang, Place, TabItem,
 };
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Sense, StrokeKind, Ui};
@@ -25,6 +26,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         cx.settings.response_below,
         |ui, side| match side {
             Side::Left => left_pane(ui, tab, cx, out),
+            Side::Right if tab.example.is_some() => response::example(ui, tab, out),
             Side::Right => response::show(ui, tab, cx, out, tab_id),
         },
     );
@@ -48,8 +50,10 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         })
     };
     let mut picked = None;
-    common::request_bar(ui, sending, &mut on_send, |ui| {
-        let total = ui.available_width() - 76.0 - 20.0;
+    let mut reload = false;
+    let example = tab.example.is_some();
+    common::request_bar(ui, sending, &mut on_send, example, |ui| {
+        let total = (ui.available_width() - 76.0 - 20.0).max(0.0);
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
             let (field, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
@@ -68,7 +72,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 )
                 .size()
                 .x;
-            let addr_w = (text_w + 26.0).clamp(90.0, total * 0.4);
+            let addr_w = (text_w + 26.0).max(90.0).min(total * 0.4); // not clamp: a narrow window puts the max under 90
             let addr = egui::Rect::from_min_size(field.min, vec2(addr_w, field.height()));
             let mut layouter = |ui: &Ui, s: &str, _w: f32| {
                 let job = highlight_inline(s, font::mono(13.0), c::TEXT);
@@ -92,7 +96,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 c::DIM,
             );
             let rest = egui::Rect::from_min_max(pos2(addr.max.x + 14.0, field.min.y), field.max);
-            picked = method_picker(ui, rest, &req.service, &req.method, &methods);
+            picked = method_picker(ui, rest, req, &methods, &mut reload);
             let border = if resp.has_focus() {
                 stroke(1.0, c::ACCENT)
             } else {
@@ -126,6 +130,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
             }
         });
     });
+    if reload {
+        out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)));
+    }
     if let Some((service, method)) = picked {
         out.push(Action::SelectGrpcMethod {
             tab: tab_id,
@@ -136,17 +143,20 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
 }
 
 /// `orders.v1.OrderService / CreateOrder` with a picker of every method.
-/// Returns the `(service, method)` the user picked.
+/// Returns the `(service, method)` the user picked; the footer's ↻ sets `reload`.
 fn method_picker(
     ui: &mut Ui,
     rect: egui::Rect,
-    service: &str,
-    method: &str,
+    req: &funnel_domain::GrpcRequest,
     methods: &[(String, String)],
+    reload: &mut bool,
 ) -> Option<(String, String)> {
+    let (service, method) = (req.service.as_str(), req.method.as_str());
     let mut picked = None;
     let popup = ui.make_persistent_id("grpc_method");
     let resp = ui.interact(rect, popup.with("field"), Sense::click());
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "grpc-method", rect);
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect.shrink(2.0), 2, c::LINE.gamma_multiply(0.6));
@@ -185,42 +195,133 @@ fn method_picker(
     let resp = resp
         .on_hover_text(format!("{service} / {method} — click to pick another method"))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let search_id = popup.with("search");
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
+        ui.data_mut(|d| d.remove::<String>(search_id));
     }
-    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+    // Clicking in the search box must not close it; a pick closes it below.
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         ui.set_min_width(rect.width());
         if methods.is_empty() {
             ui.label("No methods found. Import the .proto file again, or load them from the server.");
         }
-        let mut last = "";
-        for (svc, m) in methods {
-            if svc != last {
-                ui.label(egui::RichText::new(svc).font(font::mono(11.0)).color(c::DIM));
-                last = svc;
+        // Type-ahead, no search box: typing while it's open narrows the list
+        // and marks the first match; Enter picks it, Backspace takes a letter back.
+        let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
+        let enter = ui.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Text(t) => search.push_str(t),
+                    egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        pressed: true,
+                        ..
+                    } => {
+                        search.pop();
+                    }
+                    _ => {}
+                }
             }
-            let selected = svc == service && m == method;
+            i.key_pressed(egui::Key::Enter)
+        });
+        ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
+        let query = search.trim().to_lowercase();
+        let found: Vec<&(String, String)> = methods
+            .iter()
+            .filter(|(svc, m)| query.is_empty() || format!("{svc} {m}").to_lowercase().contains(&query))
+            .collect();
+        let top = (!query.is_empty()).then(|| found.first().copied()).flatten().cloned();
+        if enter {
+            picked = top.clone();
+        }
+        let mut row = |ui: &mut Ui, svc: &String, m: &String, label: String| {
+            let selected = match &top {
+                Some((ts, tm)) => ts == svc && tm == m,
+                None => svc == service && m == method,
+            };
             if ui
-                .selectable_label(selected, egui::RichText::new(format!("   {m}")).font(font::mono(12.5)))
+                .selectable_label(selected, egui::RichText::new(label).font(font::mono(12.5)))
                 .clicked()
             {
                 picked = Some((svc.clone(), m.clone()));
             }
+        };
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            if !query.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("Typed: {}", search.trim()))
+                        .font(font::mono(11.0))
+                        .color(c::DIM),
+                );
+            }
+            if found.is_empty() && !methods.is_empty() {
+                ui.label(egui::RichText::new("No method matches.").color(c::DIM));
+            }
+            let mut last = "";
+            for (svc, m) in found {
+                if svc != last {
+                    ui.label(egui::RichText::new(svc).font(font::mono(11.0)).color(c::DIM));
+                    last = svc;
+                }
+                row(ui, svc, m, format!("   {m}"));
+            }
+        });
+        if picked.is_some() {
+            ui.memory_mut(|m| m.close_popup());
         }
+        // Where the methods come from, and reading them again (as in Postman).
+        let name = |p: &std::path::PathBuf| {
+            p.file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        };
+        let (using, tip) = match req.proto_files.as_slice() {
+            [] => return,
+            [one] if req.server_schema().is_some() => {
+                (name(one), format!("Load the services from {} again", req.address))
+            }
+            [one] => (name(one), "Read the .proto file again".to_string()),
+            many => (
+                format!("{} .proto files", many.len()),
+                "Read the .proto files again".to_string(),
+            ),
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Using {using}")).color(c::DIM));
+            if ui
+                .add(egui::Button::new(egui::RichText::new("↻").color(c::MUTED)).frame(false))
+                .on_hover_text(tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *reload = true;
+            }
+        });
     });
     picked
 }
 
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     let tab_id = tab.id;
-    let Tab { draft, view, .. } = tab;
-    let funnel_domain::Request { kind, captures, .. } = draft;
+    let Tab {
+        draft, view, example, ..
+    } = tab;
+    // An example's request: its tabs can be looked at, nothing changed.
+    let read_only = example.is_some();
+    let funnel_domain::Request {
+        kind,
+        captures,
+        scripts,
+        ..
+    } = draft;
+    let failed = view.script_failed.as_ref();
     let RequestKind::Grpc(req) = kind else {
         return;
     };
     let metadata = req.metadata.iter().filter(|m| m.enabled && !m.key.is_empty()).count();
-    let on_message = view.grpc_pane == GrpcPane::Message;
-    let on_metadata = view.grpc_pane == GrpcPane::Metadata;
+    let on_message = view.grpc_pane == GrpcPane::Message && !read_only;
+    let on_metadata = view.grpc_pane == GrpcPane::Metadata && !read_only;
     let mut format_clicked = false;
     let mut fill_example = false;
     pane_header(
@@ -234,7 +335,13 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     TabItem::new(GrpcPane::Metadata, "Metadata").count(metadata),
                     TabItem::new(GrpcPane::Auth, "Auth").check(req.auth.is_set()),
                     TabItem::new(GrpcPane::Options, "Options"),
-                    TabItem::new(GrpcPane::Capture, "Capture").count(super::http::active_saves(captures)),
+                    TabItem::new(GrpcPane::Capture, "Scripts")
+                        .count(if failed.is_some() {
+                            0
+                        } else {
+                            super::scripts::count(captures, scripts)
+                        })
+                        .alert(failed.is_some()),
                 ],
             );
         },
@@ -252,12 +359,12 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         out.push(Action::FillExample(tab_id));
     }
     if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.message) {
-            req.message = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Some(pretty) = funnel_domain::json::pretty(&req.message) {
+            req.message = pretty;
         }
     }
 
-    match view.grpc_pane {
+    ui.add_enabled_ui(!read_only, |ui| match view.grpc_pane {
         GrpcPane::Message => {
             let rect = ui.available_rect_before_wrap();
             let banner_h = if view.schema.is_some() && !view.schema_closed {
@@ -267,14 +374,29 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             };
             let editor = egui::Rect::from_min_max(rect.min + vec2(0.0, 6.0), rect.max - vec2(0.0, banner_h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(editor));
-            code_editor(
+            let issue = view.schema.clone().filter(|_| !view.schema_closed);
+            // Scrolled to once per problem; marked for as long as it lasts.
+            let shown_id = Id::new(("schema_shown", tab_id.0));
+            let problem = issue.as_ref().map(|i| (i.line, i.message.clone()));
+            let new = problem.is_some()
+                && ui.data(|d| d.get_temp::<Option<(usize, String)>>(shown_id)) != Some(problem.clone());
+            let place = Place {
+                go_to: None,
+                wrong: issue.as_ref().map(|i| line_start(&req.message, i.line)),
+                reveal: new,
+            };
+            let out = numbered_editor(
                 &mut child,
                 ("grpc_msg", tab_id.0),
                 &mut req.message,
                 Lang::Json,
                 editor.height() - 10.0,
+                place,
             );
-            if let Some(issue) = view.schema.clone().filter(|_| !view.schema_closed) {
+            if new && !out.response.has_focus() {
+                ui.data_mut(|d| d.insert_temp(shown_id, problem));
+            }
+            if let Some(issue) = issue {
                 let b = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x + 14.0, rect.max.y - banner_h + 6.0),
                     rect.max - vec2(14.0, 12.0),
@@ -332,6 +454,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Options => {
             padded(ui, |ui| {
                 timeout_row(ui, &mut req.timeout_secs, cx.settings.timeout_secs);
+                transport_row(ui, req, cx);
                 ui.add_space(6.0);
                 crate::ui::kit::muted(ui, "Proto files:");
                 for f in &req.proto_files {
@@ -343,10 +466,34 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         }
         GrpcPane::Capture => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                padded(ui, |ui| {
-                    super::save_env::editor(ui, captures, cx.envs, out);
-                });
+                padded(ui, |ui| super::scripts::pane(ui, captures, scripts, failed, cx, out));
             });
         }
+    });
+}
+
+/// Options › Transport: the default from Settings, or this request's own.
+fn transport_row(ui: &mut Ui, req: &mut funnel_domain::GrpcRequest, cx: &Cx) {
+    use funnel_domain::request::GrpcTransportKind::{Grpc, GrpcWeb};
+    let default = format!("Use default · {}", cx.settings.grpc_transport.label());
+    crate::ui::kit::setting_row(
+        ui,
+        "Transport",
+        "gRPC-Web is for servers behind a proxy that doesn't pass normal gRPC through",
+        |ui| {
+            let options = [
+                (None, default.as_str()),
+                (Some(Grpc), "gRPC"),
+                (Some(GrpcWeb), "gRPC-Web"),
+            ];
+            crate::ui::kit::segmented(ui, &mut req.transport, &options);
+        },
+    );
+    let host = cx.envs.scope().interpolate(req.address.trim()).0;
+    if req.transport.is_none() && cx.settings.grpc_web_hosts.contains(&host) {
+        crate::ui::kit::muted(
+            ui,
+            format!("Currently using gRPC-Web for {host}: it didn't accept normal gRPC, so Funnel switched and remembers it. Forget it in Settings › Requests."),
+        );
     }
 }

@@ -9,79 +9,99 @@ pub fn show(ctx: &egui::Context, state: &AppState, out: &mut Vec<Action>) {
         .exact_height(26.0)
         .frame(Frame::new().fill(c::CHROME).inner_margin(Margin::symmetric(12, 0)))
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                git_status(ui, state, out);
-                let running = state.running_count();
-                if running > 0 {
-                    let resp = small_link(ui, &format!("● {running} running"), c::OK);
-                    resp.on_hover_text("Requests in flight and open WebSocket connections");
+            // The right side first: the left gets exactly what is free.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                // ⌘↵ does what the page is for (nothing on About & updates).
+                let enter = match state.section {
+                    Section::Git if state.git.snapshot.is_some() => Some("commit"),
+                    Section::Tests => Some("run test"),
+                    Section::Tools => match state.tools.tool {
+                        crate::state::Tool::TextDiff if state.tools.diff.result.is_some() => Some("edit"),
+                        crate::state::Tool::TextDiff => Some("compare"),
+                        _ => None,
+                    },
+                    Section::Collections => Some("send"),
+                    _ => None,
+                };
+                let mut keys = vec![
+                    ("?".to_string(), "shortcuts"),
+                    (shortcut("E"), "switch env"),
+                    (shortcut("K"), "commands"),
+                ];
+                if let Some(enter) = enter {
+                    keys.push((shortcut("↵"), enter));
                 }
-                // Long statuses are cut so they never run into the right side.
-                let room = (ui.available_width() - 620.0).max(140.0);
-                let fit =
-                    |ui: &Ui, color| crate::ui::kit::elided(ui, &state.status.text, font::sans(11.0), color, room);
-                match state.status.kind {
-                    StatusKind::Busy if state.progress_in_dialog() => {}
-                    StatusKind::Busy => {
-                        ui.add(egui::Spinner::new().size(12.0).color(c::ACCENT));
-                        let g = fit(ui, c::ACCENT);
-                        status_label(ui, g, &state.status.text);
-                    }
-                    StatusKind::Error => {
-                        let g = fit(ui, c::ERR);
-                        status_label(ui, g, &state.status.text);
-                    }
-                    // About & updates says "Ready" (37.1), whatever was saved last.
-                    StatusKind::Normal
-                        if state.section == Section::Settings
-                            && state.settings_page == crate::state::SettingsPage::About =>
-                    {
-                        ui.label(RichText::new("Ready").font(font::sans(11.0)).color(c::DIM));
-                    }
-                    StatusKind::Normal => {
-                        let g = fit(ui, c::DIM);
-                        status_label(ui, g, &state.status.text);
-                    }
-                }
-                update_chip(ui, state, out);
-                if state.section == Section::Env {
+                for (keys, label) in keys {
                     ui.label(
-                        RichText::new(format!("Secrets are stored in {}", crate::platform::secret_store()))
+                        RichText::new(format!("{keys} {label}"))
                             .font(font::sans(11.0))
                             .color(c::DIM),
                     );
                 }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    // ⌘↵ does what the page is for (nothing on About & updates).
-                    let enter = match state.section {
-                        Section::Git if state.git.snapshot.is_some() => Some("commit"),
-                        Section::Tests => Some("run test"),
-                        Section::Settings if state.settings_page == crate::state::SettingsPage::About => None,
-                        _ => Some("send"),
-                    };
-                    let mut keys = vec![
-                        ("?".to_string(), "shortcuts"),
-                        (shortcut("E"), "switch env"),
-                        (shortcut("K"), "commands"),
-                    ];
-                    if let Some(enter) = enter {
-                        keys.push((shortcut("↵"), enter));
-                    }
-                    for (keys, label) in keys {
-                        ui.label(
-                            RichText::new(format!("{keys} {label}"))
-                                .font(font::sans(11.0))
-                                .color(c::DIM),
-                        );
-                    }
-                    divider(ui);
-                    who(ui, state, out);
+                divider(ui);
+                who(ui, state, out);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    left(ui, state, out);
                 });
             });
         });
+}
+
+/// Git, what is running, the last status and the update.
+fn left(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    ui.spacing_mut().item_spacing.x = 10.0;
+    git_status(ui, state, out);
+    let running = state.running_count();
+    if running > 0 {
+        let resp = small_link(ui, &format!("● {running} running"), c::OK);
+        resp.on_hover_text("Requests in flight and open WebSocket connections");
+    }
+    // A long status is cut before the update chip.
+    use funnel_domain::update::UpdateState as U;
+    let chip = match state.update.state {
+        U::Downloading { .. } => 240.0,
+        U::Paused { .. } | U::Failed { .. } | U::Ready { .. } => 160.0,
+        _ => 0.0,
+    };
+    let spinner = if matches!(state.status.kind, StatusKind::Busy) {
+        22.0
+    } else {
+        0.0
+    };
+    let room = ui.available_width() - chip - spinner;
+    let fit = |ui: &Ui, color| crate::ui::kit::elided(ui, &state.status.text, font::sans(11.0), color, room);
+    match state.status.kind {
+        StatusKind::Busy if state.progress_in_dialog() => {}
+        StatusKind::Busy => {
+            ui.add(egui::Spinner::new().size(12.0).color(c::ACCENT));
+            let g = fit(ui, c::ACCENT);
+            status_label(ui, g, &state.status.text);
+        }
+        StatusKind::Error => {
+            let g = fit(ui, c::ERR);
+            status_label(ui, g, &state.status.text);
+        }
+        // About & updates says "Ready" (37.1), whatever was saved last.
+        StatusKind::Normal
+            if state.section == Section::Settings && state.settings_page == crate::state::SettingsPage::About =>
+        {
+            ui.label(RichText::new("Ready").font(font::sans(11.0)).color(c::DIM));
+        }
+        StatusKind::Normal => {
+            let g = fit(ui, c::DIM);
+            status_label(ui, g, &state.status.text);
+        }
+    }
+    update_chip(ui, state, out);
+    if state.section == Section::Env {
+        let text = format!("Secrets are stored in {}", crate::platform::secret_store());
+        let g = ui.painter().layout_no_wrap(text, font::sans(11.0), c::DIM);
+        if g.size().x <= ui.available_width() {
+            ui.label(g);
+        }
+    }
 }
 
 /// `● imamhdyx@imam-macbook` when signed in; `○ Signed out · imam-macbook
@@ -145,6 +165,8 @@ fn who(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
 
 /// `⎇ main · 3 changes · ↑1`, or `⎇ Connect Git…` (opens the Git section).
 fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let width = ui.available_width();
+    let mut tip = state.workspace.path.display().to_string();
     let mut job = egui::text::LayoutJob::default();
     let mut add = |text: &str, color: egui::Color32, mono: bool| {
         job.append(
@@ -159,7 +181,12 @@ fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     };
     match (state.git.branch_label(), state.git.repo()) {
         (Some(branch), Some(repo)) => {
-            add(&format!("⎇ {branch}"), c::SOFT, true);
+            // Room for what follows the name (about 300 px), 6.6 px per letter.
+            let shown = short(&branch, ((width - 300.0) / 6.6).max(16.0) as usize);
+            if shown != branch {
+                tip = format!("{branch} · {tip}");
+            }
+            add(&format!("⎇ {shown}"), c::SOFT, true);
             let changes = state.git.changes().len();
             if let Some(m) = &state.git.merge {
                 add(" · ", c::DIM, false);
@@ -209,7 +236,6 @@ fn git_status(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
     let color = if resp.hovered() { c::TEXT } else { c::SOFT };
     ui.painter().galley(rect.min, galley, color);
-    let tip = state.workspace.path.display().to_string();
     if resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)

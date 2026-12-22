@@ -39,11 +39,11 @@ impl Controller {
         }
     }
 
-    pub(super) fn load_repos(&mut self, key: String, query: String) {
+    pub(super) fn load_repos(&mut self, key: String) {
         let accounts = self.services.accounts.clone();
         let emit = self.runtime.emitter();
         self.runtime.spawn(async move {
-            let result = accounts.repos(&key, &query).await;
+            let result = accounts.repos(&key).await;
             emit.emit(AppEvent::Repos { key, result });
         });
     }
@@ -283,6 +283,9 @@ impl Controller {
     }
 
     pub(super) fn on_signed_in(&mut self, state: &mut AppState, job: u64, result: Result<Account, HostError>) {
+        if result.is_ok() {
+            self.refresh_accounts(state);
+        }
         let Some(Dialog::SignIn(d)) = &mut state.dialog else {
             return;
         };
@@ -294,7 +297,6 @@ impl Controller {
                 d.token.clear();
                 d.stage = SignInStage::Done(account.clone());
                 let push = matches!(d.then, AfterSignIn::Push);
-                self.refresh_accounts(state);
                 // 22.2: the queued commits go out right after signing in.
                 let same_host = state.git.remote_repo().is_some_and(|r| r.host == account.host());
                 if (push || state.git.push_queued) && same_host {
@@ -379,6 +381,7 @@ impl Controller {
             ttl: super::UNDO_WINDOW,
             error: false,
             links: Vec::new(),
+            note: None,
         });
     }
 }

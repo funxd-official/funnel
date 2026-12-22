@@ -61,13 +61,20 @@ pub fn export_button(ui: &mut Ui, run: ReportRun, out: &mut Vec<Action>) {
         |ui| {
             ui.set_width(MENU_W);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let items: [(&str, egui::Color32, &str, &str, ReportFormat); 3] = [
+            let items: [(&str, egui::Color32, &str, &str, ReportFormat); 4] = [
                 (
                     "PDF",
                     c::ERR,
                     "PDF report",
                     "For people: summary, charts, errors, config",
                     ReportFormat::Pdf,
+                ),
+                (
+                    "HTML",
+                    c::ACCENT,
+                    "HTML report",
+                    "One file for any browser: hover charts, light and dark",
+                    ReportFormat::Html,
                 ),
                 (
                     "JSON",
@@ -99,6 +106,17 @@ pub fn export_button(ui: &mut Ui, run: ReportRun, out: &mut Vec<Action>) {
                 "",
             ) {
                 out.push(Action::ExportReport(run, ReportFormat::Summary));
+            }
+            if matches!(run, ReportRun::Load(_))
+                && item(
+                    ui,
+                    None,
+                    "Copy terminal output",
+                    "Command and numbers, as ghz / oha print them",
+                    "",
+                )
+            {
+                out.push(Action::ExportReport(run, ReportFormat::Terminal));
             }
             crate::ui::shell::menu::sep(ui);
             let (r, _) = ui.allocate_exact_size(vec2(MENU_W, 24.0), Sense::hover());
@@ -174,11 +192,7 @@ fn item(ui: &mut Ui, badge: Option<(&str, egui::Color32)>, title: &str, desc: &s
 
 /// `⇧⌘E` on a Mac, `Ctrl+Shift+E` elsewhere.
 pub fn shift_shortcut() -> String {
-    if cfg!(target_os = "macos") && !crate::platform::is_windows() {
-        "⇧⌘E".into()
-    } else {
-        "Ctrl+Shift+E".into()
-    }
+    crate::platform::shift_shortcut("E")
 }
 
 fn run_key(run: ReportRun) -> String {

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ResponseStatus {
@@ -54,10 +55,79 @@ pub struct Response {
     /// Body as text (pretty-printed when it is JSON). Very large bodies are
     /// cut at the display limit; `size_bytes` keeps the real size.
     pub body: String,
+    /// Body exactly as received (HTTP), for Save response to file. Not kept in History.
+    #[serde(skip)]
+    pub raw: Arc<Vec<u8>>,
     pub size_bytes: usize,
     #[serde(default)]
     pub truncated: bool,
     pub timing: Timing,
+}
+
+/// The timing phase of a gRPC call that the server didn't take as normal
+/// gRPC, before it was sent again over gRPC-Web.
+pub const GRPC_FIRST_TRY: &str = "First try · normal gRPC (rejected)";
+
+impl Response {
+    /// It came over gRPC-Web (a gRPC answer otherwise has no HTTP headers).
+    pub fn grpc_web(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.starts_with("application/grpc-web"))
+    }
+
+    /// Normal gRPC was tried first and the server didn't take it.
+    pub fn switched_to_grpc_web(&self) -> bool {
+        self.grpc_web()
+            && self
+                .timing
+                .phases
+                .first()
+                .is_some_and(|(name, _)| name == GRPC_FIRST_TRY)
+    }
+
+    /// The body as JSON, from the received bytes when the shown text is cut.
+    /// A number of more than 15 digits comes as text, digit for digit: as a
+    /// number, a 30-digit id is checked and captured as `1.2345678901234568e29`.
+    pub fn json(&self) -> Option<serde_json::Value> {
+        let text = if self.truncated && !self.raw.is_empty() {
+            std::str::from_utf8(&self.raw).ok()?
+        } else {
+            &self.body
+        };
+        let json = serde_json::from_str(text).ok()?;
+        match long_numbers_as_text(text) {
+            Some(exact) => serde_json::from_str(&exact).ok(),
+            None => Some(json),
+        }
+    }
+}
+
+/// Valid JSON with every number of more than 15 digits in quotes; `None`
+/// when it has none.
+fn long_numbers_as_text(json: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut rest, mut seen) = (json, 0);
+    while let Some(at) = rest[seen..].find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        let at = seen + at;
+        if rest[at..].starts_with('"') {
+            seen = at + crate::masking::string_len(&rest[at..]);
+            continue;
+        }
+        let end = rest[at..]
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+            .map_or(rest.len(), |len| at + len);
+        if rest[at..end].bytes().filter(u8::is_ascii_digit).count() > 15 {
+            out.push_str(&rest[..at]);
+            out.push('"');
+            out.push_str(&rest[at..end]);
+            out.push('"');
+            (rest, seen) = (&rest[end..], 0);
+        } else {
+            seen = end;
+        }
+    }
+    (!out.is_empty()).then(|| out + rest)
 }
 
 /// Why a request produced no response. Each variant maps to one status banner.
@@ -95,7 +165,19 @@ impl RequestError {
     /// Plain sentence explaining what happened.
     pub fn sentence(&self) -> String {
         match self {
-            RequestError::Unreachable { host, .. } => format!("{host} refused the connection."),
+            RequestError::Unreachable { host, detail } => {
+                let detail = detail.to_ascii_lowercase();
+                let has = |words: &[&str]| words.iter().any(|w| detail.contains(w));
+                if has(&["refused"]) {
+                    format!("{host} refused the connection.")
+                } else if has(&["reset", "closed", "broken pipe"]) {
+                    format!("{host} closed the connection.")
+                } else if has(&["dns error", "failed to lookup"]) {
+                    format!("{host} wasn't found.")
+                } else {
+                    format!("Can't connect to {host}.")
+                }
+            }
             RequestError::Offline { host } => {
                 format!("No internet connection. Requests to {host} are paused.")
             }
@@ -140,5 +222,63 @@ pub fn format_ms(ms: f64) -> String {
         format!("{} ms", ms.round() as i64)
     } else {
         format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_too_long_for_f64_is_kept_digit_for_digit() {
+        let body = r#"{"big":123456789012345678901234567890,"n":5,"s":"12345678901234567890 \" 1234567890123456","f":-0.12345678901234567e3}"#;
+        assert_eq!(
+            long_numbers_as_text(body).unwrap(),
+            r#"{"big":"123456789012345678901234567890","n":5,"s":"12345678901234567890 \" 1234567890123456","f":"-0.12345678901234567e3"}"#
+        );
+        assert_eq!(
+            long_numbers_as_text(r#"{"n":123456789012345,"s":"1234567890123456"}"#),
+            None
+        );
+        let mut r = Response {
+            status: ResponseStatus::Http {
+                code: 200,
+                reason: String::new(),
+            },
+            headers: Vec::new(),
+            trailers: Vec::new(),
+            body: body.into(),
+            raw: Default::default(),
+            size_bytes: 0,
+            truncated: false,
+            timing: Default::default(),
+        };
+        assert_eq!(r.json().unwrap()["big"], "123456789012345678901234567890");
+        // Not JSON stays not JSON, whatever the quotes would make of it.
+        r.body = "01234567890123456789".into();
+        assert_eq!(r.json(), None);
+    }
+
+    #[test]
+    fn a_failed_connection_says_what_happened() {
+        for (detail, sentence) in [
+            (
+                "tcp connect error: Connection refused (os error 61)",
+                "h refused the connection.",
+            ),
+            (
+                "the target machine actively refused it. (os error 10061)",
+                "h refused the connection.",
+            ),
+            ("Connection reset by peer (os error 54)", "h closed the connection."),
+            ("dns error: failed to lookup address information", "h wasn't found."),
+            ("Connection timed out (os error 60)", "Can't connect to h."),
+        ] {
+            let error = RequestError::Unreachable {
+                host: "h".into(),
+                detail: detail.into(),
+            };
+            assert_eq!(error.sentence(), sentence);
+        }
     }
 }

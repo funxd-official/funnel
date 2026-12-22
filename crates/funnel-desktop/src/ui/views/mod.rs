@@ -9,12 +9,15 @@ pub mod grpc;
 pub mod history;
 pub mod http;
 pub mod load;
+pub mod load_terminal;
 pub mod merge;
 pub mod report_export;
 pub mod response;
 pub mod save_env;
+pub mod scripts;
 pub mod settings;
 pub mod tests;
+pub mod tools;
 pub mod welcome;
 pub mod ws;
 
@@ -64,6 +67,7 @@ pub fn central(ctx: &egui::Context, state: &mut AppState, out: &mut Vec<Action>)
                 Section::Settings => settings::show(ui, state, out),
                 Section::Tests => tests::show(ui, state, out),
                 Section::Git => git::show(ui, state, out),
+                Section::Tools => tools::show(ui, state, out),
             }
         });
 }

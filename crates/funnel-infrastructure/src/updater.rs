@@ -52,14 +52,13 @@ impl HttpUpdates {
             base: if base.ends_with('/') { base } else { format!("{base}/") },
             key: parse_public_key(&key),
             dir: data_dir.join("updates"),
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                // A stalled download stops instead of hanging (Try again resumes).
-                .read_timeout(Duration::from_secs(30))
-                .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
-                .tls_built_in_native_certs(true)
-                .build()
-                .unwrap_or_default(),
+            client: crate::tls::http_client(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    // A stalled download stops instead of hanging (Try again resumes).
+                    .read_timeout(Duration::from_secs(30))
+                    .user_agent(concat!("Funnel/", env!("CARGO_PKG_VERSION")))
+            }),
             downloading: tokio::sync::Mutex::new(()),
         }
     }
@@ -76,7 +75,18 @@ impl HttpUpdates {
         self.dir.join("staged.json")
     }
 
-    fn verify(&self, raw: &str) -> Result<Manifest, UpdateCheckError> {
+    /// Only what Funnel unpacked into its updates folder is ever installed:
+    /// `staged.json` is a file anything can write, and the installer moves
+    /// what it names. Real paths, so `..` and links don't pass.
+    fn unpacked_here(&self, payload: &Path) -> bool {
+        match (payload.canonicalize(), self.dir.canonicalize()) {
+            (Ok(payload), Ok(dir)) => payload.starts_with(dir),
+            _ => false,
+        }
+    }
+
+    /// The manifest, when it is signed and written for `channel`.
+    fn verify(&self, raw: &str, channel: Channel) -> Result<Manifest, UpdateCheckError> {
         let key = self.key.as_ref().ok_or(UpdateCheckError::BadSignature)?;
         let (payload, signature) = signed_payload(raw).map_err(UpdateCheckError::Other)?;
         let sig = base64::engine::general_purpose::STANDARD
@@ -86,7 +96,16 @@ impl HttpUpdates {
             .ok_or(UpdateCheckError::BadSignature)?;
         key.verify(payload.as_bytes(), &sig)
             .map_err(|_| UpdateCheckError::BadSignature)?;
-        serde_json::from_str(raw).map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))
+        let manifest: Manifest = serde_json::from_str(raw)
+            .map_err(|e| UpdateCheckError::Other(format!("The update file can't be read: {e}")))?;
+        // Signed, but for the other channel: a beta put under the stable name.
+        if manifest.channel != channel {
+            return Err(UpdateCheckError::Other(format!(
+                "The update file is for the {} channel.",
+                manifest.channel.label()
+            )));
+        }
+        Ok(manifest)
     }
 
     /// One channel's manifest, its signature checked.
@@ -112,7 +131,7 @@ impl HttpUpdates {
             )));
         }
         let raw = resp.text().await.map_err(|_| UpdateCheckError::Offline)?;
-        self.verify(&raw)
+        self.verify(&raw, channel)
     }
 
     /// Unpack the archive and find the app inside it.
@@ -305,7 +324,7 @@ impl Updates for HttpUpdates {
     fn staged(&self) -> Option<StagedUpdate> {
         let text = std::fs::read_to_string(self.staged_file()).ok()?;
         let staged: StagedUpdate = serde_json::from_str(&text).ok()?;
-        staged.payload.exists().then_some(staged)
+        self.unpacked_here(&staged.payload).then_some(staged)
     }
 
     fn discard(&self) {
@@ -320,6 +339,9 @@ impl Updates for HttpUpdates {
         let target = install_target().ok_or("Funnel can't find where it is installed.")?;
         let relaunch = std::env::var_os("FUNNEL_UPDATE_NO_RELAUNCH").is_none();
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        if !self.unpacked_here(&staged.payload) {
+            return Err("The downloaded update is damaged. Check for updates again.".into());
+        }
         spawn_installer(&self.dir, std::process::id(), &staged.payload, &target, relaunch)
     }
 }
@@ -656,27 +678,64 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_payload_outside_the_updates_folder_is_not_an_update() {
+        let tmp = std::env::temp_dir().join(format!("funnel-updater-test-outside-{}", std::process::id()));
+        let u = updates_with(&tmp, "https://x/", "");
+        let (inside, outside) = (u.stage_dir("9.9.9").join("Funnel.app"), tmp.join("precious"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // (offered at launch, taken by the installer)
+        let staged = |payload: PathBuf| {
+            let staged = StagedUpdate {
+                version: "9.9.9".into(),
+                payload,
+                notes: String::new(),
+            };
+            std::fs::write(u.staged_file(), serde_json::to_string(&staged).unwrap()).unwrap();
+            (u.staged().is_some(), u.unpacked_here(&staged.payload))
+        };
+        assert_eq!(staged(inside), (true, true));
+        assert_eq!(staged(outside.clone()), (false, false));
+        assert_eq!(staged(u.dir.join("../precious")), (false, false));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, u.dir.join("link")).unwrap();
+            assert_eq!(staged(u.dir.join("link")), (false, false));
+        }
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
     fn a_signed_manifest_is_accepted_and_a_changed_one_is_not() {
         let (secret, public) = generate_keypair().unwrap();
         let raw = r#"{"version":"1.3.0","channel":"stable","notes":"- a","platforms":{}}"#;
         let signed = sign_manifest(raw, &secret).unwrap();
         let tmp = std::env::temp_dir().join("funnel-updater-test-1");
         let u = updates_with(&tmp, "https://x/", &public);
-        assert_eq!(u.verify(&signed).unwrap().version, "1.3.0");
+        assert_eq!(u.verify(&signed, Channel::Stable).unwrap().version, "1.3.0");
         // Changing anything signed breaks it.
         let tampered = signed.replace("1.3.0", "6.6.6");
-        assert_eq!(u.verify(&tampered), Err(UpdateCheckError::BadSignature));
+        assert_eq!(
+            u.verify(&tampered, Channel::Stable),
+            Err(UpdateCheckError::BadSignature)
+        );
         // Another key, no key, or no signature: refused.
         let (_, other) = generate_keypair().unwrap();
         assert_eq!(
-            updates_with(&tmp, "https://x/", &other).verify(&signed),
+            updates_with(&tmp, "https://x/", &other).verify(&signed, Channel::Stable),
             Err(UpdateCheckError::BadSignature)
         );
         assert_eq!(
-            updates_with(&tmp, "https://x/", "").verify(&signed),
+            updates_with(&tmp, "https://x/", "").verify(&signed, Channel::Stable),
             Err(UpdateCheckError::BadSignature)
         );
-        assert_eq!(u.verify(raw), Err(UpdateCheckError::BadSignature));
+        assert_eq!(u.verify(raw, Channel::Stable), Err(UpdateCheckError::BadSignature));
+        // A real release, but not this channel's.
+        assert!(matches!(
+            u.verify(&signed, Channel::Beta),
+            Err(UpdateCheckError::Other(_))
+        ));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Export a test report (screens 20.1–20.2): PDF, JSON, CSV or a summary
+//! Export a test report (screens 20.1–20.2): PDF, HTML, JSON, CSV or a summary
 //! for chat. The file is written in the background; the UI never waits.
 
 use super::Controller;
@@ -24,9 +24,26 @@ impl Controller {
             state.toast_error("That run isn't there any more.");
             return;
         };
-        if format == ReportFormat::Summary {
-            self.runtime.ctx().copy_text(report.summary_text());
-            state.toast("Summary copied: paste it into a chat or a ticket.");
+        let copied = match format {
+            ReportFormat::Summary => Some((
+                Some(report.summary_text()),
+                "summary.txt",
+                "Summary copied: paste it into a chat or a ticket.",
+            )),
+            ReportFormat::Terminal => Some((report.terminal_text(), "terminal.txt", "Terminal output copied.")),
+            _ => None,
+        };
+        if let Some((text, file, done)) = copied {
+            let Some(text) = text else {
+                state.toast_error("This run has no calls to show.");
+                return;
+            };
+            // Scripted runs (e2e) can't read the clipboard: keep a copy too.
+            if let Some(dir) = scripted_report_dir() {
+                let _ = std::fs::write(dir.join(file), &text);
+            }
+            self.runtime.ctx().copy_text(text);
+            state.toast(done);
             return;
         }
         let name = report.file_name(format.extension());
@@ -37,7 +54,8 @@ impl Controller {
             .filter(|f| f.is_dir())
             .or_else(funnel_infrastructure::paths::downloads_dir);
         let path = match scripted_report_dir() {
-            Some(dir) => dir.join(&name),
+            // No dialog to ask before replacing: keep both, as a person would.
+            Some(dir) => free_path(&dir, &name),
             None => {
                 let mut dialog = rfd::FileDialog::new().set_file_name(&name);
                 if let Some(f) = &folder {
@@ -88,7 +106,8 @@ impl Controller {
         let version = crate::build_info::version().to_string();
         self.runtime.spawn_blocking(move || {
             let bytes: Result<(Vec<u8>, usize), String> = match format {
-                ReportFormat::Pdf => pdf.pdf(&report).map(|b| (b, 2)),
+                ReportFormat::Pdf => pdf.pdf(&report),
+                ReportFormat::Html => Ok((funnel_domain::report_html::render(&report, &version).into_bytes(), 0)),
                 ReportFormat::Json => serde_json::to_vec_pretty(&report.to_json(&version))
                     .map(|b| (b, 0))
                     .map_err(|e| e.to_string()),
@@ -98,6 +117,7 @@ impl Controller {
                     None => Err("That run isn't there any more.".into()),
                 },
                 ReportFormat::Summary => Ok((report.summary_text().into_bytes(), 0)),
+                ReportFormat::Terminal => Ok((report.terminal_text().unwrap_or_default().into_bytes(), 0)),
             };
             let result = bytes.and_then(|(b, pages)| {
                 std::fs::write(&path, &b)
@@ -115,11 +135,6 @@ impl Controller {
 
     pub(super) fn on_report_saved(&mut self, state: &mut AppState, saved: ReportSaved) {
         self.reports_saving.remove(&saved.path);
-        let file = saved
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         match saved.result {
             Ok((pages, bytes)) => {
                 // Another export still running keeps "Generating report…".
@@ -127,24 +142,7 @@ impl Controller {
                     state.set_status("Report saved", StatusKind::Normal);
                 }
 
-                let mut facts = vec![short_folder(&saved.path)];
-                if pages > 0 {
-                    facts.push(format!("{pages} pages"));
-                }
-                facts.push(size_label(bytes));
-                state.toasts.push(Toast {
-                    title: "Report saved".into(),
-                    detail: Some(format!("{file}\n{}", facts.join(" · "))),
-                    undo: None,
-                    action: None,
-                    created: Instant::now(),
-                    ttl: Duration::from_secs(8),
-                    error: false,
-                    links: vec![
-                        ("Open".into(), Action::OpenPath(saved.path.clone())),
-                        (show_label().into(), Action::RevealPath(saved.path)),
-                    ],
-                });
+                state.toasts.push(saved_toast("Report saved", saved.path, pages, bytes));
             }
             Err(reason) => {
                 if self.reports_saving.is_empty() {
@@ -162,6 +160,7 @@ impl Controller {
                         "Try again".into(),
                         Action::ExportReportTo(saved.run, saved.format, saved.path),
                     )],
+                    note: None,
                 });
             }
         }
@@ -194,7 +193,8 @@ fn test_variables(state: &AppState, run: &funnel_domain::TestRun) -> Vec<String>
         let text = serde_json::to_string(&request.kind).unwrap_or_default();
         for seg in funnel_domain::variables::segments(&text) {
             if let funnel_domain::Segment::Var { name, .. } = seg {
-                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                let made_up = funnel_domain::variables::is_dynamic(name);
+                if !name.is_empty() && !made_up && !names.iter().any(|n| n == name) {
                     names.push(name.to_string());
                 }
             }
@@ -203,12 +203,54 @@ fn test_variables(state: &AppState, run: &funnel_domain::TestRun) -> Vec<String>
     names
 }
 
-/// Scripted runs save reports here without a dialog (`FUNNEL_REPORT_DIR`).
-fn scripted_report_dir() -> Option<PathBuf> {
+/// Scripted runs save reports and decoded files here without a dialog (`FUNNEL_REPORT_DIR`).
+pub(super) fn scripted_report_dir() -> Option<PathBuf> {
     if !cfg!(feature = "screenshot") {
         return None;
     }
     std::env::var_os("FUNNEL_REPORT_DIR").map(PathBuf::from)
+}
+
+/// `name` in `dir`, or `name (2)`, `name (3)`… when it's taken.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    (1..)
+        .map(|n| match (n, ext) {
+            (1, _) => dir.join(name),
+            (_, "") => dir.join(format!("{stem} ({n})")),
+            _ => dir.join(format!("{stem} ({n}).{ext}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(name))
+}
+
+/// The toast after a file was written: its name, then folder · pages · size
+/// on a line of their own (never the whole path as one long title), and
+/// Open · Show in Finder.
+pub(super) fn saved_toast(title: &str, path: PathBuf, pages: usize, bytes: u64) -> Toast {
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut facts = vec![short_folder(&path)];
+    if pages > 0 {
+        facts.push(crate::ui::kit::plural(pages, "page"));
+    }
+    facts.push(size_label(bytes));
+    Toast {
+        title: title.into(),
+        detail: Some(format!("{file}\n{}", facts.join(" · "))),
+        undo: None,
+        action: None,
+        created: Instant::now(),
+        ttl: Duration::from_secs(8),
+        error: false,
+        links: vec![
+            ("Open".into(), Action::OpenPath(path.clone())),
+            (show_label().into(), Action::RevealPath(path)),
+        ],
+        note: None,
+    }
 }
 
 /// `Show in Finder`, `Show in folder` (Windows).
@@ -221,24 +263,35 @@ fn show_label() -> &'static str {
 }
 
 /// `~/Downloads` for a file in the home folder, otherwise the full folder.
+/// A long one keeps its start and its end, so it stays on one line.
 fn short_folder(path: &Path) -> String {
     let folder = path.parent().unwrap_or(path);
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
-    match home.and_then(|h| folder.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+    let text = match home.and_then(|h| folder.strip_prefix(&h).ok().map(Path::to_path_buf)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => folder.display().to_string(),
+    };
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 44 {
+        return text;
     }
+    let (head, tail) = (&chars[..14], &chars[chars.len() - 28..]);
+    format!(
+        "{}…{}",
+        head.iter().collect::<String>(),
+        tail.iter().collect::<String>()
+    )
 }
 
-/// `184 KB`, `1.2 MB`.
+/// `184 KB`, `1.2 MB`: whole KB for a saved file (never `0 KB` or bytes).
 fn size_label(bytes: u64) -> String {
     if bytes < 1024 * 1024 {
         format!("{} KB", bytes.div_ceil(1024).max(1))
     } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        funnel_domain::response::format_bytes(bytes as usize)
     }
 }
 
@@ -263,5 +316,14 @@ mod tests {
             let p = PathBuf::from(home).join("Downloads").join("r.pdf");
             assert_eq!(short_folder(&p), "~/Downloads");
         }
+        // A temp folder: its start and its end, on one line.
+        let long = Path::new("/var/folders/tv/wj2hhmvj0pj7kb_ls3dkbcvc0000gn/T/funnel/tools/saved/f-xlsx/decoded.xlsx");
+        assert_eq!(short_folder(long), "/var/folders/t…/T/funnel/tools/saved/f-xlsx");
+        let toast = saved_toast("File saved", long.to_path_buf(), 0, 257);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("decoded.xlsx\n/var/folders/t…/T/funnel/tools/saved/f-xlsx · 1 KB")
+        );
+        assert_eq!(toast.links.len(), 2);
     }
 }

@@ -65,6 +65,8 @@ pub struct MergeFile {
     /// Yours / theirs deleted the file (whole-file conflicts only).
     pub ours_deleted: bool,
     pub theirs_deleted: bool,
+    /// Not text: one side or the other, as it is.
+    pub binary: bool,
     pub trailing_newline: bool,
 }
 
@@ -78,6 +80,7 @@ impl MergeFile {
                 chunks,
                 ours_deleted: false,
                 theirs_deleted: false,
+                binary: false,
                 trailing_newline: working.is_some_and(|w| w.ends_with('\n')),
             };
         }
@@ -92,7 +95,18 @@ impl MergeFile {
             })],
             ours_deleted: ours.is_none(),
             theirs_deleted: theirs.is_none(),
+            binary: false,
             trailing_newline: ours.or(theirs).is_none_or(|t| t.ends_with('\n')),
+        }
+    }
+
+    /// A file that isn't text.
+    pub fn of_binary(path: &str, ours_deleted: bool, theirs_deleted: bool) -> MergeFile {
+        MergeFile {
+            ours_deleted,
+            theirs_deleted,
+            binary: true,
+            ..MergeFile::read(path, None, None, None)
         }
     }
 
@@ -189,8 +203,12 @@ fn last_part(context: &str) -> &str {
     context.rsplit(" · ").next().unwrap_or(context)
 }
 
-/// Chunks of a file with conflict markers, or `None` when it has none.
+/// Chunks of a file with conflict markers, or `None` when it has none. Git
+/// makes the markers of a file both sides renamed one longer.
 pub fn parse_markers(text: &str) -> Option<Vec<Chunk>> {
+    let first = text.lines().find(|l| l.starts_with("<<<<<<<"))?;
+    let size = if first.starts_with("<<<<<<<< ") { 8 } else { 7 };
+    let [start, base, middle, end] = ["<", "|", "=", ">"].map(|c| c.repeat(size));
     #[derive(PartialEq)]
     enum At {
         Same,
@@ -206,16 +224,16 @@ pub fn parse_markers(text: &str) -> Option<Vec<Chunk>> {
     for line in text.lines() {
         let marker = |m: &str| line == m || line.starts_with(&format!("{m} "));
         match at {
-            At::Same if marker("<<<<<<<") => {
+            At::Same if marker(&start) => {
                 found = true;
                 at = At::Ours;
             }
             At::Same => same.push(line.to_string()),
-            At::Ours if marker("|||||||") => at = At::Base,
-            At::Ours | At::Base if line == "=======" => at = At::Theirs,
+            At::Ours if marker(&base) => at = At::Base,
+            At::Ours | At::Base if line == middle => at = At::Theirs,
             At::Ours => ours.push(line.to_string()),
             At::Base => {}
-            At::Theirs if marker(">>>>>>>") => {
+            At::Theirs if marker(&end) => {
                 let before: Vec<&str> = chunks
                     .iter()
                     .flat_map(|c| match c {
@@ -375,6 +393,17 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert!(parse_markers("plain\n").is_none());
         assert!(parse_markers("<<<<<<< x\nunclosed\n").is_none());
+
+        // Both sides renamed the file: longer markers, and `=======` is text.
+        let text = "<<<<<<<< HEAD:a.yaml\nx\n=======\n========\ny\n>>>>>>>> origin/main:b.yaml\n";
+        let chunks = parse_markers(text).unwrap();
+        let [Chunk::Conflict(c)] = &chunks[..] else {
+            panic!("{chunks:?}")
+        };
+        assert_eq!(
+            (&c.ours[..], &c.theirs[..]),
+            (&["x".into(), "=======".into()][..], &["y".into()][..])
+        );
         let mut f = MergeFile::read("x.yaml", None, None, Some("t\n"));
         assert!(f.ours_deleted);
         f.conflict_mut(0).unwrap().choice = Some(Choice::Ours);

@@ -65,7 +65,7 @@ impl Controller {
         state.tests.report = None;
     }
 
-    pub(super) fn run_load_test(&mut self, state: &mut AppState, id: LoadTestId) {
+    pub(super) fn run_load_test(&mut self, state: &mut AppState, id: LoadTestId, confirmed: bool) {
         if state.tests.load.running.is_some() {
             state.toast("A load test is already running. Stop it first.");
             return;
@@ -78,6 +78,15 @@ impl Controller {
             state.toast_error("The request this load test uses isn't in your collections any more. Pick another.");
             return;
         };
+        if let Some(env) = super::requests::protected_env(state).filter(|_| !confirmed) {
+            state.dialog = Some(crate::state::Dialog::ConfirmRun {
+                name: test.name,
+                env,
+                what: "This sends real load to it.".into(),
+                run: crate::actions::Action::ConfirmedRunLoadTest(id),
+            });
+            return;
+        }
         let ctx = send_context(state);
         let number = state.tests.load.next_number(id);
         let job = state.next_job_id();
@@ -143,6 +152,11 @@ impl Controller {
             state.set_status(headline.clone(), StatusKind::Error);
             state.toast_error(headline);
         }
+        if let Some(e) = &run.not_saved {
+            state.toast_error(format!(
+                "This report couldn't be saved and will be gone after a restart: {e}"
+            ));
+        }
         let id = run.id;
         state.tests.load.runs.insert(0, run);
         state.tests.load.runs.truncate(KEEP_RUNS);
@@ -154,18 +168,23 @@ impl Controller {
         let Some(test) = state.tests.load.test_mut(id) else {
             return;
         };
-        match funnel_domain::loadtest::apply_command(test, &command) {
-            0 => {
-                state.tests.load.paste = command;
-                state.toast_error("No ghz, oha or hey settings found in that command (-n, -c, -z, --rps…).");
-            }
-            n => {
-                state.mark_load_dirty(id);
-                state.toast(format!(
-                    "Filled {} from the command",
-                    crate::ui::kit::plural(n, "setting")
-                ));
-            }
+        let (found, unread) = funnel_domain::loadtest::apply_command(test, &command);
+        let unread = match unread.as_slice() {
+            [] => None,
+            list => Some(format!("Couldn't read {}: left as it was.", list.join(", "))),
+        };
+        if found == 0 {
+            state.tests.load.paste = command;
+            state.toast_error(
+                unread.unwrap_or("No ghz, oha or hey settings found in that command (-n, -c, -z, --rps…).".into()),
+            );
+            return;
+        }
+        state.mark_load_dirty(id);
+        let filled = format!("Filled {} from the command", crate::ui::kit::plural(found, "setting"));
+        match unread {
+            Some(unread) => state.toast_error(format!("{filled}. {unread}")),
+            None => state.toast(filled),
         }
     }
 
@@ -220,9 +239,7 @@ impl Controller {
                     Ok(r) => LoadPreview {
                         test: Some(id),
                         target: target_label(&request),
-                        command: funnel_domain::masking::repeat_command(
-                            &test, &request, &r.target, &r.headers, &ctx.scope,
-                        ),
+                        command: funnel_application::services::load::repeat_command(&test, &request, &r, &ctx.scope),
                         headers: r.headers.len(),
                         host: r.host,
                         problem: None,
@@ -264,12 +281,5 @@ fn send_context(state: &AppState) -> SendContext {
 
 /// "Create session · load", "Create session · load 2", …
 fn unique_name(state: &AppState, base: &str) -> String {
-    let taken = |n: &str| state.tests.load.tests.iter().any(|t| t.name == n);
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|i| format!("{base} {i}"))
-        .find(|n| !taken(n))
-        .expect("some name is free")
+    super::free_name(base, |n| state.tests.load.tests.iter().any(|t| t.name == n))
 }

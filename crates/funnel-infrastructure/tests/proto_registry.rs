@@ -212,6 +212,22 @@ message CreateRequest {
             r#"{"id": "o1", "total": {"units": "5", "currency": "IDR"}, "memo": "x"}"#,
         )
         .unwrap();
+    // To copy them as they are: the file and every import on disk (not the
+    // option-only ones that aren't there, nor Google's built-in types).
+    let sources = registry.source_files(&files).unwrap();
+    let names: Vec<String> = sources
+        .iter()
+        .map(|(p, _)| p.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "repo/proto/common/v1/currency.proto",
+            "repo/proto/common/v1/money.proto",
+            "repo/proto/orders/v1/orders.proto"
+        ]
+    );
+    assert!(String::from_utf8_lossy(&sources[1].1).contains("message Money"));
     // Bundled for the workspace, it still works without the tree.
     let set = registry.descriptor_set(&files).unwrap();
     let bundled = base.join("orders.binpb");
@@ -235,5 +251,42 @@ message CreateRequest {
     );
     registry.set_search_folders(vec![base.join("libs")]);
     assert_eq!(registry.load(&[lost]).unwrap().services[0].name, "S");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The cache notices an edit to an imported file, not only to the chosen one.
+#[test]
+fn an_edited_import_is_read_again() {
+    let base = std::env::temp_dir().join(format!("funnel-proto-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let shared = base.join("shared.proto");
+    let write_shared = |fields: &str, age: u64| {
+        std::fs::write(
+            &shared,
+            format!("syntax = \"proto3\";\npackage s;\nmessage M {{ {fields} }}\n"),
+        )
+        .unwrap();
+        // A clear modification time: some file systems keep whole seconds.
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    write_shared("string old = 1;", 60);
+    let main = base.join("main.proto");
+    std::fs::write(
+        &main,
+        "syntax = \"proto3\";\npackage m;\nimport \"shared.proto\";\nservice S { rpc A (s.M) returns (s.M); }\n",
+    )
+    .unwrap();
+    let registry = ProtoxRegistry::new();
+    let example = |r: &ProtoxRegistry| r.example_message(std::slice::from_ref(&main), "m.S", "A").unwrap();
+    assert!(!example(&registry).contains("added"));
+    write_shared("string old = 1; string added = 2;", 0);
+    assert!(example(&registry).contains("added"));
     let _ = std::fs::remove_dir_all(base);
 }

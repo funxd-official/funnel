@@ -11,8 +11,17 @@ pub enum Icon {
     History,
     Env,
     Git,
+    /// Two columns compared.
+    Tools,
+    /// Arrows both ways.
+    Swap,
+    File,
     Settings,
     Upload,
+    /// Globals: a globe.
+    Globe,
+    /// Quick look: an eye.
+    Eye,
 }
 
 pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
@@ -57,6 +66,35 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
             let curve = [p(12.5, 8.3), p(12.5, 10.0), p(9.0, 10.5), p(6.6, 12.0)];
             painter.add(egui::Shape::line(curve.to_vec(), s));
         }
+        Icon::Tools => {
+            for x in [4.0, 14.0] {
+                painter.line_segment([p(x, 3.0), p(x, 15.0)], s);
+            }
+            for (y, from, to, back) in [(6.0, 6.8, 11.2, -2.0), (12.0, 11.2, 6.8, 2.0)] {
+                painter.line_segment([p(from, y), p(to, y)], s);
+                painter.line_segment([p(to + back, y - 2.0), p(to, y)], s);
+                painter.line_segment([p(to + back, y + 2.0), p(to, y)], s);
+            }
+        }
+        Icon::Swap => {
+            for (y, from, to, back) in [(6.5, 3.0, 14.0, -3.0), (11.5, 15.0, 4.0, 3.0)] {
+                painter.line_segment([p(from, y), p(to, y)], s);
+                painter.line_segment([p(to + back, y - 3.0), p(to, y)], s);
+                painter.line_segment([p(to + back, y + 3.0), p(to, y)], s);
+            }
+        }
+        Icon::File => {
+            let edge = [
+                (4.5, 2.5),
+                (10.5, 2.5),
+                (13.5, 5.5),
+                (13.5, 15.5),
+                (4.5, 15.5),
+                (4.5, 2.5),
+            ];
+            painter.add(egui::Shape::line(edge.map(|(x, y)| p(x, y)).to_vec(), s));
+            painter.add(egui::Shape::line(vec![p(10.5, 2.5), p(10.5, 5.5), p(13.5, 5.5)], s));
+        }
         Icon::Settings => {
             for (y, knob) in [(6.0, 11.0), (12.0, 7.0)] {
                 painter.line_segment([p(3.0, y), p(15.0, y)], s);
@@ -70,6 +108,33 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
             painter.line_segment([p(9.0, 3.0), p(12.5, 6.5)], s);
             let tray = [p(3.0, 11.0), p(3.0, 15.0), p(15.0, 15.0), p(15.0, 11.0)];
             painter.add(egui::Shape::line(tray.to_vec(), s));
+        }
+        Icon::Globe => {
+            painter.circle_stroke(center, 6.5, s);
+            painter.line_segment([p(2.5, 9.0), p(15.5, 9.0)], s);
+            let meridian: Vec<_> = (0..=16)
+                .map(|i| {
+                    let t = std::f32::consts::PI * (i as f32 / 16.0 - 0.5);
+                    pos2(center.x + 3.0 * t.cos(), center.y + 6.5 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(meridian.clone(), s));
+            let mirrored = meridian.iter().map(|q| pos2(2.0 * center.x - q.x, q.y)).collect();
+            painter.add(egui::Shape::line(mirrored, s));
+        }
+        Icon::Eye => {
+            // Two arcs meeting at the corners, and the pupil.
+            let arc = |up: f32| -> Vec<Pos2> {
+                (0..=16)
+                    .map(|i| {
+                        let t = i as f32 / 16.0;
+                        pos2(r.min.x + 2.0 + 14.0 * t, center.y + up * 9.0 * t * (1.0 - t))
+                    })
+                    .collect()
+            };
+            painter.add(egui::Shape::line(arc(-1.0), s));
+            painter.add(egui::Shape::line(arc(1.0), s));
+            painter.circle_stroke(center, 2.2, s);
         }
     }
 }

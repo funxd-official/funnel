@@ -94,3 +94,17 @@ pub fn ago(when: chrono::DateTime<chrono::Utc>) -> String {
         _ => when.with_timezone(&chrono::Local).format("%-d %b").to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::plural;
+
+    /// A saved PDF's toast said "1 pages". Every report has two pages or
+    /// more today, so no e2e case reaches the one-page wording.
+    #[test]
+    fn one_of_something_has_no_s() {
+        assert_eq!(plural(1, "page"), "1 page");
+        assert_eq!(plural(2, "page"), "2 pages");
+        assert_eq!(plural(0, "request"), "0 requests");
+    }
+}

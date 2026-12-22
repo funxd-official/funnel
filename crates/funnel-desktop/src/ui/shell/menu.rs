@@ -15,12 +15,12 @@ pub fn danger_item(ui: &mut Ui, label: &str, keys: &str) -> bool {
     row(ui, label, keys, true, c::ERR)
 }
 
-/// An environment's menu (Env columns, the sidebar list, their ⋯ buttons).
+/// An environment's menu (the sidebar list and its ⋯ buttons).
 pub fn env_menu(ui: &mut Ui, id: funnel_domain::EnvironmentId, active: bool, out: &mut Vec<Action>) {
     use crate::state::{DeleteTarget, RenameTarget};
     ui.spacing_mut().item_spacing.y = 0.0;
-    if item(ui, "Set active", "", !active) {
-        out.push(Action::SetActiveEnv(Some(id)));
+    if item(ui, "Use this environment", "", !active) {
+        out.push(Action::UseEnv(Some(id)));
     }
     if item(ui, "Rename", "", true) {
         out.push(Action::AskRename(RenameTarget::Environment(id)));
@@ -96,22 +96,22 @@ fn row(ui: &mut Ui, label: &str, keys: &str, enabled: bool, text: egui::Color32)
         resp
     };
     let color = if enabled { text } else { c::DIM };
-    ui.painter().text(
-        rect.left_center() + vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        font::sans(font::BODY),
-        color,
-    );
+    let mut keys_w = 0.0;
     if !keys.is_empty() {
-        ui.painter().text(
+        let drawn = ui.painter().text(
             rect.right_center() - vec2(10.0, 0.0),
             Align2::RIGHT_CENTER,
             keys,
             font::sans(11.0),
             c::DIM,
         );
+        keys_w = drawn.width() + 10.0;
     }
+    let g = crate::ui::kit::elided(ui, label, font::sans(font::BODY), color, rect.width() - 20.0 - keys_w);
+    let cut = g.elided;
+    ui.painter()
+        .galley(rect.left_center() + vec2(10.0, -g.size().y / 2.0), g, color);
+    let resp = if cut { resp.on_hover_text(label) } else { resp };
     if resp.clicked() {
         ui.close_menu();
         return true;
@@ -155,6 +155,10 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             }
             if item(ui, "New folder", "", true) {
                 out.push(Action::NewFolder);
+            }
+            let reopen = crate::platform::shift_shortcut("T");
+            if item(ui, "Reopen closed tab", &reopen, !state.closed_tabs.is_empty()) {
+                out.push(Action::ReopenClosedTab);
             }
             sep(ui);
             if item(ui, "Import…", &shortcut("I"), true) {
@@ -224,7 +228,8 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 out.push(Action::Undo);
             }
             sep(ui);
-            let active = state.active_tab().map(|t| (t.collection, t.request_id));
+            // An example's tab isn't a request: nothing to duplicate, rename or send.
+            let active = (state.active_tab().filter(|t| t.example.is_none())).map(|t| (t.collection, t.request_id));
             if item(ui, "Duplicate request", &shortcut("D"), active.is_some()) {
                 if let Some((collection, id)) = active {
                     out.push(Action::Duplicate { collection, id });
@@ -254,6 +259,7 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
                 ("History", Section::History),
                 ("Environments", Section::Env),
                 ("Git", Section::Git),
+                ("Tools", Section::Tools),
             ] {
                 if item(ui, label, "", true) {
                     out.push(Action::Section(section));
@@ -277,7 +283,9 @@ pub fn bar(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             }
         });
         top(ui, "Run", |ui| {
-            let sending = state.active_tab().is_some_and(|t| t.is_sending());
+            let sending = state
+                .active_tab()
+                .is_some_and(|t| t.is_sending() || t.example.is_some());
             if item(ui, "Send", &shortcut("↵"), tab.is_some() && !sending) {
                 if let Some(t) = tab {
                     out.push(Action::Send(t));

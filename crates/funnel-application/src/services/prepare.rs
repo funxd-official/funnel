@@ -2,7 +2,8 @@
 //! Pure functions: easy to test, shared by Send, Copy as cURL and history.
 
 use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
-use funnel_domain::request::DerivedHeader;
+use funnel_domain::request::{DerivedHeader, GrpcTransportKind};
+use funnel_domain::url::encode;
 use funnel_domain::{ApiKeyLocation, Auth, BodyKind, GrpcRequest, HttpRequest, RequestError, Settings, VariableScope};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,8 +52,15 @@ pub fn prepare_http(
     if url.is_empty() {
         return Err(RequestError::InvalidTarget("Enter a URL to send this request.".into()));
     }
-    if !url.contains("://") {
+    // A URL inside the query (`?next=https://…`) isn't this one's scheme.
+    if !url.split_once("://").is_some_and(|(s, _)| !s.contains(['/', '?', '#'])) {
         url = format!("http://{url}");
+    }
+
+    if matches!(&req.auth, Auth::ApiKey { key, .. } if key.trim().is_empty()) {
+        return Err(RequestError::InvalidTarget(
+            "The API key in Auth has no name yet.".into(),
+        ));
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -63,8 +71,8 @@ pub fn prepare_http(
         if name.eq_ignore_ascii_case("authorization") {
             if let Some(v) = auth_header_value(&req.auth, &mut r) {
                 headers.push((name, v));
+                continue;
             }
-            continue;
         }
         let value = r.resolve(&value);
         headers.push((name, value));
@@ -72,6 +80,12 @@ pub fn prepare_http(
     for h in req.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
         let key = r.resolve(h.key.trim());
         let value = r.resolve(&h.value);
+        // The body is counted when it is sent. A Content-Length typed by
+        // hand (or left in a pasted cURL) that doesn't match would cut the
+        // body short for the server, the rest read as a second request.
+        if key.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         headers.push((key, value));
     }
 
@@ -81,9 +95,11 @@ pub fn prepare_http(
         location: ApiKeyLocation::Query,
     } = &req.auth
     {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let (k, v) = (r.resolve(key), r.resolve(value));
-        url = format!("{url}{sep}{k}={v}");
+        let (k, v) = (encode(&r.resolve(key)), encode(&r.resolve(value)));
+        // Before any `#fragment`, which is never sent.
+        let at = url.find('#').unwrap_or(url.len());
+        let sep = if url[..at].contains('?') { '&' } else { '?' };
+        url.insert_str(at, &format!("{sep}{k}={v}"));
     }
 
     let body = match req.body.kind {
@@ -126,7 +142,11 @@ pub fn prepare_http(
         url,
         headers,
         body,
-        timeout: Duration::from_secs(req.options.timeout_secs.unwrap_or(settings.timeout_secs).max(1) as u64),
+        timeout: Duration::from_secs(match req.options.timeout_secs {
+            // No limit, as curl's `--max-time 0`.
+            Some(0) => u32::MAX,
+            own => own.unwrap_or(settings.timeout_secs).max(1),
+        } as u64),
         follow_redirects: req.options.follow_redirects && settings.follow_redirects,
         verify_tls: req.options.verify_tls && settings.verify_tls,
     };
@@ -144,7 +164,7 @@ pub fn prepare_grpc(
         ));
     }
     let mut r = Resolver::new(scope);
-    let address = r.resolve(req.address.trim());
+    let address = funnel_domain::url::grpc_authority(&r.resolve(req.address.trim())).to_string();
     if address.is_empty() {
         return Err(RequestError::InvalidTarget(
             "Enter the server address (host:port).".into(),
@@ -156,13 +176,23 @@ pub fn prepare_grpc(
         .filter(|m| m.enabled && !m.key.trim().is_empty())
         .map(|m| (r.resolve(m.key.trim()).to_ascii_lowercase(), r.resolve(&m.value)))
         .collect();
+    // Auth replaces a row of the same name: two rows would both be sent.
     if let Some(v) = auth_header_value(&req.auth, &mut r) {
+        metadata.retain(|(k, _)| k != "authorization");
         metadata.push(("authorization".into(), v));
     }
     if let Auth::ApiKey { key, value, .. } = &req.auth {
-        metadata.push((r.resolve(key).to_ascii_lowercase(), r.resolve(value)));
+        let key = r.resolve(key).to_ascii_lowercase();
+        metadata.retain(|(k, _)| *k != key);
+        metadata.push((key, r.resolve(value)));
     }
+    let transport = match req.transport {
+        Some(own) => own,
+        None if settings.grpc_web_hosts.contains(&address) => GrpcTransportKind::GrpcWeb,
+        None => settings.grpc_transport,
+    };
     let prepared = PreparedGrpc {
+        transport,
         address,
         tls: req.tls,
         proto_files: req.proto_files.clone(),
@@ -181,32 +211,39 @@ fn auth_header_value(auth: &Auth, r: &mut Resolver<'_>) -> Option<String> {
         Auth::Bearer { token, prefix } => Some(format!("{} {}", prefix.trim(), r.resolve(token)).trim().to_string()),
         Auth::Basic { username, password } => {
             let raw = format!("{}:{}", r.resolve(username), r.resolve(password));
-            Some(format!("Basic {}", base64(raw.as_bytes())))
+            Some(format!("Basic {}", funnel_domain::tools::encode(raw.as_bytes())))
         }
         _ => None,
     }
 }
 
-fn base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grpc_calls_transport_is_its_own_then_the_remembered_server_then_the_default() {
+        use funnel_domain::request::GrpcTransportKind::{Auto, Grpc, GrpcWeb};
+        let mut request = GrpcRequest {
+            address: "{{host}}".into(),
+            proto_files: vec!["a.proto".into()],
+            service: "s.S".into(),
+            method: "M".into(),
+            ..Default::default()
+        };
+        let mut scope = VariableScope::new();
+        scope.insert("host", "api.test:443", false);
+        let mut settings = Settings::default();
+        let transport = |r: &GrpcRequest, s: &Settings| prepare_grpc(r, &scope, s).unwrap().transport;
+        assert_eq!(transport(&request, &settings), Auto);
+        settings.grpc_transport = Grpc;
+        assert_eq!(transport(&request, &settings), Grpc, "the default from Settings");
+        // Remembered by the address the variables give, not as it is written.
+        settings.grpc_web_hosts = vec!["api.test:443".into()];
+        assert_eq!(transport(&request, &settings), GrpcWeb);
+        request.transport = Some(Grpc);
+        assert_eq!(transport(&request, &settings), Grpc, "the request's own choice wins");
+    }
     use funnel_domain::{Body, HttpMethod, KeyValue};
 
     fn scope() -> VariableScope {
@@ -244,6 +281,96 @@ mod tests {
     }
 
     #[test]
+    fn a_url_without_a_scheme_gets_one_whatever_its_query_holds() {
+        let url = |u: &str| {
+            let req = HttpRequest {
+                url: u.into(),
+                ..Default::default()
+            };
+            prepare_http(&req, &scope(), &Settings::default()).unwrap().url
+        };
+        let next = "localhost:8080/login?next=https://a.com";
+        assert_eq!(url(next), format!("http://{next}"));
+        assert_eq!(url("a.dev?u=http://b"), "http://a.dev?u=http://b");
+        assert_eq!(url("https://a.dev/x"), "https://a.dev/x");
+    }
+
+    #[test]
+    fn an_api_key_in_the_query_is_one_parameter_and_is_sent() {
+        let req = HttpRequest {
+            url: "http://x/a?p=1#top".into(),
+            auth: Auth::ApiKey {
+                key: "k".into(),
+                value: "a+b&c=d".into(),
+                location: ApiKeyLocation::Query,
+            },
+            ..Default::default()
+        };
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert_eq!(p.url, "http://x/a?p=1&k=a%2Bb%26c%3Dd#top");
+    }
+
+    #[test]
+    fn an_api_key_named_authorization_is_sent_and_a_nameless_one_is_refused() {
+        let key = |name: &str| HttpRequest {
+            url: "http://x/a".into(),
+            auth: Auth::ApiKey {
+                key: name.into(),
+                value: "Token k".into(),
+                location: ApiKeyLocation::Header,
+            },
+            ..Default::default()
+        };
+        let p = prepare_http(&key("Authorization"), &scope(), &Settings::default()).unwrap();
+        assert_eq!(p.headers, [("Authorization".to_string(), "Token k".to_string())]);
+        let refused = prepare_http(&key(" "), &scope(), &Settings::default());
+        assert!(matches!(refused, Err(RequestError::InvalidTarget(_))));
+    }
+
+    #[test]
+    fn a_timeout_of_zero_is_no_limit() {
+        let mut req = HttpRequest {
+            url: "http://x/a".into(),
+            ..Default::default()
+        };
+        req.options.timeout_secs = Some(0);
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert_eq!(p.timeout.as_secs(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn a_typed_content_length_is_left_to_the_transport() {
+        let req = HttpRequest {
+            url: "http://x/a".into(),
+            headers: vec![KeyValue::new("content-LENGTH", "5"), KeyValue::new("X-Keep", "1")],
+            ..Default::default()
+        };
+        let p = prepare_http(&req, &scope(), &Settings::default()).unwrap();
+        assert!(p.headers.contains(&("X-Keep".into(), "1".into())));
+        assert!(!p.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+    }
+
+    #[test]
+    fn a_grpc_address_pasted_with_a_scheme_is_dialled_without_it() {
+        let mut scope = VariableScope::new();
+        scope.insert("host", "https://api.test:443", false);
+        let address = |typed: &str| {
+            let request = GrpcRequest {
+                address: typed.into(),
+                proto_files: vec!["a.proto".into()],
+                service: "s.S".into(),
+                method: "M".into(),
+                ..Default::default()
+            };
+            prepare_grpc(&request, &scope, &Settings::default()).unwrap().address
+        };
+        assert_eq!(address("https://localhost:50051"), "localhost:50051");
+        assert_eq!(address(" grpc://localhost:50051 "), "localhost:50051");
+        assert_eq!(address("{{host}}"), "api.test:443", "also when a variable brings it");
+        assert_eq!(address("localhost:50051"), "localhost:50051");
+    }
+
+    #[test]
     fn reports_missing_variables() {
         let req = HttpRequest {
             url: "{{nope}}/x".into(),
@@ -251,12 +378,5 @@ mod tests {
         };
         let err = prepare_http(&req, &scope(), &Settings::default()).unwrap_err();
         assert_eq!(err, RequestError::UnresolvedVariables(vec!["nope".into()]));
-    }
-
-    #[test]
-    fn encodes_basic_auth() {
-        assert_eq!(base64(b"admin:pw"), "YWRtaW46cHc=");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
     }
 }

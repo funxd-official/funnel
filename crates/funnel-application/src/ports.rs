@@ -75,6 +75,9 @@ pub struct PreparedGrpc {
     pub metadata: Vec<(String, String)>,
     pub timeout: Duration,
     pub max_message_bytes: usize,
+    /// What applies to this call: the request's own choice, else gRPC-Web
+    /// for a server remembered to need it, else the default from Settings.
+    pub transport: funnel_domain::request::GrpcTransportKind,
 }
 
 #[async_trait]
@@ -127,6 +130,13 @@ pub trait ProtoRegistry: Send + Sync {
     fn descriptor_set(&self, files: &[PathBuf]) -> Result<Vec<u8>, String>;
     /// Extra folders where imported files are looked for (chosen by the user).
     fn set_search_folders(&self, _dirs: Vec<PathBuf>) {}
+    /// Every `.proto` file `files` needs on disk, with its contents:
+    /// themselves and what they import (not the compiler's own
+    /// `google/protobuf/…`), so they can be copied as they are. Unknown: the
+    /// caller keeps a descriptor set.
+    fn source_files(&self, _files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        Err("not supported".into())
+    }
 }
 
 // ---------------------------------------------------------------- WebSocket
@@ -176,6 +186,11 @@ pub trait CollectionRepository: Send + Sync {
     fn load_readable(&self) -> StorageResult<(Vec<Collection>, Vec<String>)> {
         self.load_all().map(|c| (c, Vec::new()))
     }
+    /// A collection read from a Git version of its file, with the paths a
+    /// file on disk gets when it loads (and the same limits on them).
+    fn restore_from_git(&self, collection: Collection) -> StorageResult<Collection> {
+        Ok(collection)
+    }
     fn save(&self, collection: &Collection) -> StorageResult<()>;
     fn delete(&self, id: CollectionId) -> StorageResult<()>;
     /// Copy a .proto (or a descriptor set) into the workspace so the collection stays portable.
@@ -192,15 +207,29 @@ pub trait CollectionRepository: Send + Sync {
     fn root(&self) -> &Path;
 }
 
+/// Runs a request's Before request or After response script.
+pub trait ScriptRunner: Send + Sync {
+    fn run(
+        &self,
+        phase: funnel_domain::script::Phase,
+        input: &funnel_domain::script::ScriptInput,
+    ) -> funnel_domain::script::ScriptOutput;
+}
+
 /// Test suites (YAML in the workspace, next to collections) and their runs.
 pub trait TestRepository: Send + Sync {
-    fn load_suites(&self) -> StorageResult<Vec<TestSuite>>;
+    /// Every suite that can be read, and what's wrong with the others.
+    fn load_suites(&self) -> StorageResult<(Vec<TestSuite>, Vec<String>)>;
     fn save_suite(&self, suite: &TestSuite) -> StorageResult<()>;
     fn delete_suite(&self, id: SuiteId) -> StorageResult<()>;
     /// Oldest first.
     fn load_runs(&self) -> StorageResult<Vec<TestRun>>;
     /// Keeps at most `keep` runs.
     fn append_run(&self, run: &TestRun, keep: usize) -> StorageResult<()>;
+    /// Remove these runs (by id) from the log.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 /// Environment names and non-secret values. Secret values never land here.
@@ -214,20 +243,26 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> StorageResult<()>;
     fn delete(&self, key: &str);
+    /// Why values couldn't be read since the last call (a locked keychain,
+    /// access refused), once: `get` only says "not there".
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HistoryRepository: Send + Sync {
     fn load(&self) -> StorageResult<Vec<HistoryEntry>>;
     fn append(&self, entry: &HistoryEntry) -> StorageResult<()>;
     fn replace_all(&self, entries: &[HistoryEntry]) -> StorageResult<()>;
-    /// Drop entries older than `cutoff`. Lines that can't be read (from
-    /// another version) are kept, never thrown away with the old ones.
-    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>) -> StorageResult<()> {
+    /// Drop entries older than `cutoff`, and all but the newest `keep` (no
+    /// more than History shows). Lines that can't be read (from another
+    /// version) are kept, never thrown away with the old ones.
+    fn prune(&self, cutoff: chrono::DateTime<chrono::Utc>, keep: usize) -> StorageResult<()> {
         let entries = self.load()?;
-        let kept: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
-        if kept.len() != entries.len() {
-            let mut newest_first = kept;
-            newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+        let mut newest_first: Vec<HistoryEntry> = entries.iter().filter(|e| e.at >= cutoff).cloned().collect();
+        newest_first.sort_by_key(|e| std::cmp::Reverse(e.at));
+        newest_first.truncate(keep);
+        if newest_first.len() != entries.len() {
             self.replace_all(&newest_first)?;
         }
         Ok(())
@@ -392,6 +427,16 @@ pub enum Version<'a> {
     Commit(&'a str),
 }
 
+/// What a conflicted file becomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    Text(String),
+    Deleted,
+    /// One side's file as it is (it isn't text).
+    Ours,
+    Theirs,
+}
+
 /// Version control for the workspace. Push, pull and fetch use the Git
 /// setup of this computer (SSH keys, credential manager); they never ask
 /// for a password interactively.
@@ -445,6 +490,11 @@ pub trait GitPort: Send + Sync {
     fn stash(&self, root: &Path, within: &Path, message: &str) -> GitResult<()>;
     /// Bring back the newest stash named `message`; false when there's none.
     fn unstash(&self, root: &Path, message: &str) -> GitResult<bool>;
+    /// Other files of the item in `path`, left by a rename: the same folder
+    /// and id in the name (`shop.3f9a1c2e.yaml`).
+    fn same_item(&self, root: &Path, path: &str) -> Vec<String>;
+    /// The files [`unstash`](Self::unstash) would bring back.
+    fn stashed(&self, root: &Path, message: &str) -> Vec<String>;
     /// Files under `within` that differ between two revisions.
     fn changed_between(&self, root: &Path, a: &str, b: &str, within: &Path) -> GitResult<Vec<String>>;
     /// Files under `within` that differ between `rev` and the files on disk.
@@ -452,11 +502,10 @@ pub trait GitPort: Send + Sync {
     /// Write files as they were at `rev` (removing those it didn't have),
     /// without committing.
     fn restore(&self, root: &Path, rev: &str, paths: &[String]) -> GitResult<()>;
-    /// `(working, ours, theirs)` texts of a conflicted file.
-    fn conflict_versions(&self, root: &Path, path: &str)
-        -> GitResult<(Option<String>, Option<String>, Option<String>)>;
-    /// Write the resolved files (`None`: delete) and commit the merge.
-    fn finish_merge(&self, root: &Path, files: &[(String, Option<String>)]) -> GitResult<()>;
+    /// A conflicted file, ready to resolve.
+    fn conflict(&self, root: &Path, path: &str) -> GitResult<funnel_domain::merge::MergeFile>;
+    /// Write the resolved files and commit the merge.
+    fn finish_merge(&self, root: &Path, files: &[(String, Merged)]) -> GitResult<()>;
     fn abort_merge(&self, root: &Path) -> GitResult<()>;
     /// Settings › Accounts › "Use SSH keys from your system".
     fn set_system_ssh(&self, _on: bool) {}
@@ -541,7 +590,6 @@ pub trait GitHostApi: Send + Sync {
         provider: funnel_domain::accounts::Provider,
         server: &str,
         token: &str,
-        query: &str,
     ) -> Result<Vec<HostRepo>, HostError>;
     /// What runs at a self-hosted address, e.g. `Bitbucket Data Center 8.19`
     /// (checked as the URL is typed, 21.1b).
@@ -571,6 +619,10 @@ pub trait GitHostApi: Send + Sync {
 pub trait LoadTarget: Send + Sync {
     /// Send variant `variant` (one per data-file row, round-robin).
     async fn hit(&self, variant: usize) -> funnel_domain::loadtest::CallResult;
+    /// `(status, body)` of the first success and the first failure so far.
+    fn samples(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Builds [`LoadTarget`]s. Connecting happens here, so a wrong address fails
@@ -583,7 +635,8 @@ pub trait LoadTransport: Send + Sync {
 
 /// Load tests (YAML in the workspace) and their reports (local).
 pub trait LoadRepository: Send + Sync {
-    fn load_tests(&self) -> StorageResult<Vec<funnel_domain::loadtest::LoadTest>>;
+    /// Every load test that can be read, and what's wrong with the others.
+    fn load_tests(&self) -> StorageResult<(Vec<funnel_domain::loadtest::LoadTest>, Vec<String>)>;
     fn save_test(&self, test: &funnel_domain::loadtest::LoadTest) -> StorageResult<()>;
     fn delete_test(&self, id: funnel_domain::loadtest::LoadTestId) -> StorageResult<()>;
     /// Oldest first.
@@ -599,6 +652,10 @@ pub trait LoadRepository: Send + Sync {
     }
     fn load_calls(&self, _run: funnel_domain::loadtest::LoadRunId) -> StorageResult<Option<String>> {
         Ok(None)
+    }
+    /// Remove these reports (by id) and their call logs.
+    fn delete_runs(&self, _ids: &[String]) -> StorageResult<()> {
+        Ok(())
     }
 }
 
@@ -751,5 +808,6 @@ pub trait Sealer: Send + Sync {
 
 /// Turns a test report into a PDF (screen 20.3).
 pub trait ReportPdf: Send + Sync {
-    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<Vec<u8>, String>;
+    /// The file and how many pages it has.
+    fn pdf(&self, report: &funnel_domain::report::Report) -> Result<(Vec<u8>, usize), String>;
 }

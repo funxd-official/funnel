@@ -7,6 +7,8 @@ pub enum BannerKind {
     Ok,
     Error,
     Warning,
+    /// Something Funnel did by itself; nothing to decide.
+    Info,
 }
 
 impl BannerKind {
@@ -15,6 +17,7 @@ impl BannerKind {
             BannerKind::Ok => c::OK,
             BannerKind::Error => c::ERR,
             BannerKind::Warning => c::ACCENT,
+            BannerKind::Info => c::RPC,
         }
     }
 }
@@ -61,7 +64,16 @@ pub fn banner(
             for w in right.into_iter().flatten() {
                 beside += w + 14.0;
             }
-            let room = ui.available_width() - beside - 12.0;
+            let mut room = ui.available_width() - beside - 12.0;
+            // Not even the label fits beside them (`401 Unauthorized` in a
+            // small window): the meta goes under the sentence.
+            let crowded = meta.filter(|_| room < 0.0);
+            let meta = meta.filter(|_| crowded.is_none());
+            if let Some(m) = crowded {
+                room += width(m, font::mono(11.5)) + 14.0;
+            }
+            // A reason the server made up can be any length.
+            let label_w = width(label, font::mono_strong(12.0)) + room.min(0.0);
             // Inline when it fits on one line, or has room to wrap readably.
             let inline = room >= MIN_SENTENCE.min(width(sentence, font::sans(font::BODY)));
             let text = |ui: &mut Ui| {
@@ -73,7 +85,8 @@ pub fn banner(
             };
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.add(Label::new(RichText::new(label).font(font::mono_strong(12.0)).color(color)).selectable(false));
+                let label = super::elided(ui, label, font::mono_strong(12.0), color, label_w.ceil());
+                ui.add(Label::new(label).selectable(false));
                 if inline {
                     ui.allocate_ui_with_layout(
                         egui::vec2(room, 0.0),
@@ -102,6 +115,10 @@ pub fn banner(
             if !inline {
                 ui.add_space(4.0);
                 text(ui);
+            }
+            if let Some(m) = crowded {
+                ui.add_space(2.0);
+                ui.label(RichText::new(m).font(font::mono(11.5)).color(c::MUTED));
             }
         });
     out

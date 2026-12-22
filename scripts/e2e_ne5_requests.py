@@ -303,11 +303,13 @@ def leaf_cert(folder, name, san="DNS:localhost", expired=False):
                "[ext]\nsubjectAltName=%s\nbasicConstraints=critical,CA:FALSE\n" % san)
     args = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", cnf, "-keyout", key, "-out", cert]
     if expired:
-        stamp = lambda ago: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - ago * 86400))
-        args += ["-not_before", stamp(2), "-not_after", stamp(1)]
+        args += ["-not_before", C.days_ago(2), "-not_after", C.days_ago(1)]
     else:
         args += ["-days", "2"]
-    subprocess.run(args, check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    done = subprocess.run(args, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    if done.returncode and expired:  # an openssl before 3.4: the same certificate another way
+        return C.expired_cert(folder, name, cert, key, san=san, more="basicConstraints=critical,CA:FALSE\n")
+    done.check_returncode()
     return cert, key
 
 

@@ -745,13 +745,21 @@ fn copied(state: &AppState) -> Option<String> {
 /// A file's bytes, `limit` at most.
 fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
     let failed = |e: std::io::Error| ReadError::Failed(e.to_string());
-    let about = std::fs::metadata(path).map_err(failed)?;
-    // Opening a pipe nobody writes to never returns, and then Funnel can't quit.
-    if !about.is_file() {
-        return Err(ReadError::Failed(format!(
+    let not_a_file = || {
+        ReadError::Failed(format!(
             "{} is a folder, a device or a pipe, not a file.",
             file_name(path)
-        )));
+        ))
+    };
+    let about = match std::fs::metadata(path) {
+        Ok(about) => about,
+        // Windows has nothing to say about a device (NUL, COM1) but "Incorrect function".
+        Err(_) if is_device(path) => return Err(not_a_file()),
+        Err(e) => return Err(failed(e)),
+    };
+    // Opening a pipe nobody writes to never returns, and then Funnel can't quit.
+    if !about.is_file() {
+        return Err(not_a_file());
     }
     if about.len() > limit {
         return Err(ReadError::TooLarge(about.len()));
@@ -759,11 +767,45 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
     // Never more than the limit, whatever the size said.
     let mut bytes = Vec::new();
     let file = std::fs::File::open(path).map_err(failed)?;
+    // On Windows a named pipe (\\.\pipe\name) passes for a file until here.
+    if !on_disk(&file) {
+        return Err(not_a_file());
+    }
     std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).map_err(failed)?;
     if bytes.len() as u64 > limit {
         return Err(ReadError::TooLarge(bytes.len() as u64));
     }
     Ok(bytes)
+}
+
+/// Whether an open file is one on a disk, not a device or a pipe.
+#[cfg(windows)]
+fn on_disk(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+    // SAFETY: asks about a handle that is open for as long as `file` lives.
+    unsafe { GetFileType(file.as_raw_handle() as _) == FILE_TYPE_DISK }
+}
+
+#[cfg(not(windows))]
+fn on_disk(_: &std::fs::File) -> bool {
+    true // `is_file` already told a pipe or a device from a file
+}
+
+/// A device such as NUL or COM1, which Windows gives no metadata for.
+#[cfg(windows)]
+fn is_device(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No access asked for: this only looks at what it is and never waits for data.
+    std::fs::OpenOptions::new()
+        .access_mode(0)
+        .open(path)
+        .is_ok_and(|file| !on_disk(&file))
+}
+
+#[cfg(not(windows))]
+fn is_device(_: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -779,6 +821,20 @@ mod tests {
         assert_eq!(read_file(&file, 3).ok(), Some(b"abc".to_vec()));
         assert!(matches!(read_file(&file, 2), Err(ReadError::TooLarge(3))));
         let _ = std::fs::remove_file(file);
+    }
+
+    /// Windows says "Incorrect function" about a device; Funnel says what it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_device_is_not_a_file() {
+        for device in ["NUL", r"\\.\NUL"] {
+            assert!(
+                matches!(read_file(Path::new(device), 10), Err(ReadError::Failed(e)) if e.ends_with("not a file.")),
+                "{device}"
+            );
+        }
+        let missing = std::env::temp_dir().join(format!("funnel-tool-missing-{}.txt", std::process::id()));
+        assert!(matches!(read_file(&missing, 10), Err(ReadError::Failed(e)) if !e.ends_with("not a file.")));
     }
 
     fn done(c: Compared) -> (tools::Comparison, Option<(&'static str, bool)>) {

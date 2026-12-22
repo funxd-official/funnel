@@ -49,6 +49,24 @@ class LocalServer(http.server.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def own_git_settings():
+    """Git's file watcher stays off in everything this run starts, whatever
+    the developer's own Git settings say. With `core.fsmonitor` on (Git 2.36
+    and later) each repository a case makes kept a `git fsmonitor--daemon`
+    running after the run - 142 of them after one full run on Windows - and
+    one that stopped answering hung a case. A case that wants it on says so
+    in its own environment (e2e_ne6.py)."""
+    if "GIT_CONFIG_COUNT" in os.environ:
+        return  # the caller's own settings for this run: left as they are
+    try:
+        version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout
+        number = tuple(int(n) for n in re.findall(r"\d+", version)[:2])
+    except OSError:
+        return
+    if number >= (2, 36):  # before that the setting names a hook, and "false" would be run
+        os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false")
+
+
 class Case:
     def __init__(self, name, script, check, online=False, wait=800):
         self.name, self.script, self.check, self.online, self.wait = name, script, check, online, wait
@@ -4382,6 +4400,7 @@ def main():
         sys.exit("Build first: cargo build -p funnel-desktop --features screenshot")
     if not os.path.exists(GRPC_BIN):
         sys.exit("Build first: cargo build -p funnel-infrastructure --example grpc_server")
+    own_git_settings()
     tmp = tempfile.mkdtemp(prefix="funnel-e2e-")
     global GRPC
     GRPC = grpc_server(tmp)
@@ -4511,8 +4530,9 @@ def main():
     import e2e_ne5_data
     import e2e_ne5_more
     import e2e_ne5_requests
+    import e2e_ne6
     for module in (e2e_ne_requests, e2e_ne_data, e2e_ne_more, e2e_ne2, e2e_ne3, e2e_ne4_requests, e2e_ne4_data, e2e_ne4_more,
-                   e2e_ne5_requests, e2e_ne5_data, e2e_ne5_more, e2e_ne5_app):
+                   e2e_ne5_requests, e2e_ne5_data, e2e_ne5_more, e2e_ne5_app, e2e_ne6):
         for name, keys, run in module.GROUPS:
             if not args.k or args.k.lower() in keys or args.k.lower() == name:
                 results += group(name, lambda run=run: run(tmp))

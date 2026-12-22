@@ -32,6 +32,10 @@ pub struct Screenshot {
     frames: std::collections::VecDeque<Vec<egui::Event>>,
     /// Files dropped on the window (`drop:`).
     drops: Vec<PathBuf>,
+    /// Every row of text the frame before this one drew (`texts`,
+    /// `clicktext:`, `hovertext:`); only read when the script has such a step.
+    texts: Vec<(String, egui::Rect)>,
+    reads_texts: bool,
 }
 
 fn mark_id(name: &str) -> egui::Id {
@@ -45,14 +49,20 @@ pub fn mark(ctx: &egui::Context, name: &str, rect: egui::Rect) {
 
 impl Screenshot {
     pub fn from_env() -> Self {
+        let steps: Vec<String> = std::env::var("FUNNEL_SCRIPT")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let reads_texts = steps
+            .iter()
+            .any(|s| s == "texts" || ["texts:", "clicktext:", "hovertext:"].iter().any(|p| s.starts_with(p)));
         Self {
             path: std::env::var_os("FUNNEL_SCREENSHOT").map(PathBuf::from),
-            steps: std::env::var("FUNNEL_SCRIPT")
-                .unwrap_or_default()
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
+            steps,
+            texts: Vec::new(),
+            reads_texts,
             started: None,
             last_step: None,
             next_step: 0,
@@ -1334,16 +1344,69 @@ impl Screenshot {
             s if s.starts_with("clickon:") || s.starts_with("hoveron:") => {
                 let rect = ctx.data(|d| d.get_temp::<egui::Rect>(mark_id(&s[8..])));
                 if let Some(pos) = rect.map(|r| r.center()) {
-                    self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
-                    let click: &[bool] = if s.starts_with("clickon:") { &[true, false] } else { &[] };
-                    for &pressed in click {
-                        self.frames.push_back(vec![egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        }]);
+                    self.point_at(pos, s.starts_with("clickon:"));
+                }
+            }
+            // texts[:NAME] — every row of text on screen, one per line (x, y,
+            // width, height, text) in $FUNNEL_HOME/texts.txt (texts-NAME.txt):
+            // for a sentence that is only put together where it is drawn.
+            s if s == "texts" || s.starts_with("texts:") => {
+                if let Some(home) = std::env::var_os("FUNNEL_HOME") {
+                    let name = match s.strip_prefix("texts:") {
+                        Some(name) => format!("texts-{name}.txt"),
+                        None => "texts.txt".to_string(),
+                    };
+                    let lines: String = self
+                        .texts
+                        .iter()
+                        .map(|(text, r)| {
+                            format!(
+                                "{:.0}\t{:.0}\t{:.0}\t{:.0}\t{}\n",
+                                r.left(),
+                                r.top(),
+                                r.width(),
+                                r.height(),
+                                text.replace(['\n', '\t'], " ")
+                            )
+                        })
+                        .collect();
+                    let _ = std::fs::write(PathBuf::from(home).join(name), lines);
+                }
+            }
+            // clicktext:WORDS[@N] / hovertext:WORDS[@N] — a real pointer click on
+            // (or move to) a row of text on screen: the row that reads WORDS,
+            // else the rows with WORDS in them. Of several, @N takes the Nth
+            // from the top; without it, the one drawn last (the one on top).
+            s if s.starts_with("clicktext:") || s.starts_with("hovertext:") => {
+                let (words, nth) = match s[10..].rsplit_once('@') {
+                    Some((words, n)) if n.parse::<usize>().is_ok() => (words, n.parse::<usize>().ok()),
+                    _ => (&s[10..], None),
+                };
+                let rects = |exact: bool| -> Vec<egui::Rect> {
+                    let fits = |text: &str| if exact { text == words } else { text.contains(words) };
+                    self.texts
+                        .iter()
+                        .filter(|(text, _)| fits(text))
+                        .map(|(_, r)| *r)
+                        .collect()
+                };
+                let mut found = rects(true);
+                if found.is_empty() {
+                    found = rects(false);
+                }
+                let rect = match nth {
+                    Some(n) => {
+                        found.sort_by(|a, b| {
+                            (a.top(), a.left())
+                                .partial_cmp(&(b.top(), b.left()))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        found.get(n.saturating_sub(1)).copied()
                     }
+                    None => found.last().copied(),
+                };
+                if let Some(pos) = rect.map(|r| r.center()) {
+                    self.point_at(pos, s.starts_with("clicktext:"));
                 }
             }
             s if s.starts_with("hover:") || s.starts_with("rclick:") || s.starts_with("click:") => {
@@ -1413,7 +1476,25 @@ impl Screenshot {
         }
     }
 
+    /// Move the pointer to `pos` and, for a click, press and let go: one
+    /// event per frame, as a hand does it.
+    fn point_at(&mut self, pos: egui::Pos2, click: bool) {
+        self.frames.push_back(vec![egui::Event::PointerMoved(pos)]);
+        let presses: &[bool] = if click { &[true, false] } else { &[] };
+        for &pressed in presses {
+            self.frames.push_back(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+
     pub fn capture(&mut self, ctx: &egui::Context) {
+        if self.path.is_some() && self.reads_texts {
+            self.texts = crate::overlap::texts(ctx);
+        }
         let Some(path) = &self.path else { return };
         let wait: u64 = std::env::var("FUNNEL_WAIT")
             .ok()

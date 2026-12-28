@@ -3,7 +3,7 @@
 
 use crate::state::TabId;
 use funnel_application::ports::{Phase, WsConnection, WsEvent};
-use funnel_domain::{RequestError, Response};
+use funnel_domain::RequestError;
 use std::future::Future;
 use std::sync::mpsc;
 
@@ -16,7 +16,7 @@ pub enum AppEvent {
     Finished {
         tab: TabId,
         job: u64,
-        result: Result<Response, RequestError>,
+        sent: Box<funnel_application::Sent>,
     },
     WsConnected {
         tab: TabId,
@@ -28,6 +28,8 @@ pub enum AppEvent {
         attempt: u64,
         event: WsEvent,
     },
+    /// `go1.25.1`, or nothing when Go isn't installed.
+    GoChecked(Option<String>),
     /// A test run after each step, and once more when it ends.
     TestProgress {
         job: u64,

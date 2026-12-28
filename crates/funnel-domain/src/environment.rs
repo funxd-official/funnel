@@ -1,5 +1,5 @@
 use crate::ids::EnvironmentId;
-use crate::variables::VariableScope;
+use crate::variables::{VariableScope, DYNAMIC};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -260,6 +260,27 @@ impl TemplateMerge {
     }
 }
 
+/// Where the value of a `{{variable}}` comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariableSource {
+    /// The active environment's own value.
+    Environment,
+    /// The value for every environment that has none of its own.
+    Global,
+    /// Made up on every send (`{{$guid}}`); holds what it is.
+    Generated(&'static str),
+    /// It exists, without a value here.
+    Empty,
+}
+
+/// See [`EnvironmentSet::lookup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VariableLookup<'a> {
+    pub value: &'a str,
+    pub secret: bool,
+    pub source: VariableSource,
+}
+
 /// A variable that has no value in an environment that other environments
 /// do fill in — requests using it will fail there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +305,29 @@ impl EnvironmentSet {
             scope.insert(v.name.clone(), v.effective(self.active), v.secret);
         }
         scope
+    }
+
+    /// What `{{name}}` stands for in the active environment, as
+    /// [`scope`](Self::scope) resolves it. None when there is no such variable.
+    pub fn lookup(&self, name: &str) -> Option<VariableLookup<'_>> {
+        // Of two with one name the last wins, as in `scope`.
+        let var = self.variables.iter().rfind(|v| v.name == name);
+        let value = var.map_or("", |v| v.effective(self.active));
+        let generated = DYNAMIC.iter().find(|(n, _)| *n == name);
+        let source = match (var, generated) {
+            (Some(v), _) if !value.is_empty() => match self.active {
+                Some(env) if !v.value_in(env).is_empty() => VariableSource::Environment,
+                _ => VariableSource::Global,
+            },
+            (_, Some((_, what))) => VariableSource::Generated(what),
+            (Some(_), None) => VariableSource::Empty,
+            (None, None) => return None,
+        };
+        Some(VariableLookup {
+            value,
+            secret: var.is_some_and(|v| v.secret),
+            source,
+        })
     }
 
     pub fn missing_values(&self) -> Vec<MissingValue> {
@@ -441,6 +485,22 @@ impl EnvironmentSet {
         var.values.insert(env, value.to_string());
         self.variables.push(var);
         true
+    }
+
+    /// Add the variables just written as `{{name}}` that don't exist yet,
+    /// without a value. Returns the names added.
+    pub fn add_written(&mut self, names: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut added = Vec::new();
+        for name in names {
+            if !crate::env_save::valid_variable(&name) || self.lookup(&name).is_some() {
+                continue;
+            }
+            let mut var = Variable::new(&name);
+            var.secret = looks_secret(&name);
+            self.variables.push(var);
+            added.push(name);
+        }
+        added
     }
 
     /// Import `KEY=value` lines (a `.env` file) into one environment.
@@ -975,5 +1035,17 @@ mod template_file {
         let read: EnvironmentTemplate = serde_json::from_value(old).unwrap();
         assert_eq!(read.variables.len(), 2);
         assert!(read.variables[1].secret);
+    }
+
+    #[test]
+    fn written_variables_are_added_once_without_a_value() {
+        let mut set = EnvironmentSet::default();
+        let qa = set.add_environment("qa");
+        set.set_value(qa, "host", "h");
+        let names = ["host", "example", "example", "api_token", "$guid", "not ok", ""];
+        assert_eq!(set.add_written(names.map(String::from)), ["example", "api_token"]);
+        assert_eq!(set.lookup("example").unwrap().source, VariableSource::Empty);
+        assert!(set.lookup("api_token").unwrap().secret);
+        assert_eq!(set.lookup("host").unwrap().value, "h");
     }
 }

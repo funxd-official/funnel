@@ -23,7 +23,7 @@ use funnel_application::{
     TestService, WorkspaceService,
 };
 use funnel_infrastructure::{
-    AppPaths, FileLoadRepository, FileTestRepository, GitCli, HttpGitHosts, JsonAccountRepository,
+    AppPaths, FileLoadRepository, FileTestRepository, GitCli, GoScriptRunner, HttpGitHosts, JsonAccountRepository,
     JsonEnvironmentRepository, JsonSettingsRepository, JsonlHistoryRepository, KeyringSecretStore, MemorySecretStore,
     NativeLoadTransport, ProtoxRegistry, ReqwestHttpTransport, TonicGrpcTransport, TungsteniteWsTransport,
     YamlCollectionRepository, YamlFormat,
@@ -51,6 +51,7 @@ fn build_services() -> (services::Services, funnel_domain::Settings) {
         Arc::new(TungsteniteWsTransport),
         protos.clone(),
         history.clone(),
+        Arc::new(GoScriptRunner::new(&paths.data_dir)),
     ));
     let in_memory = std::env::var("FUNNEL_SECRETS").is_ok_and(|v| v == "memory");
     let secrets: Arc<dyn funnel_application::ports::SecretStore> = if in_memory {

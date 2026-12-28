@@ -1,4 +1,7 @@
 use super::code::highlight_inline;
+use super::icons::{paint, Icon};
+use super::insert::insert_menu;
+use super::variable_tip::track_variables;
 use crate::ui::theme::{c, font, stroke, CONTROL_H};
 use egui::{vec2, Align2, Color32, Margin, Rect, Response, Sense, StrokeKind, TextEdit, Ui};
 
@@ -83,20 +86,73 @@ pub fn search_input(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> R
     resp
 }
 
+/// A password with an eye button that shows or hides it. A `{{variable}}`
+/// is a name, not the secret: it always shows, in accent.
+pub fn password_input(ui: &mut Ui, text: &mut String, width: f32, shown: &mut bool) -> Response {
+    let variable = text.contains("{{");
+    let masked = !*shown && !variable;
+    let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
+        let job = highlight_inline(s, font::mono(font::BODY), c::TEXT);
+        ui.fonts(|f| f.layout_job(job))
+    };
+    let mut edit = TextEdit::singleline(text)
+        .password(masked)
+        .font(font::mono(font::BODY))
+        .desired_width(width)
+        .margin(Margin {
+            left: 10,
+            right: if variable { 10 } else { 36 },
+            top: 6,
+            bottom: 6,
+        });
+    if !masked {
+        edit = edit.layouter(&mut layouter);
+    }
+    let out = edit.show(ui);
+    let mut resp = out.response;
+    if variable {
+        track_variables(ui, &resp, &out.galley, out.galley_pos);
+        insert_menu(&mut resp, text);
+        return resp;
+    }
+    // The response covers the text; the eye sits in the margin next to it.
+    let eye = Rect::from_min_max(
+        egui::pos2(resp.rect.max.x + 4.0, resp.rect.min.y - 6.0),
+        resp.rect.max + vec2(34.0, 6.0),
+    );
+    let tip = if *shown { "Hide password" } else { "Show password" };
+    let button = ui
+        .interact(eye, resp.id.with("eye"), Sense::click())
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let icon = if *shown { Icon::EyeOff } else { Icon::Eye };
+    let color = if button.hovered() { c::TEXT } else { c::MUTED };
+    paint(ui.painter(), icon, eye.center(), color);
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "password-eye", eye);
+    if button.clicked() {
+        *shown = !*shown;
+    }
+    resp
+}
+
 /// Single-line mono input that renders `{{variables}}` in accent.
 pub fn input_with_vars(ui: &mut Ui, text: &mut String, width: f32, hint: &str, size: f32) -> Response {
     let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
         let job = highlight_inline(s, font::mono(size), c::TEXT);
         ui.fonts(|f| f.layout_job(job))
     };
-    ui.add(
-        TextEdit::singleline(text)
-            .font(font::mono(size))
-            .desired_width(width)
-            .margin(Margin::symmetric(10, 6))
-            .hint_text(egui::RichText::new(hint).color(c::DIM))
-            .layouter(&mut layouter),
-    )
+    let out = TextEdit::singleline(text)
+        .font(font::mono(size))
+        .desired_width(width)
+        .margin(Margin::symmetric(10, 6))
+        .hint_text(egui::RichText::new(hint).color(c::DIM))
+        .layouter(&mut layouter)
+        .show(ui);
+    let mut resp = out.response;
+    track_variables(ui, &resp, &out.galley, out.galley_pos);
+    insert_menu(&mut resp, text);
+    resp
 }
 
 /// Width of [`unit_input`], so a column of them lines up.
@@ -135,8 +191,17 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
     if resp.changed() {
         text.clone_from(&draft);
     }
-    if resp.gained_focus() {
-        // Clicking in selects the number, so typing replaces it.
+    // Clicking in selects the number, so typing replaces it. That waits for the
+    // release: while the button is down egui moves the selection with the
+    // pointer. A pointer that moves is selecting a part, and is left alone.
+    let select_id = draft_id.with("select");
+    let (down, moved) = ui.input(|i| {
+        let p = &i.pointer;
+        let path = p.press_origin().zip(p.latest_pos());
+        (p.any_down(), path.is_some_and(|(from, to)| from.distance(to) > 6.0))
+    });
+    let entering = resp.gained_focus() || ui.data(|d| d.get_temp(select_id)).unwrap_or(false);
+    if entering && !down {
         if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
             let all = egui::text::CCursorRange::two(
                 egui::text::CCursor::new(0),
@@ -146,8 +211,11 @@ pub fn unit_input(ui: &mut Ui, text: &mut String, unit: &str, hint: &str) -> Res
             state.store(ui.ctx(), resp.id);
         }
     }
-    let focused = resp.has_focus(); // not inside `data_mut`: both lock the context
+    // `resp.has_focus()` is false while another window is in front; the draft
+    // must outlive that. (Not inside `data_mut`: both lock the context.)
+    let focused = ui.memory(|m| m.has_focus(resp.id));
     ui.data_mut(|d| {
+        d.insert_temp(select_id, entering && down && !moved);
         if focused {
             d.insert_temp(draft_id, draft);
         } else {
@@ -194,4 +262,123 @@ pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&m
     ui.painter()
         .hline(r.x_range(), ui.cursor().min.y + 2.0, stroke(1.0, c::LINE));
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Event, Key, Modifiers, PointerButton, Pos2};
+
+    /// A number field as Settings uses it: only a number that parses is kept.
+    struct Field {
+        ctx: egui::Context,
+        value: u32,
+        window_focused: bool,
+    }
+
+    impl Field {
+        fn new(value: u32) -> Self {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install(&ctx);
+            let mut field = Self {
+                ctx,
+                value,
+                window_focused: true,
+            };
+            field.frame(vec![]);
+            field
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                focused: self.window_focused,
+                events,
+                ..Default::default()
+            };
+            let value = &mut self.value;
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let mut text = value.to_string();
+                    if unit_input(ui, &mut text, "s", "").changed() {
+                        if let Ok(v) = text.parse() {
+                            *value = v;
+                        }
+                    }
+                });
+            });
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+
+        /// A person's click: the button stays down for a few frames.
+        fn click(&mut self, pos: Pos2) {
+            self.button(pos, true);
+            self.frame(vec![]);
+            self.frame(vec![]);
+            self.button(pos, false);
+            self.frame(vec![]);
+        }
+
+        fn backspace(&mut self) {
+            self.frame(vec![Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.frame(vec![]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                self.frame(vec![Event::Text(c.to_string())]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_selects_the_number_wherever_it_lands() {
+        // Before the first digit, between the digits, after the last one.
+        for x in [3.0, 18.0, 60.0] {
+            let mut field = Field::new(20);
+            field.click(pos2(x, 15.0));
+            field.type_text("35");
+            assert_eq!(field.value, 35, "clicked at {x}");
+        }
+    }
+
+    #[test]
+    fn an_emptied_field_stays_empty_while_another_window_is_in_front() {
+        let mut field = Field::new(20);
+        field.click(pos2(60.0, 15.0));
+        field.backspace();
+        field.window_focused = false;
+        field.frame(vec![]);
+        field.window_focused = true;
+        field.frame(vec![]);
+        field.type_text("30");
+        assert_eq!(field.value, 30);
+    }
+
+    #[test]
+    fn dragging_still_selects_a_part() {
+        let mut field = Field::new(20);
+        field.button(pos2(60.0, 15.0), true);
+        field.frame(vec![Event::PointerMoved(pos2(18.0, 15.0))]);
+        field.button(pos2(18.0, 15.0), false);
+        field.type_text("5");
+        assert_eq!(field.value, 25);
+    }
 }

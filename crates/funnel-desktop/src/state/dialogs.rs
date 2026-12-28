@@ -12,6 +12,11 @@ pub enum Dialog {
         method: String,
         env: String,
     },
+    /// Scripts nobody on this computer wrote or approved yet.
+    ApproveScripts {
+        tab: TabId,
+        scripts: Vec<(funnel_domain::ScriptStage, String)>,
+    },
     Palette(PaletteState),
     Rename(RenameDialog),
     Shortcuts,
@@ -45,6 +50,26 @@ pub enum Dialog {
     CloseExample(TabId),
     /// Right-click › Capture to variable… on a line of a JSON response.
     SaveVariable(SaveVariableDialog),
+    /// `</> cURL`: the request as a command.
+    Command(CommandDialog),
+    /// Metadata › Presets ▾ › Manage presets…
+    MetadataPresets(MetadataPresetsDialog),
+}
+
+pub struct CommandDialog {
+    /// `cURL` or `grpcurl`.
+    pub tool: &'static str,
+    pub command: String,
+    /// What to know before using it.
+    pub notes: Vec<String>,
+}
+
+/// The presets being edited; they replace the saved ones on Save.
+pub struct MetadataPresetsDialog {
+    pub presets: Vec<funnel_domain::MetadataPreset>,
+    pub selected: usize,
+    /// Put the keyboard in the name field on the next frame.
+    pub focus_name: bool,
 }
 
 /// Save one value of a response into a variable of the active environment.

@@ -34,18 +34,23 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
         RunState::Done(r) => Some(r.body.clone()),
         _ => None,
     };
+    let tests_label = match tab.view.scripts.score() {
+        (_, 0) if tab.view.scripts.failed() => "Tests · error".to_string(),
+        (_, 0) => "Tests".to_string(),
+        (passed, all) => format!("Tests {passed}/{all}"),
+    };
     pane_header(
         ui,
         |ui| {
-            tab_strip(
-                ui,
-                &mut tab.view.response_pane,
-                &[
-                    TabItem::new(ResponsePane::Body, if grpc { "Response" } else { "Body" }),
-                    TabItem::new(ResponsePane::Headers, if grpc { "Trailers" } else { "Headers" }).count(header_count),
-                    TabItem::new(ResponsePane::Timing, "Timing"),
-                ],
-            );
+            let mut tabs = vec![
+                TabItem::new(ResponsePane::Body, if grpc { "Response" } else { "Body" }),
+                TabItem::new(ResponsePane::Headers, if grpc { "Trailers" } else { "Headers" }).count(header_count),
+                TabItem::new(ResponsePane::Timing, "Timing"),
+            ];
+            if !tab.view.scripts.is_empty() {
+                tabs.push(TabItem::new(ResponsePane::Tests, &tests_label).check(!tab.view.scripts.failed()));
+            }
+            tab_strip(ui, &mut tab.view.response_pane, &tabs);
         },
         |ui| {
             // Right to left: the layout buttons sit in the corner, Copy before them.
@@ -83,14 +88,16 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     );
 
     let rect = ui.available_rect_before_wrap();
-    let footer_h = 36.0;
+    // Its links need a response or an error; without either there is no row.
+    let has_footer = matches!(tab.view.run, RunState::Done(_) | RunState::Failed(_));
+    let footer_h = if has_footer { 36.0 } else { 0.0 };
     let content = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - footer_h));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content.shrink2(vec2(PAD as f32, 12.0))));
     child.spacing_mut().item_spacing.y = 10.0;
     match &tab.view.run {
         RunState::Idle => idle(&mut child),
         RunState::Sending { started, phases, .. } => {
-            let host = cx.envs.scope().interpolate(&target_host(tab)).0;
+            let host = cx.envs.scope().preview().interpolate(&target_host(tab)).0;
             sending(&mut child, &host, *started, phases, cx.settings, tab_id, out)
         }
         RunState::Done(_) | RunState::Failed(_) => {}
@@ -103,11 +110,15 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             view.response_pane,
             (&mut view.banner_closed, &mut view.banner_since),
             view.show_full_body,
+            &view.scripts,
             &tab.draft,
             cx,
             tab_id,
             out,
         ),
+        RunState::Failed(_) if view.response_pane == ResponsePane::Tests => {
+            super::scripts::results(&mut child, &view.scripts)
+        }
         RunState::Failed(err) => {
             let err = err.clone();
             failed(
@@ -125,6 +136,10 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
     }
 
     // Footer actions.
+    if !has_footer {
+        ui.allocate_rect(rect, Sense::hover());
+        return;
+    }
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - footer_h), rect.max);
     ui.painter().hline(footer.x_range(), footer.min.y, stroke(1.0, c::LINE));
     let mut f = ui.new_child(
@@ -133,13 +148,6 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>, tab_id: 
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     f.spacing_mut().item_spacing.x = 16.0;
-    if grpc {
-        if small_link(&mut f, "Copy as grpcurl", c::SOFT).clicked() {
-            out.push(Action::CopyAsGrpcurl(tab_id));
-        }
-    } else if small_link(&mut f, "Copy as cURL", c::SOFT).clicked() {
-        out.push(Action::CopyAsCurl(tab_id));
-    }
     if body.is_some() && small_link(&mut f, "Save to file", c::SOFT).clicked() {
         out.push(Action::SaveResponse(tab_id));
     }
@@ -385,6 +393,7 @@ fn done(
     pane: ResponsePane,
     (closed, since): (&mut bool, &mut Option<Instant>),
     full: bool,
+    scripts: &funnel_domain::ScriptReport,
     request: &funnel_domain::Request,
     cx: &Cx,
     tab_id: TabId,
@@ -475,6 +484,7 @@ fn done(
             });
         }
         ResponsePane::Timing => timing(ui, &resp.timing),
+        ResponsePane::Tests => super::scripts::results(ui, scripts),
     }
 }
 
@@ -610,7 +620,7 @@ fn unauthorized(
         for f in fields {
             for seg in funnel_domain::variables::segments(f) {
                 if let funnel_domain::Segment::Var { name, .. } = seg {
-                    if !names.iter().any(|n| n == name) {
+                    if !funnel_domain::variables::is_dynamic(name) && !names.iter().any(|n| n == name) {
                         names.push(name.to_string());
                     }
                 }

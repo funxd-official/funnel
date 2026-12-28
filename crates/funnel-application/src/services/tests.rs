@@ -2,7 +2,7 @@
 //! checks each response, carries captured values to later steps, and keeps
 //! the reports.
 
-use super::requests::{RequestService, SendContext};
+use super::requests::{RequestService, SendContext, Sent};
 use crate::ports::{StorageResult, TestRepository};
 use chrono::Utc;
 use funnel_domain::testing::{CaseOutcome, CaseResult, RunId, SuiteId};
@@ -113,7 +113,11 @@ impl TestService {
                         // The request's own Capture rules feed later steps
                         // too, like captures (the environment itself is left alone).
                         let saves = r.captures.clone();
-                        let result = self.requests.send_quietly(r, step_ctx).await;
+                        let Sent { result, scripts } = self.requests.send_quietly(r, step_ctx).await;
+                        // So do the variables its scripts set.
+                        for (name, value) in &scripts.environment {
+                            scope.set(name, value);
+                        }
                         if let Ok(response) = &result {
                             for saved in funnel_domain::env_save::run(&saves, response) {
                                 if let funnel_domain::env_save::SaveOutcome::Saved { variable, value } = saved {
@@ -126,7 +130,10 @@ impl TestService {
                                 }
                             }
                         }
-                        CaseResult::from_response(i, iteration, &name, &badge, &step.assertions, &result)
+                        let mut case =
+                            CaseResult::from_response(i, iteration, &name, &badge, &step.assertions, &result);
+                        case.add_scripts(&scripts, result.as_ref().ok());
+                        case
                     }
                 };
                 broken |= case.outcome == CaseOutcome::Failed;
@@ -145,13 +152,13 @@ mod runner_tests {
     use super::*;
     use crate::ports::{
         GrpcTransport, HistoryRepository, HttpTransport, PreparedGrpc, PreparedHttp, ProgressSink, ProtoRegistry,
-        ProtoSchema, SchemaIssue, WsConnection, WsEventSink, WsTransport,
+        ProtoSchema, SchemaIssue, ScriptInput, ScriptOutput, ScriptRunner, WsConnection, WsEventSink, WsTransport,
     };
     use crate::services::history::HistoryService;
     use async_trait::async_trait;
     use funnel_domain::testing::{Assertion, Capture, Op, Target, TestStep};
     use funnel_domain::{
-        CollectionId, HistoryEntry, HttpRequest, RequestError, Response, ResponseStatus, Settings, Timing,
+        CollectionId, HistoryEntry, HttpRequest, RequestError, Response, ResponseStatus, ScriptTest, Settings, Timing,
         VariableScope,
     };
     use std::path::PathBuf;
@@ -228,6 +235,142 @@ mod runner_tests {
         }
     }
 
+    /// "Runs" `set NAME VALUE`, `url URL`, `test NAME` / `test! NAME` and
+    /// `fail` lines; `untrusted` is never approved.
+    struct FakeScripts;
+
+    #[async_trait]
+    impl ScriptRunner for FakeScripts {
+        async fn run(&self, input: ScriptInput) -> ScriptOutput {
+            let mut out = ScriptOutput {
+                request: input.request,
+                ..Default::default()
+            };
+            for line in input.code.lines() {
+                let words: Vec<&str> = line.split(' ').collect();
+                match words.as_slice() {
+                    ["set", name, value] => out.environment.push((name.to_string(), value.to_string())),
+                    ["url", url] => out.request.url = url.to_string(),
+                    ["body", body] => out.request.body = body.to_string(),
+                    ["test", name] => out.run.tests.push(ScriptTest {
+                        name: name.to_string(),
+                        error: None,
+                    }),
+                    ["test!", name] => out.run.tests.push(ScriptTest {
+                        name: name.to_string(),
+                        error: Some("no".into()),
+                    }),
+                    _ => out.run.error = Some(format!("can't {line}")),
+                }
+            }
+            out
+        }
+        fn is_trusted(&self, code: &str) -> bool {
+            code != "untrusted"
+        }
+        fn trust(&self, _: &str) {}
+        fn toolchain(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn service() -> Arc<RequestService> {
+        Arc::new(RequestService::new(
+            Arc::new(FakeHttp),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(HistoryService::new(Arc::new(MemoryHistory::default()), 30)),
+            Arc::new(FakeScripts),
+        ))
+    }
+
+    fn context() -> SendContext {
+        SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pre_request_script_feeds_the_send_it_belongs_to() {
+        let mut me = get("Me", "http://api/{{path}}");
+        me.scripts.pre_request = "set path nope\nset t abc\nurl http://api/me?t={{t}}".into();
+        me.scripts.post_response = "test named".into();
+        let sent = service().send_quietly(me, context()).await;
+        assert!(sent.result.unwrap().status.is_success());
+        assert_eq!(sent.scripts.environment.len(), 2);
+        assert_eq!(sent.scripts.score(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_when_a_script_fails_or_is_not_approved() {
+        for (pre, post, why) in [
+            ("explode", "", "can't explode"),
+            ("untrusted", "", "pre-request script isn't approved"),
+            ("", "untrusted", "post-response script isn't approved"),
+        ] {
+            let mut login = get("Login", "http://api/login");
+            login.scripts.pre_request = pre.into();
+            login.scripts.post_response = post.into();
+            let error = service().send_quietly(login, context()).await.result.unwrap_err();
+            assert!(matches!(error, RequestError::Script(_)));
+            assert!(error.sentence().contains(why), "{}", error.sentence());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_a_script_sets_is_sent_as_json_and_a_form_is_refused() {
+        let mut login = get("Login", "http://api/login");
+        login.scripts.pre_request = "body {\"a\":1}".into();
+        assert!(service().send_quietly(login.clone(), context()).await.result.is_ok());
+        let RequestKind::Http(h) = &mut login.kind else {
+            panic!()
+        };
+        h.body.kind = funnel_domain::BodyKind::Form;
+        let error = service().send_quietly(login, context()).await.result.unwrap_err();
+        assert!(error.sentence().contains("can't replace a Form body"));
+    }
+
+    #[tokio::test]
+    async fn script_variables_and_tests_count_in_a_suite() {
+        let mut login = get("Login", "http://api/login");
+        login.scripts.post_response = "set token abc\ntest ok".into();
+        let me = get("Me", "http://api/me?t={{token}}");
+        let mut bad = get("Again", "http://api/login");
+        bad.scripts.post_response = "test! shape".into();
+        let mut broken = get("Broken script", "http://api/login");
+        broken.scripts.post_response = "explode".into();
+        let c = CollectionId::new();
+        let run_one = |requests: Vec<Request>| async move {
+            let mut suite = TestSuite::new("S");
+            suite.steps = requests.iter().map(|r| TestStep::new(c, r.id)).collect();
+            TestService::new(Arc::new(NoRepo), service())
+                .run(
+                    suite,
+                    requests.into_iter().map(Some).collect(),
+                    context(),
+                    1,
+                    |_| {},
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .cases
+        };
+        let cases = run_one(vec![login, me, bad]).await;
+        use CaseOutcome::*;
+        assert_eq!(
+            cases.iter().map(|c| c.outcome).collect::<Vec<_>>(),
+            [Passed, Passed, Failed]
+        );
+        let last = cases[2].assertions.last().unwrap();
+        assert_eq!((last.description.as_str(), last.actual.as_str()), ("shape", "no"));
+        let cases = run_one(vec![broken]).await;
+        assert_eq!(cases[0].outcome, Failed);
+        assert_eq!(cases[0].error.as_deref(), Some("Post-response script: can't explode"));
+    }
+
     #[derive(Default)]
     struct MemoryHistory(Mutex<Vec<HistoryEntry>>);
 
@@ -283,6 +426,7 @@ mod runner_tests {
             Arc::new(Unused),
             Arc::new(Unused),
             Arc::new(HistoryService::new(history.clone(), 30)),
+            Arc::new(FakeScripts),
         ));
         let service = TestService::new(Arc::new(NoRepo), requests);
 
@@ -346,6 +490,7 @@ mod runner_tests {
             Arc::new(Unused),
             Arc::new(Unused),
             Arc::new(HistoryService::new(Arc::new(MemoryHistory::default()), 30)),
+            Arc::new(FakeScripts),
         ));
         let service = TestService::new(Arc::new(NoRepo), requests);
         let c = CollectionId::new();

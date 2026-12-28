@@ -14,7 +14,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "multipart", "gzip", "cookies"] }
 tonic = { version = "0.12", features = ["tls", "tls-webpki-roots"] }

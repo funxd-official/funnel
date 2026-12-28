@@ -36,9 +36,40 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
     out
 }
 
+/// Variables Funnel makes up by itself, with Postman's names: a new value
+/// each time one is used, so two in one body differ.
+pub const DYNAMIC: [(&str, &str); 5] = [
+    ("$guid", "UUID v4"),
+    ("$randomUUID", "UUID v4"),
+    ("$timestamp", "Unix seconds"),
+    ("$isoTimestamp", "ISO 8601"),
+    ("$randomInt", "0 to 1000"),
+];
+
+pub fn is_dynamic(name: &str) -> bool {
+    DYNAMIC.iter().any(|(n, _)| *n == name)
+}
+
+/// A new random UUID (v4).
+pub fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn dynamic_value(name: &str) -> Option<String> {
+    Some(match name {
+        "$guid" | "$randomUUID" => new_uuid(),
+        "$timestamp" => chrono::Utc::now().timestamp().to_string(),
+        "$isoTimestamp" => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "$randomInt" => (uuid::Uuid::new_v4().as_u128() % 1001).to_string(),
+        _ => return None,
+    })
+}
+
 /// Variable values available for one send (active env + globals).
 #[derive(Clone, Debug, Default)]
 pub struct VariableScope {
+    /// Leave `{{$guid}}` and the like as written, see [`VariableScope::preview`].
+    keep_dynamic: bool,
     values: HashMap<String, String>,
     secrets: Vec<String>,
 }
@@ -56,6 +87,28 @@ impl VariableScope {
         self.values.insert(name.into(), value);
     }
 
+    /// For showing a request rather than sending it: dynamic variables stay
+    /// as `{{$guid}}` instead of changing on every frame.
+    pub fn preview(mut self) -> Self {
+        self.keep_dynamic = true;
+        self
+    }
+
+    /// Every variable with a value.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// A value a script (or an earlier step) set; it stays secret when the
+    /// variable was, or when its name says so.
+    pub fn set(&mut self, name: &str, value: &str) {
+        let was_secret = self.get(name).is_some_and(|v| self.secrets.iter().any(|s| s == v));
+        self.insert(name, value, was_secret || crate::environment::looks_secret(name));
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str).filter(|v| !v.is_empty())
     }
@@ -70,6 +123,10 @@ impl VariableScope {
                 Segment::Text(t) => out.push_str(t),
                 Segment::Var { raw, name } => match self.get(name) {
                     Some(v) => out.push_str(v),
+                    None if is_dynamic(name) => match dynamic_value(name).filter(|_| !self.keep_dynamic) {
+                        Some(v) => out.push_str(&v),
+                        None => out.push_str(raw),
+                    },
                     None => {
                         out.push_str(raw);
                         if !missing.iter().any(|m| m == name) {
@@ -128,6 +185,45 @@ mod tests {
         let (out, missing) = scope.interpolate("{{api}}/v2/{{ id }}");
         assert_eq!(out, "https://x.dev/v2/{{ id }}");
         assert_eq!(missing, ["id"]);
+    }
+
+    #[test]
+    fn dynamic_variables_are_new_each_time() {
+        let scope = VariableScope::new();
+        let (out, missing) = scope.interpolate("{{$guid}} {{ $randomUUID }}");
+        assert!(missing.is_empty());
+        let ids: Vec<&str> = out.split(' ').collect();
+        assert_ne!(ids[0], ids[1]);
+        for id in ids {
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        }
+        let int: u32 = scope.interpolate("{{$randomInt}}").0.parse().unwrap();
+        assert!(int <= 1000);
+        for (name, _) in DYNAMIC {
+            assert!(dynamic_value(name).is_some(), "{name}");
+        }
+        assert_eq!(scope.interpolate("{{$nope}}").1, ["$nope"]);
+    }
+
+    #[test]
+    fn a_preview_leaves_dynamic_variables_as_written() {
+        let mut scope = VariableScope::new();
+        scope.insert("a", "1", false);
+        let (out, missing) = scope.preview().interpolate("{{a}} {{$guid}}");
+        assert_eq!(out, "1 {{$guid}}");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn a_secret_set_again_stays_secret() {
+        let mut scope = VariableScope::new();
+        scope.insert("session", "old-secret-value", true);
+        scope.set("session", "new-secret-value");
+        scope.set("access_token", "tok-123456789");
+        scope.set("page", "2");
+        assert!(!scope.mask("new-secret-value tok-123456789").contains("secret-value"));
+        assert!(!scope.mask("tok-123456789").contains("tok-1"));
+        assert_eq!(scope.mask("page 2"), "page 2");
     }
 
     #[test]

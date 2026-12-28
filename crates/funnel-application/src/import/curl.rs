@@ -1,6 +1,6 @@
 //! cURL ↔ request conversion: paste a command to import, "Copy as cURL" to export.
 
-use crate::ports::{PreparedBody, PreparedHttp, PreparedPart};
+use crate::ports::{PreparedBody, PreparedGrpc, PreparedHttp, PreparedPart};
 use funnel_domain::{Auth, Body, BodyKind, HttpMethod, HttpRequest, KeyValue, MultipartField};
 
 pub fn looks_like_curl(text: &str) -> bool {
@@ -137,9 +137,20 @@ pub fn parse(command: &str) -> Result<HttpRequest, String> {
 
 /// "Copy as cURL" for a resolved request.
 pub fn to_curl(p: &PreparedHttp) -> String {
-    let mut parts = vec![format!("curl -X {} {}", p.method, quote(&p.url))];
+    // `-X HEAD` would wait for a body that never comes.
+    let method = match p.method.as_str() {
+        "HEAD" => "--head".to_string(),
+        method => format!("-X {method}"),
+    };
+    let mut parts = vec![format!("curl {method} {}", quote(&p.url))];
     for (k, v) in &p.headers {
-        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+        // `K:` would take the header out; `K;` sends it empty.
+        let header = if v.is_empty() {
+            format!("{k};")
+        } else {
+            format!("{k}: {v}")
+        };
+        parts.push(format!("-H {}", quote(&header)));
     }
     match &p.body {
         PreparedBody::None => {}
@@ -165,6 +176,34 @@ pub fn to_curl(p: &PreparedHttp) -> String {
     if p.follow_redirects {
         parts.push("--location".into());
     }
+    parts.join(" \\\n  ")
+}
+
+/// The same call for `grpcurl`.
+pub fn to_grpcurl(p: &PreparedGrpc) -> String {
+    let mut parts = vec![if p.tls { "grpcurl" } else { "grpcurl -plaintext" }.to_string()];
+    for (k, v) in &p.metadata {
+        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+    }
+    let mut folders = Vec::new();
+    for file in &p.proto_files {
+        // What a server's reflection or an import with folders is kept as.
+        if file.extension().is_some_and(|e| e == "binpb") {
+            parts.push(format!("-protoset {}", quote(&file.display().to_string())));
+        } else if let (Some(folder), Some(name)) = (file.parent(), file.file_name()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+                parts.push(format!("-import-path {}", quote(&folder.display().to_string())));
+            }
+            parts.push(format!("-proto {}", quote(&name.to_string_lossy())));
+        }
+    }
+    parts.push(format!("-d {}", quote(p.message_json.trim())));
+    parts.push(format!(
+        "{} {}",
+        quote(&p.address),
+        quote(&format!("{}/{}", p.service, p.method))
+    ));
     parts.join(" \\\n  ")
 }
 
@@ -309,5 +348,51 @@ mod tests {
         let back = parse(&to_curl(&p)).unwrap();
         assert_eq!(back.url, "https://x.dev/a");
         assert_eq!(back.body.kind, BodyKind::Json);
+    }
+
+    #[test]
+    fn an_empty_header_and_head_survive_the_export() {
+        let p = PreparedHttp {
+            method: "HEAD".into(),
+            url: "https://x.dev/a".into(),
+            headers: vec![("X-Empty".into(), String::new())],
+            body: PreparedBody::None,
+            timeout: std::time::Duration::from_secs(1),
+            follow_redirects: false,
+            verify_tls: true,
+        };
+        assert_eq!(to_curl(&p), "curl --head 'https://x.dev/a' \\\n  -H 'X-Empty;'");
+    }
+
+    #[test]
+    fn grpcurl_has_the_metadata_protos_and_message() {
+        let mut p = PreparedGrpc {
+            address: "localhost:50051".into(),
+            tls: false,
+            proto_files: vec!["/ws/a.proto".into(), "/ws/b.proto".into()],
+            service: "shop.Orders".into(),
+            method: "Get".into(),
+            message_json: r#"{"name": "it's"}"#.into(),
+            metadata: vec![("authorization".into(), "Bearer t".into())],
+            timeout: std::time::Duration::from_secs(1),
+            max_message_bytes: 1,
+        };
+        assert_eq!(
+            to_grpcurl(&p),
+            [
+                "grpcurl -plaintext",
+                "-H 'authorization: Bearer t'",
+                "-import-path '/ws'",
+                "-proto 'a.proto'",
+                "-proto 'b.proto'",
+                r#"-d '{"name": "it'\''s"}'"#,
+                "'localhost:50051' 'shop.Orders/Get'",
+            ]
+            .join(" \\\n  ")
+        );
+        p.tls = true;
+        p.proto_files = vec!["/ws/rs.binpb".into()];
+        let command = to_grpcurl(&p);
+        assert!(command.starts_with("grpcurl \\\n") && command.contains("-protoset '/ws/rs.binpb'"));
     }
 }

@@ -629,6 +629,9 @@ pub struct Request {
     /// response (Capture tab).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<crate::env_save::EnvSave>,
+    /// Go code run before and after a send (Scripts tab; not for WebSocket).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub scripts: crate::scripts::Scripts,
 }
 
 impl Request {
@@ -638,6 +641,7 @@ impl Request {
             name: name.into(),
             kind,
             captures: Vec::new(),
+            scripts: Default::default(),
         }
     }
 

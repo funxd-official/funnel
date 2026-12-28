@@ -244,7 +244,12 @@ fn config(ui: &mut Ui, state: &mut AppState, id: LoadTestId, out: &mut Vec<Actio
                 } else {
                     "options shown for REST"
                 };
-                target_line(ui, &preview.target, &format!("· {kind}"));
+                let scripts = if preview.scripts {
+                    " · its scripts don't run here"
+                } else {
+                    ""
+                };
+                target_line(ui, &preview.target, &format!("· {kind}{scripts}"));
             });
         },
         |ui, out| {

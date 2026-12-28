@@ -13,7 +13,7 @@ pub use services::environments::EnvironmentService;
 pub use services::git::GitService;
 pub use services::history::HistoryService;
 pub use services::load::LoadService;
-pub use services::requests::{RequestService, SendContext};
+pub use services::requests::{RequestService, SendContext, Sent};
 pub use services::settings::SettingsService;
 pub use services::tests::TestService;
 pub use services::workspace::WorkspaceService;

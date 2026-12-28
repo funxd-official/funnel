@@ -13,6 +13,10 @@ pub enum Icon {
     Git,
     Settings,
     Upload,
+    /// A hidden value can be shown.
+    Eye,
+    /// A shown value can be hidden.
+    EyeOff,
 }
 
 pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
@@ -62,6 +66,20 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, color: Color32) {
                 painter.line_segment([p(3.0, y), p(15.0, y)], s);
                 painter.circle_filled(p(knob, y), 2.2, color);
                 painter.circle_filled(p(knob, y), 1.0, Color32::from_rgb(0x10, 0x11, 0x12));
+            }
+        }
+        Icon::Eye | Icon::EyeOff => {
+            // Two shallow arcs that meet in the corners, and the iris.
+            for side in [-1.0, 1.0] {
+                let arc = (0..=12).map(|i| {
+                    let t = i as f32 / 12.0;
+                    p(2.0 + 14.0 * t, 9.0 + side * 4.6 * (t * std::f32::consts::PI).sin())
+                });
+                painter.add(egui::Shape::line(arc.collect(), s));
+            }
+            painter.circle_stroke(center, 2.1, s);
+            if icon == Icon::EyeOff {
+                painter.line_segment([p(3.5, 14.5), p(14.5, 3.5)], s);
             }
         }
         Icon::Upload => {

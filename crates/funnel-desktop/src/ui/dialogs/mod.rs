@@ -1,9 +1,11 @@
 //! Dialogs and overlays. Every one has a × at the top right (rule 7).
 
+mod command;
 mod env_files;
 mod git_connect;
 mod git_flow;
 pub mod import;
+mod metadata_presets;
 pub mod palette;
 mod save_variable;
 pub mod toasts;
@@ -250,6 +252,61 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
                 },
             );
         }
+        Some(Dialog::ApproveScripts { scripts, .. }) => {
+            let subtitle = "This request brings Go code that wasn't written on this computer, for example from Git. \
+                            It runs with your rights: it can read your files and use the network. Read it before you allow it.";
+            close = modal(
+                ctx,
+                "approve_scripts",
+                620.0,
+                "Run this request's scripts?",
+                Some(subtitle),
+                |ui| {
+                    Frame::new()
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 20,
+                            top: 0,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for (stage, code) in scripts.iter() {
+                                let lines = crate::ui::kit::plural(code.lines().count(), "line");
+                                crate::ui::kit::caption(ui, &format!("{} script · {lines}", stage.label()));
+                                Frame::new()
+                                    .fill(c::MAIN)
+                                    .stroke(stroke(1.0, c::LINE))
+                                    .corner_radius(4)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_height((code.lines().count() as f32 * 22.0).clamp(22.0, 220.0));
+                                        crate::ui::kit::code_view(
+                                            ui,
+                                            ("approve", stage),
+                                            code,
+                                            crate::ui::kit::Lang::Go,
+                                        );
+                                    });
+                            }
+                        });
+                    footer(
+                        ui,
+                        |_| {},
+                        |ui| {
+                            if danger_button(ui, "Allow and send").clicked() {
+                                out.push(Action::ApproveScripts);
+                            }
+                            if secondary_button(ui, "Cancel").clicked() {
+                                out.push(Action::CloseDialog);
+                            }
+                        },
+                    );
+                },
+            );
+        }
         Some(Dialog::Rename(r)) => {
             let mut submit = false;
             close = modal(ctx, "rename", 400.0, "Rename", None, |ui| {
@@ -300,6 +357,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, controller: &mut Controll
         }
         Some(Dialog::SaveVariable(d)) => {
             close = save_variable::show(ctx, d, &state.tabs, &state.envs, out);
+        }
+        Some(Dialog::Command(d)) => {
+            close = command::show(ctx, d, out);
+        }
+        Some(Dialog::MetadataPresets(d)) => {
+            close = metadata_presets::show(ctx, d, out);
         }
         Some(Dialog::Palette(_)) => {
             close = palette::show(ctx, state, out);

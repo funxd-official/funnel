@@ -13,6 +13,7 @@ pub const LINE_HEIGHT: f32 = 22.0;
 pub enum Lang {
     Json,
     Xml,
+    Go,
     Plain,
 }
 
@@ -64,6 +65,7 @@ pub fn highlight(text: &str, lang: Lang, font: &FontId) -> LayoutJob {
     match lang {
         Lang::Json => json_tokens(&mut job, text, font),
         Lang::Xml => xml_tokens(&mut job, text, font),
+        Lang::Go => go_tokens(&mut job, text, font),
         Lang::Plain => {
             for seg in segments(text) {
                 match seg {
@@ -151,6 +153,78 @@ fn json_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
     flush(job, plain_start, bytes.len());
 }
 
+const GO_KEYWORDS: [&str; 28] = [
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "false",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "nil",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "true",
+    "type",
+    "var",
+];
+
+/// Go: keywords and numbers in accent, text in success, comments dim, and a
+/// name that is called or selected from (`pm.Test`) in info.
+fn go_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let until = |end: Option<usize>| end.unwrap_or(rest.len());
+        let (len, color) = if rest.starts_with("//") {
+            (until(rest.find('\n')), c::DIM)
+        } else if rest.starts_with("/*") {
+            (until(rest.find("*/").map(|i| i + 2)), c::DIM)
+        } else if first == '`' {
+            (until(rest[1..].find('`').map(|i| i + 2)), c::OK)
+        } else if first == '"' || first == '\'' {
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find(|(_, ch)| {
+                let ends = !escaped && (*ch == first || *ch == '\n');
+                escaped = !escaped && *ch == '\\';
+                ends
+            });
+            (until(end.map(|(i, _)| i + 2)), c::OK)
+        } else if first.is_alphabetic() || first == '_' {
+            let end = until(rest.find(|ch: char| !ch.is_alphanumeric() && ch != '_'));
+            let color = if GO_KEYWORDS.contains(&&rest[..end]) {
+                c::ACCENT
+            } else if rest[end..].starts_with(['.', '(']) {
+                c::INFO
+            } else {
+                c::TEXT
+            };
+            (end, color)
+        } else if first.is_ascii_digit() {
+            let number = |ch: char| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_';
+            (until(rest.find(|ch: char| !number(ch))), c::ACCENT)
+        } else {
+            (first.len_utf8(), c::TEXT)
+        };
+        job.append(&rest[..len], 0.0, fmt(font, color));
+        rest = &rest[len..];
+    }
+}
+
 fn xml_tokens(job: &mut LayoutJob, text: &str, font: &FontId) {
     let mut rest = text;
     while let Some(start) = rest.find('<') {
@@ -188,7 +262,7 @@ pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut Str
                 job.wrap.max_width = wrap;
                 ui.fonts(|f| f.layout_job(job))
             };
-            changed = TextEdit::multiline(text)
+            let out = TextEdit::multiline(text)
                 .id_salt(Id::new(("msg-edit", &id_salt)))
                 .code_editor()
                 .font(font.clone())
@@ -197,9 +271,9 @@ pub fn message_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut Str
                 .desired_width(f32::INFINITY)
                 .min_size(Vec2::new(0.0, height))
                 .layouter(&mut layouter)
-                .show(ui)
-                .response
-                .changed();
+                .show(ui);
+            super::track_variables(ui, &out.response, &out.galley, out.galley_pos);
+            changed = out.response.changed();
         });
     changed
 }
@@ -219,7 +293,7 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
                     let job = highlight(s, lang, &font);
                     ui.fonts(|f| f.layout_job(job))
                 };
-                let out = TextEdit::multiline(text)
+                let mut out = TextEdit::multiline(text)
                     .id_salt(Id::new(("code-edit", &id_salt)))
                     .code_editor()
                     .font(font.clone())
@@ -230,6 +304,11 @@ pub fn code_editor(ui: &mut Ui, id_salt: impl std::hash::Hash, text: &mut String
                     .min_size(Vec2::new(0.0, min_height))
                     .layouter(&mut layouter)
                     .show(ui);
+                ui.data_mut(|d| d.insert_temp(super::insert::editor_key(&id_salt), out.response.id));
+                if lang != Lang::Go {
+                    super::track_variables(ui, &out.response, &out.galley, out.galley_pos);
+                    super::insert::insert_menu(&mut out.response, text);
+                }
                 changed = out.response.changed();
                 let mut line = 1;
                 let mut new_line = true;
@@ -409,4 +488,24 @@ fn selectable_view(ui: &mut Ui, id: Id, text: &str, lang: Lang, mut menu: Option
                 menu(ui, line);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_colouring_keeps_every_character() {
+        let font = FontId::monospace(12.0);
+        for code in [
+            "pm.Test(\"a \\\" b\", func(t *pm.T) { t.Equal(200, `x`) }) // é",
+            "\"never closed\nx := 'é'",
+            "/* open",
+            "`open",
+            "\"\\",
+            "é := 0x1F_0 + 1.5",
+        ] {
+            assert_eq!(highlight(code, Lang::Go, &font).text, code);
+        }
+    }
 }

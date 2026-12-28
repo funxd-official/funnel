@@ -5,7 +5,8 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{GrpcPane, Tab};
 use crate::ui::kit::{
-    banner, code_editor, highlight_inline, kv_table, small_link, tab_strip, BannerKind, KvColumns, Lang, TabItem,
+    banner, code_editor, highlight_inline, insert_button, kv_table, small_link, tab_strip, track_variables, BannerKind,
+    KvColumns, Lang, TabItem,
 };
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Sense, StrokeKind, Ui};
@@ -50,12 +51,14 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     };
     let mut picked = None;
     let mut reload = false;
+    let mut show_command = false;
     let example = tab.example.as_deref().map(|e| &e.editor);
     let save = common::request_bar(ui, sending, &mut on_send, example, |ui| {
         let total = ui.available_width() - 76.0 - 20.0;
         labeled(ui, "Server & method", None, |ui| {
             // One field, as in the mock: `{{host}} / orders.v1.OrderService / CreateOrder`.
             let (field, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
+            show_command = common::command_link(ui, field, "grpcurl");
             let bg = ui.painter().add(egui::Shape::Noop);
             // The address takes what it needs (within limits); service / method get the rest.
             let text_w = ui
@@ -77,16 +80,18 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
                 let job = highlight_inline(s, font::mono(13.0), c::TEXT);
                 ui.fonts(|f| f.layout_job(job))
             };
-            let resp = ui.put(
-                addr,
-                egui::TextEdit::singleline(&mut req.address)
+            let resp = ui.put(addr, |ui: &mut Ui| {
+                let out = egui::TextEdit::singleline(&mut req.address)
                     .frame(false)
                     .font(font::mono(13.0))
                     .margin(egui::Margin::symmetric(10, 6))
                     .desired_width(addr_w - 20.0)
                     .hint_text(egui::RichText::new("localhost:50051").color(c::DIM))
-                    .layouter(&mut layouter),
-            );
+                    .layouter(&mut layouter)
+                    .show(ui);
+                track_variables(ui, &out.response, &out.galley, out.galley_pos);
+                out.response
+            });
             ui.painter().text(
                 pos2(addr.max.x + 4.0, field.center().y),
                 Align2::CENTER_CENTER,
@@ -131,6 +136,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     });
     if save {
         out.push(Action::SaveExampleTab(tab_id));
+    }
+    if show_command {
+        out.push(Action::ShowCommand(tab_id));
     }
     if reload {
         out.push(Action::ReloadSchema(crate::controller::ReloadFrom::Tab(tab_id)));
@@ -249,6 +257,58 @@ fn method_picker(
     picked
 }
 
+/// "Presets ▾" of the Metadata pane.
+fn presets_menu(
+    ui: &mut Ui,
+    rows: &mut Vec<funnel_domain::KeyValue>,
+    json: &mut Option<crate::state::KvJson>,
+    cx: &Cx,
+    out: &mut Vec<Action>,
+) {
+    use crate::ui::shell::menu;
+    let resp = small_link(ui, "Presets ▾", c::SOFT).on_hover_text("Fill in a saved set of metadata");
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "presets", resp.rect);
+    let popup = ui.make_persistent_id("metadata_presets");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let presets = &cx.settings.metadata_presets;
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for preset in presets {
+                let mut name: String = preset.name.chars().take(26).collect();
+                if name.len() < preset.name.len() {
+                    name.push('…');
+                }
+                let keys = if preset.is_applied(rows) {
+                    "in use".to_string()
+                } else {
+                    crate::ui::kit::plural(preset.filled().count(), "key")
+                };
+                if menu::item(ui, &name, &keys, true) {
+                    preset.apply(rows);
+                    if let Some(json) = json.as_mut() {
+                        json.text = funnel_domain::kv_to_json(rows);
+                        json.error = None;
+                    }
+                }
+            }
+        });
+        if !presets.is_empty() {
+            menu::sep(ui);
+        }
+        let current: Vec<_> = rows.iter().filter(|r| !r.key.trim().is_empty()).cloned().collect();
+        if menu::item(ui, "Save as preset…", "", !current.is_empty()) {
+            out.push(Action::OpenMetadataPresets(Some(current)));
+        }
+        if menu::item(ui, "Manage presets…", "", true) {
+            out.push(Action::OpenMetadataPresets(None));
+        }
+    });
+}
+
 fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     let tab_id = tab.id;
     let Tab {
@@ -256,7 +316,12 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
     } = tab;
     // An example's request: its tabs can be looked at, nothing changed.
     let read_only = example.is_some();
-    let funnel_domain::Request { kind, captures, .. } = draft;
+    let funnel_domain::Request {
+        kind,
+        captures,
+        scripts,
+        ..
+    } = draft;
     let RequestKind::Grpc(req) = kind else {
         return;
     };
@@ -275,6 +340,7 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     TabItem::new(GrpcPane::Message, "Message"),
                     TabItem::new(GrpcPane::Metadata, "Metadata").count(metadata),
                     TabItem::new(GrpcPane::Auth, "Auth").check(req.auth.is_set()),
+                    TabItem::new(GrpcPane::Scripts, "Scripts").count(scripts.count()),
                     TabItem::new(GrpcPane::Options, "Options"),
                     TabItem::new(GrpcPane::Capture, "Capture").count(super::http::active_saves(captures)),
                 ],
@@ -284,9 +350,11 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
             if on_message {
                 format_clicked = small_link(ui, "Format", c::SOFT).clicked();
                 fill_example = small_link(ui, "Fill example", c::SOFT).clicked();
+                insert_button(ui, ("grpc_msg", tab_id.0), &mut req.message);
             }
             if on_metadata {
                 super::common::kv_mode_switch(ui, &req.metadata, &mut view.kv_json);
+                presets_menu(ui, &mut req.metadata, &mut view.kv_json, cx, out);
             }
         },
     );
@@ -367,7 +435,15 @@ fn left_pane(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
         GrpcPane::Auth => {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 padded(ui, |ui| {
-                    auth_editor(ui, &mut req.auth, None, &cx.envs.scope());
+                    let scope = cx.envs.scope().preview();
+                    auth_editor(ui, &mut req.auth, None, &scope, &mut view.show_password);
+                });
+            });
+        }
+        GrpcPane::Scripts => {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                padded(ui, |ui| {
+                    super::scripts::editor(ui, tab_id, scripts, &mut view.script_stage, cx.go, out);
                 });
             });
         }

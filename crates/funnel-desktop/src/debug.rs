@@ -504,6 +504,43 @@ impl Screenshot {
                     tab.view.http_pane = crate::state::HttpPane::Auth;
                 }
             }
+            // script:pre|post:FILE — typed into the Scripts tab; foreignscript:… —
+            // as if Git had brought it.
+            s if s.starts_with("script:") || s.starts_with("foreignscript:") => {
+                use funnel_domain::ScriptStage;
+                let mut parts = s.splitn(3, ':');
+                let typed = parts.next() == Some("script");
+                let stage = match parts.next() {
+                    Some("pre") => ScriptStage::PreRequest,
+                    _ => ScriptStage::PostResponse,
+                };
+                let code = std::fs::read_to_string(parts.next().unwrap_or_default()).unwrap_or_default();
+                if let Some(tab) = state.active_tab_mut() {
+                    let before = std::mem::replace(tab.draft.scripts.get_mut(stage), code);
+                    tab.view.script_stage = stage;
+                    tab.view.http_pane = crate::state::HttpPane::Scripts;
+                    tab.view.grpc_pane = crate::state::GrpcPane::Scripts;
+                    if typed {
+                        out.push(Action::ScriptTyped {
+                            tab: tab.id,
+                            stage,
+                            before,
+                        });
+                    }
+                }
+            }
+            "approvescripts" => out.push(Action::ApproveScripts),
+            // bodypane — a JSON body, its tab open.
+            "bodypane" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.http_pane = crate::state::HttpPane::Body;
+                }
+            }
+            "testspane" => {
+                if let Some(tab) = state.active_tab_mut() {
+                    tab.view.response_pane = crate::state::ResponsePane::Tests;
+                }
+            }
             // authclash — Basic in Auth and a saved Authorization header (Postman).
             "authclash" => {
                 if let Some(tab) = state.active_tab_mut() {
@@ -1149,6 +1186,9 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         ),
         Some(Dialog::Delete(d)) => format!("delete \"{}\" impact={:?}", d.title, d.impact),
         Some(Dialog::ConfirmProduction { method, env, .. }) => format!("confirm-production {method} {env}"),
+        Some(Dialog::ApproveScripts { scripts, .. }) => format!("approve-scripts {}", scripts.len()),
+        Some(Dialog::Command(d)) => format!("command {} notes={:?} {:?}", d.tool, d.notes, d.command),
+        Some(Dialog::MetadataPresets(d)) => format!("metadata-presets {} selected={}", d.presets.len(), d.selected),
         Some(Dialog::Palette(_)) => "palette".into(),
         Some(Dialog::Rename(r)) => format!("rename \"{}\"", r.name),
         Some(Dialog::Shortcuts) => "shortcuts".into(),
@@ -1357,6 +1397,22 @@ fn dump(state: &AppState, ctx: &egui::Context) {
         _ => Vec::new(),
     });
     lines.push(format!("auth_missing={:?}", auth_missing.unwrap_or_default()));
+    if let Some(t) = state.active_tab() {
+        lines.push(format!("password_shown={}", t.view.show_password));
+        lines.push(format!("script_tests={:?}", t.view.scripts.tests().collect::<Vec<_>>()));
+        lines.push(format!(
+            "script_runs={:?}",
+            t.view
+                .scripts
+                .runs()
+                .map(|(s, r)| (s, r.console.clone(), r.error.clone()))
+                .collect::<Vec<_>>()
+        ));
+        if let funnel_domain::RequestKind::Http(h) = &t.draft.kind {
+            lines.push(format!("body_json={:?}", h.body.json));
+        }
+    }
+    lines.push(format!("go={:?}", state.go));
     lines.push(format!(
         "status_shown={}",
         state.status.kind != crate::state::StatusKind::Busy || !state.progress_in_dialog()
@@ -1378,6 +1434,19 @@ fn dump(state: &AppState, ctx: &egui::Context) {
             .active_tab()
             .and_then(|t| t.example.as_ref())
             .map(|e| e.editor.draft.name.clone())
+    ));
+    lines.push(format!(
+        "variable_values={:?}",
+        state
+            .envs
+            .variables
+            .iter()
+            .map(|v| format!("{}={}", v.name, v.effective(state.envs.active)))
+            .collect::<Vec<_>>()
+    ));
+    lines.push(format!(
+        "variable_tip={:?}",
+        ctx.data(|d| d.get_temp::<String>(egui::Id::new("variable_tip")))
     ));
     lines.push(format!(
         "tree_guide={:?}",

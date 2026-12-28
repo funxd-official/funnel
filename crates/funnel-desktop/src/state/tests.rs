@@ -65,6 +65,8 @@ pub struct LoadPreview {
     /// Why it can't run yet (missing variable…).
     pub problem: Option<String>,
     pub grpc: bool,
+    /// The request has scripts, which a load test doesn't run.
+    pub scripts: bool,
 }
 
 impl LoadState {

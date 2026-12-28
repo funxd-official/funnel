@@ -194,7 +194,7 @@ fn test_variables(state: &AppState, run: &funnel_domain::TestRun) -> Vec<String>
         let text = serde_json::to_string(&request.kind).unwrap_or_default();
         for seg in funnel_domain::variables::segments(&text) {
             if let funnel_domain::Segment::Var { name, .. } = seg {
-                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                if !name.is_empty() && !funnel_domain::variables::is_dynamic(name) && !names.iter().any(|n| n == name) {
                     names.push(name.to_string());
                 }
             }

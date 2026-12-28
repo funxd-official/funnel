@@ -1,6 +1,6 @@
 use super::ws::WsSession;
 use funnel_application::ports::{Phase, SchemaIssue};
-use funnel_domain::{CollectionId, Request, RequestError, RequestId, Response};
+use funnel_domain::{CollectionId, Request, RequestError, RequestId, Response, ScriptReport, ScriptStage};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,6 +13,7 @@ pub enum HttpPane {
     Headers,
     Body,
     Auth,
+    Scripts,
     Options,
     Capture,
 }
@@ -23,6 +24,7 @@ pub enum GrpcPane {
     Message,
     Metadata,
     Auth,
+    Scripts,
     Options,
     Capture,
 }
@@ -33,6 +35,18 @@ pub enum ResponsePane {
     Body,
     Headers,
     Timing,
+    /// What the request's scripts did; there when it has some.
+    Tests,
+}
+
+/// The computer's Go, which scripts run with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GoStatus {
+    #[default]
+    Unknown,
+    Checking,
+    Missing,
+    Found(String),
 }
 
 pub enum RunState {
@@ -70,6 +84,14 @@ pub struct RequestView {
     pub methods_from: Option<Vec<std::path::PathBuf>>,
     /// Headers / metadata shown as JSON instead of the table (`None`: table).
     pub kv_json: Option<KvJson>,
+    /// The Auth tab's password is readable (this tab only, never saved).
+    pub show_password: bool,
+    pub script_stage: ScriptStage,
+    /// Scripts written here rather than brought by Git or an import, by
+    /// stage; they need no approval to run.
+    pub typed_scripts: [Option<String>; 2],
+    /// What the scripts of the last send did.
+    pub scripts: ScriptReport,
 }
 
 /// Key–value rows being edited as a JSON object.
@@ -98,6 +120,10 @@ impl Default for RequestView {
             methods: Vec::new(),
             methods_from: None,
             kv_json: None,
+            show_password: false,
+            script_stage: ScriptStage::default(),
+            typed_scripts: Default::default(),
+            scripts: ScriptReport::default(),
         }
     }
 }

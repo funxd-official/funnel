@@ -66,6 +66,8 @@ pub struct Settings {
     pub update_installing: Option<String>,
     /// Where the last report was saved (the Save dialog opens there).
     pub report_folder: Option<PathBuf>,
+    /// Metadata › Presets ▾ of a gRPC request (this computer only).
+    pub metadata_presets: Vec<crate::presets::MetadataPreset>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -153,6 +155,7 @@ impl Default for Settings {
             update_last_checked: None,
             update_installing: None,
             report_folder: None,
+            metadata_presets: Vec::new(),
         }
     }
 }

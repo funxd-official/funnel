@@ -1,6 +1,8 @@
 use super::buttons::small_link;
 use super::code::highlight_inline;
 use super::controls::checkbox;
+use super::insert::insert_menu;
+use super::variable_tip::track_variables;
 use crate::ui::theme::{c, font, stroke};
 use egui::{pos2, vec2, Align2, Id, Margin, Rect, Sense, StrokeKind, TextEdit, Ui};
 use funnel_domain::{kv_from_json, KeyValue};
@@ -125,7 +127,7 @@ pub fn kv_table(
             "key",
         );
         let value_color = if row.enabled { c::TEXT } else { c::DIM };
-        changed |= cell(
+        changed |= value_cell(
             ui,
             id.with(("v", i)),
             &mut row.value,
@@ -190,23 +192,40 @@ pub fn kv_table(
 
 /// One editable cell of a table, monospace with `{{variables}}` highlighted.
 pub fn cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Color32, hint: &str) -> bool {
+    cell_response(ui, id, text, rect, color, hint).changed()
+}
+
+/// A [`cell`] for text that is sent: a right-click inserts a UUID and the like.
+fn value_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, color: egui::Color32, hint: &str) -> bool {
+    let mut resp = cell_response(ui, id, text, rect, color, hint);
+    insert_menu(&mut resp, text);
+    resp.changed()
+}
+
+fn cell_response(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    rect: Rect,
+    color: egui::Color32,
+    hint: &str,
+) -> egui::Response {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
     let mut layouter = |ui: &Ui, s: &str, _w: f32| {
         let job = highlight_inline(s, font::mono(font::BODY), color);
         ui.fonts(|f| f.layout_job(job))
     };
-    child
-        .add(
-            TextEdit::singleline(text)
-                .id(id)
-                .frame(false)
-                .margin(Margin::symmetric(8, 5))
-                .desired_width(rect.width() - 4.0)
-                .font(font::mono(font::BODY))
-                .hint_text(egui::RichText::new(hint).color(c::DIM))
-                .layouter(&mut layouter),
-        )
-        .changed()
+    let out = TextEdit::singleline(text)
+        .id(id)
+        .frame(false)
+        .margin(Margin::symmetric(8, 5))
+        .desired_width(rect.width() - 4.0)
+        .font(font::mono(font::BODY))
+        .hint_text(egui::RichText::new(hint).color(c::DIM))
+        .layouter(&mut layouter)
+        .show(&mut child);
+    track_variables(&child, &out.response, &out.galley, out.galley_pos);
+    out.response
 }
 
 fn desc_cell(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, hint: &str) -> bool {

@@ -409,6 +409,31 @@ impl CaseResult {
         case
     }
 
+    /// Add what the request's own scripts checked: a failed `pm.Test`, or a
+    /// post-response script that broke, fails the step.
+    pub fn add_scripts(&mut self, report: &crate::scripts::ScriptReport, response: Option<&Response>) {
+        for test in report.tests() {
+            self.assertions.push(AssertionResult {
+                description: test.name.clone(),
+                passed: test.error.is_none(),
+                actual: test.error.clone().unwrap_or_else(|| "passed".into()),
+            });
+        }
+        if self.error.is_none() {
+            self.error = report
+                .post_response
+                .as_ref()
+                .and_then(|r| r.error.as_ref())
+                .map(|e| format!("Post-response script: {e}"));
+        }
+        if report.failed() {
+            self.outcome = CaseOutcome::Failed;
+            if self.body.is_none() {
+                self.body = response.map(|r| r.body.chars().take(4000).collect());
+            }
+        }
+    }
+
     pub fn skipped(step: usize, iteration: u32, request_name: &str, badge: &str, why: &str) -> Self {
         Self {
             step,

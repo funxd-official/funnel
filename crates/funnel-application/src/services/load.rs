@@ -6,6 +6,7 @@ use crate::SendContext;
 use chrono::Utc;
 use funnel_domain::loadtest::{parse_csv, LoadRun, LoadRunId, LoadStats, LoadTest, LoadTestId, StopWhen};
 use funnel_domain::url::host_of;
+use funnel_domain::variables::{is_dynamic, segments, Segment};
 use funnel_domain::{Request, RequestError, RequestKind, VariableScope};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,9 @@ pub const KEEP_RUNS: usize = 30;
 const MAX_ROWS: usize = 10_000;
 /// How often the live view gets new numbers.
 const TICK: Duration = Duration::from_millis(500);
+/// Different requests prepared for one that uses `{{$guid}}` and the like;
+/// after that many calls their values come round again.
+const DYNAMIC_VARIANTS: usize = 1_000;
 
 /// Use case: load tests (screens 19–20). Funnel's own engine: workers send
 /// one prepared request over shared connections, with ramp-up, a rate
@@ -76,9 +80,11 @@ impl LoadService {
     /// Where the load goes, resolved in the active environment. Not for
     /// printing as is: [`Self::command`] masks it.
     pub fn describe(&self, request: &Request, ctx: &SendContext) -> Result<Resolved, RequestError> {
+        // Shown, not sent: `{{$guid}}` stays as written.
+        let scope = ctx.scope.clone().preview();
         match &request.kind {
             RequestKind::Http(h) => {
-                let p = prepare_http(h, &ctx.scope, &ctx.settings)?;
+                let p = prepare_http(h, &scope, &ctx.settings)?;
                 Ok(Resolved {
                     target: p.url.clone(),
                     host: host_of(&p.url),
@@ -86,7 +92,7 @@ impl LoadService {
                 })
             }
             RequestKind::Grpc(g) => {
-                let p = prepare_grpc(g, &ctx.scope, &ctx.settings)?;
+                let p = prepare_grpc(g, &scope, &ctx.settings)?;
                 Ok(Resolved {
                     headers: p.metadata.clone(),
                     target: p.address.clone(),
@@ -266,7 +272,16 @@ impl LoadService {
         request: &Request,
         ctx: &SendContext,
     ) -> Result<(Arc<dyn LoadTarget>, String), String> {
-        let scopes = self.scopes(test, &ctx.scope)?;
+        let mut scopes = self.scopes(test, &ctx.scope)?;
+        if uses_dynamic(request) && !scopes.is_empty() {
+            let wanted = match test.stop {
+                StopWhen::Requests(n) => (n as usize).min(DYNAMIC_VARIANTS),
+                StopWhen::Seconds(_) => DYNAMIC_VARIANTS,
+            };
+            // Whole rounds, so every data row is still used equally often.
+            let rounds = wanted.div_ceil(scopes.len()).max(1);
+            scopes = (0..rounds).flat_map(|_| scopes.clone()).collect();
+        }
         let timeout = Duration::from_secs(test.timeout_secs.max(1) as u64);
         let variants = match &request.kind {
             RequestKind::Http(h) => Variants::Http(
@@ -330,6 +345,14 @@ impl LoadService {
             })
             .collect())
     }
+}
+
+/// The request has a `{{$guid}}` or another variable that is new every time.
+fn uses_dynamic(request: &Request) -> bool {
+    let text = serde_json::to_string(&request.kind).unwrap_or_default();
+    segments(&text)
+        .iter()
+        .any(|s| matches!(s, Segment::Var { name, .. } if is_dynamic(name)))
 }
 
 fn not_for_websocket() -> RequestError {
@@ -478,5 +501,45 @@ mod load_tests {
         assert_eq!(run.host, "api.test");
         assert_eq!(run.target, "GET /users/{{user}}");
         assert_eq!(run.headline(), "Failed · errors 10% ≥ 5%");
+    }
+
+    #[tokio::test]
+    async fn dynamic_variables_differ_between_calls() {
+        struct Capture(Mutex<Vec<PreparedHttp>>);
+        #[async_trait]
+        impl LoadTransport for Capture {
+            async fn http(&self, requests: Vec<PreparedHttp>) -> Result<Arc<dyn LoadTarget>, RequestError> {
+                *self.0.lock().unwrap() = requests;
+                Err(RequestError::Cancelled)
+            }
+            async fn grpc(&self, _: Vec<PreparedGrpc>, _: usize) -> Result<Arc<dyn LoadTarget>, RequestError> {
+                unreachable!()
+            }
+        }
+        let transport = Arc::new(Capture(Mutex::new(Vec::new())));
+        let service = LoadService::new(transport.clone(), Arc::new(NoProtos), Arc::new(Repo));
+        let request = Request::new(
+            "Get",
+            RequestKind::Http(HttpRequest {
+                url: "https://api.test/{{user}}/{{$guid}}".into(),
+                ..Default::default()
+            }),
+        );
+        let mut test = LoadTest::new("t", Default::default(), request.id);
+        test.stop = StopWhen::Requests(5);
+        test.data_file = Some("users.csv".into());
+        let ctx = SendContext {
+            scope: VariableScope::new(),
+            settings: Settings::default(),
+            environment: None,
+        };
+        let mut plain = ctx.clone();
+        plain.scope.insert("user", "ana", false);
+        let shown = service.describe(&request, &plain).unwrap();
+        assert_eq!(shown.target, "https://api.test/ana/{{$guid}}");
+        let _ = service.connect(&test, &request, &ctx).await;
+        let sent = transport.0.lock().unwrap();
+        let urls: std::collections::HashSet<&str> = sent.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!((sent.len(), urls.len()), (6, 6), "three rounds of two data rows");
     }
 }

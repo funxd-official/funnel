@@ -17,6 +17,12 @@ The design comes from [`design_handoff_funnel/`](design_handoff_funnel/README.md
 | Collections tree, preview tabs (can be turned off in Settings › Requests), ● unsaved, `+ New` menu, **drag & drop** (reorder, into folders, across collections; Esc cancels) and **Move to ▸**, **right-click / `⋯` menu** (new request or folder right there, duplicate ⌘D, rename F2, delete), delete with confirm + **Undo** 10 s; closed folders stay closed after a restart (per workspace) | ✅ | 09, 31–32 |
 | Environments matrix, missing values, Production protection, secrets in the **OS keychain**; a **⋯** menu on every environment (Set active, Rename, Import .env…, **Export…**, Delete); **Export** to `.env` or JSON (the `name` + `values` layout other API tools import), secrets in or left empty, a live preview, and optionally **locked with a password** (Argon2id + XChaCha20-Poly1305, `ENC[v1:…]` values that only Funnel opens); importing a locked file asks for the password (a wrong one imports nothing) | ✅ | 12 |
 | **Capture** (REST and gRPC): a request's **Capture** tab holds `variable ← body path` or `← header` rules; after every 2xx (gRPC OK) the values go to the active environment, e.g. a login's token into `{{token}}`. A failed response or a missing path keeps the old value and says so. Right-click a line of a JSON response: **Copy value**, **Capture to variable…** (once, or also as a rule) or **Capture on every send**. Only the rules are saved with the request (and shared through Git); values stay on the computer, secrets in the keychain. In Tests the same rules feed later steps | ✅ | — |
+| **Request as cURL**: `</> cURL` above the URL (`</> grpcurl` for gRPC) shows the command with the active environment's values and the Auth tab, to copy; it says when a variable has no value or a secret is in it. Edit menu and Ctrl+K › **Copy as cURL** copy it straight away | ✅ | — |
+| **Metadata presets** (gRPC): **Presets ▾** in the Metadata tab fills in a named set, e.g. one per role; a key the request already has is replaced, the rest stays. *Save as preset…* keeps the current metadata, *Manage presets…* edits them all. Kept on this computer (`settings.json`), not shared through Git; use `{{variables}}` for tokens | ✅ | — |
+| **Variables where they are used**: a new `{{example}}` typed in a URL, server, params, headers, body or Auth is added to the environments when you leave the field. The pointer on any `{{variable}}` opens a card with its value in the active environment, and typing there changes it; a secret stays masked until you click into it | ✅ | — |
+| **Generated values**, with Postman's names: `{{$guid}}` / `{{$randomUUID}}` (UUID v4), `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, new each time one is used. **UUID ▾** above a JSON or Raw body and a gRPC message, or a right-click in a URL, header or body, inserts one, or a fixed UUID. In a load test the calls get up to 1,000 different values | ✅ | — |
+| **Scripts** (REST and gRPC): **Pre-request** and **Post-response** code in **Go**, with a `pm` package like Postman's, see [Scripts](#scripts). They also run in functional tests; not in load tests | ✅ | — |
+| **Show password**: the eye in Auth › Basic shows or hides the password, for that tab until it is closed | ✅ | — |
 | **Response position**: the response next to the request or below it (the two buttons in the response header's corner, View › Response below, ⌘K, Settings › Appearance), each with its own divider that is kept | ✅ | — |
 | **Save Response** (REST and gRPC): Save Response ▾ in the response header. *Save as example* keeps the request (`{{variables}}` unresolved) and the response as `collections/examples/<request id>.examples/<name>.yaml`, shown as an *e.g.* row under the request and opened in its own tab (edit the request, status, body, headers; Save Example / ⌘S; ● until saved; closing asks Save / Discard; the request itself never changes). Rename with F2 or a double-click, Delete with an 8 s Undo. *Save response to file* uses the content-type's extension (gRPC: the message as .json). Binary REST bodies can only be saved to a file | ✅ | 06.8–06.12 |
 | **Indent guide in the tree**: the pointer on an open folder, or on anything in it, draws a thin line down that folder's contents (the innermost folder only) | ✅ | — |
@@ -45,6 +51,31 @@ The same app and the same screens as on macOS (design: `design_handoff_funnel_wi
 - `Funnel.exe` carries the icon and version info; it opens without a console window.
 
 To check the Windows look on a Mac: `FUNNEL_PLATFORM=windows` with a `--features screenshot` build (debug builds only).
+
+## Scripts
+
+The **Scripts** tab takes the body of a Go function. It is built with the `go` on your computer ([go.dev/dl](https://go.dev/dl)) and the built program is reused until the script changes. The whole standard library works; common packages (`fmt`, `strings`, `time`, `json`, `hmac`, `sha256`, `base64`, …) need no `import`, others go in an `import` at the top. Other modules can't be used.
+
+```go
+// Pre-request: runs before {{variables}} are filled in
+pm.Environment.Set("request_id", pm.UUID())            // saved to the active environment
+pm.Variables.Set("page", 2)                            // this send only
+pm.Request.Headers.Upsert("X-Request-Id", "{{request_id}}")
+pm.Request.Body = strings.TrimSpace(pm.Request.Body)   // Method, URL, Headers and Body can change
+
+// Post-response: runs after every response
+pm.Test("status is 200", func(t *pm.T) {
+	t.Equal(200, pm.Response.Code)
+	t.Contains(pm.Response.Text(), "token")
+})
+pm.Environment.Set("token", pm.Response.Get("data.access_token"))
+fmt.Println(pm.Response.Time)                          // the Console in the response's Tests tab
+```
+
+- If a pre-request script doesn't compile, panics or takes over 30 s, nothing is sent; the Tests tab names the line.
+- `pm.Request` in a pre-request script is the request as written; `pm.Variables.ReplaceIn(text)` fills in the variables, e.g. to sign a body. A Form or Multipart body can't be replaced.
+- Scripts are saved in the collection, so Git shares them, and they are **not sandboxed**: they run with your rights. A script that wasn't written on this computer is shown first and runs only after **Allow and send**. Approvals are kept in the data folder (`trusted-scripts.json`), never in the workspace.
+- JavaScript in an imported Postman collection isn't converted.
 
 ## Architecture (clean architecture)
 

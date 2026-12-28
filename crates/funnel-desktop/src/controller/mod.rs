@@ -12,6 +12,7 @@ mod report;
 mod requests;
 mod save_env;
 mod schema_reload;
+mod scripts;
 mod tests;
 mod update;
 mod workspace;
@@ -180,13 +181,16 @@ impl Controller {
                 state.dialog = None;
                 self.send(state, tab, true)
             }
+            Action::ScriptTyped { tab, stage, before } => self.script_typed(state, tab, stage, &before),
+            Action::ApproveScripts => self.approve_scripts(state),
+            Action::CheckGo => self.check_go(state),
             Action::Cancel(tab) => self.cancel(state, tab),
             Action::RetryWithTimeout(tab, secs) => self.retry_with_timeout(state, tab, secs),
             Action::WsConnect(tab) => self.ws_connect(state, tab),
             Action::WsDisconnect(tab) => self.ws_disconnect(state, tab),
             Action::WsSend(tab) => self.ws_send(state, tab),
-            Action::CopyAsCurl(tab) => self.copy_as_curl(state, tab, ctx),
-            Action::CopyAsGrpcurl(tab) => self.copy_as_grpcurl(state, tab, ctx),
+            Action::CopyAsCurl(tab) => self.copy_command(state, tab, ctx),
+            Action::ShowCommand(tab) => self.show_command(state, tab),
             Action::SaveResponse(tab) => self.save_response(state, tab),
             Action::FillExample(tab) => self.fill_example(state, tab),
 
@@ -434,6 +438,33 @@ impl Controller {
             Action::ImportDotEnvFrom(env, path) => self.import_dotenv_from(state, env, path),
             Action::UnlockFile => self.unlock_file(state),
             Action::AskSaveVariable(tab, path) => save_env::ask_save_variable(state, tab, path),
+            Action::OpenMetadataPresets(rows) => {
+                let mut presets = state.settings.metadata_presets.clone();
+                let new = rows.is_some();
+                if let Some(rows) = rows {
+                    presets.push(funnel_domain::MetadataPreset {
+                        name: String::new(),
+                        rows,
+                    });
+                }
+                state.dialog = Some(crate::state::Dialog::MetadataPresets(
+                    crate::state::MetadataPresetsDialog {
+                        selected: if new { presets.len() - 1 } else { 0 },
+                        presets,
+                        focus_name: new,
+                    },
+                ));
+            }
+            Action::SaveMetadataPresets => {
+                if let Some(crate::state::Dialog::MetadataPresets(d)) = state.dialog.take() {
+                    state.settings.metadata_presets = d.presets;
+                    for p in &mut state.settings.metadata_presets {
+                        p.name = p.name.trim().to_string();
+                        p.rows.retain(|r| !r.key.trim().is_empty());
+                    }
+                    state.mark_settings_dirty();
+                }
+            }
             Action::ConfirmSaveVariable => save_env::confirm_save_variable(state),
             Action::AddSaveRule(tab, path) => save_env::add_save_rule(state, tab, &path),
             Action::RevealPath(path) => crate::platform::reveal(&path),
@@ -670,6 +701,7 @@ impl Controller {
                 touched.push(cid);
             }
             state.tabs[i].saved = draft;
+            self.trust_typed(&state.tabs[i]);
         }
         for cid in touched {
             state.dirty.collections.insert(cid);
@@ -766,7 +798,10 @@ impl Controller {
     fn apply_event(&mut self, state: &mut AppState, event: AppEvent) {
         match event {
             AppEvent::Progress { tab, job, phase } => requests::on_progress(state, tab, job, phase),
-            AppEvent::Finished { tab, job, result } => requests::on_finished(state, tab, job, result),
+            AppEvent::Finished { tab, job, sent } => requests::on_finished(state, tab, job, *sent),
+            AppEvent::GoChecked(version) => {
+                state.go = version.map_or(crate::state::GoStatus::Missing, crate::state::GoStatus::Found)
+            }
             AppEvent::WsConnected { tab, attempt, result } => requests::on_ws_connected(state, tab, attempt, result),
             AppEvent::Ws { tab, attempt, event } => requests::on_ws_event(state, tab, attempt, event),
             AppEvent::SchemaReloaded { file, address, result } => self.on_schema_reloaded(state, file, address, result),

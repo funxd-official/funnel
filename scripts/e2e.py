@@ -200,6 +200,11 @@ CASES = [
     Case("74 Once Env has it, the Basic password variable is found",
          "sample,tab:1,dotenvfile:%s,authpass:{{data}},x,dump" % fx("auth-data.env"),
          lambda h, s: field(s, "auth_missing") == "[]"),
+    Case("74b The eye shows and hides the Basic password",
+         "sample,tab:1,authpass:s3cret,x,dump:hidden,clickon:password-eye,x,dump:shown,clickon:password-eye,x,dump",
+         lambda h, s: field(read(os.path.join(h, "state-hidden.txt")), "password_shown") == "false"
+         and field(read(os.path.join(h, "state-shown.txt")), "password_shown") == "true"
+         and field(s, "password_shown") == "false"),
     Case("65 Delete an environment from its column header",
          "sample,env,x,rclick:1062:225,x,hover:1107:363,click:1107:363,x,confirm,x,dump",
          lambda h, s: field(s, "envs") == '["Local", "Staging"]' and 'Deleted \\"Production\\"' in field(s, "toasts")),
@@ -2040,10 +2045,47 @@ def pointer_cases(tmp):
                     field(s, "tree_guide") == 'Some("Public API")', s, home))
     # A JSON object pasted into an empty key cell becomes rows.
     home = os.path.join(tmp, "70")
-    s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:243,x,click:448:243,x,pastetext:%s,x,x,dump"
+    s = run_app(home, "sample,tab:0,kvjson:off,x,click:394:275,x,click:448:275,x,pastetext:%s,x,x,dump"
                 % fx("metadata.json"))
     results.append(("70 Paste a JSON object into the metadata table",
                     field(s, "kv_rows").count("=") == 4, s, home))
+    # The pointer resting on a {{variable}} tells its value; next to it, nothing.
+    wait = ",x" * 12
+    for name, tab, x, want in (("73 Hover {{api}} in a URL shows its value", 1, 450, 'Some("https://httpbin.org | Staging")'),
+                               ("73b Hover {{host}} of a gRPC server", 0, 380, 'Some("grpcb.in:9001 | Staging")'),
+                               ("73c Negative: the text after a variable has no tooltip", 1, 560, "None")):
+        home = os.path.join(tmp, name.split()[0])
+        s = run_app(home, "sample,tab:%d,x,hover:%d:116%s,dump" % (tab, x, wait))
+        results.append((name, field(s, "variable_tip") == want, s, home))
+    # A {{variable}} written in the URL is added on leaving it; its card sets the value.
+    home = os.path.join(tmp, "74v")
+    s = run_app(home, "sample,tab:1,click:741:117,x,key:cmd+A,x,pastetext:%s,x,click:1000:600,x,dump:added,hover:450:116%s,"
+                      "clickon:variable-value,x,x,x,pastetext:%s,x,click:1000:600,x,x,dump"
+                % (fx("variable.txt"), wait, fx("variable-value.txt")))
+    added = read(os.path.join(home, "state-added.txt"))
+    results.append(("74v A new {{example}} is saved in the environment, its value set from the card",
+                    "example=" in field(added, "variable_values") and "example=v-42" in field(s, "variable_values"),
+                    added + s, home))
+    # Metadata saved as a preset is there after a restart and fills an empty request.
+    home = os.path.join(tmp, "75p")
+    first = run_app(home, "sample,tab:0,kvjson:on,kvjsonfile:%s,kvjson:off,x,x,clickon:presets,x,x,clickon:Save as preset…,"
+                          "x,x,x,pastetext:%s,x,x,click:953:607,x,x,kvjson:on,kvjsonfile:%s,kvjson:off,x,x,x,x,dump"
+                    % (fx("metadata.json"), fx("variable-value.txt"), fx("no-rows.json")))
+    saved = json.load(open(os.path.join(home, "settings.json"))).get("metadata_presets", [])
+    s = run_app(home, "x,kvjson:off,x,x,clickon:presets,x,x,clickon:v-42,x,x,dump")
+    results.append(("75p A metadata preset is saved and applied after a restart",
+                    [(p["name"], len(p["rows"])) for p in saved] == [("v-42", 4)]
+                    and field(first, "kv_rows").count("=") == 0 and field(s, "kv_rows").count("=") == 4,
+                    first + s, home))
+    # `</> cURL` shows the request as a command, variables filled in.
+    home = os.path.join(tmp, "76c")
+    s = run_app(home, "sample,tab:1,x,clickon:command,x,x,dump")
+    results.append(("76c The request as a cURL command", field(s, "dialog").startswith("command cURL")
+                    and "curl -X GET 'https://httpbin.org/get?user=" in field(s, "dialog"), s, home))
+    home = os.path.join(tmp, "76g")
+    s = run_app(home, "sample,tab:0,x,clickon:command,x,x,dump")
+    results.append(("76g A gRPC request as a grpcurl command", field(s, "dialog").startswith("command grpcurl")
+                    and "'grpcb.in:9001' 'hello.HelloService/SayHello'" in field(s, "dialog"), s, home))
     # A cURL command (Postman's code snippet) pasted into the URL fills the request.
     home = os.path.join(tmp, "71")
     s = run_app(home, "sample,tab:1,click:741:117,x,pastetext:%s,x,x,dump" % fx("postman-curl.txt"))
@@ -2534,6 +2576,64 @@ def load_server():
     return "http://127.0.0.1:%d" % server.server_address[1]
 
 
+def script_cases(tmp):
+    """The Scripts tab (Go) and {{$guid}}, against a server on this machine."""
+    results = []
+    d = os.path.join(tmp, "scripts")
+    base = edge_server()
+    uuid4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+
+    def app(name, script):
+        return run_app(os.path.join(d, name), script)
+
+    def add(name, ok, s, home):
+        results.append((name, bool(ok), s, os.path.join(d, home)))
+
+    def workspace(home):
+        out = ""
+        for root, _, files in os.walk(os.path.join(d, home, "workspace")):
+            for f in files:
+                out += read(os.path.join(root, f))
+        return out
+
+    s = app("u1", "sample,tab:1,seturl:%s/token?id={{$guid}},send,x,x,dump" % base)
+    history = read(os.path.join(d, "u1", "history.jsonl"))
+    add("U1 {{$guid}} in a URL is sent as a new UUID", re.search(r"/token\?id=" + uuid4, history), s, "u1")
+
+    s = app("u6", "sample,tab:2,bodypane,x,clickon:uuid,x,clickon:{{$guid}},x,clickon:uuid,x,clickon:Generate UUID,x,dump")
+    add("U6 UUID menu puts {{$guid}} and a fixed UUID into the body",
+        re.search(r"\{\{\$guid\}\}" + uuid4, field(s, "body_json")), s, "u6")
+
+    if not shutil.which("go"):
+        print("Go isn't installed: the script cases are skipped")
+        return results
+    pre, post, broken = (fx("scripts/%s.go" % n) for n in ("pre", "post", "broken"))
+    start = "sample,tab:1,seturl:%s/token," % base
+    s = app("u2", start + "script:pre:%s,x,script:post:%s,x,send,x,x,x,x,x,x,x,x,x,x,testspane,dump" % (pre, post))
+    tests = field(s, "script_tests")
+    add("U2 Scripts change the request, test the response and set variables",
+        field(s, "response").startswith("200") and tests.count("error: None") == 2
+        and 'expected \\"t-9\\", got \\"t-1\\"' in tests and "sending GET" in field(s, "script_runs")
+        and re.search("request_id=" + uuid4, field(s, "variables_values"))
+        and "token=t-1" in field(s, "variables_values"), s, "u2")
+    add("U3 The scripts are saved with the request, what they set is not",
+        "pre_request" in workspace("u2") and "pm.UUID()" in workspace("u2") and "t-1" not in workspace("u2"), s, "u2")
+
+    s = app("u4", start + "script:pre:%s,x,send,x,x,x,x,x,x,dump" % broken)
+    history = os.path.join(d, "u4", "history.jsonl")
+    add("U4 Negative: a script that doesn't compile names its line and nothing is sent",
+        "line 2: undefined: nope" in field(s, "script_runs")
+        and (not os.path.exists(history) or "/token" not in read(history)), s, "u4")
+
+    s = app("u5", start + "foreignscript:post:%s,x,send,x,x,dump:asked,approvescripts,x,x,x,x,x,x,x,x,dump:ran,send,x,x,x,dump" % post)
+    asked, ran = (read(os.path.join(d, "u5", "state-%s.txt" % n)) for n in ("asked", "ran"))
+    add("U5 A script from somewhere else runs only after it is allowed, and is asked about once",
+        field(asked, "dialog") == "approve-scripts 1" and field(asked, "script_runs") == "[]"
+        and "PostResponse" in field(ran, "script_runs")
+        and field(s, "dialog") == "none" and "PostResponse" in field(s, "script_runs"), asked + ran + s, "u5")
+    return results
+
+
 def report_cases(tmp):
     """Export reports (screens 20–20.3): PDF, JSON and CSV files from a load
     test against a local server, the chat summary, a functional run's
@@ -2668,6 +2768,8 @@ def main():
         results += tab_cases(tmp)
     if not args.k or args.k.lower() in ("capture", "saveenv", "env", "edge", "negative"):
         results += capture_cases(tmp)
+    if not args.k or args.k.lower() in ("script", "scripts", "uuid", "edge", "negative"):
+        results += script_cases(tmp)
     if not args.k or args.k.lower() in ("branch", "branches", "git", "edge", "negative"):
         results += branch_cases(tmp)
     if not args.k or args.k.lower() in ("update", "updates", "edge", "negative"):

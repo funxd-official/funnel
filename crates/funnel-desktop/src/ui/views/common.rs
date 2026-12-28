@@ -2,7 +2,7 @@
 
 use crate::actions::Action;
 use crate::state::KvJson;
-use crate::ui::kit::{elided_job, field_label, input, input_with_vars, mono, muted, toggle};
+use crate::ui::kit::{elided_job, field_label, input, input_with_vars, mono, muted, password_input, toggle};
 use crate::ui::theme::{c, font, stroke};
 use egui::text::LayoutJob;
 use egui::{pos2, vec2, Align2, Frame, Margin, Rect, RichText, Sense, Ui};
@@ -184,8 +184,14 @@ pub fn elided_title(ui: &mut Ui, title: &str, size: f32, reserve: f32) {
     elided_line(ui, job, ui.available_width() - reserve);
 }
 
-/// Pane header (36 px): tabs on the left, small actions on the right.
+/// Pane header (36 px): tabs on the left, small actions on the right, or on
+/// a line of their own when a narrow pane has no room for both.
 pub fn pane_header(ui: &mut Ui, tabs: impl FnOnce(&mut Ui), actions: impl FnOnce(&mut Ui)) {
+    const GAP: f32 = 10.0;
+    // What both needed on the last frame decides.
+    let id = ui.unique_id().with("pane_header");
+    let needed = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let two_lines = needed > ui.available_width() - 2.0 * PAD as f32;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.max.y - 0.5, stroke(1.0, c::LINE));
@@ -196,10 +202,28 @@ pub fn pane_header(ui: &mut Ui, tabs: impl FnOnce(&mut Ui), actions: impl FnOnce
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     tabs(&mut child);
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        actions(ui);
-    });
+    let tabs_w = child.min_rect().width();
+    let line = if two_lines {
+        let (row, _) = ui.allocate_exact_size(vec2(rect.width(), 32.0), Sense::hover());
+        let row = row.shrink2(vec2(PAD as f32, 0.0));
+        Rect::from_min_max(pos2(row.min.x, row.min.y + 4.0), row.max)
+    } else {
+        Rect::from_min_max(pos2(inner.min.x + tabs_w, inner.min.y), inner.max)
+    };
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(line)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = 16.0;
+    let start = right.cursor().right();
+    actions(&mut right);
+    let actions_w = start - right.cursor().right();
+    let now = if actions_w > 0.0 { tabs_w + GAP + actions_w } else { 0.0 };
+    if (now - needed).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, now));
+        ui.ctx().request_repaint();
+    }
 }
 
 pub fn padded(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -218,6 +242,7 @@ pub fn auth_editor(
     auth: &mut Auth,
     headers: Option<&mut Vec<funnel_domain::KeyValue>>,
     scope: &VariableScope,
+    show_password: &mut bool,
 ) -> bool {
     let mut changed = false;
     let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
@@ -290,20 +315,7 @@ pub fn auth_editor(
                 changed |= input_with_vars(ui, username, field_w, "user", font::BODY).changed()
             });
             row(ui, "Password", &mut |ui| {
-                // A `{{variable}}` is a name, not the secret: show it like
-                // the other fields; a typed password stays hidden.
-                changed |= if password.contains("{{") {
-                    input_with_vars(ui, password, field_w, "", font::BODY).changed()
-                } else {
-                    ui.add(
-                        egui::TextEdit::singleline(password)
-                            .password(true)
-                            .font(font::mono(font::BODY))
-                            .desired_width(field_w)
-                            .margin(Margin::symmetric(10, 6)),
-                    )
-                    .changed()
-                }
+                changed |= password_input(ui, password, field_w, show_password).changed()
             });
         }
         Auth::ApiKey { key, value, location } => {
@@ -516,6 +528,25 @@ pub fn request_bar(
         });
     crate::ui::kit::hline(ui);
     save
+}
+
+/// `</> cURL` in the label row above a request's address field.
+pub fn command_link(ui: &mut Ui, field: Rect, tool: &str) -> bool {
+    let text = format!("</> {tool}");
+    let galley = ui.painter().layout_no_wrap(text, font::sans(11.0), c::MUTED);
+    let size = galley.size() + vec2(8.0, 4.0);
+    // The label row ends 4 px above the field.
+    let rect = Rect::from_min_size(pos2(field.max.x - size.x, field.min.y - 3.0 - size.y), size);
+    let resp = ui
+        .interact(rect, ui.id().with("command_link"), Sense::click())
+        .on_hover_text(format!("Show this request as a {tool} command"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    #[cfg(feature = "screenshot")]
+    crate::debug::mark(ui.ctx(), "command", rect);
+    let color = if resp.hovered() { c::TEXT } else { c::MUTED };
+    ui.painter()
+        .galley_with_override_text_color(rect.min + vec2(4.0, 2.0), galley, color);
+    resp.clicked()
 }
 
 /// Label above a control, top-aligned in a horizontal bar.

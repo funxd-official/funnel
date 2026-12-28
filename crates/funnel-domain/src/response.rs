@@ -63,14 +63,29 @@ pub struct Response {
 /// Why a request produced no response. Each variant maps to one status banner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RequestError {
-    Unreachable { host: String, detail: String },
-    Offline { host: String },
-    Timeout { after_secs: u32 },
-    Tls { host: String, detail: String },
+    Unreachable {
+        host: String,
+        detail: String,
+    },
+    Offline {
+        host: String,
+    },
+    Timeout {
+        after_secs: u32,
+    },
+    Tls {
+        host: String,
+        detail: String,
+    },
     InvalidTarget(String),
     UnresolvedVariables(Vec<String>),
-    Schema { line: usize, message: String },
+    Schema {
+        line: usize,
+        message: String,
+    },
     Proto(String),
+    /// The pre-request script failed, so nothing was sent.
+    Script(String),
     Cancelled,
     Other(String),
 }
@@ -87,6 +102,7 @@ impl RequestError {
             RequestError::UnresolvedVariables(_) => "Missing".into(),
             RequestError::Schema { line, .. } => format!("Line {line}"),
             RequestError::Proto(_) => "Proto".into(),
+            RequestError::Script(_) => "Script".into(),
             RequestError::Cancelled => "Cancelled".into(),
             RequestError::Other(_) => "Error".into(),
         }
@@ -114,7 +130,7 @@ impl RequestError {
                 if names.len() == 1 { "has" } else { "have" }
             ),
             RequestError::Schema { message, .. } => message.clone(),
-            RequestError::Proto(m) => m.clone(),
+            RequestError::Proto(m) | RequestError::Script(m) => m.clone(),
             RequestError::Cancelled => "The request was cancelled.".into(),
             RequestError::Other(m) => m.clone(),
         }

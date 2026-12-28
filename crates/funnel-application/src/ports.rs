@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 use funnel_domain::testing::SuiteId;
 use funnel_domain::{
-    Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, RequestError, Response, Settings,
-    TestRun, TestSuite,
+    Collection, CollectionId, EnvironmentSet, EnvironmentTemplate, HistoryEntry, RequestError, Response, ScriptRun,
+    ScriptStage, Settings, TestRun, TestSuite,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,6 +60,51 @@ pub struct PreparedHttp {
 #[async_trait]
 pub trait HttpTransport: Send + Sync {
     async fn send(&self, request: PreparedHttp, progress: ProgressSink) -> Result<Response, RequestError>;
+}
+
+// ---------------------------------------------------------------- scripts
+
+/// The request as a script sees it (`pm.Request`). For gRPC: the address,
+/// the metadata and the JSON message; `method` is `Service/Method`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+pub struct ScriptInput {
+    pub stage: ScriptStage,
+    pub code: String,
+    pub request_name: String,
+    pub variables: Vec<(String, String)>,
+    pub request: ScriptRequest,
+    /// Set for a post-response script.
+    pub response: Option<Response>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptOutput {
+    pub run: ScriptRun,
+    /// `pm.Environment.Set` / `Unset`, in order.
+    pub environment: Vec<(String, String)>,
+    /// `pm.Variables.Set`: for this send only.
+    pub variables: Vec<(String, String)>,
+    /// `pm.Request` as the script left it.
+    pub request: ScriptRequest,
+}
+
+/// Compiles and runs a request's scripts. They are ordinary programs with
+/// the user's rights, and collections are shared through Git, so code only
+/// runs once somebody on this computer wrote or approved it.
+#[async_trait]
+pub trait ScriptRunner: Send + Sync {
+    async fn run(&self, input: ScriptInput) -> ScriptOutput;
+    fn is_trusted(&self, code: &str) -> bool;
+    fn trust(&self, code: &str);
+    /// `go1.25.1`, or `None` when Go isn't installed. May start a process.
+    fn toolchain(&self) -> Option<String>;
 }
 
 // ---------------------------------------------------------------- gRPC

@@ -115,13 +115,25 @@ pub enum Action {
     // Requests
     Send(TabId),
     ConfirmedSend(TabId),
+    /// The user edited a script; `before` is what it was.
+    ScriptTyped {
+        tab: TabId,
+        stage: funnel_domain::ScriptStage,
+        before: String,
+    },
+    /// Approve the scripts in the dialog, then send.
+    ApproveScripts,
+    /// Look for Go on this computer.
+    CheckGo,
     Cancel(TabId),
     RetryWithTimeout(TabId, u32),
     WsConnect(TabId),
     WsDisconnect(TabId),
     WsSend(TabId),
+    /// Copy the request as a cURL (REST) or grpcurl command.
     CopyAsCurl(TabId),
-    CopyAsGrpcurl(TabId),
+    /// Show that command in a dialog.
+    ShowCommand(TabId),
     SaveResponse(TabId),
     FillExample(TabId),
     /// Pick another method from the proto; the message follows its input type.
@@ -324,6 +336,10 @@ pub enum Action {
     UnlockFile,
     /// Right-click › Capture to variable… on a response line (its body path).
     AskSaveVariable(TabId, String),
+    /// Metadata › Presets ▾: the dialog, with a new preset of these rows if any.
+    OpenMetadataPresets(Option<Vec<funnel_domain::KeyValue>>),
+    /// Metadata presets dialog › Save.
+    SaveMetadataPresets,
     /// Capture to variable dialog › Save.
     ConfirmSaveVariable,
     /// Right-click › Capture on every send: add a Capture rule for the path.

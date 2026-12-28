@@ -227,6 +227,7 @@ impl Controller {
                         host: r.host,
                         problem: None,
                         grpc,
+                        scripts: request.scripts.count() > 0,
                     },
                     Err(e) => LoadPreview {
                         test: Some(id),

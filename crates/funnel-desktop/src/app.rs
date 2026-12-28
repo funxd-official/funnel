@@ -70,6 +70,17 @@ impl eframe::App for FunnelApp {
             views::central(ctx, &mut self.state, &mut out);
             dialogs::show(ctx, &mut self.state, &mut self.controller, &mut out);
             dialogs::toasts::show(ctx, &self.state, &mut out);
+            let variables = crate::ui::kit::variables_frame(ctx, &mut self.state.envs);
+            if variables.edited || !variables.added.is_empty() {
+                self.state.mark_envs_dirty();
+            }
+            if !variables.added.is_empty() {
+                let names: Vec<String> = variables.added.iter().map(|n| format!("{{{{{n}}}}}")).collect();
+                self.state.toast(format!(
+                    "{} added to the environment. Point at it to set its value.",
+                    names.join(", ")
+                ));
+            }
             if crate::platform::draws_window_controls() {
                 shell::window_frame::frame(ctx);
             }

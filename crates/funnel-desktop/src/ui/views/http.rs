@@ -5,8 +5,8 @@ use super::{response, Cx};
 use crate::actions::Action;
 use crate::state::{HttpPane, Tab};
 use crate::ui::kit::{
-    caption, checkbox, code_editor, dashed_rect, highlight_inline, input, input_with_vars, kv_table, link, muted, pill,
-    segmented, small_link, tab_strip, KvColumns, Lang, TabItem,
+    caption, checkbox, code_editor, dashed_rect, highlight_inline, input, input_with_vars, insert_button, kv_table,
+    link, muted, pill, segmented, small_link, tab_strip, KvColumns, Lang, TabItem,
 };
 use crate::ui::theme::{badge_color, c, font, stroke};
 use egui::{vec2, Align2, Frame, Id, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
@@ -38,18 +38,14 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, cx: &Cx, out: &mut Vec<Action>) {
                     draft, view, example, ..
                 } = &mut *tab;
                 let read_only = example.is_some();
-                let Request { kind, captures, .. } = draft;
+                let Request {
+                    kind,
+                    captures,
+                    scripts,
+                    ..
+                } = draft;
                 if let RequestKind::Http(req) = kind {
-                    left_pane(
-                        ui,
-                        req,
-                        captures,
-                        &mut view.http_pane,
-                        &mut view.kv_json,
-                        read_only,
-                        cx,
-                        out,
-                    );
+                    left_pane(ui, req, captures, scripts, view, tab_id, read_only, cx, out);
                 }
             }
             Side::Right if tab.example.is_some() => response::example(ui, tab, out),
@@ -68,6 +64,7 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         return;
     };
     let mut from_curl = false;
+    let mut show_command = false;
     let mut on_send = |cancel: bool| {
         out.push(if cancel {
             Action::Cancel(tab_id)
@@ -80,7 +77,11 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
         labeled(ui, "Method", None, |ui| method_picker(ui, &mut req.method));
         let url_w = ui.available_width() - 20.0;
         labeled(ui, "URL", None, |ui| {
-            if input_with_vars(ui, &mut req.url, url_w, "https://api.example.com/v1/…", 13.0).changed() {
+            let left = ui.cursor().min;
+            let url = input_with_vars(ui, &mut req.url, url_w, "https://api.example.com/v1/…", 13.0);
+            let field = egui::Rect::from_min_max(left, egui::pos2(url.rect.max.x + 10.0, url.rect.max.y));
+            show_command = common::command_link(ui, field, "cURL");
+            if url.changed() {
                 // A pasted cURL command (as Postman does): the whole request,
                 // read from the clipboard text with its line breaks.
                 let pasted = ui.input(|i| {
@@ -101,6 +102,9 @@ fn request_bar(ui: &mut Ui, tab: &mut Tab, out: &mut Vec<Action>) {
     });
     if save {
         out.push(Action::SaveExampleTab(tab_id));
+    }
+    if show_command {
+        out.push(Action::ShowCommand(tab_id));
     }
     if from_curl {
         // The headers' JSON text was of the old request.
@@ -148,19 +152,25 @@ fn left_pane(
     ui: &mut Ui,
     req: &mut HttpRequest,
     saves: &mut Vec<EnvSave>,
-    pane: &mut HttpPane,
-    kv_json: &mut Option<crate::state::KvJson>,
+    scripts: &mut funnel_domain::Scripts,
+    view: &mut crate::state::RequestView,
+    tab_id: crate::state::TabId,
     // An example's request: its tabs can be looked at, nothing changed.
     read_only: bool,
     cx: &Cx,
     out: &mut Vec<Action>,
 ) {
+    let crate::state::RequestView {
+        http_pane: pane,
+        kv_json,
+        show_password,
+        script_stage,
+        ..
+    } = view;
     let params = req.params.iter().filter(|p| p.enabled && !p.key.is_empty()).count();
     let headers = req.headers.iter().filter(|h| h.enabled && !h.key.is_empty()).count() + req.derived_headers().len();
     let auth_set = req.auth.is_set();
-    let show_format = *pane == HttpPane::Body && req.body.kind == BodyKind::Json && !read_only;
     let on_headers = *pane == HttpPane::Headers && !read_only;
-    let mut format_clicked = false;
     pane_header(
         ui,
         |ui| {
@@ -172,25 +182,18 @@ fn left_pane(
                     TabItem::new(HttpPane::Headers, "Headers").count(headers),
                     TabItem::new(HttpPane::Body, "Body"),
                     TabItem::new(HttpPane::Auth, "Auth").check(auth_set),
+                    TabItem::new(HttpPane::Scripts, "Scripts").count(scripts.count()),
                     TabItem::new(HttpPane::Options, "Options"),
                     TabItem::new(HttpPane::Capture, "Capture").count(active_saves(saves)),
                 ],
             );
         },
         |ui| {
-            if show_format {
-                format_clicked = small_link(ui, "Format", c::SOFT).clicked();
-            }
             if on_headers {
                 common::kv_mode_switch(ui, &req.headers, kv_json);
             }
         },
     );
-    if format_clicked {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
-            req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
-        }
-    }
     egui::ScrollArea::vertical()
         .id_salt("http_left")
         .auto_shrink([false, false])
@@ -206,8 +209,10 @@ fn left_pane(
                     },
                     HttpPane::Body => body_pane(ui, req, cx.settings.format_json_on_paste),
                     HttpPane::Auth => {
-                        auth_editor(ui, &mut req.auth, Some(&mut req.headers), &cx.envs.scope());
+                        let scope = cx.envs.scope().preview();
+                        auth_editor(ui, &mut req.auth, Some(&mut req.headers), &scope, show_password);
                     }
+                    HttpPane::Scripts => super::scripts::editor(ui, tab_id, scripts, script_stage, cx.go, out),
                     HttpPane::Options => {
                         timeout_row(ui, &mut req.options.timeout_secs, cx.settings.timeout_secs);
                         toggle_row(
@@ -319,6 +324,18 @@ fn body_pane(ui: &mut Ui, req: &mut HttpRequest, format_on_paste: bool) {
                             ui.selectable_value(&mut req.body.raw_type, t, t.label());
                         }
                     });
+                insert_button(ui, "body_raw", &mut req.body.raw);
+            });
+        }
+        if req.body.kind == BodyKind::Json {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                if small_link(ui, "Format", c::SOFT).clicked() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body.json) {
+                        req.body.json = serde_json::to_string_pretty(&v).unwrap_or_default();
+                    }
+                }
+                insert_button(ui, "body_json", &mut req.body.json);
             });
         }
     });

@@ -6,6 +6,7 @@ use crate::collection::{Collection, Node};
 use crate::environment::EnvironmentTemplate;
 use crate::ids::{CollectionId, FolderId, RequestId};
 use crate::request::{Auth, BodyKind, KeyValue, Request, RequestKind};
+use crate::scripts::ScriptStage;
 use crate::testing::{SuiteId, TestSuite};
 use std::collections::{HashMap, HashSet};
 
@@ -228,6 +229,14 @@ fn request_fields(r: &Request) -> Vec<Field> {
         .collect();
     if !saves.is_empty() {
         fields.push(field("save", "Capture", saves.join("\n")));
+    }
+    for (id, stage) in [
+        ("pre_request", ScriptStage::PreRequest),
+        ("post_response", ScriptStage::PostResponse),
+    ] {
+        if let Some(code) = r.scripts.active(stage) {
+            fields.push(field(id, format!("{} script", stage.label()), code));
+        }
     }
     fields
 }

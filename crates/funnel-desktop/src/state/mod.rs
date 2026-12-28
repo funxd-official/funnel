@@ -200,6 +200,7 @@ pub struct AppState {
     pub quit_asked: Option<Instant>,
     /// App updates (37.x).
     pub update: UpdateUi,
+    pub go: GoStatus,
     next_tab: u64,
     next_job: u64,
 }
@@ -233,6 +234,7 @@ impl AppState {
             welcome_paste: String::new(),
             quit_asked: None,
             update: UpdateUi::default(),
+            go: GoStatus::default(),
             next_tab: 1,
             next_job: 1,
         }

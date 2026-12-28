@@ -153,7 +153,7 @@ Environment variables for development:
 - `FUNNEL_WORKSPACE=/repo/api` sets the workspace folder and overrides the one chosen in Settings.
 - `FUNNEL_SECRETS=memory` keeps secrets in memory only (testing, does not touch the keychain).
 
-## Building for macOS and Windows
+## Building for macOS, Windows, and Linux
 
 **macOS** (universal: Apple Silicon + Intel, macOS 11 or later):
 
@@ -172,7 +172,7 @@ The app is not notarized by Apple, so the **first** launch on another Mac needs 
 
 After that it opens normally. Each Mac keeps its own data (collections, environments, history) in `~/Library/Application Support/app.Funnel.Funnel`; secrets go to that Mac's Keychain. To bring collections and tests along, copy the `workspace` folder or keep it in a Git repo and point `FUNNEL_WORKSPACE` at it.
 
-**App icon.** The F-corong mark (an F that narrows like a funnel, with the amber result underneath) is drawn from one definition in `crates/funnel-desktop/src/ui/brand.rs`: the About page logo, the window icon, and the packaged icons `packaging/macos/Funnel.icns` and `packaging/windows/funnel.ico` (embedded in `Funnel.exe` by `build.rs`). After changing the mark, run `make icons` (macOS, needs Pillow) and commit the two files.
+**App icon.** The F-corong mark (an F that narrows like a funnel, with the amber result underneath) is drawn from one definition in `crates/funnel-desktop/src/ui/brand.rs`: the About page logo, the window icon, and the packaged icons `packaging/macos/Funnel.icns`, `packaging/windows/funnel.ico` (embedded in `Funnel.exe` by `build.rs`), and `packaging/linux/funnel.png`. After changing the mark, run `make icons` (macOS, needs Pillow) and commit the files.
 
 **Windows** (x64, Windows 10/11):
 
@@ -183,6 +183,16 @@ make windows
 
 - On a **Mac or Linux** this cross-compiles with MinGW-w64 (`brew install mingw-w64`, or `apt install mingw-w64`) via `scripts/build-windows.sh`.
 - On **Windows** it runs `scripts/build-windows.ps1` (needs Rust and the Visual Studio Build Tools, "Desktop development with C++"). Without `make`: `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1`.
+
+**Linux** (x64 / arm64):
+
+```bash
+make linux
+# or: ./scripts/build-linux.sh
+# → dist/Funnel-<version>-linux-x64.zip and dist/Funnel-<version>-linux-x64.tar.gz
+```
+
+The script builds the release binary, packages it alongside `funnel.desktop`, `funnel.png`, and a **Read me first.txt** into both `.zip` (used by Funnel's built-in updater) and `.tar.gz`. Run `./funnel` directly without installation, or install it to `~/.local` for desktop menu integration.
 
 ### Updates
 

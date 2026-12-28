@@ -5,7 +5,7 @@ CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 APP   := funnel-desktop
 
 .DEFAULT_GOAL := help
-.PHONY: help run dev build test test-live e2e e2e-offline reflect fmt lint check mac windows icons screenshot clean
+.PHONY: help run dev build test test-live e2e e2e-offline reflect fmt lint check mac windows linux install uninstall icons screenshot clean
 
 help: ## Show this list
 	@grep -E '^[a-z0-9-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[33mmake %-14s\033[0m %s\n", $$1, $$2}'
@@ -62,6 +62,26 @@ ifeq ($(OS),Windows_NT)
 else
 	./scripts/build-windows.sh
 endif
+
+linux: ## Funnel for Linux → dist/*.zip and dist/*.tar.gz
+	./scripts/build-linux.sh
+
+install: ## Install Funnel from dist/ to ~/.local (binary, desktop shortcut, icon)
+	@test -f dist/linux/Funnel/funnel || { echo "Run 'make linux' first to build Funnel." >&2; exit 1; }
+	install -Dm755 dist/linux/Funnel/funnel "$(HOME)/.local/bin/funnel"
+	install -Dm644 dist/linux/Funnel/funnel.desktop "$(HOME)/.local/share/applications/funnel.desktop"
+	install -Dm644 dist/linux/Funnel/funnel.png "$(HOME)/.local/share/icons/hicolor/256x256/apps/funnel.png"
+	install -Dm644 dist/linux/Funnel/funnel.png "$(HOME)/.local/share/pixmaps/funnel.png"
+	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(HOME)/.local/share/applications" 2>/dev/null || true
+	@echo "✓ Funnel installed to $(HOME)/.local/bin/funnel"
+
+uninstall: ## Remove Funnel from ~/.local
+	rm -f "$(HOME)/.local/bin/funnel"
+	rm -f "$(HOME)/.local/share/applications/funnel.desktop"
+	rm -f "$(HOME)/.local/share/icons/hicolor/256x256/apps/funnel.png"
+	rm -f "$(HOME)/.local/share/pixmaps/funnel.png"
+	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(HOME)/.local/share/applications" 2>/dev/null || true
+	@echo "✓ Funnel uninstalled from ~/.local"
 
 icons: ## Regenerate the app icons (.icns, .ico) from the F-corong mark in ui/brand.rs
 	./scripts/make-icons.sh

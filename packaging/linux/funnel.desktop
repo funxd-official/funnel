@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Funnel
+Comment=Desktop API client for gRPC, REST and WebSocket
+Exec=funnel
+Icon=funnel
+Terminal=false
+Type=Application
+Categories=Development;
+StartupWMClass=funnel
+Keywords=api;grpc;rest;websocket;client;http;
+

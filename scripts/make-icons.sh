@@ -2,6 +2,7 @@
 # Regenerate the app icons from the mark in crates/funnel-desktop/src/ui/brand.rs:
 #   packaging/macos/Funnel.icns   (macOS app bundle)
 #   packaging/windows/funnel.ico  (embedded in Funnel.exe)
+#   packaging/linux/funnel.png    (Linux desktop icon)
 # Needs macOS (iconutil) and Python with Pillow. The results are committed,
 # so building the app doesn't need either.
 set -euo pipefail
@@ -33,5 +34,10 @@ imgs = [Image.open(f"{src}/win-{s}.png") for s in sizes]
 imgs[0].save(out, sizes=[(s, s) for s in sizes], append_images=imgs[1:])
 PY
 
+# Linux: desktop icon (256x256).
+mkdir -p packaging/linux
+cp "$TMP/png/win-256.png" packaging/linux/funnel.png
+
 echo "✓ packaging/macos/Funnel.icns"
 echo "✓ packaging/windows/funnel.ico"
+echo "✓ packaging/linux/funnel.png"
